@@ -221,6 +221,27 @@ facts."status.terminal" = "arg state against the team's done and cancelled state
 facts."item.author" = "look up who created the item"
 
 [[mcp_server]]
+kind     = "design"
+about    = "Design generation: Juice."
+identify = ["api.tryjuice.ai/mcp", "juice"]
+# op = tool-name patterns. An action lists `mcp(design:op)` in its match rules. Check the names against the installed server.
+ops.read = [
+            "get_account",
+            "list_models",
+            "list_generations",
+            "get_generation",
+            "wait_for_generation",
+            "get_generation_html",
+            "get_generation_download_url",
+            "get_generation_share",
+        ]
+ops.create = ["create_generation"]
+ops.cancel = ["cancel_generation"]
+ops.share = ["share_generation"]
+ops.unshare = ["unshare_generation"]
+ops.delete = ["delete_generation"]
+
+[[mcp_server]]
 kind     = "filesystem"
 about    = "File access servers."
 identify = ["@modelcontextprotocol/server-filesystem", "filesystem"]
@@ -616,6 +637,28 @@ app      = "tracker"
 verb     = ["read"]
 where    = ["remote"]
 aliases  = ["tool:issue_read", "tool:issue.read", "tool:issue.find"]
+
+[[action]]
+id       = "design.read"
+level    = 3
+about    = "Read the design service: the account, its models, and designs already made."
+examples = ["tamma_juice_get_generation", "list my Juice designs"]
+match    = [
+            "mcp__tamma__tamma_juice_get_account",
+            "mcp__tamma__tamma_juice_list_models",
+            "mcp__tamma__tamma_juice_list_generations",
+            "mcp__tamma__tamma_juice_get_generation",
+            "mcp__tamma__tamma_juice_wait_for_generation",
+            "mcp__tamma__tamma_juice_get_generation_html",
+            "mcp__tamma__tamma_juice_get_generation_download_url",
+            "mcp__tamma__tamma_juice_get_generation_share",
+            "mcp(design:read)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "design"
+verb     = ["read"]
+where    = ["remote"]
+note     = "New with the Juice connector. Proposed level, for the owner to confirm."
 
 [[action]]
 id       = "agent.analyze.security"
@@ -1684,6 +1727,21 @@ verb     = ["write"]
 where    = ["in"]
 
 [[action]]
+id       = "design.generation.cancel"
+level    = 40
+about    = "Stop a design that is still being made."
+examples = ["tamma_juice_cancel_generation"]
+match    = [
+            "mcp__tamma__tamma_juice_cancel_generation",
+            "mcp(design:cancel)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "none", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "design"
+verb     = ["write"]
+where    = ["remote"]
+note     = "New with the Juice connector. Proposed level, for the owner to confirm."
+
+[[action]]
 id       = "git.pull"
 level    = 40
 about    = "Fetch and merge the remote branch into the run's branch."
@@ -2396,6 +2454,21 @@ verb     = ["write"]
 where    = ["remote"]
 aliases  = ["effect:repo.push"]
 note     = "Same level as `git.push`. Never forced; a push onto the remote's default branch is `git.push.default`."
+
+[[action]]
+id       = "design.generation.unshare"
+level    = 60
+about    = "Turn off the public link of a design."
+examples = ["tamma_juice_unshare_generation"]
+match    = [
+            "mcp__tamma__tamma_juice_unshare_generation",
+            "mcp(design:unshare)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "design"
+verb     = ["write"]
+where    = ["remote"]
+note     = "New with the Juice connector. Makes less public, so it sits below sharing. Proposed level, for the owner to confirm."
 
 [[action]]
 id       = "git.release.draft"
@@ -4151,6 +4224,21 @@ where    = ["remote"]
 note     = "New. Found while classifying the Linear server."
 
 [[action]]
+id       = "design.generation.share"
+level    = 95
+about    = "Make a design readable by anyone who has the link."
+examples = ["tamma_juice_share_generation"]
+match    = [
+            "mcp__tamma__tamma_juice_share_generation",
+            "mcp(design:share)",
+           ]
+traits   = { group = "external-comms", scope = "public", undo = "hard", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "design"
+verb     = ["write"]
+where    = ["remote"]
+note     = "New with the Juice connector. Same level as `tracker.share.link`. Proposed level, for the owner to confirm."
+
+[[action]]
 id       = "forge.pr.merge.others"
 level    = 97
 about    = "Merge a pull request Tamma did not write."
@@ -4913,6 +5001,36 @@ where    = ["remote"]
 aliases  = ["effect:tracker.work-item.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 note     = "Moved up from 95: the team's record, gone for good."
+
+[[action]]
+id       = "design.generation.create"
+level    = 101
+about    = "Ask the design service to make a design. Each one spends credits from the account."
+examples = ["tamma_juice_create_generation", "design a pricing page with Juice"]
+match    = [
+            "mcp__tamma__tamma_juice_create_generation",
+            "mcp(design:create)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["mutating", "network"] }
+app      = "design"
+verb     = ["write"]
+where    = ["remote"]
+note     = "New with the Juice connector. Always asks a person: each call spends credits, up to four designs at once, so no automation level lets an agent spend them unasked."
+
+[[action]]
+id       = "design.generation.delete"
+level    = 101
+about    = "Delete a design from the design service for good."
+examples = ["tamma_juice_delete_generation"]
+match    = [
+            "mcp__tamma__tamma_juice_delete_generation",
+            "mcp(design:delete)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "design"
+verb     = ["delete"]
+where    = ["remote"]
+note     = "New with the Juice connector. Same level as `tracker.item.delete`: gone for good. Proposed level, for the owner to confirm."
 
 [[action]]
 id       = "vendor.first_use"

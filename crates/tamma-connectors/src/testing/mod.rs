@@ -11,6 +11,7 @@
 
 mod github;
 mod jira;
+pub mod juice;
 mod linear;
 
 use std::collections::{HashMap, VecDeque};
@@ -54,6 +55,7 @@ impl State {
 #[derive(Debug, Default)]
 pub struct FakeProviders {
     state: Mutex<State>,
+    juice: juice::FakeJuice,
 }
 
 /// Advances a fake clock and returns its RFC 3339 timestamp.
@@ -107,6 +109,11 @@ impl FakeProviders {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The fake Juice every `tryjuice.ai` request is answered by.
+    pub fn juice(&self) -> &juice::FakeJuice {
+        &self.juice
     }
 
     /// Registers a credential for a fake user.
@@ -404,6 +411,10 @@ impl FakeProviders {
 
 impl HttpTransport for FakeProviders {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        // Juice has its own fake, with its own sign-in service and request log.
+        if split_url(&req.url).0.ends_with("tryjuice.ai") {
+            return self.juice.send(req);
+        }
         self.route(req)
     }
 }

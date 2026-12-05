@@ -1192,3 +1192,133 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
         daemon.shutdown().await;
     });
 }
+
+const JUICE_TOOLS: [&str; 13] = [
+    "get_account",
+    "list_models",
+    "list_generations",
+    "get_generation",
+    "wait_for_generation",
+    "get_generation_html",
+    "get_generation_download_url",
+    "get_generation_share",
+    "create_generation",
+    "cancel_generation",
+    "share_generation",
+    "unshare_generation",
+    "delete_generation",
+];
+
+fn juice_args(op: &str) -> Value {
+    match op {
+        "get_account" | "list_models" | "list_generations" => json!({}),
+        "create_generation" => json!({"prompt": "A settings screen", "count": 2}),
+        _ => json!({"id": "gen_1"}),
+    }
+}
+
+#[test]
+fn juice_tools_reach_the_daemon_with_the_callers_own_credential_and_wait_long_enough() {
+    let turn_secret = format!("tamma_turn_{}", "0123456789abcdef".repeat(4));
+    // No credential at all: the tools are not offered and cannot be called.
+    let mut bare = McpServer::with_token(Plane::default(), ToolPolicy::agent(), None);
+    let names = tool_names(&mut bare);
+    let mut requests = init_requests();
+    for (i, op) in JUICE_TOOLS.iter().enumerate() {
+        let name = format!("tamma_juice_{op}");
+        assert!(!names.contains(&name), "{name} needs a credential");
+        requests.push(call_request(2 + i as i64, &name, juice_args(op)));
+    }
+    for response in &run(&mut bare, &requests)[1..] {
+        assert_eq!(response["error"]["code"], -32602);
+    }
+    assert!(bare.into_plane().calls.is_empty());
+
+    // A workflow step has only its turn's credential; an agent thread has its token.
+    let step = McpServer::with_token(Plane::default(), ToolPolicy::agent(), None)
+        .with_agent_session(true)
+        .with_turn_auth(Some("turn-design-1".into()), Some(turn_secret.clone()));
+    let agent = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    for (mut server, by_token) in [(step, false), (agent, true)] {
+        let names = tool_names(&mut server);
+        let mut requests = init_requests();
+        for (i, op) in JUICE_TOOLS.iter().enumerate() {
+            let name = format!("tamma_juice_{op}");
+            assert!(names.contains(&name), "{name} is offered");
+            requests.push(call_request(2 + i as i64, &name, juice_args(op)));
+        }
+        let responses = run(&mut server, &requests);
+        for response in &responses[1..] {
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains(TOKEN) && !text.contains(&turn_secret));
+        }
+        let plane = server.into_plane();
+        assert_eq!(plane.calls.len(), JUICE_TOOLS.len());
+        for (i, op) in JUICE_TOOLS.iter().enumerate() {
+            let (method, params) = &plane.calls[i];
+            assert_eq!(method, &format!("orc.tool.juice.{op}"));
+            if by_token {
+                assert_eq!(params["agent_token"], TOKEN);
+                assert!(params.get("turn_token").is_none());
+            } else {
+                assert!(params.get("agent_token").is_none());
+                assert_eq!(params["turn_id"], "turn-design-1");
+                assert_eq!(params["turn_token"], turn_secret.as_str());
+            }
+            let expected = if *op == "wait_for_generation" {
+                200_000
+            } else {
+                135_000
+            };
+            assert_eq!(plane.timeouts[i], expected, "{op}");
+        }
+        assert_eq!(plane.calls[8].1["prompt"], "A settings screen");
+        assert_eq!(plane.calls[8].1["count"], 2);
+    }
+
+    // The arguments are a closed list with bounds, and identity never comes from the caller.
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let mut requests = init_requests();
+    for (i, (op, args)) in [
+        ("create_generation", json!({})),
+        ("create_generation", json!({"prompt": "x", "count": 5})),
+        ("create_generation", json!({"prompt": "x", "count": 0})),
+        (
+            "create_generation",
+            json!({"prompt": "x", "wait": "completed"}),
+        ),
+        ("list_generations", json!({"limit": 101})),
+        ("get_generation", json!({})),
+        (
+            "get_generation",
+            json!({"id": "gen_1", "project_id": "other"}),
+        ),
+        (
+            "delete_generation",
+            json!({"id": "gen_1", "confirmed": true}),
+        ),
+        ("get_account", json!({"agent_token": "x"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        requests.push(call_request(
+            2 + i as i64,
+            &format!("tamma_juice_{op}"),
+            args,
+        ));
+    }
+    for response in &run(&mut server, &requests)[1..] {
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    assert!(server.into_plane().calls.is_empty());
+}
