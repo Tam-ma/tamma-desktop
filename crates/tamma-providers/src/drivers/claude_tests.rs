@@ -374,7 +374,7 @@ fn stream_json_steer_writes_follow_up_user_frames() {
         m.emit(ok_result("built"));
         m.emit(
             json!({"type": "result", "subtype": "success", "is_error": false,
-            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.25,
+            "result": "tests added", "session_id": "s-1", "total_cost_usd": 0.75,
             "usage": {"input_tokens": 1, "output_tokens": 1}}),
         );
         m.wait_eof();

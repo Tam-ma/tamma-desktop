@@ -365,6 +365,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         return Err(claude_limit_notice_error(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
     let cost = v
         .get("total_cost_usd")
         .and_then(Value::as_f64)

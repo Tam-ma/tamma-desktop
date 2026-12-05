@@ -768,10 +768,9 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
                 next.usage.cache_write_input_tokens,
             ),
         },
-        reported_cost_micros: match (prev.reported_cost_micros, next.reported_cost_micros) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (a, b) => a.or(b),
-        },
+        // Each result carries its own usage, but the cost is the running session total.
+        // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
+        reported_cost_micros: next.reported_cost_micros,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
         model: next.model.or(prev.model),

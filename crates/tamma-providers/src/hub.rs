@@ -41,7 +41,7 @@ use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
 use crate::events::{self as ev, EventSink, ProviderEvent};
 use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, Lineage, SuppliedContext};
-use crate::ids::{Billing, ProviderInstanceId};
+use crate::ids::{Billing, DriverKind, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
 use crate::profiles::ProfileLayout;
@@ -250,6 +250,9 @@ struct HubState {
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
     lineages: BTreeMap<String, Lineage>,
+    /// Last Claude cost totals by account and native session, stored alongside the ledger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claude_cost_totals: BTreeMap<String, BTreeMap<String, Micros>>,
     #[serde(default)]
     pending_switches: BTreeMap<String, PendingSwitch>,
     credits: CreditLedger,
@@ -1578,6 +1581,39 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    fn claude_turn_cost(
+        &mut self,
+        instance_id: &ProviderInstanceId,
+        resumed_session: Option<&str>,
+        result_session: Option<&str>,
+        total: Option<Micros>,
+    ) -> Option<Micros> {
+        let Some(session) = result_session.or(resumed_session) else {
+            return total;
+        };
+        let account = instance_id.fold_key();
+        let Some(total) = total else {
+            // A later delta would include this unreported turn, which may use an estimate.
+            if let Some(sessions) = self.claude_cost_totals.get_mut(&account) {
+                sessions.remove(session);
+            }
+            return None;
+        };
+        let previous = self
+            .claude_cost_totals
+            .entry(account)
+            .or_default()
+            .insert(session.to_owned(), total);
+        match resumed_session {
+            None => Some(total),
+            Some(resumed) if resumed == session => previous
+                .and_then(|prev| total.checked_sub(prev))
+                .filter(|delta| *delta >= 0),
+            // Claude can report a different session after a reset. Seed its baseline.
+            Some(_) => None,
+        }
+    }
+
     /// Map each ranked account to whether any of its chains is usable by this project.
     fn account_rankings(&self, project: Option<&str>) -> BTreeMap<String, bool> {
         let mut ranked = BTreeMap::new();
@@ -1612,6 +1648,7 @@ impl HubState {
         let fold = inst.instance_id.fold_key();
         let is = |other: &str| other.eq_ignore_ascii_case(id);
         self.usage.remove(&fold);
+        self.claude_cost_totals.remove(&fold);
         self.verified_acp_logins.remove(&fold);
         self.credits.by_command.retain(|_, r| !is(&r.instance_id));
 
@@ -7038,7 +7075,7 @@ impl ProviderHub {
         inner: &mut Inner,
         spec: &TurnSpec,
         d: &Dispatch,
-        outcome: TurnOutcome,
+        mut outcome: TurnOutcome,
         now: i64,
     ) -> Result<Value, HubError> {
         let inst = inner
@@ -7047,6 +7084,14 @@ impl ProviderHub {
             .get(&d.selection.instance_id)
             .cloned()
             .ok_or_else(|| HubError::internal("instance vanished"))?;
+        if inst.driver == DriverKind::ClaudeAgent {
+            outcome.reported_cost_micros = inner.state.claude_turn_cost(
+                &inst.instance_id,
+                d.request.native_thread_id.as_deref(),
+                outcome.native_thread_id.as_deref(),
+                outcome.reported_cost_micros,
+            );
+        }
         let mut events = Vec::new();
         // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
         // successful bounded recovery trial is verified recovery.
