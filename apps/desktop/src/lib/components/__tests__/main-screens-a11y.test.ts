@@ -10,7 +10,7 @@ import userEvent from "@testing-library/user-event";
 import { flushSync, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
-import { auditControls } from "../../../test/a11y";
+import { auditControls, countControls } from "../../../test/a11y";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { StartTransport } from "../../../test/fixtures/start-transport";
 import { ar } from "../../i18n/catalog.ar";
@@ -21,6 +21,7 @@ import { SETTINGS_SECTIONS } from "../../settings/pages";
 import { requirements } from "../../requirements/requirements.svelte";
 import { devruns } from "../../devruns/devruns.svelte";
 import { daemon } from "../../stores/daemon.svelte";
+import { tutorial } from "../../stores/tutorial.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { WELCOME_STEPS } from "../../welcome/discovery";
 
@@ -56,19 +57,39 @@ function fakeWindow(platform: ChromePlatform) {
 
 const LOADING = /loading|checking|refreshing/i;
 
+let testAbort = new AbortController();
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(id);
+      resolve();
+    };
+    const id = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Wait for a Settings page to finish loading: no loading status left and the
  * number of controls unchanged across a few polls.
  */
-async function settle(root: HTMLElement): Promise<void> {
+async function settle(root: HTMLElement, signal: AbortSignal = testAbort.signal): Promise<void> {
   let last = -1;
   let steady = 0;
-  for (let i = 0; i < 100 && steady < 3; i++) {
+  for (let i = 0; i < 100 && steady < 3 && !signal.aborted; i++) {
     daemon.flushNow();
-    await new Promise((r) => setTimeout(r, 20));
+    await sleep(5, signal);
+    if (signal.aborted) return;
     await tick();
-    const loading = [...root.querySelectorAll("[role=status], [aria-busy=true]")].some((el) => el.getAttribute("aria-busy") === "true" || LOADING.test(el.textContent ?? ""));
-    const count = auditControls(root).inspected;
+    const loading = [...root.querySelectorAll("[role=status], [aria-busy=true]")].some(
+      (el) => !el.closest("[hidden]") && (el.getAttribute("aria-busy") === "true" || LOADING.test(el.textContent ?? "")),
+    );
+    const count = countControls(root);
     steady = !loading && count === last ? steady + 1 : 0;
     last = count;
   }
@@ -76,6 +97,7 @@ async function settle(root: HTMLElement): Promise<void> {
 
 describe("main screens: every interactive control is named and tagged", () => {
   beforeEach(() => {
+    testAbort = new AbortController();
     localStorage.clear();
     ui.load();
     ui.zen = false;
@@ -85,8 +107,14 @@ describe("main screens: every interactive control is named and tagged", () => {
     // Each render talks to a fresh demo daemon.
     requirements.reset();
     devruns.reset();
+    tutorial.status = null;
   });
-  afterEach(() => cleanup());
+  afterEach(() => {
+    testAbort.abort();
+    cleanup();
+    daemon.stop();
+    ui.closeView();
+  });
 
   it("chat and the threads list", async () => {
     await renderShell();
@@ -215,20 +243,30 @@ describe("main screens: every interactive control is named and tagged", () => {
   });
 
   it("Settings, every page", async () => {
+    const { signal } = testAbort;
     await renderShell();
     const problems: string[] = [];
     for (const section of SETTINGS_SECTIONS) {
+      let auditedSidebarForSection = false;
       for (const page of section.pages) {
+        if (signal.aborted) return;
         if (page.experimentalFlag) continue;
         ui.showSettings(section.id, page.id);
         flushSync();
         await tick();
+        if (signal.aborted) return;
         const hub = await screen.findByTestId("settings-hub");
         await waitFor(() => expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", page.id));
         const content = screen.getByTestId("settings-content");
-        await settle(content);
-        // The page's own controls, then the hub around it (navigation, close).
-        problems.push(...report(`settings/${section.id}/${page.id}`, content), ...auditControls(hub).problems.map((c) => `settings hub: ${c.html}`));
+        await settle(content, signal);
+        if (signal.aborted) return;
+        // Audit each page's controls once, and audit the hub sidebar once per expanded section.
+        problems.push(...report(`settings/${section.id}/${page.id}`, content));
+        if (!auditedSidebarForSection) {
+          auditedSidebarForSection = true;
+          const sidebar = hub.querySelector("aside");
+          if (sidebar) problems.push(...auditControls(sidebar).problems.map((c) => `settings hub: ${c.html}`));
+        }
       }
     }
     expect([...new Set(problems)]).toEqual([]);

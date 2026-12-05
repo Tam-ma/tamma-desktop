@@ -823,6 +823,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target: format!("linear:{}:{}", account.account_id, issue_id),
+                metadata: None,
             },
             || {
                 self.budgets.note_complexity(&budget_key, model::ISSUE_UPDATE_COST);

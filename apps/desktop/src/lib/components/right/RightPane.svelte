@@ -49,17 +49,11 @@
       .sort((a, b) => (a.id === ui.focusDecision ? -1 : b.id === ui.focusDecision ? 1 : a.status === b.status ? b.at - a.at : a.status === "pending" ? -1 : 1)),
   );
   const projectApprovals = $derived(
-    daemon.approvals.filter(
-      (a) => !daemon.state.activeProjectId || !a.projectId || a.projectId === daemon.state.activeProjectId,
-    ),
+    daemon.approvals
+      .slice()
+      .sort((a, b) => Number(b.projectId === daemon.state.activeProjectId) - Number(a.projectId === daemon.state.activeProjectId)),
   );
-  const pendingLawhCount = $derived(
-    daemon.state.decisions.filter(
-      (d) =>
-        d.status === "pending" &&
-        (!daemon.state.activeProjectId || !d.projectId || d.projectId === daemon.state.activeProjectId),
-    ).length + projectApprovals.length,
-  );
+  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length);
 
   // -- Browser (persisted URL + device across sessions) -----------------------
   function loadPreview(): { url: string; device: DevicePreset } {

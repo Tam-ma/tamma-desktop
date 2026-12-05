@@ -1147,8 +1147,8 @@ fn accepting_with_a_protected_issue_open_asks_the_person_at_the_default_dial() {
     let turns = settle_turns(&h);
     assert_eq!(turns.len(), 2);
     assert!(
-        turns[1].prompt.contains("\"revise\""),
-        "another revision wave remains allowed"
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
     );
     let events = settled(&h);
     assert_eq!(events.len(), 2);
@@ -1570,19 +1570,35 @@ fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
             })
             .collect(),
     );
-    // Both settles allow the team majority to grant another revision wave until approved.
+    // The first settle: the majority grants the extra round. The second: revise is no longer
+    // allowed, so no vote counts and the Orchestrator's revise is refused.
     team_votes(&h, ["revise", "revise", "revise"]);
     team_votes(&h, ["revise", "revise", "revise"]);
-    let _s = start_from_chat(&wf);
-    assert_eq!(calls_of(&h, K::Plan).len(), 5, "both extra revisions ran");
+    settle_reply(&h, "revise", "Looks complete and ready to ship.");
+    let s = start_from_chat(&wf);
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["reason"], "RoundsExhausted");
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("No more revision rounds are allowed."),
+        "{summary}"
+    );
+    assert!(!summary.contains("ready to ship"), "{summary}");
+    assert!(!summary.contains("handed it to you"), "{summary}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 4, "exactly one extra revision");
     let events = settled(&h);
     assert_eq!(
         (&events[0]["decision"], &events[0]["decided_by"]),
         (&json!("revise"), &json!("majority"))
     );
     assert_eq!(
-        (&events[1]["decision"], &events[1]["decided_by"]),
-        (&json!("revise"), &json!("majority"))
+        (
+            &events[1]["decision"],
+            &events[1]["decided_by"],
+            &events[1]["invalid_answer"],
+            &events[1]["valid_votes"]
+        ),
+        (&json!("person"), &json!("rule"), &json!(true), &json!(0))
     );
 
     // No scripted answer at all: neither the votes nor the Orchestrator's reply count.
@@ -1658,8 +1674,8 @@ fn approving_a_gated_revise_grants_exactly_that_round() {
         "the same budget: settle runs right after the next review"
     );
     assert!(
-        turns[1].prompt.contains("\"revise\""),
-        "another revision wave remains allowed"
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
     );
     let events = settled(&h);
     assert_eq!(
@@ -1667,7 +1683,7 @@ fn approving_a_gated_revise_grants_exactly_that_round() {
             &events[1]["extra_rounds_used"],
             &events[1]["revise_allowed"]
         ),
-        (&json!(1), &json!(true))
+        (&json!(1), &json!(false))
     );
 }
 
@@ -2099,4 +2115,169 @@ fn plan_only_completion_repair_supersedes_the_old_plan_review() {
         .find(|check| check["id"] == "review")
         .unwrap();
     assert_eq!(review["ok"], true, "{fixed}");
+}
+
+/// Recovering from `ValidationExhausted` (via either `request_revision` or `accept`) must not
+/// spend the stage's regular `max_rounds` review budget.
+#[test]
+fn validation_exhausted_recovery_does_not_spend_review_rounds() {
+    for decision in ["request_revision", "accept"] {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        // Round 0: 3 invalid plan drafts (initial + 2 repairs) -> ValidationExhausted.
+        for _ in 0..3 {
+            h.agent.push_body(K::Plan, json!({"bogus": true}));
+        }
+        // After human recovery (round 1), reviewer requests changes twice (the full max_rounds = 2
+        // budget) and approves on the third review without triggering settle or RoundsExhausted.
+        for n in 0..2 {
+            h.agent.push(
+                K::Review,
+                review(
+                    "request_changes",
+                    vec![issue(&format!("REV_{n}"), "major", "Clarify rollback.")],
+                ),
+            );
+        }
+        h.agent.push(K::Review, review("approve", vec![]));
+
+        let started = start_from_chat(&wf);
+        let id = started["workflow_id"].as_str().unwrap();
+        let task = pending_task(&wf, id);
+        assert_eq!(task["reason"], "ValidationExhausted", "{decision}: {task}");
+
+        let payload = if decision == "request_revision" {
+            json!({"feedback": "Emit a valid plan JSON."})
+        } else {
+            json!({})
+        };
+        respond(&wf, &task, decision, payload);
+        common::assert_ended(&status(&wf, id));
+
+        assert!(
+            h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty(),
+            "{decision}: ValidationExhausted retry must not spend regular review budget"
+        );
+        assert_eq!(
+            calls_of(&h, K::Review).len(),
+            3,
+            "{decision}: both regular revision rounds plus final approval must run"
+        );
+    }
+}
+
+/// When a reviewed stage has `spec.settle.is_none()`, exhausting `max_rounds` escalates directly
+/// with `LifecycleOutcome::RoundsExhausted` (no settle turn) and a person's `request_revision`
+/// starts a fresh review budget.
+#[test]
+fn spec_without_settler_escalates_rounds_exhausted_and_resets_budget_on_revision() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    // Pause at ambiguity clarification so we can clear `settle` on the persisted `plan` stage
+    // before it runs (testing the `spec.settle.is_none()` branch directly in lifecycle.rs).
+    h.agent.push_body(
+        K::AmbiguityAssessment,
+        json!({
+            "score": 0.8,
+            "threshold": 0.5,
+            "recommendation": "clarify",
+            "ambiguities": [{
+                "id": "a1",
+                "kind": "requirement",
+                "impact": "high",
+                "description": "Confirm window type."
+            }]
+        }),
+    );
+    // Rounds 0, 1, 2 exhaust the initial budget -> RoundsExhausted #1.
+    // Rounds 3, 4, 5 exhaust the person's fresh budget -> RoundsExhausted #2.
+    // Round 6 approves after second person revision.
+    for n in 0..6 {
+        h.agent.push(
+            K::Review,
+            review(
+                "request_changes",
+                vec![issue(&format!("NS_{n}"), "major", "Add failure recovery.")],
+            ),
+        );
+    }
+    h.agent.push(K::Review, review("approve", vec![]));
+
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let clarify = pending_task(&wf, id);
+    assert_eq!(clarify["kind"], "clarification", "{clarify}");
+
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let raw_graph: String = db
+        .query_row(
+            "SELECT graph FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut graph: Value = serde_json::from_str(&raw_graph).unwrap();
+    let mut cleared = false;
+    for stage in graph.as_array_mut().unwrap() {
+        if stage["spec"]["stage_id"] == "plan" {
+            stage["spec"]["settle"] = Value::Null;
+            cleared = true;
+        }
+    }
+    assert!(cleared, "plan stage not found in graph: {graph}");
+    db.execute(
+        "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![id, graph.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    respond(
+        &wf,
+        &clarify,
+        "accept",
+        json!({"answers": [{"questionId": "a1", "answer": "Sliding window."}]}),
+    );
+
+    // 1. Initial budget exhausted (rounds 0, 1, 2 -> 3 reviews) -> RoundsExhausted without settle.
+    let esc1 = pending_task(&wf, id);
+    assert_eq!(esc1["kind"], "escalation", "{esc1}");
+    assert_eq!(esc1["reason"], "RoundsExhausted", "{esc1}");
+    assert!(
+        esc1["subject"]["evidence"]["settle"].is_null(),
+        "no settler should have run: {esc1}"
+    );
+    assert!(h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty());
+    assert!(h.chat.calls().is_empty());
+    assert_eq!(calls_of(&h, K::Review).len(), 3);
+
+    // 2. Person requests revision -> fresh review budget (rounds 3, 4, 5 -> 3 more reviews).
+    respond(
+        &wf,
+        &esc1,
+        "request_revision",
+        json!({"feedback": "Address failure recovery thoroughly."}),
+    );
+    let esc2 = pending_task(&wf, id);
+    assert_eq!(esc2["reason"], "RoundsExhausted", "{esc2}");
+    assert_eq!(
+        calls_of(&h, K::Review).len(),
+        6,
+        "fresh review budget must allow full max_rounds revisions before escalating again"
+    );
+    assert!(h.events_of("DOCUMENT.REVIEW.SETTLED").is_empty());
+
+    // 3. Second person revision -> round 6 approves and workflow finishes cleanly.
+    respond(
+        &wf,
+        &esc2,
+        "request_revision",
+        json!({"feedback": "Final pass."}),
+    );
+    common::assert_ended(&status(&wf, id));
+    assert_eq!(calls_of(&h, K::Review).len(), 7);
 }

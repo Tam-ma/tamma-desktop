@@ -160,9 +160,11 @@ export class UsageStore {
    * At most once a minute. Work waiting on it resumes when it is back.
    */
   async tryAgain(id: string): Promise<TryAgainResult> {
+    const generation = this.generation;
     this.trying[id] = true;
     try {
       const raw = (await this.daemon.request("daemon_call", { op: { op: "limits_try_again", instance_id: id } })) as Record<string, unknown> | null;
+      if (generation !== this.generation) return "failed";
       const status = raw?.["status"];
       const result: TryAgainResult =
         status === "next_task"
@@ -172,10 +174,10 @@ export class UsageStore {
       await this.refresh({ force: true });
       return result;
     } catch {
-      this.tried[id] = "failed";
+      if (generation === this.generation) this.tried[id] = "failed";
       return "failed";
     } finally {
-      delete this.trying[id];
+      if (generation === this.generation) delete this.trying[id];
     }
   }
 
@@ -284,6 +286,8 @@ export class UsageStore {
     this.applied.clear();
     this.checking = {};
     this.failures = {};
+    this.trying = {};
+    this.tried = {};
     this.snapshot = null;
     this.ledger = null;
     this.checkedAt = null;
