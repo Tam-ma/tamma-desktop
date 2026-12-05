@@ -265,34 +265,41 @@ describe("TauriShell subscription lifecycle (items 1-3)", () => {
   });
 
   it("preserves undelivered fresh events without replaying already-delivered events when a sink throws", async () => {
-    // Seed 1 deferred click.
-    let releaseFirstInvoke!: () => void;
-    let firstCall = true;
-    host.pending = true;
-    host.deferInvoke = (command) => {
-      if (command !== "take_update_request" || !firstCall) return Promise.resolve();
-      firstCall = false;
-      return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
-    };
-    const shell1 = new TauriShell();
-    const p1 = shell1.subscribe(() => {});
-    await Promise.resolve();
-    await Promise.resolve();
-    shell1.close();
-    releaseFirstInvoke();
-    await p1;
+    // Seed 2 deferred clicks across two closed shells.
+    for (let s = 0; s < 2; s += 1) {
+      let releaseInvoke!: () => void;
+      let first = true;
+      host.pending = true;
+      host.deferInvoke = (command) => {
+        if (command !== "take_update_request" || !first) return Promise.resolve();
+        first = false;
+        return new Promise<void>((resolve) => { releaseInvoke = resolve; });
+      };
+      const oldShell = new TauriShell();
+      const pending = oldShell.subscribe(() => {});
+      await Promise.resolve();
+      await Promise.resolve();
+      oldShell.close();
+      releaseInvoke();
+      await pending;
+    }
 
-    // A fresh click arrives too (total 2). First sink callback throws, so 1 undelivered click must remain.
+    // A fresh click arrives too (total 3: 2 deferred + 1 fresh).
+    // Callback #1 succeeds, callback #2 throws — only the 1 remaining undelivered click may be preserved.
     host.pending = true;
+    host.deferInvoke = null;
+    const delivered: DaemonEvent[] = [];
     let calls = 0;
     const shell2 = new TauriShell();
-    await expect(shell2.subscribe(() => {
+    await expect(shell2.subscribe((event) => {
       calls += 1;
-      throw new Error("sink boom");
+      if (calls === 2) throw new Error("sink boom");
+      delivered.push(event);
     })).rejects.toThrow("sink boom");
-    expect(calls).toBe(1);
+    expect(calls).toBe(2);
+    expect(delivered).toHaveLength(1);
 
-    // Next subscription receives ONLY the 1 remaining undelivered event (not 0 and not 2).
+    // Next subscription receives ONLY the 1 remaining undelivered event (old code restored 2).
     const events3: DaemonEvent[] = [];
     const shell3 = new TauriShell();
     await shell3.subscribe((event) => events3.push(event));
@@ -629,10 +636,11 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
     }
   });
 
-  it("stops reading an old tab and never acquires the newly selected tab's lease on delayed poll completion", async () => {
+  it("stops reading an old tab, never acquires the newly selected tab's lease, and drops stale errors on delayed poll completion", async () => {
     vi.useFakeTimers();
     try {
       let releaseARead!: (raw: unknown) => void;
+      let rejectARead!: (err: Error) => void;
       const readTerminalIds: string[] = [];
       const acquiredTerminalIds: string[] = [];
       const baseTime = 10_000;
@@ -651,7 +659,7 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
                 size: { rows: 24, cols: 80 },
                 head: 10,
                 retained_from: 0,
-                lease_holder: acquiredTerminalIds.includes("term-a") ? "me" : null,
+                lease_holder: acquiredTerminalIds.includes("term-a") ? 7 : null,
                 lease_fence: acquiredTerminalIds.includes("term-a") ? 1 : null,
                 exit: null,
               },
@@ -675,14 +683,20 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
           return Promise.resolve({
             terminal_id: op.terminal_id,
             lease_id: `lease-${op.terminal_id}`,
+            holder: 7,
             fence: 1,
             ttl_ms: 1_000,
+            took_over: false,
           });
         }
         if (op.op === "pty_read") {
           readTerminalIds.push(op.terminal_id);
-          if (op.terminal_id === "term-a" && readTerminalIds.filter((t) => t === "term-a").length === 2) {
+          const aCount = readTerminalIds.filter((t) => t === "term-a").length;
+          if (op.terminal_id === "term-a" && aCount === 2) {
             return new Promise((resolve) => { releaseARead = resolve; });
+          }
+          if (op.terminal_id === "term-a" && aCount === 3) {
+            return new Promise((_resolve, reject) => { rejectARead = reject; });
           }
           return Promise.resolve({
             epoch: op.terminal_id === "term-a" ? "ep-a" : "ep-b",
@@ -702,13 +716,14 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
       await vi.advanceTimersByTimeAsync(0);
       await tick();
 
-      // Acquire lease on term-a (TTL = 1000ms), then advance past renewal threshold (600ms) so next poll tries to renew.
+      // Acquire lease on term-a (TTL = 1000ms) and verify the badge shows "mine" before switching.
       await fireEvent.click(screen.getByTestId("terminal-acquire"));
       await vi.advanceTimersByTimeAsync(0);
       await tick();
       expect(acquiredTerminalIds).toEqual(["term-a"]);
+      expect(screen.getByTestId("lease-badge").getAttribute("data-lease")).toBe("mine");
 
-      // Trigger poll #2 on term-a, which stays delayed while we switch to term-b.
+      // Advance past half-TTL (600ms) so term-a's poll #2 would trigger renewal if still active.
       await vi.advanceTimersByTimeAsync(600);
       await tick();
       expect(readTerminalIds.filter((t) => t === "term-a").length).toBe(2);
@@ -717,6 +732,7 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
       await fireEvent.click(screen.getByText("bash"));
       await vi.advanceTimersByTimeAsync(0);
       await tick();
+      expect(screen.getByTestId("lease-badge").getAttribute("data-lease")).toBe("free");
 
       // Resolve term-a's delayed read with more: true — must not issue a 3rd read for term-a or acquire term-b's lease.
       releaseARead({
@@ -734,6 +750,23 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
 
       expect(readTerminalIds.filter((t) => t === "term-a").length).toBe(2);
       expect(acquiredTerminalIds).toEqual(["term-a"]);
+      expect(screen.getByTestId("lease-badge").getAttribute("data-lease")).toBe("free");
+
+      // Switch back to term-a to start poll #3 (delayed), switch away to term-b, then reject poll #3:
+      // tab B's error state must remain untouched.
+      await fireEvent.click(screen.getByText("zsh"));
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      expect(readTerminalIds.filter((t) => t === "term-a").length).toBe(3);
+
+      await fireEvent.click(screen.getByText("bash"));
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      rejectARead(new Error("term-a disconnected"));
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      expect(screen.queryByTestId("terminal-error")).toBeNull();
     } finally {
       vi.useRealTimers();
     }
