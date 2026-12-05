@@ -551,6 +551,7 @@ fn is_executable_binary(path: &std::path::Path) -> bool {
     {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
+            && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(windows)]
     {
@@ -738,6 +739,11 @@ fn spawn_tammad_bin(
     // Lets the service tell that this app is gone even if it exits while the service starts
     // (`tammad::parent_watch`). An older `tammad` ignores it.
     cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
+    // When running under a test harness, ensure the spawned `tammad` child also stays off the
+    // real OS login keychain so tests never trigger native keychain prompts.
+    if tamma_core::os_keychain::is_test_harness() {
+        cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
+    }
     #[cfg(unix)]
     let pipe = pass_parent_pipe(&mut cmd);
     // Without a pipe of its own, the service must never adopt a descriptor this app inherited.
@@ -1014,12 +1020,32 @@ impl DaemonLink {
         daemon_service::ATTACH_BUDGET
     }
 
+    /// Emit the disconnected lifecycle and connection events after a restart stopped the old
+    /// client and then failed to bring a replacement up.
+    fn emit_restart_disconnected<R: Runtime>(app: &AppHandle<R>, g: &Inner) {
+        if let Some(state) = app.try_state::<BridgeState>() {
+            let _ = state.apply(app, LifecycleEvent::DaemonLost);
+        }
+        emit_bridge(
+            app,
+            &BridgeEvent::Connection {
+                state: ConnectionState::Disconnected,
+                daemon: None,
+                reason: g.last_error.clone(),
+                code: g.last_error_code,
+            },
+        );
+    }
+
     /// Restart could not go ahead: say so and start nothing.
-    fn restart_failed(g: &mut Inner, why: &str) -> CommandError {
+    fn restart_failed<R: Runtime>(app: &AppHandle<R>, g: &mut Inner, why: &str) -> CommandError {
         g.restarting = false;
         g.last_error = Some(format!("Tamma could not restart ({why})"));
         g.last_error_code = Some(start_code::RESTART_FAILED);
         g.last_error_folder = None;
+        if g.client.is_none() {
+            Self::emit_restart_disconnected(app, g);
+        }
         err("DAEMON.RESTART_FAILED", why)
     }
 
@@ -1599,6 +1625,7 @@ impl DaemonLink {
                     if !end_child(&mut child, self.terminate_grace()).await {
                         g.child = Some(child);
                         return Err(Self::restart_failed(
+                            app,
                             &mut g,
                             "the background service it started did not stop",
                         ));
@@ -1608,6 +1635,7 @@ impl DaemonLink {
                 Err(_) => {
                     g.child = Some(child);
                     return Err(Self::restart_failed(
+                        app,
                         &mut g,
                         "it could not tell whether the background service it started is running",
                     ));
@@ -1635,6 +1663,7 @@ impl DaemonLink {
         // Another service still holds the data folder: a second one must not start.
         if !released {
             return Err(Self::restart_failed(
+                app,
                 &mut g,
                 "a background service is still using Tamma's data folder",
             ));
@@ -1647,6 +1676,7 @@ impl DaemonLink {
                 g.last_error = Some(format!("Tamma could not restart ({e})"));
                 g.last_error_code = Some(start_code::RESTART_FAILED);
                 g.last_error_folder = None;
+                Self::emit_restart_disconnected(app, &g);
                 return Err(err("DAEMON.RESTART_FAILED", e.message));
             }
         };
@@ -1730,6 +1760,7 @@ impl DaemonLink {
                             .map(|f| ipc::redact_home(&f, home.as_deref()));
                     }
                 }
+                Self::emit_restart_disconnected(app, &g);
                 Err(err("DAEMON.RESTART_FAILED", msg))
             }
         }
@@ -3743,6 +3774,83 @@ exit 0
             }),
             "expected START.CONNECTION_LOST event, got {emitted:?}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_restart_reports_disconnected_and_preserves_restart_error() {
+        use crate::lifecycle::LifecycleState;
+        use rustix::fs::{flock, FlockOperation};
+        use tauri::{Listener, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, bin) = fake_service(dir.path());
+        let service = daemon_client::tests::mock::spawn("failed-restart").await;
+        let lock = std::fs::File::create(service.root.join("daemon.lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::default());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::BeginConnect)
+            .is_some());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::DaemonAttached)
+            .is_some());
+
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        app.listen(EVENT_CHANNEL, move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                let _ = tx.send(v);
+            }
+        });
+
+        let secret = UserSessionSecret::generate();
+        let (_, old, _) =
+            DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, Some(secret.as_str()))
+                .await
+                .unwrap();
+        let link = test_link(&service.root, &bin);
+        {
+            let mut g = link.inner.lock().await;
+            g.client = Some(old.clone());
+            g.owned_instance = Some("owned".into());
+            g.user_session_secret = Some(secret);
+        }
+        let old_watcher = link.spawn_watchdog(app.handle().clone(), old);
+
+        let outcome = link.restart_owned(&app.handle().clone(), true).await;
+        assert_eq!(outcome.unwrap_err().code, "DAEMON.RESTART_FAILED");
+        tokio::time::timeout(Duration::from_secs(5), old_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let status = link.current().await;
+        assert!(!status.connected);
+        assert_eq!(status.error_code, Some(start_code::RESTART_FAILED));
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Detached
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| {
+                e["kind"] == "tammad.connection"
+                    && e["state"] == "disconnected"
+                    && e["code"] == start_code::RESTART_FAILED
+            }),
+            "expected START.RESTART_FAILED disconnected event, got {emitted:?}"
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| e["code"] == start_code::CONNECTION_LOST),
+            "stale watchdog must not emit START.CONNECTION_LOST after failed restart: {emitted:?}"
+        );
+        let _ = std::fs::remove_dir_all(&service.root);
     }
 
     #[test]
