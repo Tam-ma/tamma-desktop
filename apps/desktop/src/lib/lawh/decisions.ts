@@ -62,7 +62,7 @@ export function normalizeLawhDecision(raw: unknown, existing?: LawhDecision, now
       })
     : (existing?.options ?? []).map((opt) => ({
         ...opt,
-        votes: opt.id in votes ? (votes[opt.id] ?? 0) : opt.votes,
+        votes: Object.hasOwn(votes, opt.id) ? votes[opt.id]! : opt.votes,
       }));
 
   const effectiveOption = sOrNull(o["effectiveOption"]);

@@ -158,6 +158,7 @@ struct AnswerInput<'a> {
     on_device: Option<String>,
     command_id: Option<&'a str>,
     held: Option<&'a str>,
+    receipt: Option<(&'static str, &'a Value)>,
 }
 
 /// `requirements.respond`.
@@ -1280,15 +1281,25 @@ impl Workflows {
         let limit = p.limit.unwrap_or(50).clamp(1, 200);
         self.read(|c| {
             let open_only = p.open_only.unwrap_or(true);
-            let mut rows = store::list(c, p.project_id.as_deref(), open_only, limit)?;
+            let mut rows = store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                open_only,
+                limit,
+            )?;
             // A run that ended while a chat message was held stays listed until the person
             // says where the message goes: it is never dropped.
             if open_only {
-                rows.extend(store::ended_with_held(c, p.project_id.as_deref(), limit)?);
+                rows.extend(store::ended_with_held(
+                    c,
+                    p.project_id.as_deref(),
+                    p.thread_id.as_deref(),
+                    limit,
+                )?);
             }
             let runs = rows
                 .iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
                 .map(|r| view(c, r))
                 .collect::<Result<Vec<_>>>()?;
             Ok(json!({"runs": runs}))
@@ -1322,13 +1333,6 @@ impl Workflows {
                 "Only the person can answer Tamma's requirements questions.",
             ));
         }
-        if let Some(cid) = &p.command_id {
-            if let (_, Some(previous)) =
-                self.read(|c| receipt_lookup(c, "requirements.respond", cid, &normalized))?
-            {
-                return Ok(previous);
-            }
-        }
         let answers: Vec<Answer> = p
             .answers
             .iter()
@@ -1348,7 +1352,7 @@ impl Workflows {
             .as_deref()
             .map(|n| clip(n, MAX_ANSWER_CHARS))
             .filter(|n| !n.is_empty());
-        let response = self.requirements_answer(
+        let (response, replayed) = self.requirements_answer(
             &p.run_id,
             &p.wait_id,
             AnswerInput {
@@ -1360,16 +1364,27 @@ impl Workflows {
                 on_device: self.device_of(principal),
                 command_id: p.command_id.as_deref(),
                 held: None,
+                receipt: Some(("requirements.respond", &normalized)),
             },
         )?;
-        if let Some(cid) = &p.command_id {
-            self.tx(|tx| {
-                let (digest, _) = receipt_lookup(tx, "requirements.respond", cid, &normalized)?;
-                receipt_store(tx, "requirements.respond", cid, &digest, &response)
-            })?;
+        if replayed {
+            return Ok(response);
         }
         self.kick_requirements(&p.run_id);
-        self.read(|c| view(c, &store::load(c, &p.run_id)?))
+        if self.has_kicker() {
+            return Ok(response);
+        }
+        let latest = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+        if let Some(cid) = &p.command_id {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE receipts SET response = ?3 WHERE scope = ?1 AND command_id = ?2",
+                    params!["requirements.respond", cid, serde_json::to_string(&latest)?],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(latest)
     }
 
     /// Records an answer and moves the run to `respond` (the caller then drives it).
@@ -1380,8 +1395,8 @@ impl Workflows {
         &self,
         run_id: &str,
         wait_id: &str,
-        answer: AnswerInput,
-    ) -> Result<Value> {
+        answer: AnswerInput<'_>,
+    ) -> Result<(Value, bool)> {
         let AnswerInput {
             choice,
             answers,
@@ -1391,10 +1406,26 @@ impl Workflows {
             on_device,
             command_id,
             held,
+            receipt,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
         self.tx(|tx| {
+            let receipt_entry = match (receipt, command_id) {
+                (Some((scope, normalized)), Some(cid)) => {
+                    let (digest, previous) = receipt_lookup(tx, scope, cid, normalized)?;
+                    if let Some(mut prev) = previous {
+                        if prev.get("status").is_none() || prev.get("phase").is_none() {
+                            let stored_run_id = prev["run_id"].as_str().unwrap_or(run_id);
+                            prev = view(tx, &store::load(tx, stored_run_id)?)?;
+                        }
+                        prev["replayed"] = json!(true);
+                        return Ok((prev, true));
+                    }
+                    Some((scope, cid, digest))
+                }
+                _ => None,
+            };
             let mut row = store::load(tx, run_id)?;
             let wait = row
                 .wait
@@ -1407,7 +1438,9 @@ impl Workflows {
             };
             if row.phase == phase::RESPOND {
                 if command_id.is_some() && row.choice_command_id.as_deref() == command_id {
-                    return Ok(json!({"run_id": run_id, "replayed": true}));
+                    let mut v = view(tx, &row)?;
+                    v["replayed"] = json!(true);
+                    return Ok((v, true));
                 }
                 return Err(WorkflowError::conflict(
                     "This question was already answered.",
@@ -1473,7 +1506,11 @@ impl Workflows {
                 json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
                        "answeredOnDeviceId": on_device, "answers": count}),
             )?;
-            Ok(json!({"run_id": run_id, "replayed": false}))
+            let response = view(tx, &row)?;
+            if let Some((scope, cid, digest)) = receipt_entry {
+                receipt_store(tx, scope, cid, &digest, &response)?;
+            }
+            Ok((response, false))
         })
     }
 
@@ -1551,10 +1588,13 @@ impl Workflows {
         let p: ListParams = parse(raw)?;
         self.requirements_settle_pairs(p.project_id.as_deref());
         let open: Vec<RequirementsRunRow> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .collect())
+            store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                true,
+                200,
+            )
         })?;
         let on_brain: Vec<&RequirementsRunRow> =
             open.iter().filter(|r| r.engine != "local").collect();
@@ -1822,6 +1862,7 @@ impl Workflows {
                 on_device: author.device.clone(),
                 command_id: Some(message_id),
                 held: None,
+                receipt: None,
             };
             let outcome = match route {
                 ChatRoute::Answer => self
@@ -1992,6 +2033,7 @@ impl Workflows {
                     on_device: self.device_of(principal),
                     command_id: Some(&p.message_id),
                     held: Some(&p.message_id),
+                    receipt: None,
                 },
             )?;
             self.kick_requirements(&row.run_id);
@@ -2020,9 +2062,9 @@ pub(crate) fn open_thread_run(
     project: &str,
     thread: &str,
 ) -> Result<Option<RequirementsRunRow>> {
-    Ok(store::list(conn, Some(project), true, 50)?
+    Ok(store::list(conn, Some(project), Some(thread), true, 1)?
         .into_iter()
-        .find(|r| r.thread_id == thread))
+        .next())
 }
 
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).

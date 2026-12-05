@@ -29,33 +29,45 @@
   let posting = $state(false);
   let postMsg = $state<{ ok: boolean; text: string } | null>(null);
   let seq = 0;
+  let loadSeq = 0;
 
   const ready = $derived(postable(comments, headSha));
   const ciState = $derived(rollup(checks));
 
   async function load(): Promise<void> {
-    if (!repo) return;
+    const gen = ++loadSeq;
+    const currentRepo = repo;
+    const currentNumber = number;
+    const currentStackId = stackId;
+    if (!currentRepo) {
+      loading = false;
+      return;
+    }
     loading = true;
     error = null;
     try {
       const [p, c] = await Promise.all([
-        daemon.request("daemon_call", { op: { op: "pr_read", repo, number } }),
-        daemon.request("daemon_call", { op: { op: "ci_checks", repo, number } }),
+        daemon.request("daemon_call", { op: { op: "pr_read", repo: currentRepo, number: currentNumber } }),
+        daemon.request("daemon_call", { op: { op: "ci_checks", repo: currentRepo, number: currentNumber } }),
       ]);
+      if (gen !== loadSeq) return;
       pr = normalizePr(p);
       const ci = normalizeChecks(c);
       checks = ci.checks;
       headSha = ci.headSha || pr?.headSha || "";
     } catch (e) {
+      if (gen !== loadSeq) return;
       error = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
+      if (gen === loadSeq) loading = false;
     }
     try {
-      const st = normalizeStack(await daemon.request("daemon_call", { op: { op: "stack_status", stack_id: stackId } }));
+      const st = normalizeStack(await daemon.request("daemon_call", { op: { op: "stack_status", stack_id: currentStackId } }));
+      if (gen !== loadSeq) return;
       stack = { health: st.health, layers: st.layers };
       stackError = null;
     } catch (e) {
+      if (gen !== loadSeq) return;
       stack = null;
       stackError = e instanceof Error ? e.message : String(e);
     }
@@ -63,6 +75,9 @@
   $effect(() => {
     void [repo, number, stackId];
     void load();
+    return () => {
+      loadSeq += 1;
+    };
   });
 
   function addComment(e: SubmitEvent): void {

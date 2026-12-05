@@ -81,9 +81,8 @@ export function generations(docs: readonly WorkDocument[]): WorkDocument[][] {
     depth.set(d.lineageId, deep);
     return deep;
   };
-  for (const d of heads) visit(d, new Set());
   const cols: WorkDocument[][] = [];
-  for (const d of heads) (cols[depth.get(d.lineageId) ?? 0] ??= []).push(d);
+  for (const d of heads) (cols[visit(d, new Set())] ??= []).push(d);
   return cols.filter(Boolean).map((c) => c.sort((a, b) => a.id.localeCompare(b.id)));
 }
 

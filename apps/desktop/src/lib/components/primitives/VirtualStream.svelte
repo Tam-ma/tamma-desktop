@@ -65,6 +65,7 @@
   let expectedProgrammaticScrollTop: number | null = null;
   let scrollToTargetIndex: number | null = null;
   let scrollToSettleRaf: number | null = null;
+  let scrollToSeq = 0;
   let lastScrollTop = 0;
   let lastScrollHeight = 0;
   let lastClientHeight = 0;
@@ -97,6 +98,7 @@
   }
 
   function clearScrollToWatch(): void {
+    scrollToSeq += 1;
     scrollToTargetIndex = null;
     if (scrollToSettleRaf !== null) {
       cancelAnimationFrame(scrollToSettleRaf);
@@ -236,18 +238,35 @@
     }
   });
 
+  let handledScrollToId: string | null = null;
   $effect(() => {
     const target = scrollToId;
-    if (!target) return;
-    const index = items.findIndex((i) => i.id === target);
-    if (index >= 0) {
-      atBottom = false;
-      userScrollHold = true;
-      cancelPendingPin(true);
-      watchScrollToSettle(index);
-      untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
+    if (!target) {
+      handledScrollToId = null;
+      return;
     }
-    onScrolled?.();
+    if (target === handledScrollToId) return;
+    handledScrollToId = null;
+    const index = items.findIndex((i) => i.id === target);
+    if (index < 0) return;
+    handledScrollToId = target;
+    atBottom = false;
+    userScrollHold = true;
+    cancelPendingPin(true);
+    watchScrollToSettle(index);
+    const v = untrack(() => $virtualizer);
+    const seq = scrollToSeq;
+    const staleDomHeight = scrollEl !== null && scrollEl.scrollHeight < v.getTotalSize();
+    v.scrollToIndex(index, { align: "start" });
+    if (staleDomHeight) {
+      // Wait for Svelte to flush the updated `totalSize` height to the DOM so the browser
+      // does not clamp `scrollTop` to the previous (smaller) `scrollHeight`.
+      void tick().then(() => {
+        if (seq !== scrollToSeq) return;
+        untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
+      });
+    }
+    untrack(() => onScrolled?.());
   });
 
   let lastResetKey: number | undefined = untrack(() => resetScrollKey);

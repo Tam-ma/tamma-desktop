@@ -17,7 +17,7 @@ pub mod builtin;
 pub(crate) mod commands;
 pub mod role_prompts;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -1476,8 +1476,8 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
         return out;
     }
     let p = "config.studio";
-    if let Some(f) = s["switching"]["failoverAtPct"].as_i64() {
-        if !(50..=100).contains(&f) {
+    if let Some(v) = s["switching"].get("failoverAtPct") {
+        if !v.as_i64().is_some_and(|f| (50..=100).contains(&f)) {
             out.push(Diagnostic::error(
                 "CONFIG.INVALID_VALUE",
                 format!("{p}.switching.failoverAtPct"),
@@ -1485,12 +1485,12 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
             ));
         }
     }
-    if let Some(a) = s["review"]["minApprovals"].as_i64() {
-        if !(0..=3).contains(&a) {
+    if let Some(v) = s["review"].get("minApprovals") {
+        if !v.as_i64().is_some_and(|a| (0..=3).contains(&a)) {
             out.push(Diagnostic::error(
                 "CONFIG.INVALID_VALUE",
                 format!("{p}.review.minApprovals"),
-                "min approvals must be 0-3",
+                "min approvals must be an integer from 0 to 3",
             ));
         }
     }
@@ -1504,6 +1504,8 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
                     format!("{kind} needs at least one model"),
                 ));
             }
+            let mut seen = BTreeSet::new();
+            let mut has_duplicate = false;
             for m in &items {
                 if !is_model_ref(m) {
                     out.push(Diagnostic::error(
@@ -1512,6 +1514,16 @@ fn validate_studio(s: &Value) -> Vec<Diagnostic> {
                         format!("`{m}` is not a provider/model id"),
                     ));
                 }
+                if !seen.insert(*m) {
+                    has_duplicate = true;
+                }
+            }
+            if has_duplicate {
+                out.push(Diagnostic::error(
+                    "CONFIG.INVALID_VALUE",
+                    format!("{p}.tasks.{kind}"),
+                    format!("{kind} lists a model twice"),
+                ));
             }
         }
     }
