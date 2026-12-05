@@ -8947,6 +8947,7 @@ mod turn_directory_tests {
 
 #[cfg(test)]
 mod account_reuse_tests {
+    mod login_result_tests;
     use super::*;
     use crate::setup::{AuthState, AuthStatus};
 
@@ -9600,3 +9601,6 @@ mod own_sign_in_tests {
             .any(|l| l == "unset update"));
     }
 }
+
+#[cfg(test)]
+mod routing_view_tests;
