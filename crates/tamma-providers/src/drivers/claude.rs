@@ -1605,11 +1605,19 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let extra_env_owned: Vec<(&str, String)> = launcher_guard
-            .as_ref()
-            .and_then(|g| g.script_path().to_str().map(str::to_owned))
-            .map(|p| vec![(crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, p)])
-            .unwrap_or_default();
+        let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
+        if let Some(g) = launcher_guard.as_ref() {
+            if let Some(script) = g.script_path().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, script.to_owned()));
+            }
+            // Claude Code writes `<tmpdir>/claude-*-cwd` after every Bash call; inside the
+            // sandbox only the turn's scratch folder is writable. Claude Code also keeps its
+            // per-session temp files there, so confined commands can write next to them: Claude
+            // Code (not Tamma's sandbox) is then responsible for not trusting planted files.
+            if let Some(tmpdir) = g.scratch().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_TMPDIR_ENV, tmpdir.to_owned()));
+            }
+        }
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))

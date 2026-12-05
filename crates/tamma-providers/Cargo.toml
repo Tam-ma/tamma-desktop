@@ -64,3 +64,8 @@ junction = "2.1.0"
 name = "sandbox_account_context"
 path = "tests/sandbox_account_context.rs"
 harness = false
+
+[[test]]
+name = "agent_shell_commands"
+path = "tests/agent_shell_commands.rs"
+harness = false
