@@ -490,3 +490,6 @@ fn external_source_binding() {
     );
     link("https://lawh-one.example").unwrap();
 }
+
+#[path = "agents_live_external/listing.rs"]
+mod listing;
