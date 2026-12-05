@@ -2658,9 +2658,12 @@ impl ChatModel for EditedChat {
     }
 }
 
+/// Changes an all-done completion reply before the engine reads it.
+type ReplyEdit = fn(&mut Value);
+
 #[test]
 fn a_reply_short_of_tasks_or_requests_names_what_it_left_out() {
-    let cases: [(fn(&mut Value), &str, &str); 3] = [
+    let cases: [(ReplyEdit, &str, &str); 3] = [
         (
             |b| {
                 b["tasks"].as_array_mut().unwrap().pop();
