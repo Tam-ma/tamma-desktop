@@ -103,3 +103,42 @@ fn a_retryable_error_never_becomes_the_next_turns_failure_detail() {
         }
     }
 }
+
+#[test]
+fn launch_identity_tracks_the_process_inputs_without_exposing_environment_values() {
+    let launch = RpcLaunch {
+        program: "fixture".into(),
+        args: vec!["rpc".into()],
+        env: BTreeMap::from([("PROFILE".into(), "private-fixture-value".into())]),
+        cwd: PathBuf::from("fixture-work"),
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+    };
+    let mut other = launch.clone();
+    other.agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    assert_eq!(launch, other);
+    assert_eq!(launch.fingerprint(), other.fingerprint());
+    for different in [
+        RpcLaunch {
+            program: "another".into(),
+            ..launch.clone()
+        },
+        RpcLaunch {
+            cwd: "another".into(),
+            ..launch.clone()
+        },
+        RpcLaunch {
+            args: vec!["other".into()],
+            ..launch.clone()
+        },
+        RpcLaunch {
+            env: BTreeMap::new(),
+            ..launch.clone()
+        },
+    ] {
+        assert_ne!(launch, different);
+        assert_ne!(launch.fingerprint(), different.fingerprint());
+    }
+    let diagnostic = format!("{launch:?}");
+    assert!(diagnostic.contains("PROFILE"));
+    assert!(!diagnostic.contains("private-fixture-value"));
+}
