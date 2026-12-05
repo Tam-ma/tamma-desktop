@@ -14,8 +14,18 @@ export function optionLabel(decision: LawhDecision, option: DecisionOption): str
   return option.label;
 }
 
+/**
+ * What a decision's row in the thread says once it is closed: the choice the person made, or
+ * "Closed" when it ended with none (cancelled or withdrawn). `null` while it is still open.
+ */
+export function decidedRowLabel(decision: LawhDecision): string | null {
+  if (decision.status !== "decided") return null;
+  const choice = decidedChoiceLabel(decision);
+  return choice ? i18n.t("decision.decidedChoice", { choice }) : i18n.t("decision.closed");
+}
+
 /** The locked choice, as the card named it, or `null` while the decision is open. */
-export function decidedChoiceLabel(decision: LawhDecision): string | null {
+function decidedChoiceLabel(decision: LawhDecision): string | null {
   if (decision.status !== "decided" || !decision.lockedOption) return null;
   const option = decision.options.find((o) => o.id === decision.lockedOption);
   return option ? optionLabel(decision, option) : null;

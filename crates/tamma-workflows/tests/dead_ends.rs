@@ -368,3 +368,34 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
         "tamma/* branch must be deleted after reconciled PR merge"
     );
 }
+
+/// A note Tamma wrote for an answer with no text (one given in Lawh) is stored as Tamma's, so
+/// Desktop never shows it as the person's reply; a person's own feedback is stored unmarked.
+#[test]
+fn task_respond_records_whether_the_note_is_the_persons() {
+    for (system_note, issue) in [(true, "ISSUE-NOTE-SYS"), (false, "ISSUE-NOTE-OWN")] {
+        let h = Harness::new();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 40}), "local:test")
+            .unwrap();
+        let started = wf
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "proj", "issue_id": issue}),
+                "local:test",
+            )
+            .unwrap();
+        let task = pending_task(&wf, started["workflow_id"].as_str().unwrap());
+        let mut extra = json!({"feedback": "Revision requested in Lawh", "wait": false});
+        if system_note {
+            extra["system_note"] = json!(true);
+        }
+        let resp = common::respond(&wf, &task, "request_revision", extra);
+        let response = &resp["task"]["response"];
+        assert_eq!(response["feedback"], "Revision requested in Lawh");
+        assert_eq!(
+            response.get("system_note"),
+            system_note.then(|| json!(true)).as_ref(),
+            "{response}"
+        );
+    }
+}

@@ -1259,6 +1259,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.openDecided": "فتح",
   "decision.yourReply": "ردّك",
   "decision.decidedChoice": "حُسم: {choice}",
+  "decision.closed": "مُغلق",
   "decision.notFound": "تعذّر العثور على هذا القرار.",
   "decision.details": "التفاصيل",
   "decision.confirmDestructive": "هل تؤكد {label}؟",

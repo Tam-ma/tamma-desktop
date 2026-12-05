@@ -1278,7 +1278,10 @@ export class DaemonStore {
     const state = s(o["state"], "pending");
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
-    const answerNote = state !== "pending" ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"]) ?? existing?.answerNote ?? null) : null;
+    // The person's own words with the answer. A note Tamma wrote for an answer with no text
+    // (one given in Lawh) is marked `system_note` and is not theirs to show as a reply.
+    const answerNote =
+      state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
     const notDone = subjectKind === "not_done" || existing?.notDone === true;
@@ -1613,7 +1616,6 @@ export class DaemonStore {
           ...current,
           status: "decided",
           lockedOption: optionId,
-          ...(note ? { answerNote: note } : {}),
           taskRevision: current.taskRevision + 1,
         };
       this.upsertConfirmedDecision(confirmed);

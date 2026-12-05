@@ -1258,6 +1258,7 @@ export const en = {
   "decision.openDecided": "Open",
   "decision.yourReply": "Your reply",
   "decision.decidedChoice": "Decided: {choice}",
+  "decision.closed": "Closed",
   "decision.notFound": "This decision could not be found.",
   "decision.details": "Details",
   "decision.confirmDestructive": "Confirm {label}?",

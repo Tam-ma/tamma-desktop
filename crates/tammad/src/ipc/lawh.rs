@@ -95,6 +95,29 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_lawh::EventSink {
     })
 }
 
+/// The `task.respond` call for a gate answered in Lawh.
+fn respond_params(r: &GateResume) -> Value {
+    let mut params = json!({
+            "task_id": r.task_id,
+        "expected_revision": r.task_revision,
+        "command_id": r.command_id(),
+        "response": r.response,
+    });
+    // Lawh answers carry no text, so the note is Tamma's wording, never the person's reply.
+    match r.response.as_str() {
+        "request_revision" => {
+            params["feedback"] = json!("Revision requested in Lawh");
+            params["system_note"] = json!(true);
+        }
+        "reject" => {
+            params["reason"] = json!("Rejected in Lawh");
+            params["system_note"] = json!(true);
+        }
+        _ => {}
+    }
+    params
+}
+
 /// Resumes bound workflow gates through the D4 task inbox.
 #[derive(Debug)]
 pub(crate) struct WorkflowGateResumer(pub Weak<tamma_workflows::Workflows>);
@@ -105,18 +128,7 @@ impl GateResumer for WorkflowGateResumer {
             .0
             .upgrade()
             .ok_or_else(|| "LAWH.GATE.RUNTIME_UNAVAILABLE".to_owned())?;
-        let mut params = json!({
-            "task_id": r.task_id,
-            "expected_revision": r.task_revision,
-            "command_id": r.command_id(),
-            "response": r.response,
-        });
-        match r.response.as_str() {
-            "request_revision" => params["feedback"] = json!("Revision requested in Lawh"),
-            "reject" => params["reason"] = json!("Rejected in Lawh"),
-            _ => {}
-        }
-        match wf.task_respond(params, STORE_PRINCIPAL) {
+        match wf.task_respond(respond_params(r), STORE_PRINCIPAL) {
             Ok(v) => Ok(json!({
                 "outcome": "resumed",
                 "taskId": r.task_id,
@@ -206,5 +218,43 @@ mod tests {
             project_seq: None,
         };
         assert!(sink(&answer).is_err());
+    }
+
+    fn gate_answer(response: &str) -> GateResume {
+        GateResume {
+            tenant_id: "example".into(),
+            resume_id: "r1".into(),
+            binding_id: "b1".into(),
+            project_id: "p1".into(),
+            page_id: "page".into(),
+            decision_id: "d1".into(),
+            revision: 1,
+            document_digest: "digest".into(),
+            workflow_id: "wf".into(),
+            workflow_generation: 1,
+            bookmark_id: "bm".into(),
+            task_id: "task".into(),
+            task_revision: 2,
+            option_id: response.into(),
+            response: response.into(),
+            receipt: json!({}),
+        }
+    }
+
+    #[test]
+    fn a_lawh_answer_marks_its_note_as_tammas() {
+        let revise = respond_params(&gate_answer("request_revision"));
+        assert_eq!(revise["feedback"], "Revision requested in Lawh");
+        assert_eq!(revise["system_note"], true);
+
+        let reject = respond_params(&gate_answer("reject"));
+        assert_eq!(reject["reason"], "Rejected in Lawh");
+        assert_eq!(reject["system_note"], true);
+
+        let accept = respond_params(&gate_answer("accept"));
+        assert_eq!(
+            accept,
+            json!({"task_id": "task", "expected_revision": 2, "command_id": "lawh-gate-r1", "response": "accept"})
+        );
     }
 }
