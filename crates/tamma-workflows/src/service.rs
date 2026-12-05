@@ -317,6 +317,7 @@ pub struct Workflows {
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
+    models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
@@ -384,6 +385,7 @@ impl Workflows {
             waker: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
+            models: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -506,6 +508,21 @@ impl Workflows {
             Some(hub) => hub,
             None => Arc::new(crate::tools::NoLimits),
         }
+    }
+
+    /// Overrides the provider hub as the source of account model catalogs.
+    pub fn set_models_source(&self, source: Arc<dyn crate::tools::ModelsSource>) {
+        *lock(&self.models) = Some(source);
+    }
+
+    pub(crate) fn models_source(&self) -> Option<Arc<dyn crate::tools::ModelsSource>> {
+        lock(&self.models).clone().or_else(|| {
+            self.cfg
+                .ports
+                .hub
+                .clone()
+                .map(|hub| hub as Arc<dyn crate::tools::ModelsSource>)
+        })
     }
 
     /// Installs the issue sources behind the `issue.*` tools and alert watchers.

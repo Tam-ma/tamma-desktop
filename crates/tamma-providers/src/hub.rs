@@ -1293,6 +1293,21 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    /// Map each ranked account to whether any of its chains is usable by this project.
+    fn account_rankings(&self, project: Option<&str>) -> BTreeMap<String, bool> {
+        let mut ranked = BTreeMap::new();
+        for chain in self.chains.chains.values() {
+            let usable =
+                project.is_none_or(|p| chain.scope.project.as_deref().is_none_or(|cp| cp == p));
+            for entry in &chain.entries {
+                *ranked
+                    .entry(entry.instance_id.to_ascii_lowercase())
+                    .or_default() |= usable;
+            }
+        }
+        ranked
+    }
+
     /// Whether `id` is still the very account some work was started for: the same add (nonce)
     /// and the same credentials. Late work of a removed account, or of credentials since
     /// replaced, must not touch what is there now.
@@ -3955,33 +3970,19 @@ impl ProviderHub {
         self.limits_view_for(None)
     }
 
-    /// [`ProviderHub::limits_view`] limited to the accounts `project` can use: those ranked for
-    /// it (its own rankings and the ones every project shares). An agent of one project never
-    /// sees another project's accounts or their names.
+    /// [`ProviderHub::limits_view`] scoped to the project's own and shared rankings, plus
+    /// enabled unranked accounts. Accounts ranked exclusively for other projects are hidden.
     pub fn limits_view_for(&self, project: Option<&str>) -> Value {
         let inner = self.lock();
         let now = self.now();
-        let usable: Option<BTreeSet<String>> = project.map(|p| {
-            inner
-                .state
-                .chains
-                .chains
-                .values()
-                .filter(|c| c.scope.project.as_deref().is_none_or(|cp| cp == p))
-                .flat_map(|c| c.entries.iter().map(|e| e.instance_id.to_ascii_lowercase()))
-                .collect()
-        });
+        let ranked = inner.state.account_rankings(project);
         let accounts: Vec<Value> = inner
             .state
             .registry
             .list(false)
             .into_iter()
-            .filter(|inst| {
-                usable
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&inst.instance_id.as_str().to_ascii_lowercase()))
-            })
-            .map(|inst| {
+            .filter_map(|inst| {
+                let in_fallback_list = account_visibility(inst, &ranked, project)?;
                 let empty = UsageState::new(inst.credential_generation);
                 let u = inner
                     .state
@@ -3989,28 +3990,23 @@ impl ProviderHub {
                     .get(&inst.instance_id.fold_key())
                     .unwrap_or(&empty);
                 let s = crate::limits::status(u, &inst.plan_limits, now);
-                let label = if inst.account_label.is_empty() {
-                    inst.display_name.clone()
-                } else {
-                    inst.account_label.clone()
-                };
-                json!({
+                Some(json!({
                     "accountId": inst.instance_id,
-                    "account": label,
+                    "account": account_label(inst),
                     "provider": inst.driver.display_provider(),
-                    "canRun": inst.enabled
-                        && inst.state == InstanceState::Active
-                        && u.cannot_run.is_none(),
+                    "driver": inst.driver.wire(),
+                    "inFallbackList": in_fallback_list,
+                    "canRun": account_can_run(&inner.state, inst),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
                     "resetsAt": s.resets_at_ms.map(rfc3339),
                     "resetsAtMs": s.resets_at_ms,
-                                        "resetSource": s.source,
+                    "resetSource": s.source,
                     "checkedAt": s.checked_at_ms.map(rfc3339),
                     "stale": s.stale,
                     "canAutoCheck": s.can_auto_check,
-                })
+                }))
             })
             .collect();
         json!({
@@ -4018,6 +4014,96 @@ impl ProviderHub {
             "nearlyUsedUpPct": crate::limits::NEAR_PCT,
             "accounts": accounts,
         })
+    }
+
+    /// Model metadata for the same accounts as [`ProviderHub::limits_view_for`].
+    /// Refresh failures are reported on the affected account. The account scope is
+    /// checked again after discovery because a ranking can change while a probe is out.
+    pub fn models_view_for(
+        &self,
+        project: Option<&str>,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value {
+        let matches = |inst: &ProviderInstance| {
+            account_id.is_none_or(|id| inst.instance_id.as_str().eq_ignore_ascii_case(id))
+                && provider.is_none_or(|p| {
+                    inst.driver.display_provider().eq_ignore_ascii_case(p)
+                        || inst.driver.wire().eq_ignore_ascii_case(p)
+                })
+        };
+        let mut failed = BTreeMap::new();
+        if refresh {
+            let targets: Vec<_> = {
+                let inner = self.lock();
+                let ranked = inner.state.account_rankings(project);
+                inner
+                    .state
+                    .registry
+                    .list(false)
+                    .into_iter()
+                    .filter(|inst| {
+                        inst.enabled
+                            && inst.state == InstanceState::Active
+                            && matches(inst)
+                            && account_visibility(inst, &ranked, project).is_some()
+                    })
+                    .map(|inst| (inst.instance_id.clone(), inst.instance_nonce.clone()))
+                    .collect()
+            };
+            for (id, nonce) in targets {
+                if self
+                    .refresh_account_models(id.as_str(), Some((project, &nonce)))
+                    .is_err()
+                {
+                    failed.insert(id, nonce);
+                }
+            }
+        }
+        let inner = self.lock();
+        let ranked = inner.state.account_rankings(project);
+        let accounts: Vec<_> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| matches(inst))
+            .filter_map(|inst| {
+                let in_fallback_list = account_visibility(inst, &ranked, project)?;
+                let refresh_failed = failed.get(&inst.instance_id) == Some(&inst.instance_nonce);
+                let mut models: Vec<_> = inst
+                    .models
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| safe_model_metadata(m))
+                    .collect();
+                let use_builtin = refresh_failed && models.is_empty();
+                if use_builtin {
+                    models.extend_from_slice(known_models(&inst.driver));
+                }
+                let discovery_error = if refresh_failed {
+                    Some("the models could not be refreshed")
+                } else {
+                    inst.discovery_error.as_deref()
+                };
+                Some(json!({
+                    "accountId": inst.instance_id,
+                    "account": account_label(inst),
+                    "provider": inst.driver.display_provider(),
+                    "driver": inst.driver.wire(),
+                    "canRun": account_can_run(&inner.state, inst),
+                    "inFallbackList": in_fallback_list,
+                    "models": models,
+                    "defaultModel": inst.default_model.as_deref().filter(|m| safe_model_metadata(m)),
+                    "customModels": inst.custom_models.iter().filter(|m| safe_model_metadata(m)).collect::<Vec<_>>(),
+                    "catalogBuiltin": inst.catalog_builtin || use_builtin,
+                    "discoveredAt": inst.discovered_at_ms.map(rfc3339),
+                    "discoveryError": discovery_error,
+                }))
+            })
+            .collect();
+        json!({"now": rfc3339(self.now()), "refreshed": refresh, "accounts": accounts})
     }
 
     /// `provider.limits.try_again`: the person asks whether an out-of-usage account is back.
@@ -7433,6 +7519,14 @@ impl ProviderHub {
     /// `provider.account.models.refresh`: explicit catalog discovery, persisted to the
     /// instance (bounded, deduplicated) and announced to the projection.
     pub fn models_refresh(&self, id: &str) -> Result<Value, HubError> {
+        self.refresh_account_models(id, None)
+    }
+
+    fn refresh_account_models(
+        &self,
+        id: &str,
+        scope: Option<(Option<&str>, &str)>,
+    ) -> Result<Value, HubError> {
         // Registration, sign-in, startup, and manual refresh may overlap. Serialize
         // probes for this account only, taking a fresh credential snapshot in turn.
         let gate = {
@@ -7441,13 +7535,34 @@ impl ProviderHub {
             inner.catalog_locks.entry(key).or_default().clone()
         };
         let _probe = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let inst = self.lock().state.registry.live(id)?.clone();
+        let inst = {
+            let inner = self.lock();
+            let inst = inner.state.registry.live(id)?;
+            if let Some((project, nonce)) = scope {
+                let ranked = inner.state.account_rankings(project);
+                if inst.instance_nonce != nonce
+                    || !inst.enabled
+                    || inst.state != InstanceState::Active
+                    || account_visibility(inst, &ranked, project).is_none()
+                {
+                    return Err(HubError::conflict("the account changed before refresh"));
+                }
+            }
+            inst.clone()
+        };
         let driver = self.factory.driver(&inst);
         let result = self
             .quiet_context(&inst)
             .map_err(|_| ErrorKind::Unavailable)
             .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
-        let (mut models, error) = match result.map(|models| sanitize_catalog(&models)) {
+        let result = result.map(|models| {
+            let mut models = sanitize_catalog(&models);
+            if scope.is_some() {
+                models.retain(|model| safe_model_metadata(model));
+            }
+            models
+        });
+        let (mut models, error) = match result {
             Ok(models) if !models.is_empty() => (models, None),
             result => {
                 let reason = match result {
@@ -7473,13 +7588,17 @@ impl ProviderHub {
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let updated = {
+        let (previous, inst, changed) = {
             let i = inner.state.registry.live_mut(id)?;
-            if i.credential_generation != inst.credential_generation || i.config != inst.config {
+            if i.instance_nonce != inst.instance_nonce
+                || i.credential_generation != inst.credential_generation
+                || i.config != inst.config
+            {
                 return Err(HubError::conflict(
                     "the account changed during the refresh; refresh again",
                 ));
             }
+            let previous = i.clone();
             // Migrate full Claude model IDs saved before custom models were tracked.
             if i.driver == crate::ids::DriverKind::ClaudeAgent && i.discovered_at_ms.is_none() {
                 for model in &i.models {
@@ -7488,7 +7607,16 @@ impl ProviderHub {
                     }
                 }
             }
-            i.catalog_builtin = error.is_some() || driver.catalog_is_builtin();
+            // A failed governed read can still return the last live catalog for this account.
+            let keep_cached = scope.is_some()
+                && error.is_some()
+                && !i.catalog_builtin
+                && i.discovered_at_ms.is_some()
+                && !i.models.is_empty();
+            if keep_cached {
+                models.clone_from(&i.models);
+            }
+            i.catalog_builtin = !keep_cached && (error.is_some() || driver.catalog_is_builtin());
             i.discovery_error = error;
             i.discovered_at_ms = Some(now);
             if let Some(default) = &i.default_model {
@@ -7506,10 +7634,12 @@ impl ProviderHub {
                 i.models = models.clone();
                 i.config_generation += 1;
             }
-            (i.clone(), changed)
+            (previous, i.clone(), changed)
         };
-        let (inst, changed) = updated;
-        self.save(inner)?;
+        if let Err(err) = self.save(inner) {
+            *inner.state.registry.live_mut(id)? = previous;
+            return Err(err);
+        }
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
             ProviderEvent::new(
@@ -8041,6 +8171,55 @@ fn default_driver_rank(driver: &crate::ids::DriverKind) -> u8 {
         Gemini => 2,
         _ => 3,
     }
+}
+
+/// `Some(in_fallback_list)` for accounts visible to the caller.
+fn account_visibility(
+    inst: &ProviderInstance,
+    ranked: &BTreeMap<String, bool>,
+    project: Option<&str>,
+) -> Option<bool> {
+    match ranked.get(&inst.instance_id.fold_key()) {
+        Some(true) => Some(true),
+        Some(false) => None,
+        None if project.is_none() || inst.enabled => Some(false),
+        None => None,
+    }
+}
+
+fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
+    inst.enabled
+        && inst.state == InstanceState::Active
+        && state
+            .usage
+            .get(&inst.instance_id.fold_key())
+            .is_none_or(|u| u.cannot_run.is_none())
+}
+
+fn account_label(inst: &ProviderInstance) -> String {
+    let label = if inst.account_label.is_empty() {
+        &inst.display_name
+    } else {
+        &inst.account_label
+    };
+    if label.split_whitespace().any(looks_like_location) {
+        return inst.instance_id.to_string();
+    }
+    tamma_core::redact::redact(label)
+}
+
+fn looks_like_location(text: &str) -> bool {
+    (text.len() > 1 && text.starts_with('/'))
+        || ["./", "../", "~/"].iter().any(|p| text.starts_with(p))
+        || text.contains('\\')
+        || text.contains("://")
+        || text.as_bytes().get(1..3) == Some(b":/")
+}
+
+fn safe_model_metadata(model: &str) -> bool {
+    crate::probers::valid_model_id(model)
+        && !model.split_whitespace().any(looks_like_location)
+        && tamma_core::redact::redact(model) == model
 }
 
 /// Bounded, deduplicated, order-preserving catalog.

@@ -536,6 +536,250 @@ fn an_agent_sees_only_the_accounts_its_project_can_use() {
         .contains("client-x"));
 }
 
+#[test]
+fn project_limits_include_ranked_and_unranked_acp_accounts() {
+    let rig = Rig::with(&[
+        ("live", "acpRegistry:kimi-code"),
+        ("observed", "antigravity"),
+    ]);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "local", "driver": "acpRegistry:glm-acp-agent", "models": ["m"],
+            "account_home": "isolated",
+            "plan_limits": [{"id": "requests", "period": "daily", "unit": "requests", "cap": 2}],
+        })))
+        .unwrap();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "unknown", "driver": "acpRegistry:glm-acp-agent", "models": ["m"],
+            "account_home": "isolated",
+        })))
+        .unwrap();
+    rig.hub.probe("unknown").unwrap(); // The agent has no quiet usage reading.
+
+    let reset = T0 + HOUR;
+    rig.reads("live", 94.0, reset);
+    rig.hub.probe("live").unwrap();
+    rig.hub.probe("observed").unwrap();
+    rig.factory
+        .account("observed")
+        .fail_next_turn(out_of_usage(None));
+    for id in ["local", "observed"] {
+        rig.hub
+            .run_turn(spec(json!({
+                "workflow_id": format!("use-{id}"), "project_id": "shop",
+                "role": "coder", "input": "work",
+                "model": {"instance_id": id, "model": "m"},
+            })))
+            .unwrap();
+    }
+
+    let view = rig.hub.limits_view_for(Some("shop"));
+    let accounts = view["accounts"].as_array().unwrap();
+    let account = |id: &str| accounts.iter().find(|a| a["accountId"] == id).unwrap();
+    let live = account("live");
+    assert_eq!(live["driver"], "acpRegistry:kimi-code");
+    assert_eq!(live["inFallbackList"], true);
+    assert_eq!(live["state"], "near");
+    assert_eq!(live["usedPct"], 94.0);
+    assert_eq!(live["window"], "5h");
+    assert_eq!(live["resetsAt"], tamma_providers::clock::rfc3339(reset));
+    assert_eq!(live["resetSource"], "exact");
+    assert_eq!(live["canRun"], true);
+    assert_eq!(live["canAutoCheck"], true);
+    assert_eq!(live["stale"], false);
+
+    let observed = account("observed");
+    assert_eq!(observed["driver"], "antigravity");
+    assert_eq!(observed["state"], "out");
+    assert_eq!(observed["usedPct"], 100.0);
+    assert_eq!(observed["window"], "5h");
+    assert_eq!(observed["resetsAt"], Value::Null);
+    assert_eq!(observed["resetSource"], "unknown");
+    assert_eq!(observed["canAutoCheck"], false);
+
+    let local = account("local");
+    assert_eq!(local["driver"], "acpRegistry:glm-acp-agent");
+    assert_eq!(local["inFallbackList"], false);
+    assert_eq!(local["state"], "ok");
+    assert_eq!(local["usedPct"], 50.0);
+    assert_eq!(local["window"], "daily");
+    assert_eq!(local["resetsAtMs"], T0 + 24 * HOUR);
+    assert_eq!(local["resetSource"], "estimated");
+
+    let unknown = account("unknown");
+    assert_eq!(unknown["inFallbackList"], false);
+    assert_eq!(unknown["state"], "unknown");
+    assert_eq!(unknown["usedPct"], Value::Null);
+    assert_eq!(unknown["window"], Value::Null);
+    assert_eq!(unknown["resetSource"], "unknown");
+
+    rig.clock.advance(11 * MIN);
+    let later = rig.hub.limits_view_for(Some("shop"));
+    assert!(later["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| { a["accountId"] == "live" && a["stale"] == true }));
+}
+
+fn wait_for_catalog(rig: &Rig, id: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rig
+        .of("PROVIDER.ACCOUNT.MODELS_REFRESHED")
+        .iter()
+        .any(|e| e["accountId"] == id)
+    {
+        assert!(std::time::Instant::now() < deadline, "catalog for {id}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks() {
+    let rig = Rig::with(&[("api", "openaiApi"), ("fallback", "claude")]);
+    for (id, driver) in [("private", "claude"), ("unranked", "acpRegistry:kimi-code")] {
+        rig.hub
+            .register(spec(json!({
+                "instance_id": id, "driver": driver, "models": ["m"],
+                "account_home": "isolated",
+            })))
+            .unwrap();
+    }
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "private-coding", "scope": {"project": "other", "role": "coder"},
+            "entries": [{"instance_id": "PRIVATE", "model": "m"}],
+        }})))
+        .unwrap();
+    for id in ["api", "fallback", "private", "unranked"] {
+        wait_for_catalog(&rig, id);
+    }
+    let api = rig.factory.account("api");
+    rig.hub
+        .update(spec(json!({"instance_id": "api", "default_model": "m"})))
+        .unwrap();
+    api.set_models(Ok(vec!["old-model".into()]));
+    rig.hub.models_refresh("api").unwrap();
+    let original_discoveries = api.counters().discoveries;
+    let hidden_discoveries = rig.factory.account("private").counters().discoveries;
+    let raw_secret = concat!("sk-", "proj-A1B2C3D4E5F6G7H8I9J0ABC");
+    api.set_models(Ok(vec![
+        "vendor/new-model".into(),
+        "another-model".into(),
+        "vendor/new-model".into(),
+        "/private/account/catalog.json".into(),
+        raw_secret.into(),
+    ]));
+    rig.factory
+        .account("fallback")
+        .set_models(Err(ProviderError::new(
+            ErrorKind::Unavailable,
+            "sensitive diagnostic /private/account/stderr test-token",
+        )));
+
+    let cached = rig
+        .hub
+        .models_view_for(Some("shop"), Some("API"), Some("OPENAI-API"), false);
+    assert_eq!(cached["refreshed"], false);
+    assert_eq!(cached["accounts"][0]["models"], json!(["old-model", "m"]));
+    assert_eq!(api.counters().discoveries, original_discoveries);
+
+    let refreshed = rig.hub.models_view_for(Some("shop"), None, None, true);
+    assert_eq!(refreshed["refreshed"], true);
+    let accounts = refreshed["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3, "{refreshed}");
+    assert_eq!(accounts[0]["accountId"], "api");
+    assert_eq!(accounts[0]["inFallbackList"], true);
+    assert_eq!(accounts[0]["driver"], "openaiApi");
+    assert_eq!(
+        accounts[0]["models"],
+        json!(["vendor/new-model", "another-model", "m"])
+    );
+    assert_eq!(accounts[0]["discoveryError"], Value::Null);
+    assert_eq!(accounts[0]["defaultModel"], "m");
+    assert_eq!(accounts[0]["customModels"], json!(["m"]));
+    assert!(accounts[0]["discoveredAt"].is_string());
+    assert_eq!(accounts[1]["accountId"], "fallback");
+    assert_eq!(accounts[1]["discoveryError"], "the provider is unavailable");
+    assert_eq!(accounts[1]["catalogBuiltin"], true);
+    assert!(accounts[1]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("m")));
+    assert!(accounts[1]["models"].as_array().unwrap().len() > 1);
+    assert_eq!(accounts[2]["accountId"], "unranked");
+    assert_eq!(accounts[2]["inFallbackList"], false);
+    assert_eq!(api.counters().discoveries, original_discoveries + 1);
+    assert_eq!(
+        rig.factory.account("private").counters().discoveries,
+        hidden_discoveries
+    );
+    let raw = refreshed.to_string();
+    for secret in [
+        raw_secret,
+        "test-token",
+        "/private/account",
+        "credential",
+        "sensitive diagnostic",
+    ] {
+        assert!(!raw.contains(secret), "{raw}");
+    }
+
+    let filtered = rig
+        .hub
+        .models_view_for(Some("shop"), Some("Api"), Some("OPENAIAPI"), false);
+    assert_eq!(filtered["accounts"], json!([accounts[0]]));
+    for id in ["private", "missing", "ap"] {
+        let filtered = rig.hub.models_view_for(Some("shop"), Some(id), None, true);
+        assert_eq!(filtered["accounts"], json!([]));
+    }
+    assert_eq!(
+        rig.factory.account("private").counters().discoveries,
+        hidden_discoveries
+    );
+    let other = rig
+        .hub
+        .models_view_for(Some("other"), Some("private"), None, false);
+    assert_eq!(other["accounts"][0]["inFallbackList"], true);
+
+    api.set_models(Err(ProviderError::unsupported("catalog unavailable")));
+    let cached_fallback = rig
+        .hub
+        .models_view_for(Some("shop"), Some("api"), None, true);
+    assert_eq!(
+        cached_fallback["accounts"][0]["models"],
+        accounts[0]["models"]
+    );
+    assert_eq!(cached_fallback["accounts"][0]["catalogBuiltin"], false);
+    assert!(cached_fallback["accounts"][0]["discoveryError"].is_string());
+    let calls_before_disable = api.counters().discoveries;
+    rig.hub
+        .update(spec(json!({"instance_id": "api", "enabled": false})))
+        .unwrap();
+    let disabled = rig
+        .hub
+        .models_view_for(Some("shop"), Some("api"), None, true);
+    assert_eq!(disabled["accounts"][0]["canRun"], false);
+    assert_eq!(disabled["accounts"][0]["inFallbackList"], true);
+    assert_eq!(api.counters().discoveries, calls_before_disable);
+
+    let hub = Arc::downgrade(&rig.hub);
+    rig.factory.account("unranked").during_next_call(move || {
+        hub.upgrade()
+            .unwrap()
+            .set_chain(spec(json!({"chain": {
+                "id": "private-review", "scope": {"project": "other", "role": "reviewer"},
+                "entries": [{"instance_id": "unranked", "model": "m"}],
+            }})))
+            .unwrap();
+    });
+    let changed_scope = rig
+        .hub
+        .models_view_for(Some("shop"), Some("unranked"), None, true);
+    assert_eq!(changed_scope["accounts"], json!([]));
+}
+
 /// Out with no quiet usage read and no reset time.
 fn out_silently(rig: &Rig, id: &str) {
     rig.hub.probe(id).unwrap(); // the scripted tool has no quiet read
