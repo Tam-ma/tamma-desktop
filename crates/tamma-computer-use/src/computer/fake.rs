@@ -153,19 +153,18 @@ impl DesktopBackend for FakeDesktop {
 
     fn capture(&self, window_id: u64) -> Result<WindowFrame> {
         let mut st = lock(&self.state);
-        Self::require_window(&st, window_id)?;
-        st.frame_seq += 1;
-        let w = st
+        let bounds = st
             .windows
             .iter()
             .find(|w| w.window_id == window_id)
             .map(|w| w.bounds)
             .ok_or_else(|| CuError::not_found("window is gone"))?;
+        st.frame_seq += 1;
         Ok(WindowFrame {
             window_id,
             seq: st.frame_seq,
-            width: w.width,
-            height: w.height,
+            width: bounds.width,
+            height: bounds.height,
         })
     }
 

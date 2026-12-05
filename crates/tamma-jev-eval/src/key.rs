@@ -78,7 +78,7 @@ pub fn read_key_file(path: &Path) -> Result<Secret, String> {
     if key.trim().is_empty() || key.trim() != key || key.contains(['\n', '\r']) {
         return Err(refuse("it must hold the key alone, on one line"));
     }
-    Secret::new(key).map_err(|_| refuse("it does not hold a valid credential"))
+    Ok(Secret::new(key).expect("invariant: non-empty single-line key <= 4097 bytes is valid"))
 }
 
 /// Picks the key: a key file wins, then the environment variable, then the keychain lookup.
