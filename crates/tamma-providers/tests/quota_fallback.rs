@@ -772,6 +772,22 @@ fn a_skipped_outside_switch_cannot_apply_after_the_ranking_exhausts_again() {
     enabled("b", false);
     let mut switch = route_switch("new", "coder", "outside");
     switch.allow_outside_fallback = true;
+    let rank_elsewhere = |project| {
+        r.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "outside-planner", "scope": {"role": "planner", "project": project},
+                "entries": [{"instance_id": "outside", "model": "m"}],
+            }})))
+            .unwrap();
+    };
+    rank_elsewhere(Some("another-project"));
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("another project"));
+    rank_elsewhere(None);
     r.hub.switch_route(switch).unwrap();
     enabled("a", true);
     assert_eq!(

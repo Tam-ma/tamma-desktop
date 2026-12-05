@@ -318,6 +318,7 @@ pub struct Workflows {
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     thread_switch: Mutex<Option<Arc<dyn crate::tools::ThreadSwitchSource>>>,
+    models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
@@ -386,6 +387,7 @@ impl Workflows {
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),
+            models: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -495,7 +497,7 @@ impl Workflows {
         source(repo, entry.role, entry.action).map(Some)
     }
 
-    /// Where Tamma's `providers.limits` tool reads account limits.
+    /// Installs the project-scoped sub-agent switch port.
     pub fn set_thread_switch_source(&self, source: Arc<dyn crate::tools::ThreadSwitchSource>) {
         *lock(&self.thread_switch) = Some(source);
     }
@@ -506,6 +508,7 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::invalid("No thread switch source is available."))
     }
 
+    /// Where Tamma's `providers.limits` tool reads account limits.
     pub fn set_limits_source(&self, source: Arc<dyn crate::tools::LimitsSource>) {
         *lock(&self.limits) = Some(source);
     }
@@ -518,6 +521,21 @@ impl Workflows {
             Some(hub) => hub,
             None => Arc::new(crate::tools::NoLimits),
         }
+    }
+
+    /// Overrides the provider hub as the source of account model catalogs.
+    pub fn set_models_source(&self, source: Arc<dyn crate::tools::ModelsSource>) {
+        *lock(&self.models) = Some(source);
+    }
+
+    pub(crate) fn models_source(&self) -> Option<Arc<dyn crate::tools::ModelsSource>> {
+        lock(&self.models).clone().or_else(|| {
+            self.cfg
+                .ports
+                .hub
+                .clone()
+                .map(|hub| hub as Arc<dyn crate::tools::ModelsSource>)
+        })
     }
 
     /// Installs the issue sources behind the `issue.*` tools and alert watchers.

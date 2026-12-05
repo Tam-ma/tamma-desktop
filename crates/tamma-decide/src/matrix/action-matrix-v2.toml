@@ -468,13 +468,14 @@ note     = "28 cloud tokens and 4 Desktop tokens. Same risk: read, think, draft.
 id       = "data.read"
 level    = 1
 about    = "Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account usage."
-examples = ["tamma_document_list", "kb_search", "tamma_providers_limits"]
+examples = ["tamma_document_list", "kb_search", "tamma_providers_limits", "tamma_providers_models"]
 match    = [
             "mcp__tamma__tamma_*_list",
             "mcp__tamma__tamma_*_read",
             "mcp__tamma__tamma_*_status",
             "mcp__tamma__tamma_thread_messages",
             "mcp__tamma__tamma_providers_limits",
+            "mcp__tamma__tamma_providers_models",
             "tool(document_get)",
             "tool(document_lineage)",
             "tool(kb_search)",
@@ -493,6 +494,7 @@ aliases  = [
             "tool:get_acceptance_rules",
             "tool:watch.list",
             "tool:providers.limits",
+            "tool:providers.models",
         ]
 
 [[action]]

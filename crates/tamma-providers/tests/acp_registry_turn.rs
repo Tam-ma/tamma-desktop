@@ -246,6 +246,12 @@ fn quota_probe_marks_acp_agent_without_quota_method_unsupported() {
     let snap = hub.quota_snapshot(Some("kimi-work")).unwrap();
     assert_eq!(snap["accounts"][0]["probe_supported"], false);
     assert_eq!(snap["accounts"][0]["unavailable"]["reason"], "unsupported");
+    let limits = hub.limits_view_for(Some("project"));
+    let account = &limits["accounts"][0];
+    assert_eq!(account["accountId"], "kimi-work");
+    assert_eq!(account["driver"], "acpRegistry:kimi-code");
+    assert_eq!(account["inFallbackList"], false);
+    assert_eq!(account["state"], "unknown");
 }
 
 #[test]

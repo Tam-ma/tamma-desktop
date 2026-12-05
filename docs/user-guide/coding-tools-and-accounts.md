@@ -26,6 +26,12 @@ Ask Tamma in project chat to switch the account for the current workflow stage, 
 
 A switch takes effect on the next safe turn. Work waiting on account limits can resume on the selected account. Tamma can give the next agent a redacted summary, recent chat, or accepted workflow documents. The agent reads that material as reference and checks the workspace before taking action when earlier tools may have changed it.
 
+## Ask Tamma about models and limits
+
+Ask Tamma which models an account offers. The `providers.models` tool (`tamma_providers_models` for agents using MCP) refreshes model lists by default. Use `account_id` or `provider` to narrow the results, or `refresh: false` to use the saved catalog. If discovery fails for an account, Tamma reports why and shows the fallback models it has.
+
+Ask Tamma how much usage is left or when an account resets. `providers.limits` covers API accounts, CLI tools, and ACP agents such as Antigravity, Kimi Code, and GLM. It includes enabled accounts you haven't ranked yet and marks accounts that are already in a fallback list. A reset time can be exact, estimated, or unknown.
+
 ## Coming in v0.1.10
 
 - Account folders and more than one account per coding tool.

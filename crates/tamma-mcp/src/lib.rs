@@ -328,12 +328,25 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "tamma_providers_limits",
-        description: "See every account's limits: whether it is out, nearly used up or fine, its used percent and window, and when it resets (exact, estimated or unknown). Read-only.",
+        description: "Check limits for visible ACP, CLI and API accounts, including accounts outside the fallback list. See how much is used, the window and when it resets.",
         read_only: true,
         needs_agent_token: true,
         wait_timeout: false,
         args: &[],
         route: |_| "orc.tool.providers.limits",
+    },
+    ToolDef {
+        name: "tamma_providers_models",
+        description: "List all models reported by visible provider accounts. Refreshes by default. Set refresh to false to read the saved catalog.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("account_id", "Exact account ID, case-insensitive."),
+            s("provider", "Provider name or driver key, case-insensitive."),
+            Arg {name: "refresh", ty: ArgType::Bool, required: false, description: "Discover models now (default: true)."},
+        ],
+        route: |_| "orc.tool.providers.models",
     },
     // Commit and push through the `git-commit-push` workflow: the staged-secret check runs
     // first, the project's automation level decides, and only the person answers a question.
@@ -728,6 +741,9 @@ impl<C: ControlPlane> McpServer<C> {
         } else if matches!(def.name, "tamma_git_commit" | "tamma_git_push") {
             // A commit's hooks and then a push's each get up to 10 minutes.
             GIT_TOOL_TIMEOUT_MS
+        } else if def.name == "tamma_providers_models" && args["refresh"] != false {
+            // Catalog refresh may probe several accounts in one call.
+            120_000
         } else {
             30000
         };

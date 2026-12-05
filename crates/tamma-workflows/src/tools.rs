@@ -165,7 +165,14 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         action_id: "tool:providers.limits",
         read_only: true,
         step: "Check account limits",
-        description: "See every account's limits: state (ok, near, out or unknown), used percent, window (5h, weekly or monthly), when it resets and whether that time is exact, estimated or unknown. Use it to plan work and to tell the person when an account is back. No arguments.",
+        description: "Check the limits of visible ACP, CLI and API accounts, including accounts outside the fallback list. See state (ok, near, out or unknown), used percent, window and reset time. No arguments.",
+    },
+    BuiltinTool {
+        name: "providers.models",
+        action_id: "tool:providers.models",
+        read_only: true,
+        step: "List provider models",
+        description: "List all models reported by visible provider accounts. Optional args: account_id, provider, refresh (true by default; false uses the saved catalog).",
     },
     BuiltinTool {
         name: "watch.cancel",
@@ -394,6 +401,19 @@ struct NoArgs {}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ModelsArgs {
+    account_id: Option<String>,
+    provider: Option<String>,
+    #[serde(default = "refresh_models_by_default")]
+    refresh: bool,
+}
+
+fn refresh_models_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelArgs {
     watch_id: String,
 }
@@ -411,6 +431,7 @@ enum Planned {
     Cancel(String),
     Limits,
     Switch(Box<ProviderSwitchArgs>),
+    Models(ModelsArgs),
 }
 
 impl Planned {
@@ -424,7 +445,7 @@ impl Planned {
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
             Planned::Switch(args) => args.thread_id.clone().or_else(|| args.workflow_id.clone()),
-            Planned::List | Planned::Limits | Planned::IssueFind(_) => None,
+            Planned::List | Planned::Limits | Planned::Models(_) | Planned::IssueFind(_) => None,
         }
     }
 
@@ -721,6 +742,29 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
         "providers.limits" => {
             let _: NoArgs = parse(args)?;
             Planned::Limits
+        }
+        "providers.models" => {
+            let mut a: ModelsArgs = parse(args)?;
+            for (name, filter) in [
+                ("account_id", &mut a.account_id),
+                ("provider", &mut a.provider),
+            ] {
+                if let Some(value) = filter {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty()
+                        || value.len() > 128
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(WorkflowError::invalid(format!(
+                            "`{name}` must be nonblank, at most 128 bytes, and contain no control characters"
+                        )));
+                    }
+                    if trimmed.len() != value.len() {
+                        *value = trimmed.to_owned();
+                    }
+                }
+            }
+            Planned::Models(a)
         }
         "watch.cancel" => {
             let a: CancelArgs = parse(args)?;
@@ -1335,6 +1379,22 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"accounts": accounts}))?;
                 Ok(out)
             }
+            Planned::Models(args) => {
+                let out = self.models_source().map_or_else(
+                    || json!({"now": self.now(), "refreshed": args.refresh, "accounts": []}),
+                    |source| {
+                        source.models(
+                            project_id,
+                            args.account_id.as_deref(),
+                            args.provider.as_deref(),
+                            args.refresh,
+                        )
+                    },
+                );
+                let accounts = out["accounts"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"accounts": accounts}))?;
+                Ok(out)
+            }
         }
     }
 
@@ -1366,6 +1426,29 @@ pub trait LimitsSource: Send + Sync {
 impl LimitsSource for tamma_providers::ProviderHub {
     fn limits(&self, project_id: &str) -> Value {
         self.limits_view_for(Some(project_id))
+    }
+}
+
+/// Where `providers.models` reads account model catalogs.
+pub trait ModelsSource: Send + Sync {
+    fn models(
+        &self,
+        project_id: &str,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value;
+}
+
+impl ModelsSource for tamma_providers::ProviderHub {
+    fn models(
+        &self,
+        project_id: &str,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value {
+        self.models_view_for(Some(project_id), account_id, provider, refresh)
     }
 }
 

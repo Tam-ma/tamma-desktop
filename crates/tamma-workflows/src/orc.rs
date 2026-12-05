@@ -720,7 +720,13 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "providers.limits",
         Some("tool:providers.limits"),
         "read",
-        "See each account's limits: out, nearly used up or fine, the window, and when it resets (exact, estimated or unknown). Use it to plan and to tell the person when an account is back.",
+        "Check limits for visible ACP, CLI and API accounts, including accounts outside the fallback list. See how much is used, the window and when it resets.",
+    ),
+    (
+        "providers.models",
+        Some("tool:providers.models"),
+        "read",
+        "List all models reported by visible provider accounts, including accounts outside the fallback list. Args: account_id, provider, refresh (all optional; refresh defaults to true).",
     ),
     (
         "watch.cancel",

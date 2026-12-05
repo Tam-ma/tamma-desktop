@@ -347,6 +347,7 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
         "tamma_watch_list",
         "tamma_wake_schedule",
         "tamma_providers_limits",
+        "tamma_providers_models",
     ] {
         assert!(!names.contains(&t.to_owned()), "{t} needs a credential");
     }
@@ -428,6 +429,73 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
     assert_eq!(plane.calls[1].1["labels_add"], "bug, ui");
     assert_eq!(plane.calls[6].1["path_glob"], "src/**/*.rs");
     assert_eq!(plane.calls[6].1["label"], "Rust sources");
+}
+
+#[test]
+fn provider_models_validates_filters_and_uses_the_agent_token() {
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let frames = run(
+        &mut server,
+        &[json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})],
+    );
+    let tool = frames[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "tamma_providers_models")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["refresh"]["type"],
+        "boolean"
+    );
+
+    let mut requests = init_requests();
+    requests.push(call_request(2, "tamma_providers_models", json!({})));
+    requests.push(call_request(
+        3,
+        "tamma_providers_models",
+        json!({
+            "account_id": "kimi-work", "provider": "kimi-code", "refresh": false,
+        }),
+    ));
+    requests.push(call_request(
+        4,
+        "tamma_providers_models",
+        json!({"refresh": "false"}),
+    ));
+    requests.push(call_request(
+        5,
+        "tamma_providers_models",
+        json!({"project_id": "other"}),
+    ));
+    let responses = run(&mut server, &requests);
+    assert_eq!(responses[3]["result"]["isError"], true);
+    assert_eq!(responses[4]["result"]["isError"], true);
+    assert!(!responses.iter().any(|r| r.to_string().contains(TOKEN)));
+    let plane = server.into_plane();
+    assert_eq!(
+        plane.calls,
+        vec![
+            (
+                "orc.tool.providers.models".into(),
+                json!({"agent_token": TOKEN})
+            ),
+            (
+                "orc.tool.providers.models".into(),
+                json!({
+                    "agent_token": TOKEN, "account_id": "kimi-work", "provider": "kimi-code", "refresh": false,
+                })
+            ),
+        ]
+    );
+    assert!(plane.timeouts[0] > plane.timeouts[1]);
+    assert_eq!(plane.timeouts[1], 30_000);
 }
 
 /// L-1: a commit or push waits long enough for the project's hooks (10 minutes each) instead

@@ -876,6 +876,29 @@ mod tests {
     }
 
     #[test]
+    fn provider_model_tools_resolve_to_level_one_data_read() {
+        use tamma_decide::matrix::{classify_call, MatchContext, ToolCall};
+
+        let matrix = shipped_matrix();
+        let action = matrix
+            .resolve_action("tool:providers.models")
+            .expect("model tool resolves to a matrix action");
+        assert_eq!(action.id, "data.read");
+        assert_eq!(action.level, 1);
+        assert!(action.traits.flags.contains(&MatrixFlag::ReadOnly));
+
+        let mcp = classify_call(
+            matrix,
+            &MatchContext::default(),
+            &ToolCall::Mcp {
+                tool_name: "mcp__tamma__tamma_providers_models".into(),
+            },
+        );
+        assert_eq!(mcp.action_id, "data.read");
+        assert_eq!(mcp.level, 1);
+    }
+
+    #[test]
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
