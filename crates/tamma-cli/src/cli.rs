@@ -1023,7 +1023,7 @@ pub struct AttachArgs {
     /// Resume the stream after this sequence (no events at or before it are replayed twice).
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
-    /// Take the single-writer lease of this D2 terminal for the session.
+    /// Claim an unheld workflow terminal lease for the session.
     #[arg(long, value_name = "TERMINAL_ID")]
     pub pty: Option<String>,
     /// Verify the attachment and print it instead of opening the TUI.
