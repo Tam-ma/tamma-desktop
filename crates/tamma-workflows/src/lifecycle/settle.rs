@@ -119,9 +119,11 @@ impl Options {
 }
 
 /// What a settle may choose with `extra_used` extra rounds already granted in this budget.
-/// Another revision wave is always allowed so unfinished work keeps going until done.
-pub(crate) fn options(_extra_used: u32) -> Options {
-    Options { revise: true }
+/// A settler may grant one extra revision within the current review budget.
+pub(crate) fn options(extra_used: u32) -> Options {
+    Options {
+        revise: extra_used < EXTRA_ROUNDS,
+    }
 }
 
 fn normalized(v: &Value) -> Option<String> {
@@ -997,7 +999,7 @@ mod tests {
             None
         );
         assert!(options(0).revise);
-        assert!(options(1).revise);
+        assert!(!options(EXTRA_ROUNDS).revise);
     }
 
     #[test]
@@ -1024,10 +1026,10 @@ mod tests {
                 "{text}"
             );
         }
-        // A revise when disallowed by explicit options: the rule's message, not the model's.
+        // A revise after the extra round is spent uses the rule's message.
         let a = read(
             "{\"decision\":\"revise\",\"reason\":\"Looks complete, ship it.\"}",
-            Options { revise: false },
+            options(EXTRA_ROUNDS),
         );
         assert_eq!(
             (a.choice, a.by_rule, a.reason.as_str()),

@@ -43,7 +43,7 @@ status=0
 (
   cd "$repo/apps/desktop/src-tauri"
   TAMMA_DESKTOP_LIVE_HOME="$home" TAMMA_DESKTOP_LIVE_SHUTDOWN=1 \
-    cargo test --lib -- --ignored --exact daemon_link::tests::real_tammad_smoke
+    cargo test --locked --lib -- --ignored --exact daemon_link::tests::real_tammad_smoke
 ) || status=$?
 
 # The test's confirmed shutdown drains and stops the daemon.

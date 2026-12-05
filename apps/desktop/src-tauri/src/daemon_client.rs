@@ -1110,7 +1110,8 @@ pub(crate) mod tests {
                                     "encoding":"json",
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
-                                    "store_id":"store-mock","head":head.to_string()}})).await;
+                                    "store_id":"store-mock","head":head.to_string(),
+                                    "user_session_verified": req["params"].get("user_session").is_some()}})).await;
                                 continue;
                             }
                             if hung.load(Ordering::SeqCst)

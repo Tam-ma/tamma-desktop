@@ -74,7 +74,6 @@ fn settled_and_uncertain_merges_recover_the_same_target_without_repeating_the_me
 }
 
 #[test]
-#[ignore = "BUG: rediscovering an uncertain PR settles the outbox without a replayable receipt"]
 fn rediscovered_pr_creation_is_still_available_after_another_restart() {
     let mut fx = project();
     fx.fake.lose_after_apply("POST /repos/team/app/pulls");

@@ -239,9 +239,6 @@
             </div>
           {/if}
         {/each}
-        {#if !rows.length}
-          <p class="px-2.5 py-3 text-muted" data-testid="model-picker-none">{i18n.t("chat.noProvider")}</p>
-        {/if}
       </div>
     </Popover.Content>
   </Popover.Portal>

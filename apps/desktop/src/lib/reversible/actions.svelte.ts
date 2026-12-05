@@ -216,7 +216,7 @@ export class ReversibleStore {
       this.history = [...this.history];
       this.save();
       // Undoing must not offer to undo the undo from the chip.
-      if (this.undo?.record.id === result.record.id) this.dismissUndo();
+      this.dismissUndo();
     }
     return result;
   }
