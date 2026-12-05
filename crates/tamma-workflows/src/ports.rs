@@ -391,41 +391,48 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
-    /// A turn that ends (or is refused) while the daemon stops was stopped by the shutdown:
-    /// its error says [`DAEMON_STOPPING`], so the step stays as it is for the restart.
     fn run_owned(
         &self,
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
-        let stopping = |e: PortError| {
-            if self.turns.is_stopping() {
-                PortError {
-                    reason: Some(DAEMON_STOPPING.into()),
-                    retryable: false,
-                    ..e
-                }
-            } else {
-                e
-            }
-        };
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, Some(sub_thread_id), None)
-            .map_err(|e| PortError {
-                reason: e
-                    .data
-                    .as_ref()
-                    .and_then(|data| data["reason"].as_str())
-                    .map(str::to_owned),
-                ..PortError::retryable(e.message)
-            })
-            .map_err(stopping)?;
-        if v["status"] != "completed" {
-            return Err(stopping(crate::engine::provider_failure(&v)));
-        }
-        Ok(v)
+        run_provider_turn(&self.hub, &self.turns, spec, Some(sub_thread_id))
     }
+}
+
+/// Report shutdown consistently so stage drivers can park an interrupted turn.
+fn run_provider_turn(
+    hub: &tamma_providers::ProviderHub,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    spec: tamma_providers::hub::TurnSpec,
+    sub_thread_id: Option<&str>,
+) -> Result<Value, PortError> {
+    let stopping = |e: PortError| {
+        if turns.is_stopping() {
+            PortError {
+                reason: Some(DAEMON_STOPPING.into()),
+                retryable: false,
+                ..e
+            }
+        } else {
+            e
+        }
+    };
+    let v = turns
+        .run_owned(hub, spec, sub_thread_id, None)
+        .map_err(|e| PortError {
+            reason: e
+                .data
+                .as_ref()
+                .and_then(|data| data["reason"].as_str())
+                .map(str::to_owned),
+            ..PortError::retryable(e.message)
+        })
+        .map_err(stopping)?;
+    if v["status"] != "completed" {
+        return Err(stopping(crate::engine::provider_failure(&v)));
+    }
+    Ok(v)
 }
 
 impl Agent for HubAgent {
@@ -549,20 +556,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
         spec.cwd = turn.cwd.clone();
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, None, None)
-            .map_err(|e| PortError {
-                reason: e
-                    .data
-                    .as_ref()
-                    .and_then(|data| data["reason"].as_str())
-                    .map(str::to_owned),
-                ..PortError::retryable(e.message)
-            })?;
-        if v["status"] != "completed" {
-            return Err(crate::engine::provider_failure(&v));
-        }
+        let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
     }
 }

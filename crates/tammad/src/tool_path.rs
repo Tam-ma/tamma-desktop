@@ -241,19 +241,29 @@ mod tests {
         assert!(cache.watched_dirs().contains(&local_bin));
 
         let (seen, changes) = mpsc::channel();
+        let claude = local_bin.join("claude");
+        let expected = claude.clone();
         let _watch = watch(cache, Duration::from_millis(200), move |_| {
-            let _ = seen.send(());
+            if lookup(cache).as_ref() == Some(&expected) {
+                let _ = seen.send(());
+            }
         })
         .unwrap();
-        // Give the watcher a moment to start, then install.
-        std::thread::sleep(Duration::from_millis(500));
-        let claude = local_bin.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\necho 2.1.0\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        changes
-            .recv_timeout(Duration::from_secs(15))
-            .expect("the install folder change was seen");
-        assert_eq!(lookup(cache), Some(claude));
+        // Publish an already executable file. If the initial rename races watcher startup,
+        // retry with a file change, allowing the backend and debounce to run between writes.
+        let staged = home.join("claude");
+        std::fs::write(&staged, "#!/bin/sh\necho 2.1.0\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(staged, &claude).unwrap();
+        for version in 1..=5 {
+            match changes.recv_timeout(Duration::from_secs(3)) {
+                Ok(()) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) if version < 5 => {
+                    std::fs::write(&claude, format!("#!/bin/sh\necho 2.1.{version}\n")).unwrap();
+                }
+                Err(e) => panic!("the install folder change was not seen: {e}"),
+            }
+        }
     }
 }
 

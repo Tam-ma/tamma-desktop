@@ -404,6 +404,7 @@ impl DocumentState {
                     S::Reviewed | S::Accepted | S::Rejected | S::Escalated
                 )
                 | (S::Reviewed, S::Accepted | S::Rejected | S::Escalated)
+                | (S::Escalated, S::Accepted)
         )
     }
 
@@ -564,7 +565,12 @@ mod tests {
         assert!(err.message.contains("accepted -> draft"));
         for s in S::ALL {
             if s.is_terminal() {
-                assert!(S::ALL.iter().all(|t| !s.can_transition(*t)), "{s:?}");
+                for &to in S::ALL {
+                    assert_eq!(
+                        s.can_transition(to),
+                        *s == S::Escalated && to == S::Accepted
+                    );
+                }
             }
         }
         assert_eq!(LifecycleOutcome::ALL.len(), 5);

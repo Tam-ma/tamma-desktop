@@ -85,7 +85,6 @@ fn the_installed_panic_hook_scrubs_the_report_written_to_stderr() {
 }
 
 #[test]
-#[ignore = "BUG: sanitize_line writes an oversized truncation record for small budgets"]
 fn a_truncated_log_record_and_its_newline_fit_the_requested_budget() {
     let budget = 48;
     let raw = serde_json::json!({"message": "x".repeat(300)}).to_string();

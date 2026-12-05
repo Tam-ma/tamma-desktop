@@ -308,7 +308,9 @@ fn call(
             turns
                 .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
                 .and_then(|v| {
-                    let decision = v["decision"].as_str().unwrap_or("recorded");
+                    let decision = v["decision"]["decision"]
+                        .as_str()
+                        .ok_or_else(|| HubError::internal("missing tool approval decision"))?;
                     let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         Some(reason) => format!("Tool approval: {decision} — {reason}"),
                         None => format!("Tool approval: {decision}"),

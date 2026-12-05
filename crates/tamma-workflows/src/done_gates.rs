@@ -42,6 +42,126 @@ const GATE: &str = "user_escalation";
 /// Bytes of a command's output kept as its excerpt (on this computer only).
 const EXCERPT_CHARS: usize = 1_500;
 
+// Keep the persisted check IDs and the list of known gates in sync.
+macro_rules! done_gates {
+    ($($gate:ident => $id:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum DoneGate { $($gate,)* }
+
+        impl DoneGate {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$gate,)*];
+
+            pub(crate) const fn id(self) -> &'static str {
+                match self { $(Self::$gate => $id,)* }
+            }
+
+            pub(crate) fn parse(id: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|gate| gate.id() == id)
+            }
+        }
+    };
+}
+
+done_gates! {
+    EndState => "end_state",
+    Tasks => "tasks",
+    Review => "review",
+    TestsOnBase => "tests_on_base",
+    TestsOnHead => "tests_on_head",
+    Landed => "landed",
+    NothingWaiting => "nothing_waiting",
+    AskCompleted => "ask_completed",
+    VisualVerify => "visual_verify",
+    TestsKept => "tests_kept",
+    TestCount => "test_count",
+    Acceptance => "acceptance",
+    RunCommand => "run_command",
+    DecisionGate => "decision_gate",
+    BaseCurrent => "base_current",
+    Premerge => "premerge",
+    BranchPushed => "branch_pushed",
+}
+
+/// Where to resume to clear a check. Every new verification must choose a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairRoute {
+    /// An implementation or deliverable needs a revision.
+    Revise,
+    /// A review has findings or needs another verdict.
+    AddressReview,
+    /// Resume a skipped stage or a delivery effect.
+    FinishStages,
+    /// Show the outstanding person decision and respect its answer.
+    ResolveDecision,
+}
+
+impl DoneGate {
+    pub(crate) fn repair(self) -> (RepairRoute, &'static str) {
+        use RepairRoute::*;
+        match self {
+            Self::EndState => (FinishStages, "Finish the unfinished workflow stages."),
+            Self::Tasks => (Revise, "Finish the remaining plan tasks."),
+            Self::Review => (
+                AddressReview,
+                "Address the outstanding review findings and obtain a fresh review.",
+            ),
+            Self::TestsOnBase => (
+                Revise,
+                "Correct the failures reported by the tests on the base branch.",
+            ),
+            Self::TestsOnHead => (
+                Revise,
+                "Correct the failures reported by the tests on the work branch.",
+            ),
+            Self::Landed => (
+                FinishStages,
+                "Prepare the verified work for landing through the workflow.",
+            ),
+            Self::NothingWaiting => (
+                ResolveDecision,
+                "Finish outstanding work and resolve pending decisions through their cards.",
+            ),
+            Self::AskCompleted => (
+                Revise,
+                "Complete the missing parts of the original request.",
+            ),
+            Self::VisualVerify => (Revise, "Fix the blocking screen check findings."),
+            Self::TestsKept => (
+                Revise,
+                "Restore tests, assertions and coverage removed or disabled by the change.",
+            ),
+            Self::TestCount => (Revise, "Add the missing tests requested by the person."),
+            Self::Acceptance => (
+                Revise,
+                "Add passing tests named for the uncovered acceptance criteria.",
+            ),
+            Self::RunCommand => (Revise, "Restore or fix the required run command."),
+            Self::DecisionGate => (
+                ResolveDecision,
+                "Obtain the person’s confirmation of the verified result.",
+            ),
+            Self::BaseCurrent => (
+                Revise,
+                "Reconcile the work with the current integration base.",
+            ),
+            Self::Premerge => (Revise, "Fix the verification failures before merge."),
+            Self::BranchPushed => (
+                FinishStages,
+                "Prepare the reviewed branch for a governed push.",
+            ),
+        }
+    }
+}
+
+pub(crate) fn failed_gates(request: &Value) -> impl Iterator<Item = DoneGate> + '_ {
+    request["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(DoneGate::parse)
+}
+
 /// One acceptance criterion of the approved requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Criterion {
@@ -818,7 +938,8 @@ fn affirmed(note: &str) -> Vec<&str> {
 pub(crate) fn by_person(principal: &str) -> bool {
     !principal.is_empty()
         && !principal.starts_with("orc:")
-        && principal != "cancelled"
+        && !crate::requirements::driver::is_agent_principal(principal)
+        && !matches!(principal, "cancelled" | "automation")
         && !principal.starts_with("system")
 }
 
@@ -886,7 +1007,10 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
         }
         let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
         let response: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
-        if response["decision"] != "request_revision" && response["decision"] != "accept" {
+        if !matches!(
+            response["decision"].as_str(),
+            Some("request_revision" | "accept" | "check_again")
+        ) {
             continue;
         }
         let note = response["feedback"].as_str().unwrap_or_default();
@@ -917,6 +1041,24 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
 }
 
 /// Whether the latest not-done question was answered "stop" (rejected).
+pub(crate) fn confirmed_completion(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT consumed_by FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
+         AND gate = ?3 AND subject_id = ?4 AND json_extract(request, '$.confirm_completion') = 1
+         AND json_extract(response, '$.decision') = 'accept'",
+    )?;
+    let rows = stmt.query_map(
+        params![wf.workflow_id, wf.generation, GATE, NOT_DONE],
+        |r| r.get::<_, String>(0),
+    )?;
+    for row in rows {
+        if by_person(&row?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn declined(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
     let last: Option<String> = conn
         .query_row(
@@ -956,7 +1098,7 @@ pub(crate) struct Inputs<'a> {
 /// The gates' checks, their local evidence and the counts that may leave it.
 #[derive(Debug)]
 pub(crate) struct Outcome {
-    pub checks: Vec<(&'static str, std::result::Result<(), String>)>,
+    pub checks: Vec<(DoneGate, std::result::Result<(), String>)>,
     /// Local only: file names, criteria, commands.
     pub evidence: Value,
     /// Counts only: safe for the completion payload and events.
@@ -1132,10 +1274,10 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     });
     Outcome {
         checks: vec![
-            ("tests_kept", tests_kept),
-            ("test_count", test_count),
-            ("acceptance", acceptance),
-            ("run_command", run_command),
+            (DoneGate::TestsKept, tests_kept),
+            (DoneGate::TestCount, test_count),
+            (DoneGate::Acceptance, acceptance),
+            (DoneGate::RunCommand, run_command),
         ],
         evidence,
         counts,
@@ -1206,8 +1348,10 @@ pub(crate) fn hold(
         subject_revision: &audit,
         attempt: attempt + 1,
     };
+    let confirm_completion = failed == [DoneGate::DecisionGate.id()];
     let request = json!({
         "kind": NOT_DONE,
+        "confirm_completion": confirm_completion,
         "failed_checks": failed,
         "revision": revision,
         "needs_confirmation": needs_confirmation,
@@ -1253,7 +1397,7 @@ pub(crate) fn hold(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty()}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1316,11 +1460,69 @@ fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
-/// `workflow.resume` on a run held as not done: closes its question and checks again.
+/// Resume through the same repair path for a card response and `workflow.resume`.
+pub(crate) fn resume(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    bookmark: &crate::tasks::Bookmark,
+    principal: &str,
+    feedback: Option<&str>,
+    force_retest: bool,
+    now: &str,
+) -> Result<()> {
+    let request = &bookmark.request;
+    let response = crate::tasks::get_bookmark(tx, &bookmark.bookmark_id)?
+        .and_then(|bm| bm.response)
+        .unwrap_or_default();
+    let gates: Vec<_> = failed_gates(request).collect();
+    // Evidence explicitly supplied by the person is valid for the existing revision.
+    // Keep it and run verification on that revision before considering a code change.
+    let confirms = needs_command_confirmation(request)
+        && (response["confirm_commands"] == true || feedback.is_some_and(confirms_commands));
+    let manual = gates == [DoneGate::Acceptance]
+        && feedback.is_some_and(|note| {
+            !note.trim().is_empty() && remediation_feedback(request, note).is_empty()
+        });
+    let confirms_done = gates == [DoneGate::DecisionGate] && response["decision"] == "accept";
+    let waiting_to_land = gates.contains(&DoneGate::Landed)
+        && wf
+            .outputs
+            .get("completion_check")
+            .is_some_and(|c| c["verdict"] == "ready_to_merge");
+    let visual_resolved = gates == [DoneGate::VisualVerify]
+        && wf.outputs.contains_key("visual_verify")
+        && crate::visual_verify::completion_blocker(wf).is_none();
+    let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
+    if by_person(principal)
+        && !verification
+        && crate::engine::start_completion_remediation(tx, wf, bookmark, feedback, now)?
+    {
+        return Ok(());
+    }
+    let sql = if force_retest
+        || confirms
+        || gates.iter().any(|gate| {
+            matches!(
+                gate,
+                DoneGate::TestsOnBase
+                    | DoneGate::TestsOnHead
+                    | DoneGate::TestCount
+                    | DoneGate::RunCommand
+            )
+        }) {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache') WHERE workflow_id = ?1"
+    } else {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check') WHERE workflow_id = ?1"
+    };
+    tx.execute(sql, [&wf.workflow_id])?;
+    Ok(())
+}
+
 pub(crate) fn release(
     tx: &Connection,
     wf: &WorkflowRow,
     principal: &str,
+    feedback: Option<&str>,
     force_retest: bool,
     now: &str,
 ) -> Result<bool> {
@@ -1330,30 +1532,138 @@ pub(crate) fn release(
     if wf.status != "escalated" {
         return Ok(false);
     }
-    if let Some(bm) = esc["user_escalation_bookmark"].as_str() {
+    let bm = esc["user_escalation_bookmark"]
+        .as_str()
+        .map(|id| crate::tasks::get_bookmark(tx, id))
+        .transpose()?
+        .flatten();
+    if let Some(bm) = &bm {
         crate::tasks::consume_bookmark(
             tx,
-            bm,
+            &bm.bookmark_id,
             principal,
-            &json!({"decision": "check_again", "by": principal}),
+            &json!({"decision": "check_again", "feedback": feedback, "by": principal}),
             now,
         )?;
-        crate::tasks::cancel_task_for_bookmark(tx, bm, now)?;
+        crate::tasks::cancel_task_for_bookmark(tx, &bm.bookmark_id, now)?;
     }
-    // A passing result cached for this same commit and environment is reused unless the
-    // person asked to re-run the tests.
-    let sql = if force_retest {
-        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache'), updated_at = ?2 WHERE workflow_id = ?1"
-    } else {
-        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1"
-    };
-    tx.execute(sql, params![wf.workflow_id, now])?;
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
+        params![wf.workflow_id, now],
+    )?;
+    if let Some(bm) = &bm {
+        resume(tx, wf, bm, principal, feedback, force_retest, now)?;
+    }
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_done_gate_rewinds_work_for_check_again_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        for &gate in DoneGate::ALL {
+            let expected = match gate {
+                DoneGate::EndState | DoneGate::Landed | DoneGate::BranchPushed => {
+                    RepairRoute::FinishStages
+                }
+                DoneGate::NothingWaiting | DoneGate::DecisionGate => RepairRoute::ResolveDecision,
+                DoneGate::Review => RepairRoute::AddressReview,
+                DoneGate::Tasks
+                | DoneGate::AskCompleted
+                | DoneGate::TestsOnBase
+                | DoneGate::TestsOnHead
+                | DoneGate::TestsKept
+                | DoneGate::TestCount
+                | DoneGate::Acceptance
+                | DoneGate::RunCommand
+                | DoneGate::VisualVerify
+                | DoneGate::Premerge
+                | DoneGate::BaseCurrent => RepairRoute::Revise,
+            };
+            assert_eq!(gate.repair().0, expected);
+            for (command, feedback) in [
+                ("request_revision", None),
+                ("request_revision", Some("Keep the examples.")),
+                ("resume", None),
+            ] {
+                let workflow_id = format!("{}-{command}-{}", gate.id(), feedback.is_some());
+                let check = json!({"verdict": "not_finished", "checks": [{
+                    "id": gate.id(), "ok": false, "reason": "Original test evidence"
+                }]});
+                conn.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                        project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                        accepted, outputs, created_at, updated_at)
+                     VALUES (?1, 'adl.plan', 1, 'T-1', 'proj', 'test', 'running', ?2, 0, 0, '{}',
+                        ?3, '{}', ?4, '2026-01-01', '2026-01-01')",
+                    params![workflow_id, definition.stages.len(), graph, json!({"completion_check": check}).to_string()],
+                ).unwrap();
+                let bookmark_gate = Gate {
+                    workflow_id: &workflow_id,
+                    generation: 0,
+                    gate: GATE,
+                    subject_id: NOT_DONE,
+                    subject_revision: "check",
+                    attempt: 1,
+                };
+                let (bookmark, _) = open_bookmark(
+                    &conn,
+                    &bookmark_gate,
+                    &json!({"failed_checks": [gate.id()]}),
+                    "not-done/v1",
+                    "2026-01-01",
+                )
+                .unwrap();
+                if command == "resume" {
+                    conn.execute("UPDATE workflows SET status = 'escalated', escalation = ?2 WHERE workflow_id = ?1",
+                        params![workflow_id, json!({"code": NOT_DONE, "user_escalation_bookmark": bookmark.bookmark_id}).to_string()]).unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    assert!(
+                        release(&conn, &wf, "local:test", feedback, false, "2026-01-01").unwrap()
+                    );
+                } else {
+                    crate::tasks::consume_bookmark(
+                        &conn,
+                        &bookmark.bookmark_id,
+                        "local:test",
+                        &json!({"decision": command, "feedback": feedback}),
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    resume(
+                        &conn,
+                        &wf,
+                        &bookmark,
+                        "local:test",
+                        feedback,
+                        false,
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                }
+                let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                assert_eq!(
+                    wf.graph[wf.stage_index].id(),
+                    "plan",
+                    "{gate:?} via {command}"
+                );
+                assert_eq!(wf.generation, 1);
+                let repair = &wf.outputs["completion_remediation"]["repair"];
+                assert_eq!(repair["issues"][0]["description"], "Original test evidence");
+                assert_eq!(repair["issues"][0]["proposedAction"], gate.repair().1);
+                if let Some(feedback) = feedback {
+                    assert_eq!(repair[crate::ports::PERSON_FEEDBACK], feedback);
+                }
+            }
+        }
+    }
 
     #[test]
     fn remediation_feedback_keeps_changes_and_leaves_confirmations_to_the_done_gates() {
@@ -1406,7 +1716,7 @@ mod tests {
     }
 
     fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
-        &o.checks.iter().find(|(c, _)| *c == id).unwrap().1
+        &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
     }
 
     #[test]
