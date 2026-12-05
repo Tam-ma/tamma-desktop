@@ -808,11 +808,15 @@ pub(crate) fn drive_session_restricted(
 ) -> Result<TurnOutcome, ProviderError> {
     let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
     let saw_tools = exec.saw_tool_activity();
-    if let Ok(o) = &mut result {
-        o.tool_activity |= saw_tools;
-    }
-    match &result {
-        Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+    match &mut result {
+        Ok(o) => {
+            o.tool_activity |= saw_tools;
+            // The returned outcome carries the session total for the hub to settle.
+            exec.sink.on_event(TurnEvent::TurnCompleted(TurnOutcome {
+                reported_cost_micros: None,
+                ..o.clone()
+            }));
+        }
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
     }
     result

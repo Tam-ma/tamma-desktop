@@ -752,9 +752,9 @@ printf 'CFG=%s\n' "$CLAUDE_CONFIG_DIR" >> '{rec}'
 for a in "$@"; do case "$a" in --mcp-config=*) cat "${{a#--mcp-config=}}" >> '{rec}';; esac; done
 IFS= read -r first
 printf '%s\n' "$first" >> '{rec}'
-echo '{{"type":"system","subtype":"init","session_id":"real-1"}}'
+echo '{{"type":"system","subtype":"init","session_id":"s-0"}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"pong"}}}}}}'
-echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"real-1","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s-0","total_cost_usd":0.75,"usage":{{"input_tokens":1,"output_tokens":1}}}}'
 cat > /dev/null
 "#,
         rec = record.display()
@@ -777,7 +777,8 @@ cat > /dev/null
         .run_turn_streaming(&ctx, &req, &exec)
         .unwrap();
     assert_eq!(out.output, "pong");
-    assert_eq!(out.native_thread_id.as_deref(), Some("real-1"));
+    assert_eq!(out.native_thread_id.as_deref(), Some("s-0"));
+    assert_eq!(out.reported_cost_micros, Some(750_000));
     let rec = std::fs::read_to_string(&record).unwrap();
     assert!(rec.contains("--resume=s-0"), "{rec}");
     assert!(rec.contains("--permission-prompt-tool=stdio"));
@@ -795,13 +796,19 @@ cat > /dev/null
         .map(|d| d.count())
         .unwrap_or(0);
     assert_eq!(mcp_left, 0, "per-session MCP config is cleaned up");
+    let events = events.lock().unwrap();
     let n = events
-        .lock()
-        .unwrap()
         .iter()
         .filter(|e| matches!(e, TurnEvent::TextDelta { .. }))
         .count();
     assert_eq!(n, 1);
+    assert!(matches!(
+        events.last(),
+        Some(TurnEvent::TurnCompleted(TurnOutcome {
+            reported_cost_micros: None,
+            ..
+        }))
+    ));
 }
 
 #[test]

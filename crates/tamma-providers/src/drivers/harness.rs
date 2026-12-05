@@ -376,6 +376,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         native_thread_id: v
             .get("session_id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         usage: claude_usage(&usage),
         reported_cost_micros: cost,
@@ -760,6 +761,17 @@ mod tests {
                 .unwrap_err()
                 .outcome_uncertain
         );
+    }
+
+    #[test]
+    fn claude_result_ignores_an_empty_session_id() {
+        let result = claude_result_after(
+            &serde_json::json!({"session_id": "", "total_cost_usd": 0.8, "result": "done"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.native_thread_id, None);
+        assert_eq!(result.reported_cost_micros, Some(800_000));
     }
 
     #[test]
