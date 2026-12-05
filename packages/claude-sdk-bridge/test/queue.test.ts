@@ -27,8 +27,7 @@ it("drains buffered items before signalling EOF", async () => {
   expect(received).toEqual([0, 2]);
 });
 
-// BUG: the reader uses undefined as its empty-buffer sentinel.
-it.fails("delivers a buffered undefined value before EOF", async () => {
+it("delivers a buffered undefined value before EOF", async () => {
   const queue = new AsyncQueue<undefined>();
   queue.push(undefined);
   queue.close();

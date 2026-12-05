@@ -31,7 +31,6 @@ fn configured_peer_route_and_epoch_are_used_to_seal_after_restart() {
 }
 
 #[test]
-#[ignore = "BUG: failed peer configuration persists the route before validating the new envelope settings"]
 fn rejected_peer_configuration_keeps_previous_route() {
     let dir = tempfile::tempdir().unwrap();
     let (host, _) = open_host(dir.path(), Some("fixture"));

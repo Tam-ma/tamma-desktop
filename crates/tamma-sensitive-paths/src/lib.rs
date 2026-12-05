@@ -292,7 +292,11 @@ fn mixed_case_local_files_use_the_exact_escaped_path() {
     );
     assert_eq!(gitignore_rules("logs/.ds_store"), ["/logs/.ds_store"]);
     assert_eq!(gitignore_rules("logs/build.log"), ["*.log"]);
-    assert_eq!(gitignore_rules(".ENV"), ["/.ENV"]);
+    assert_eq!(gitignore_rules(".ENV"), [".ENV"]);
+    assert_eq!(
+        gitignore_rules("config/.ENV.production"),
+        ["/config/.ENV.production"]
+    );
     assert_eq!(gitignore_rules("certs/tls.KEY"), ["/certs/tls.KEY"]);
 }
 
