@@ -477,8 +477,10 @@ impl IssuerClient {
             cid: self.client_id.clone(),
             rt: rt.to_owned(),
         };
+        // Three `String` fields always serialize; the JSON is wiped on drop like `s.rt`. The
+        // vault write can fail (a locked or missing keychain), and the caller logs that.
         let json = Zeroizing::new(
-            serde_json::to_string(&s).map_err(|e| BrainClientError::Local(e.to_string()))?,
+            serde_json::to_string(&s).expect("a StoredRefresh holds only three Strings"),
         );
         vault.set(VAULT_KEY, &json)
     }
