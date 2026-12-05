@@ -276,3 +276,7 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 fn secure_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "registry_recovery_tests.rs"]
+mod registry_recovery_tests;

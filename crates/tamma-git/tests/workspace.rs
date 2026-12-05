@@ -543,6 +543,24 @@ fn integration_provenance_matrix() {
             .integrate(&cp.checkpoint_id, "main", IntegrationMode::FastForward)
             .unwrap();
         assert_eq!(cp_i.boundaries.len(), 1);
+        let payload = fx
+            .workspace()
+            .checkpoint(&cp.checkpoint_id)
+            .unwrap()
+            .event_payload();
+        let boundary = &payload["incoming_boundaries"][0];
+        assert_eq!(
+            boundary["target_oid"],
+            git(&fx.repo, &["rev-parse", "main"])
+        );
+        assert_eq!(boundary["target_ref"], "main");
+        assert_eq!(boundary["conflicted"], false);
+        for key in ["pre", "post"] {
+            assert_eq!(
+                git(wt, &["cat-file", "-t", boundary[key].as_str().unwrap()]),
+                "commit"
+            );
+        }
         assert!(wt.join("incoming.txt").exists());
         write(wt, "agent2.txt", "after integration\n");
         let cp = ws.checkpoint_end(&cp.checkpoint_id).unwrap();
@@ -1283,3 +1301,12 @@ fn original_checkout_rejects_post_registration_symlink_and_directory_swap() {
 
 #[path = "workspace/recovery.rs"]
 mod recovery;
+
+#[path = "workspace/checkpoint_lifecycle.rs"]
+mod checkpoint_lifecycle;
+
+#[path = "workspace/checkout_recovery.rs"]
+mod checkout_recovery;
+
+#[path = "workspace/git_inputs.rs"]
+mod git_inputs;

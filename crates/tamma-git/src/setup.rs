@@ -222,7 +222,7 @@ impl Workspace {
             let watcher_id = id.clone();
             let spawned = std::thread::Builder::new()
                 .name("tamma-worktree-setup".into())
-                .spawn(move || watch(ws, watcher_id));
+                .spawn(move || watch(ws, watcher_id, SETUP_TIMEOUT));
             if let Err(e) = spawned {
                 // Nobody would enforce the timeout: stop the setup now.
                 if let Some(mut child) = self.running_setups().remove(&id) {
@@ -395,7 +395,14 @@ impl Workspace {
                 let spawned = std::thread::Builder::new()
                     .name("tamma-worktree-deps".into())
                     .spawn(move || {
-                        watch_deps_install(ws, id, gen_id, expected_digest, mode_after);
+                        watch_deps_install(
+                            ws,
+                            id,
+                            gen_id,
+                            expected_digest,
+                            mode_after,
+                            SETUP_TIMEOUT,
+                        );
                     });
                 if spawned.is_err() {
                     let removed = {
@@ -989,8 +996,8 @@ impl std::fmt::Display for Outcome {
 
 /// Polls the running setup until it exits or times out. A setup removed from the running set
 /// (its worktree was removed) ends the watch silently.
-fn watch(ws: Weak<Workspace>, id: String) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
@@ -1038,8 +1045,9 @@ fn watch_deps_install(
     gen_id: u64,
     expected_plan_digest: String,
     mode_after_install: DepsMode,
+    timeout: Duration,
 ) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
@@ -1437,3 +1445,7 @@ mod tests {
         assert!(!dir.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "setup_timeout_tests.rs"]
+mod timeout_tests;

@@ -151,3 +151,25 @@ impl Drop for RepoGuard {
         self.inner.released.notify_all();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn interrupted_lock_table_still_excludes_concurrent_mutations() {
+    use std::panic::catch_unwind;
+    let dir = tempfile::tempdir().expect("repository folder");
+    let repo = RepoIdentity {
+        common_dir: dir.path().join(".git"),
+        repo_id: "fixture".into(),
+        toplevel: dir.path().into(),
+    };
+    let locks = RepoLocks::new();
+    assert!(catch_unwind(|| {
+        let _held = locks.inner.held.lock().expect("initial lock");
+        panic!("interrupted lock owner");
+    })
+    .is_err());
+    let guard = locks.lock(&repo);
+    assert!(locks.try_lock(&repo).is_none());
+    drop(guard);
+    assert!(locks.try_lock(&repo).is_some());
+}
