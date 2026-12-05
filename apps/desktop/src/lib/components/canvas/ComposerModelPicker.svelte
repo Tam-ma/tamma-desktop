@@ -260,7 +260,7 @@
       <Icon name="gauge" size={13} /><span class="truncate">{summary || i18n.t("chat.model.options")}</span>
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
+      <DropdownMenu.Content preventScroll={false} class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
         {#each options as option, index (option.id)}
           {#if index > 0}<DropdownMenu.Separator class="my-1 h-px bg-line" />{/if}
           <DropdownMenu.Group>

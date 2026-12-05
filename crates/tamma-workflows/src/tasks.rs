@@ -1065,12 +1065,15 @@ impl Workflows {
                         params![task.workflow_id, now],
                     )?;
                     if moved == 1 {
-                        crate::engine::emit_resumed_event(tx, &wf, principal)?;
+                        let mut repaired = false;
                         // "Check again" on a run held as not done: its issue intake follows the
                         // run again, as `workflow.resume` does.
                         if bm.subject_id == crate::done_gates::NOT_DONE && matches!(
                             p.response, TaskResponse::RequestRevision | TaskResponse::Accept
                         ) {
+                            repaired = p.response == TaskResponse::RequestRevision
+                                && crate::done_gates::by_person(principal)
+                                && crate::engine::start_completion_remediation(tx, &wf, &bm, p.feedback.as_deref(), &now)?;
                             let retest = confirm_commands
                                 || (crate::done_gates::needs_command_confirmation(&bm.request)
                                     && p.feedback.as_deref().is_some_and(crate::done_gates::confirms_commands))
@@ -1085,9 +1088,17 @@ impl Workflows {
                             } else {
                                 "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check') WHERE workflow_id = ?1"
                             };
-                            tx.execute(sql, [&task.workflow_id])?;
+                            if !repaired {
+                                tx.execute(sql, [&task.workflow_id])?;
+                            }
                             crate::intake::follow_resumed_run(tx, &task.workflow_id, &now)?;
                         }
+                        let resumed = if repaired {
+                            crate::engine::load_workflow(tx, &task.workflow_id)?
+                        } else {
+                            wf
+                        };
+                        crate::engine::emit_resumed_event(tx, &resumed, principal)?;
                     }
                 }
             }

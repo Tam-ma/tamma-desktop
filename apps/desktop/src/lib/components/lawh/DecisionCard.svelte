@@ -34,6 +34,7 @@
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
 
   let busy = $state(false);
+  let moreMenuOpen = $state(false);
   let submittingId = $state<string | null>(null);
   let draft = $state<string | null>(null);
   let pendingOption = $state<string | null>(null);
@@ -133,6 +134,28 @@
   function needsTwoStep(o: DecisionOption): boolean {
     return o.id === "request_revision" || isDestructiveOption(o);
   }
+
+  $effect(() => {
+    // A replaced or newly locked decision should never carry over an open menu.
+    void decision.id;
+    void locked;
+    moreMenuOpen = false;
+  });
+
+  function closeMoreMenuOnEscape(event: KeyboardEvent): void {
+    if (event.key !== "Escape" || !moreMenuOpen || event.defaultPrevented) return;
+    // Bits UI handles Escape on the document first. The fallback only closes this menu
+    // when no modal is open, including when WebKit sends the event outside the portal.
+    if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[aria-modal="true"]:not([hidden]):not([data-state="closed"])')) return;
+    event.preventDefault();
+    moreMenuOpen = false;
+  }
+
+  $effect(() => {
+    if (!moreMenuOpen) return;
+    window.addEventListener("keydown", closeMoreMenuOnEscape);
+    return () => window.removeEventListener("keydown", closeMoreMenuOnEscape);
+  });
 
   $effect(() => {
     if (locked) {
@@ -236,10 +259,10 @@
     {#if flags.pinned}<span class="chip text-accent-2" data-testid="pinned-chip"><Icon name="target" size={11} />{i18n.t("decision.pinned")}</span>{/if}
     {#if snoozed && flags.snoozedUntil}<span class="chip text-muted" data-testid="snoozed-chip"><Icon name="clock" size={11} />{i18n.t("decision.snoozedUntil", { time: i18n.time(flags.snoozedUntil) })}</span>{/if}
     <span class="ms-auto truncate text-muted" data-testid="decision-header-meta">{headerLabel}</span>
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: displayTitle })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
+    <DropdownMenu.Root bind:open={moreMenuOpen}>
+      <DropdownMenu.Trigger type="button" aria-expanded={moreMenuOpen} class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: displayTitle })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end">
+        <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end" preventScroll={false}>
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
             <Icon name="target" size={13} />{i18n.t(flags.pinned ? "action.unpin" : "action.pin")}
           </DropdownMenu.Item>
