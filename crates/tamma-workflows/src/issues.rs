@@ -114,8 +114,7 @@ impl IssueRef {
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
         {
             return Err(WorkflowError::invalid(
-                "That is a run's own id, not an issue: the run has no tracker issue to read or update. \
-                 A card waiting for the person is answered by the person in Tamma.",
+                "That is a run's own id, not an issue: the run has no tracker issue to read or update.",
             ));
         }
         if let Some(n) = lower.strip_prefix("local#") {

@@ -259,6 +259,21 @@ const MAX_DIFF: usize = 48 * 1024;
 pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
 const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
+
+/// Whether the run holds its step: the last turn's outcome is unknown, so it may have changed
+/// the workspace, and the step is not replayed until the person runs it again
+/// (`devruns.retry`). The drive loop stops on it and `devruns.retry` lifts only this hold.
+fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    Ok(row.status == status::ACTIVE
+        && row.phase == phase::STEP
+        && row.pending_receipt.is_none()
+        && row.last_error.is_some()
+        && store::data(conn, &row.run_id)?
+            .facts
+            .last_error_code
+            .as_deref()
+            == Some(RECONCILE_TURN))
+}
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
@@ -822,14 +837,7 @@ impl Workflows {
             if row.status != status::ACTIVE {
                 return Ok(row.status);
             }
-            if row.phase == phase::STEP
-                && row.pending_receipt.is_none()
-                && row.last_error.is_some()
-                && self.read(|c| {
-                    Ok(store::data(c, run_id)?.facts.last_error_code.as_deref()
-                        == Some(RECONCILE_TURN))
-                })?
-            {
+            if self.read(|c| held(c, &row))? {
                 return Ok(row.status);
             }
             // The daemon is stopping: no call, turn or test run starts; the step stays for
@@ -2539,15 +2547,10 @@ impl Workflows {
                 None => None,
             };
             let row = store::load(tx, &p.run_id)?;
-            let mut local = store::data(tx, &p.run_id)?;
-            let held = row.status == status::ACTIVE
-                && row.phase == phase::STEP
-                && row.pending_receipt.is_none()
-                && row.last_error.is_some()
-                && local.facts.last_error_code.as_deref() == Some(RECONCILE_TURN);
-            if !held {
+            if !held(tx, &row)? {
                 return Err(WorkflowError::conflict("Tamma is not holding this step."));
             }
+            let mut local = store::data(tx, &p.run_id)?;
             local.facts.last_error_code = None;
             local.facts.last_error_data = None;
             store::save_facts(tx, &p.run_id, &local.facts)?;

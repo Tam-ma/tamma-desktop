@@ -281,6 +281,7 @@ export function normalizeRun(v: unknown): DevRun | null {
   const parent = sOrNull(o["parent_run_id"]);
   const work = sOrNull(o["work_workflow_id"]);
   const outcome = sOrNull(o["outcome_code"]);
+  const errorCode = sOrNull(o["last_error_code"]);
   return {
     runId,
     kind,
@@ -297,10 +298,7 @@ export function normalizeRun(v: unknown): DevRun | null {
     wait: o["wait"] ? normalizeWait(o["wait"]) : null,
     outcomeCode: outcome && ID_RE.test(outcome) ? outcome : null,
     lastError: sOrNull(o["last_error"]),
-    lastErrorCode: (() => {
-      const code = sOrNull(o["last_error_code"]);
-      return code && ID_RE.test(code) ? code : null;
-    })(),
+    lastErrorCode: errorCode && ID_RE.test(errorCode) ? errorCode : null,
     answeredBy: sOrNull(o["answered_by"]),
     title: title ? title.slice(0, 200) : null,
     debug: kind === "debug" ? normalizeDebugSummary(o["summary"]) : null,

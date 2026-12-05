@@ -2977,7 +2977,15 @@ mod resume_tool_tests {
         for arg in ["workflow_id", "reason", "feedback", "context"] {
             assert!(description.contains(arg), "{arg}: {description}");
         }
-        assert!(description.contains("person"), "{description}");
-        assert!(!description.contains("decision:"), "{description}");
+        assert!(
+            description.contains("It never answers a card waiting for the person"),
+            "{description}"
+        );
+        // The tool takes a workflow id, never a card's `task_id`.
+        assert!(
+            description.contains("Args: workflow_id; optional reason"),
+            "{description}"
+        );
+        assert!(!description.contains("task_id"), "{description}");
     }
 }
