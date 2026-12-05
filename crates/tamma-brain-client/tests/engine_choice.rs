@@ -631,3 +631,70 @@ async fn disabling_tamma_ai_mid_lite_registration_skips_the_second_full_post() {
     );
     assert_eq!(svc.status().unwrap()["full_registered"], false);
 }
+
+#[tokio::test]
+async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
+    use tamma_brain_client::protocol::{Decision, NextStepRequest};
+    let s = seat("team", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let started = s
+        .svc
+        .requirements_start(context(), "retry-assess")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.mock.requirements_runs(),
+        std::slice::from_ref(&started.run_id)
+    );
+    assert_eq!(s.mock.run_context(&started.run_id), Some(json!(context())));
+    let assess = s
+        .svc
+        .requirements_next_step(&NextStepRequest {
+            run_token: started.run_token,
+            step_seq: started.directive.step_seq,
+            stage_id: started.directive.stage_id,
+            receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{}}))
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let Decision::Execute(ask) = assess.decision else {
+        panic!("expected ask directive")
+    };
+    assert_eq!(ask.stage_id, "ask");
+    let asked = s
+        .svc
+        .requirements_next_step(&NextStepRequest {
+            run_token: assess.run_token,
+            step_seq: ask.step_seq,
+            stage_id: ask.stage_id,
+            receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{
+                "questions":[{"id":"q1","text":"Choose a format","options":["text","csv"]}]
+            }}))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let Decision::AwaitHuman(wait) = asked.decision else {
+        panic!("expected human wait")
+    };
+    assert_eq!(wait.questions[0].id.as_deref(), Some("q1"));
+    let err = s
+        .svc
+        .requirements_respond(&asked.run_token, "wrong-wait", "answer")
+        .await
+        .unwrap_err();
+    assert_eq!(err.stable_code(), "BRAIN.STALE_STEP");
+    let resumed = s
+        .svc
+        .requirements_respond(&asked.run_token, &wait.wait_id, "answer")
+        .await
+        .unwrap();
+    let Decision::Execute(next) = resumed.decision else {
+        panic!("expected incorporate directive")
+    };
+    assert_eq!(next.stage_id, "incorporate");
+}

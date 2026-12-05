@@ -109,6 +109,7 @@ fn file_contains(path: &std::path::Path, needle: &str) -> bool {
 async fn a_code_signs_the_test_seat_in_binds_this_device_key_and_registers_it() {
     let r = rig(MockAuthOptions::default()).await;
     let code = r.auth.issue_enrollment_code();
+    assert_eq!(r.auth.enrollment_codes(), std::slice::from_ref(&code));
     let v = r.svc.enroll_test_seat(params(&code)).await.unwrap();
     assert_eq!(v["test_seat"], true);
     assert_eq!(v["signed_in"], true);

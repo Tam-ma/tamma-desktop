@@ -271,6 +271,10 @@ async fn scripting_json_contracts_and_exit_codes() {
     assert_eq!(v["devices"][0]["status"], "revoked");
     drop(c);
 
+    let comments = tamma_async(p, &["lawh", "comments", "missing-page", "--json"]).await;
+    assert_eq!(code(&comments), 6);
+    assert_eq!(stdout_json(&comments)["error"]["category"], "not_found");
+
     // lawh: thin wrappers over the merged lawh.* RPCs.
     let v = ok(&tamma_async(p, &["lawh", "pages", "--json"]).await);
     assert_eq!(v["count"], 0);

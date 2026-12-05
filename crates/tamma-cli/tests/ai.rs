@@ -498,6 +498,36 @@ async fn tamma_ai_free_and_paid_flows() {
     assert!(kinds.contains(&"run.resumed"), "{kinds:?}");
     assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
 
+    let calls = ok(&tamma_async(p, &["ai", "run", "jev-calls", &paused_id, "--json"]).await);
+    let expected = c
+        .call("decision.jev_calls", json!({"run_id":paused_id}))
+        .await
+        .unwrap();
+    assert!(expected["calls"].is_array());
+    assert!(expected["totals"].is_object());
+    assert_eq!(calls["calls"], expected["calls"]);
+    assert_eq!(calls["totals"], expected["totals"]);
+    let revoke = tamma_async(
+        p,
+        &[
+            "ai",
+            "device",
+            "revoke",
+            "--device-id",
+            "unused-device",
+            "--json",
+        ],
+    )
+    .await;
+    let revoked = ok(&revoke);
+    assert_eq!(revoked["device_id"], "unused-device");
+    assert_eq!(revoked["revoked"], false);
+    assert_eq!(revoked["this_device"], false);
+    assert!(mock
+        .requests()
+        .iter()
+        .any(|(path, body)| path == "/v1/devices/revoke" && body["device_id"] == "unused-device"));
+
     let cli_disable = tamma_async(p, &["ai", "disable", "--json"]).await;
     assert_eq!(code(&cli_disable), 9);
     assert_eq!(
