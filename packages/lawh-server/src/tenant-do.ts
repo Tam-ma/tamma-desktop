@@ -196,11 +196,31 @@ export class TenantDO {
         const question = text(spec["question"], 500);
         const options = Array.isArray(spec["options"]) ? spec["options"].filter((o): o is string => typeof o === "string" && ID.test(o)) : [];
         if (!key || !question || options.length === 0) continue;
-        this.sql(
-          `INSERT INTO decisions (decision_id, page_id, key, question, options) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(page_id, key) DO UPDATE SET question = excluded.question, options = excluded.options`,
-          newId("dc", now), pageId, key, question, JSON.stringify(options),
-        );
+        const existingDecision = this.sql(
+          `SELECT decision_id, settled_option FROM decisions WHERE page_id = ? AND key = ?`,
+          pageId,
+          key,
+        )[0];
+        if (existingDecision) {
+          const settled = existingDecision["settled_option"] === null ? null : str(existingDecision["settled_option"]);
+          const nextSettled = settled !== null && options.includes(settled) ? settled : null;
+          this.sql(
+            `UPDATE decisions SET question = ?, options = ?, settled_option = ? WHERE decision_id = ?`,
+            question,
+            JSON.stringify(options),
+            nextSettled,
+            existingDecision["decision_id"],
+          );
+        } else {
+          this.sql(
+            `INSERT INTO decisions (decision_id, page_id, key, question, options) VALUES (?, ?, ?, ?, ?)`,
+            newId("dc", now),
+            pageId,
+            key,
+            question,
+            JSON.stringify(options),
+          );
+        }
       }
       return { pageId, projectId: str(projectId), version };
     });
@@ -210,15 +230,18 @@ export class TenantDO {
 
   private decisionsFor(pageId: string, account: string): unknown[] {
     return this.sql(`SELECT decision_id, key, question, options, answer_seq, settled_option FROM decisions WHERE page_id = ? ORDER BY key`, pageId).map((r) => {
+      const options = JSON.parse(str(r["options"])) as string[];
       const mine = this.sql(`SELECT option_id FROM answers WHERE decision_id = ? AND account = ? ORDER BY seq DESC LIMIT 1`, r["decision_id"], account)[0];
+      const settled = r["settled_option"] === null ? null : str(r["settled_option"]);
+      const vote = mine ? str(mine["option_id"]) : null;
       return {
         decisionId: str(r["decision_id"]),
         key: str(r["key"]),
         question: str(r["question"]),
-        options: JSON.parse(str(r["options"])) as string[],
+        options,
         answerSeq: num(r["answer_seq"]),
-        settledOption: r["settled_option"] === null ? null : str(r["settled_option"]),
-        myVote: mine ? str(mine["option_id"]) : null,
+        settledOption: settled !== null && options.includes(settled) ? settled : null,
+        myVote: vote !== null && options.includes(vote) ? vote : null,
       };
     });
   }
