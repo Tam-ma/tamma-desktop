@@ -186,3 +186,50 @@ fn a_completed_plan_needs_the_persons_confirmation_when_autonomy_changes_during_
     assert_eq!(finished["status"], "completed", "{finished}");
     assert_eq!(finished["completion_check"]["verdict"], "all_done");
 }
+
+#[test]
+fn cloud_review_receipts_control_the_review_check_when_no_local_review_was_written() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for (verdict, comments, ok, reason) in [
+        ("approve", 0, true, None),
+        ("request_changes", 0, false, None),
+        (
+            "approve",
+            1,
+            false,
+            Some("1 review comment still needs a response."),
+        ),
+        (
+            "approve",
+            3,
+            false,
+            Some("3 review comments still need a response."),
+        ),
+    ] {
+        let run = wf
+            .workflow_start(
+                json!({"definition_id":"adl.plan","wait":false}),
+                "local:test",
+            )
+            .unwrap();
+        let id = run["workflow_id"].as_str().unwrap();
+        let outputs = json!({"cloud_plan":{"tasks":[{"id":"invoice-export"}]},"cloud_review":{"verdict":verdict,"open_comments":comments}});
+        db.execute("UPDATE workflows SET definition_id='tamma-ai.issue-to-pr',graph=?3,stage_index=1,outputs=?2 WHERE workflow_id=?1",
+            params![id,outputs.to_string(),json!([StageDef::Cloud{playbook:"delivery".into()}]).to_string()]).unwrap();
+        wf.drive(id).unwrap();
+        let state = common::status(&h.open(), id);
+        let review = state["completion_check"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "review")
+            .unwrap();
+        assert_eq!(review["ok"], ok, "{state}");
+        if let Some(expected) = reason {
+            assert_eq!(review["reason"], expected);
+        }
+    }
+}

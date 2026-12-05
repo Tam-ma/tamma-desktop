@@ -133,3 +133,179 @@ fn an_unregistered_settlement_action_preserves_its_subject_and_requires_human_re
         );
     }
 }
+
+#[test]
+fn a_saved_solo_settler_passes_the_open_review_and_its_decision_to_the_person() {
+    use tamma_workflows::engine::{definition, StageDef};
+    use tamma_workflows::lifecycle::Settle;
+    use tamma_workflows::ports::{ChatReply, Scripted};
+    let h = common::Harness::new();
+    let mut cfg = h.config();
+    cfg.limits.max_rounds = 1;
+    let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let run=wf.workflow_start(json!({"definition_id":"adl.plan","project_id":"shop","brief":"Plan invoice exports.","wait":false}),"local:test").unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let mut graph = definition("adl.plan").unwrap().stages;
+    for stage in &mut graph {
+        if let StageDef::Lifecycle { spec, .. } = stage {
+            if spec.document_type == K::Plan {
+                spec.settle = Some(Settle::Orchestrator);
+            }
+        }
+    }
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET graph=?2 WHERE workflow_id=?1",
+        rusqlite::params![id, serde_json::to_string(&graph).unwrap()],
+    )
+    .unwrap();
+    for n in 1..=3 {
+        h.agent.push(K::Review,Scripted::Review{verdict:"request_changes".into(),
+            issues:vec![json!({"id":format!("invoice-currency-{n}"),"severity":"major","category":"correctness","description":"The invoice currency is unclear.","proposedAction":"Specify the currency."})]});
+    }
+    h.chat.push(ChatReply {
+        model: None,
+        text: json!({"decision":"person","reason":"The customer must choose a currency."})
+            .to_string(),
+        tool_calls: vec![],
+        provider_instance_id: None,
+        output_tokens: 8,
+    });
+    wf.drive(id).unwrap();
+    let calls = h.chat.calls();
+    let settle = calls
+        .iter()
+        .find(|c| c.prompt.contains("Decide whether"))
+        .unwrap();
+    assert!(settle.prompt.contains("The invoice currency is unclear."));
+    assert!(settle.prompt.contains("Plan invoice exports."));
+    let task = common::pending_task(&h.open(), id);
+    assert_eq!(task["reason"], "RoundsExhausted");
+    assert!(task["summary"]
+        .as_str()
+        .unwrap()
+        .contains("The customer must choose a currency."));
+}
+
+#[test]
+fn a_missing_preview_folder_and_an_unwritable_screenshot_reach_the_saved_screen_report() {
+    use std::sync::Arc;
+    use tamma_computer_use::{
+        browser::{BackendKind, FakeBrowserBackend},
+        memory_sink, NativeRuntime, RuntimeConfig,
+    };
+    use tamma_workflows::engine::{definition, StageDef};
+    let mut h = common::Harness::new();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(Vec::new());
+    let mut cfg = RuntimeConfig::new(h.base.join("browser"));
+    cfg.backends.browser = vec![Arc::new(fake)];
+    h.native = Some(Arc::new(NativeRuntime::open(cfg, memory_sink().0).unwrap()));
+    let wf = h.open();
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let stage = definition("adl.issue-to-pr")
+        .unwrap()
+        .stages
+        .into_iter()
+        .find(|s| matches!(s, StageDef::VisualVerify { .. }))
+        .unwrap();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for missing_folder in [true, false] {
+        let run = wf
+            .workflow_start(
+                json!({"definition_id":"adl.plan","wait":false}),
+                "local:test",
+            )
+            .unwrap();
+        let id = run["workflow_id"].as_str().unwrap();
+        let mut params = json!({"visual_verify":{"mode":"enabled","interactions":[{"kind":"navigate","target":"/invoices"}]}});
+        if missing_folder {
+            params["preview_command"] = json!(["preview"]);
+        } else {
+            params["preview_url"] = json!("http://127.0.0.1:4173/");
+            std::fs::create_dir_all(wf.visual_verify_artifacts_dir(id).join("01-initial.png"))
+                .unwrap();
+        }
+        db.execute(
+            "UPDATE workflows SET graph=?2,stage_index=0,params=?3 WHERE workflow_id=?1",
+            rusqlite::params![id, json!([&stage]).to_string(), params.to_string()],
+        )
+        .unwrap();
+        wf.drive(id).unwrap();
+        let saved = common::status(&h.open(), id);
+        let report: VisualVerifyResult =
+            serde_json::from_value(saved["outputs"][stage.id()].clone()).unwrap();
+        if missing_folder {
+            assert_eq!(report.skip_reason.as_deref(), Some("no_app_to_test"));
+            assert!(report.summary.contains("without a project directory"));
+            assert!(!report.passed);
+        } else {
+            assert!(
+                report.findings.iter().any(|f| f.check == "screenshots"
+                    && f.severity == "warning"
+                    && f.message.contains("writing screenshot file:")),
+                "{report:?}"
+            );
+            assert!(report.screenshots.iter().all(|s| s.state != "initial"));
+            let shot = report
+                .screenshots
+                .iter()
+                .find(|s| s.state == "navigate-1")
+                .unwrap();
+            assert!(wf
+                .visual_verify_artifacts_dir(id)
+                .join(&shot.filename)
+                .is_file());
+        }
+    }
+}
+
+#[test]
+fn a_design_can_cite_a_component_use_but_similarly_named_components_do_not_ground_it() {
+    use common::git;
+    let (h, repo) = common::Harness::new().with_git();
+    let src = repo.join("src");
+    std::fs::create_dir(&src).unwrap();
+    for (name, contents) in [
+        ("theme.css", ":root { --fixture-accent: #315b7d; }"),
+        ("FixtureButton.svelte", "<button>Save</button>"),
+        ("SettingsView.svelte", "<FixtureButton />"),
+        (
+            "LegacyView.svelte",
+            "<OldFixtureButton /><FixtureButton-extra />",
+        ),
+    ] {
+        std::fs::write(src.join(name), contents).unwrap();
+    }
+    git(&repo, &["add", "src"]);
+    git(&repo, &["commit", "-qm", "Settings components"]);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let mut brief = common::design_brief();
+    brief["designSystem"]["sourceFiles"] = json!(["src/theme.css", "src/LegacyView.svelte"]);
+    h.agent.push_body(K::UxSpec, brief.clone());
+    brief["designSystem"]["sourceFiles"] = json!(["src/theme.css", "src/SettingsView.svelte"]);
+    h.agent.push_body(K::UxSpec, brief.clone());
+    let s=wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","repo_path":repo,"brief":"Design a settings screen.","test_command":["true"]}),"local:test").unwrap();
+    let saved = common::status(&h.open(), s["workflow_id"].as_str().unwrap());
+    let turns: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::UxSpec)
+        .collect();
+    assert_eq!(turns.len(), 2, "{saved}");
+    assert!(turns[1]
+        .render_prompt()
+        .contains("UX_DESIGN.COMPONENT_NOT_GROUNDED"));
+    assert_eq!(
+        saved["outputs"]["ux_design"]["brief"]["designSystem"],
+        brief["designSystem"]
+    );
+}

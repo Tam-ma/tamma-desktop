@@ -234,3 +234,141 @@ fn a_saved_requirements_approval_accepts_chat_or_hands_the_requested_change_to_t
         );
     }
 }
+
+#[test]
+fn replaying_a_saved_question_only_increments_the_round_for_a_new_wait() {
+    use tamma_workflows::requirements::{policy, ReceiptStatus, ReqReceipt};
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut token = policy::State::initial(2, 60);
+    token.stage = policy::ASK.into();
+    token.pending = Some(policy::PendingWait {
+        wait_id: "wait-1".into(),
+        kind: "question".into(),
+        reason_code: "unclear".into(),
+        question: "Who uses this?".into(),
+        options: vec![],
+        questions: vec![],
+        expires_at_ms: 500,
+    });
+    for (id, old_wait, expected_round) in [
+        ("same-wait", "wait-1", 1),
+        ("replaced-wait", "older-wait", 2),
+    ] {
+        seed_wait(&h, id, id);
+        let receipt = ReqReceipt::with_status(ReceiptStatus::Succeeded);
+        db.execute("UPDATE requirements_runs SET engine='local',phase='step',round=1,
+             wait=json_set(wait,'$.wait_id',?2),bookmark_token=?3,pending_receipt=?4 WHERE run_id=?1",
+            rusqlite::params![id,old_wait,serde_json::to_string(&token).unwrap(),serde_json::to_string(&receipt).unwrap()]).unwrap();
+        wf.requirements_drive(id).unwrap();
+        let latest = h.open().requirements_get(json!({"run_id":id})).unwrap();
+        assert_eq!(latest["round"], expected_round, "{latest}");
+        assert_eq!(latest["wait"]["wait_id"], "wait-1");
+        assert_eq!(latest["waiting_for_you"], true);
+    }
+}
+
+#[test]
+fn the_red_reviewer_gets_only_the_frozen_tests_diff_and_the_saved_lint_evidence() {
+    use tamma_workflows::devruns::{coding, stages::ScriptedDevAgent, Kind};
+    use tamma_workflows::ports::{PortError, DAEMON_STOPPING};
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    h.dev_agent = Some(agent.clone());
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    std::fs::write(repo.join("invoice_test.rs"), "baseline\n").unwrap();
+    common::git(&repo, &["add", "invoice_test.rs"]);
+    common::git(&repo, &["commit", "-qm", "Baseline invoice test"]);
+    std::fs::write(repo.join("invoice_test.rs"), "assert_invoice_currency\n").unwrap();
+    std::fs::write(repo.join("README.md"), "unrelated_invoice_implementation\n").unwrap();
+    seed_debug_wait(&db, "invoice-red", "invoice-project", "invoice-thread");
+    db.execute("UPDATE dev_runs SET kind='coding',workflow_id='adl.coding',stage=?1,phase='step',waiting_for='step',wait=NULL WHERE run_id='invoice-red'",[coding::RED_REVIEW]).unwrap();
+    let design = "Invoice currency comes from its stored amount.";
+    db.execute(
+        "INSERT INTO dev_run_docs(run_id,stage,step_seq,kind,sha256,byte_len,body,created_at_ms)
+        VALUES('invoice-red','design',1,'plan',?1,?2,?3,0)",
+        rusqlite::params![
+            tamma_workflows::requirements::stages::sha256_hex(design.as_bytes()),
+            design.len(),
+            design
+        ],
+    )
+    .unwrap();
+    let facts = json!({"base_oid":"HEAD","red_files":["invoice_test.rs"],"last_test_output":"   ","last_lint_output":"lint: invoice check failed"});
+    db.execute(
+        "UPDATE dev_run_data SET worktree=?1,facts=?2 WHERE run_id='invoice-red'",
+        rusqlite::params![repo.to_str(), facts.to_string()],
+    )
+    .unwrap();
+    agent.fail(
+        Kind::Coding,
+        coding::RED_REVIEW,
+        PortError {
+            reason: Some(DAEMON_STOPPING.into()),
+            ..PortError::retryable("shutting down")
+        },
+    );
+    wf.devrun_drive("invoice-red").unwrap();
+    let calls = agent.calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "{:?}",
+        wf.devruns_get(json!({"run_id":"invoice-red"}))
+    );
+    let prompt = &calls[0].prompt;
+    assert!(prompt.contains("+assert_invoice_currency"), "{prompt}");
+    assert!(prompt.contains("lint: invoice check failed"));
+    assert!(prompt.contains(design));
+    assert!(!prompt.contains("unrelated_invoice_implementation"));
+    assert_eq!(
+        h.open()
+            .devruns_get(json!({"run_id":"invoice-red"}))
+            .unwrap()["stage"],
+        coding::RED_REVIEW
+    );
+}
+
+#[test]
+fn a_standalone_requirements_run_keeps_its_id_and_reports_provider_loss_on_its_own_thread() {
+    use tamma_workflows::requirements::stages::{
+        RequirementsModel, RequirementsTurn, UnavailableRequirementsModel,
+    };
+    #[derive(Debug, Default)]
+    struct Offline(std::sync::Mutex<Vec<String>>);
+    impl RequirementsModel for Offline {
+        fn turn(
+            &self,
+            turn: &RequirementsTurn,
+        ) -> Result<String, tamma_workflows::ports::PortError> {
+            self.0.lock().unwrap().push(turn.workflow_id.clone());
+            UnavailableRequirementsModel.turn(turn)
+        }
+    }
+    let h = Harness::new();
+    let mut cfg = h.config();
+    let offline = std::sync::Arc::new(Offline::default());
+    cfg.ports.requirements = offline.clone();
+    let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    seed_wait(&h, "only-requirements", "invoices");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute("UPDATE requirements_runs SET engine='local',workflow_id='adl.requirements',phase='start',wait=NULL,waiting_for='step',bookmark_token=NULL",[]).unwrap();
+    wf.requirements_drive("only-requirements").unwrap();
+    let saved = h
+        .open()
+        .requirements_get(json!({"run_id":"only-requirements"}))
+        .unwrap();
+    assert_eq!(saved["thread_id"], "invoices");
+    assert_eq!(saved["stage"], "assess");
+    assert_eq!(saved["waiting_for_you"], false);
+    assert!(saved["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("stage failed repeatedly"));
+    assert_eq!(
+        offline.0.lock().unwrap().as_slice(),
+        ["only-requirements"; 3]
+    );
+}

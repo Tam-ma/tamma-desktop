@@ -79,3 +79,25 @@ fn older_tracker_summaries_without_an_open_field_are_eligible_for_intake() {
         assert_eq!(summary.facts().is_ready(), expected);
     }
 }
+
+#[test]
+fn unsupported_tracker_queries_are_distinct_from_a_successful_empty_result() {
+    let read_only = ReadOnly(RecordingIssues::new());
+    let ctx = IssueContext {
+        project_id: "shop".into(),
+        repo_path: None,
+        tracked_repos: vec![],
+    };
+    for kind in [FindKind::Ready, FindKind::Untriaged] {
+        let query = FindQuery { kind, limit: 10 };
+        let err = read_only.find(&ctx, Tracker::Github, &query).unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("unsupported"));
+        assert!(err.message.contains("list issues for triage"));
+    }
+    let err = read_only.find_alerts(&ctx, 10).unwrap_err();
+    assert!(err.message.contains("list security alerts"));
+    assert!(!err.retryable);
+    let q = serde_json::from_value(json!({"source":"issues"})).unwrap();
+    let offline = read_only.search(&ctx, &q).unwrap_err();
+    assert_eq!(offline.reason.as_deref(), Some("not_connected"));
+}
