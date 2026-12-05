@@ -554,11 +554,10 @@ mod tests {
             format!("prefix.sk-{}", "abcd"),
             "api_\x07key=canary5".to_owned(),
         ];
-        for field in secret_fields {
-            assert_eq!(
-                context_text(&field, 128),
-                tamma_core::redact::REDACTED,
-                "{field:?}"
+        for field in &secret_fields {
+            assert!(
+                context_text(field, 128) == tamma_core::redact::REDACTED,
+                "a credential fixture was not redacted"
             );
         }
         let context = SuppliedContext {
@@ -580,7 +579,7 @@ mod tests {
         }
         .sanitize_and_bound();
         let text = context.render();
-        assert_eq!(text.matches("&lt;").count(), 5, "{text}");
+        assert_eq!(text.matches("&lt;").count(), 5);
         assert!(!text.contains("person-fixture"));
         assert_eq!(text.matches("~/project").count(), 2);
         for c in [
