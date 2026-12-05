@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tamma_providers::clock::SystemClock;
+use tamma_providers::clock::ManualClock;
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tamma_store::{Store, StoreConfig};
@@ -65,6 +65,9 @@ pub struct Fx {
     pub store: Store,
     pub factory: Arc<ScriptedFactory>,
     pub hub: Arc<ProviderHub>,
+    /// The hub's clock: it starts at the fixture's creation time and moves only when a test
+    /// advances it, so limits reset exactly when a test says.
+    pub clock: Arc<ManualClock>,
     pub workspace: Arc<tamma_git::Workspace>,
     pub faults: Arc<Faults>,
     pub seen: Arc<Mutex<Seen>>,
@@ -100,12 +103,21 @@ impl Fx {
         )
         .unwrap();
         let factory = ScriptedFactory::new();
+        let clock = Arc::new(ManualClock::new(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap(),
+        ));
         let hub = Arc::new(
             ProviderHub::open(
                 HubConfig {
                     providers_dir: home.join("providers"),
                     factory: factory.clone(),
-                    clock: Arc::new(SystemClock),
+                    clock: clock.clone(),
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                     default_mcp_servers: Vec::new(),
                     env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
@@ -170,6 +182,7 @@ impl Fx {
             store,
             factory,
             hub,
+            clock,
             workspace,
             faults: Faults::new(),
             seen: Arc::new(Mutex::new(Seen::default())),
