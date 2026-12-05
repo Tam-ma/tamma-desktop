@@ -159,7 +159,11 @@ impl Git {
     pub fn system() -> Result<Git> {
         use std::sync::Mutex;
         static RESOLVED: Mutex<Option<PathBuf>> = Mutex::new(None);
-        let cached = RESOLVED
+        Self::system_with_cache(&RESOLVED)
+    }
+
+    fn system_with_cache(resolved: &std::sync::Mutex<Option<PathBuf>>) -> Result<Git> {
+        let cached = resolved
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -169,7 +173,7 @@ impl Git {
             None => {
                 let found = find_git()
                     .ok_or_else(|| GitError::GitUnavailable("git was not found on PATH".into()))?;
-                *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+                *resolved.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
                 found
             }
         };
@@ -939,4 +943,29 @@ mod tests {
         assert!(small.success());
         assert_eq!(small.text(), head);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_discovery_replaces_a_stale_cache_and_runs_the_selected_git() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir().expect("fixture");
+    let cache = Mutex::new(Some(dir.path().join("retired")));
+    assert!(std::panic::catch_unwind(|| {
+        let _guard = cache.lock().expect("cache");
+        panic!("interrupted discovery");
+    })
+    .is_err());
+    let git = Git::system_with_cache(&cache).expect("discover git");
+    assert_eq!(
+        cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+        Some(&git.binary().to_path_buf())
+    );
+    assert!(git
+        .cmd(dir.path())
+        .arg("--version")
+        .run()
+        .expect("version")
+        .text()
+        .starts_with("git version "));
 }

@@ -1310,3 +1310,7 @@ mod checkout_recovery;
 
 #[path = "workspace/git_inputs.rs"]
 mod git_inputs;
+
+#[cfg(unix)]
+#[path = "workspace/git_failure.rs"]
+mod git_failure;

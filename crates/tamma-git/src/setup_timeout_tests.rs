@@ -145,3 +145,186 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
     let log = std::fs::read_to_string(log).unwrap();
     assert!(log.contains("setup timed out") && log.contains("deps install timed out"));
 }
+
+#[test]
+fn failing_to_start_a_watcher_stops_the_job_and_persists_the_failed_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    ws.watcher_unavailable = true;
+    let ws = Arc::new(ws);
+    ws.set_setup_hooks(
+        Arc::new(|_| SetupPlan::Run {
+            command: "echo setup".into(),
+            env: vec![],
+        }),
+        Arc::new(|_, _| {}),
+    );
+    let rec = ws.create(&req).unwrap();
+    let id = &rec.worktree_id;
+    assert_eq!(rec.setup, Some(SetupStatus::Failed));
+    assert!(std::fs::read_to_string(ws.setup_log_path(id))
+        .unwrap()
+        .contains("no watcher"));
+    assert!(ws.running_setups().is_empty());
+    std::fs::write(rec.worktree_path.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        rec.worktree_path.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    )
+    .unwrap();
+    let missing = tmp.path().join("unmounted-project");
+    ws.provision_deps(&rec, &missing);
+    let pending = ws.get(id).unwrap().deps.unwrap();
+    assert_eq!(pending.project_root.as_deref(), Some(missing.as_path()));
+    assert_eq!(pending.outcome, DepsOutcome::Pending);
+    let mut plan = deps::plan_install(
+        ws.git(),
+        &rec.worktree_path,
+        Some(&rec.resolved_base_oid),
+        false,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .unwrap();
+    plan.argv = vec!["git".into(), "--version".into()];
+    let failed = ws
+        .apply_install_plan(&rec, &req.repo_path, &plan, Some(&|_| true))
+        .unwrap();
+    assert_eq!(
+        (
+            failed.outcome,
+            failed.install_gen,
+            failed.pending_reason.as_ref()
+        ),
+        (DepsOutcome::Failed, None, None)
+    );
+    assert!(ws.running_deps_installs().is_empty());
+    let reopened = Workspace::open(ws.config().clone()).unwrap();
+    assert_eq!(reopened.get(id).unwrap().deps, Some(failed));
+}
+
+#[test]
+fn unreadable_dependency_inputs_persist_a_failure_at_each_setup_entry_point() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    let rec = ws.create(&req).unwrap();
+    let wt = &rec.worktree_path;
+    std::fs::write(wt.join("package.json"), "{}").unwrap();
+    std::fs::write(wt.join("package-lock.json"), "{}").unwrap();
+    std::fs::create_dir(wt.join(".npmrc")).unwrap();
+    let persisted = || {
+        Workspace::open(ws.config().clone())
+            .unwrap()
+            .get(&rec.worktree_id)
+            .unwrap()
+            .deps
+            .unwrap()
+    };
+    ws.provision_deps(&rec, &req.repo_path);
+    assert_eq!(persisted().outcome, DepsOutcome::Failed);
+    let DepsRecheck::Changed { record, plan, .. } = ws.recheck_deps(&rec.worktree_id).unwrap()
+    else {
+        panic!("unreadable input was accepted")
+    };
+    assert!(plan.is_none());
+    assert_eq!(record, persisted());
+    assert_eq!(record.outcome, DepsOutcome::Failed);
+    let run = ws.run_deps_install(&rec.worktree_id).unwrap();
+    assert_eq!(run, persisted());
+    assert_eq!(run.outcome, DepsOutcome::Failed);
+    assert!(ws.running_deps_installs().is_empty());
+}
+
+#[test]
+fn stale_clone_cleanup_failure_retains_its_entries_for_the_next_reader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    let rec = ws.create(&req).unwrap();
+    let entries = vec!["old/entry".to_owned()];
+    let old = DepsRecord {
+        mode: DepsMode::Cloned,
+        ecosystem: Ecosystem::Npm,
+        outcome: DepsOutcome::Ready,
+        dep_entries: entries.clone(),
+        project_root: Some(req.repo_path.clone()),
+        ..Default::default()
+    };
+    ws.set_deps_record(&rec.worktree_id, old).unwrap();
+    std::fs::write(rec.worktree_path.join("old"), "user data").unwrap();
+    assert!(matches!(
+        ws.recheck_deps(&rec.worktree_id),
+        Err(crate::GitError::Io(_))
+    ));
+    let stored = Workspace::open(ws.config().clone())
+        .unwrap()
+        .get(&rec.worktree_id)
+        .unwrap()
+        .deps
+        .unwrap();
+    assert_eq!(
+        (stored.mode, stored.outcome, stored.dep_entries),
+        (DepsMode::Cloned, DepsOutcome::Failed, entries)
+    );
+    assert_eq!(stored.project_root, Some(req.repo_path));
+    assert_eq!(
+        std::fs::read(rec.worktree_path.join("old")).unwrap(),
+        b"user data"
+    );
+}
+
+#[test]
+fn install_registration_discards_children_when_a_row_or_manifest_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    let rec = ws.create(&req).unwrap();
+    let mut pending = DepsRecord::default();
+    assert_eq!(
+        ws.register_deps_install("unknown", blocked_child(&rec.worktree_path), &mut pending)
+            .unwrap(),
+        None
+    );
+    let manifest = ws.layout.manifest();
+    let previous = tmp.path().join("previous.json");
+    std::fs::rename(&manifest, &previous).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    let result = ws.register_deps_install(
+        &rec.worktree_id,
+        blocked_child(&rec.worktree_path),
+        &mut pending,
+    );
+    assert!(matches!(result, Err(crate::GitError::Io(_))));
+    assert!(ws.running_deps_installs().is_empty());
+    assert_eq!(ws.get(&rec.worktree_id).unwrap().deps, rec.deps);
+    std::fs::remove_dir(&manifest).unwrap();
+    std::fs::rename(previous, manifest).unwrap();
+    assert_eq!(
+        Workspace::open(ws.config().clone())
+            .unwrap()
+            .get(&rec.worktree_id)
+            .unwrap()
+            .deps,
+        rec.deps
+    );
+}
+
+#[test]
+fn an_unwritable_setup_log_reports_failure_without_registering_a_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    let ws = Arc::new(ws);
+    let rec = ws.create(&req).unwrap();
+    let id = rec.worktree_id.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    ws.set_setup_hooks(
+        Arc::new(|_| SetupPlan::Run {
+            command: "echo fixture".into(),
+            env: vec![],
+        }),
+        Arc::new(move |_, status| tx.send(status).unwrap()),
+    );
+    std::fs::create_dir_all(ws.setup_log_path(&id)).unwrap();
+    let result = ws.start_setup(rec, &req.repo_path).unwrap();
+    assert_eq!(result.setup, Some(SetupStatus::Failed));
+    assert_eq!(rx.try_recv().unwrap(), SetupStatus::Failed);
+    assert!(ws.running_setups().is_empty());
+}

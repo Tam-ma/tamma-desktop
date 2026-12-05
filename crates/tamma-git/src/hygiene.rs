@@ -1478,8 +1478,8 @@ mod transport_tests {
     }
 
     #[test]
-    fn local_upload_pack_carries_its_own_config_overrides() {
-        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+    fn local_upload_pack_carries_its_own_config_overrides() -> super::Result<()> {
+        let git = Git::system()?;
         let cmd = local_pack(&git, Path::new("empty hooks"), "upload-pack");
         for arg in [
             "--no-replace-objects",
@@ -1493,6 +1493,7 @@ mod transport_tests {
             assert!(cmd.contains(arg), "{arg}");
         }
         assert!(cmd.ends_with(" upload-pack"));
+        Ok(())
     }
 }
 

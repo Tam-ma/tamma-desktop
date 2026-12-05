@@ -2941,3 +2941,6 @@ fn yarn_plugin_and_release_hashing_fails_closed_on_symlinks() {
         None
     );
 }
+
+#[path = "deps/share_errors.rs"]
+mod share_errors;
