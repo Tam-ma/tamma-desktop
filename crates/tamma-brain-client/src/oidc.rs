@@ -614,7 +614,10 @@ mod tests {
             "https://auth.example/token"
         );
         assert!(c.same_origin("https://auth.example:443/device").is_ok());
+        // Host case does not change the origin.
+        assert!(c.same_origin("https://AUTH.EXAMPLE/token").is_ok());
         for off in [
+            "https://auth.example./token",
             "https://evil.example/token",
             "https://auth.example.evil/token",
             "https://auth.example:8443/token",
@@ -629,6 +632,10 @@ mod tests {
         let local = client("http://127.0.0.1:9", false);
         assert!(local.same_origin("http://127.0.0.1:9/token").is_ok());
         assert!(local.same_origin("http://127.0.0.1:10/token").is_err());
+        // An internationalised host and its punycode spelling are the same origin.
+        let idn = client("https://xn--bcher-kva.example", false);
+        assert!(idn.same_origin("https://bücher.example/token").is_ok());
+        assert!(idn.same_origin("https://bucher.example/token").is_err());
         let dev = client("http://auth.test", true);
         assert!(dev.same_origin("http://auth.test/token").is_ok());
     }

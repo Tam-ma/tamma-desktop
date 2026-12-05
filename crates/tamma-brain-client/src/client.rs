@@ -642,7 +642,6 @@ impl RemoteWorkflowBrain {
     }
 }
 
-/// The paths whose engine the seat's tier picks (see [`Route`]).
 /// A DPoP proof as a sensitive header value. `DeviceIdentity::sign_claims` joins two URL-safe
 /// Base64 strings with `.`, and every one of those characters is allowed in a header.
 fn dpop_header(proof: &str) -> HeaderValue {
@@ -651,6 +650,7 @@ fn dpop_header(proof: &str) -> HeaderValue {
     v
 }
 
+/// The paths whose engine the seat's tier picks (see [`Route`]).
 fn is_routed(path: &str) -> bool {
     [
         paths::START,
