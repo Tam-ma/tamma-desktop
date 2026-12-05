@@ -397,6 +397,33 @@ export function limitsWaitNow(
   };
 }
 
+const ACCOUNT_PREFIX_SEPARATORS = new Set(["-", "_", " ", ":", "/", "("]);
+
+/**
+ * Formats a provider + account display name without repeating the provider
+ * prefix when `account` already equals `provider` (case-insensitive) or starts
+ * with `provider` followed by a separator (`-`, `_`, ` `, `:`, `/`, `(`).
+ */
+export function formatAccountDisplayName(
+  provider: string | null | undefined,
+  account: string | null | undefined,
+): string {
+  const p = provider?.trim() ?? "";
+  const a = account?.trim() ?? "";
+  if (!p) return a;
+  if (!a) return p;
+  const pLower = p.toLowerCase();
+  const aLower = a.toLowerCase();
+  if (aLower === pLower) return a;
+  if (aLower.startsWith(pLower)) {
+    const nextChar = aLower[pLower.length];
+    if (nextChar !== undefined && ACCOUNT_PREFIX_SEPARATORS.has(nextChar)) {
+      return a;
+    }
+  }
+  return `${p} ${a}`;
+}
+
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
@@ -1384,7 +1411,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
         if (isDifferentCompanySwitch(from, id, state.accounts)) {
-          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+          const target = formatAccountDisplayName(acct.provider, acct.account);
+          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${target}` });
         }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
@@ -1396,7 +1424,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // The hub posts each "out" / "back" once per account and window.
       const acct = upsertAccount(state, p);
       if (!acct) return;
-      const name = [acct.provider, acct.account].filter(Boolean).join(" ");
+      const name = formatAccountDisplayName(acct.provider, acct.account);
       const resetsAt = num(p, "resetsAt");
       if (p["notice"] === "out") {
         acct.status = "exhausted";

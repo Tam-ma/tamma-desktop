@@ -47,6 +47,7 @@
   let scrollEl = $state<HTMLDivElement | null>(null);
   let atBottom = $state(untrack(() => followTail));
   const BOTTOM_SLOP_PX = 48;
+  const effectiveBottomPadding = $derived(followTail ? Math.max(0, Math.round(bottomPadding)) : 0);
 
   let programmaticScroll = false;
   let lastScrollTop = 0;
@@ -65,7 +66,8 @@
     getScrollElement,
     estimateSize: getEstimateSize,
     getItemKey,
-    paddingEnd: untrack(() => (followTail ? bottomPadding : 0)),
+    paddingEnd: untrack(() => effectiveBottomPadding),
+    scrollPaddingEnd: untrack(() => effectiveBottomPadding),
   });
 
   function syncScrollMetrics(el: HTMLDivElement): void {
@@ -81,7 +83,7 @@
     const v = untrack(() => $virtualizer);
     v.scrollToIndex(items.length - 1, { align: "end" });
     const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (el.scrollTop < targetTop) {
+    if (el.scrollTop !== targetTop) {
       el.scrollTop = targetTop;
     }
     syncScrollMetrics(el);
@@ -111,13 +113,14 @@
     const count = items.length;
     const _el = scrollEl;
     const os = overscan;
-    const padEnd = followTail ? bottomPadding : 0;
+    const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
     const v = untrack(() => $virtualizer);
     v.setOptions({
       count,
       overscan: os,
       paddingEnd: padEnd,
+      scrollPaddingEnd: padEnd,
       getScrollElement,
       estimateSize: getEstimateSize,
       getItemKey,
@@ -261,6 +264,7 @@
     aria-label={label}
     aria-live="off"
     data-virtual-scroller
+    data-bottom-padding={effectiveBottomPadding}
     data-testid={testId}
     tabindex="-1"
   >

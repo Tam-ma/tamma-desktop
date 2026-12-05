@@ -247,21 +247,50 @@
     </PaneGroup>
   </div>
 
-  <StatusBar />
-
-  {#if ui.notice}
+  {#if ui.policyToast || ui.notice}
     <div
-      class="pop-surface fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 px-3 py-2.5 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
-      role={ui.notice.level === "error" ? "alert" : "status"}
+      class="flex shrink-0 flex-col gap-1.5 border-t border-line bg-chrome px-3 py-1.5"
+      data-testid="toast-stack"
     >
-      <span class="flex-1">{ui.notice.message}</span>
-      {#if ui.notice.action}
-        {@const action = ui.notice.action}
-        <button type="button" class="shrink-0 font-medium text-accent underline underline-offset-2" data-testid="notice-action" onclick={() => { ui.notice = null; action.run(); }}>{action.label}</button>
+      {#if ui.policyToast}
+        {@const toast = ui.policyToast}
+        <div
+          class="pop-surface flex items-start gap-2 px-3 py-2 text-xs"
+          role="status"
+          data-testid="policy-toast"
+        >
+          <Icon name="sliders" size={14} class="mt-px shrink-0 text-faint" />
+          <div class="min-w-0 flex-1">
+            <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
+            <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>
+          </div>
+          <button
+            type="button"
+            class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2"
+            aria-label={i18n.t("common.dismiss")}
+            onclick={() => (ui.policyToast = null)}
+            data-testid="policy-toast-dismiss"
+          ><Icon name="x" size={13} /></button>
+        </div>
       {/if}
-      <button type="button" class="icon-btn -m-1 !size-6" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
+      {#if ui.notice}
+        <div
+          class="pop-surface flex items-start gap-2 px-3 py-2 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
+          role={ui.notice.level === "error" ? "alert" : "status"}
+          data-testid="notice-toast"
+        >
+          <span class="min-w-0 flex-1">{ui.notice.message}</span>
+          {#if ui.notice.action}
+            {@const action = ui.notice.action}
+            <button type="button" class="shrink-0 font-medium text-accent underline underline-offset-2" data-testid="notice-action" onclick={() => { const run = action.run; ui.notice = null; run(); }}>{action.label}</button>
+          {/if}
+          <button type="button" class="icon-btn -m-1 !size-6 shrink-0" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.notice = null)} data-testid="notice-toast-dismiss"><Icon name="x" size={14} /></button>
+        </div>
+      {/if}
     </div>
   {/if}
+
+  <StatusBar />
 </div>
 
 <LiveRegion />

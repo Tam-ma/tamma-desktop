@@ -256,7 +256,9 @@ export function recordPolicyChange(state: DaemonState, change: PolicyChange, eff
   state.policyHistory.push(change);
   capTail(state.policyHistory, MAX_POLICY_HISTORY);
   state.autonomy = change.new;
-  effects.push({ type: "policy", change });
+  if (change.old === null || change.old !== change.new) {
+    effects.push({ type: "policy", change });
+  }
 }
 
 /**
