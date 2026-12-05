@@ -2578,6 +2578,7 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    mod recovery;
 
     use super::*;
     use std::cell::RefCell;
@@ -3661,6 +3662,7 @@ mod tests {
             started: started_tx,
             release: Mutex::new(release_rx),
         });
+        crate::test_support::poison(&gate.release);
         let deep_store = store.clone();
         let deep = std::thread::spawn(move || {
             DEEP_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
@@ -4256,7 +4258,11 @@ mod tests {
                 Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
             )
             .unwrap();
-            before = page["next_before_seq"].clone();
+            let page_start: Seq = serde_json::from_value(before).unwrap();
+            let next: Seq = serde_json::from_value(page["next_before_seq"].clone()).unwrap();
+            assert!(next < page_start);
+            assert_eq!(page["items"].as_array().unwrap().len(), 50);
+            before = json!(next);
         }
         println!("20 consecutive deep pages: {:.1} ms total", ms(start));
 

@@ -2223,6 +2223,40 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Blocked);
         assert_eq!(outcome.changed, Some(false));
         assert_eq!(outcome.note.as_deref(), Some("git_action.no_workspace"));
+        let repo = tempfile::tempdir().unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            Some(repo.path().into()),
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        assert!(!exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
+        let status = ExactCall::GitAction {
+            action_key: "status".into(),
+        };
+        assert_eq!(
+            exec.execute(&ctx, &status).note.as_deref(),
+            Some("git_action.failed")
+        );
+        tamma_git::Git::system()
+            .unwrap()
+            .cmd(repo.path())
+            .args(["init", "-q"])
+            .run()
+            .unwrap();
+        for key in ["status", "diff_stat"] {
+            assert_eq!(
+                exec.execute(
+                    &ctx,
+                    &ExactCall::GitAction {
+                        action_key: key.into()
+                    }
+                )
+                .status,
+                CallStatus::Succeeded
+            );
+        }
     }
 
     #[test]

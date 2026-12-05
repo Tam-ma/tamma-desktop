@@ -344,6 +344,15 @@ async fn d9_and_legacy_import_release_demo() {
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
     let wt = PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
     assert!(wt.join("README.md").exists());
+    let linked = call(&mut c, "worktree.list", json!({"repo_path":repo})).await;
+    let row = linked["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["thread_id"] == child)
+        .unwrap();
+    assert_eq!(row["project_id"], "payments");
+    assert_eq!(row["worktree_id"], d["thread"]["worktree_id"]);
     assert_eq!(
         stable_err(
             &mut c,

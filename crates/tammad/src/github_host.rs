@@ -280,6 +280,8 @@ mod tests {
             Duration::from_millis(150),
             Arc::new(move |p: &BTreeSet<String>| seen.lock().unwrap().push(p.clone())),
         );
+        assert!(format!("{d:?}").contains("window"));
+        crate::test_support::poison(&d.state);
         let a = BTreeSet::from(["a".to_owned()]);
         let ab = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
         d.offer(&a);
@@ -299,5 +301,14 @@ mod tests {
         // One trailing nudge for `a` covers the whole burst; `b` had nothing after its first.
         assert_eq!(c.len(), 3, "{c:?}");
         assert_eq!(c[2], a);
+    }
+    #[test]
+    fn repository_lookup_requires_a_live_connector() {
+        let host = DaemonGithubHost::new(Weak::new(), Weak::new(), Arc::default(), None);
+        assert!(host.github_projects().is_empty());
+        assert_eq!(
+            host.repo_id("p", "sample/project").unwrap_err(),
+            "Connect GitHub in Settings → Connectors."
+        );
     }
 }

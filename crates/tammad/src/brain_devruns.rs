@@ -488,6 +488,10 @@ mod tests {
                 service: service.clone(),
                 runtime: tokio::runtime::Handle::current(),
             };
+            assert!(
+                backend.active(None).unwrap().unwrap().is_empty(),
+                "children are absent from the active roots"
+            );
             let mut seen = self.seen.lock().unwrap();
             let mut token = child.child_run_token.clone();
             if self.end == End::Finished {
@@ -535,7 +539,7 @@ mod tests {
         }
     }
 
-    async fn cycle(end: End) -> (Vec<String>, Arc<tamma_brain_client::mock::MockBrain>) {
+    async fn connected(end: End) -> (tempfile::TempDir, Arc<Exec>, Arc<BrainService>) {
         use tamma_brain_client::{BrainConfig, ConfigureParams, RegisterParams, RetryPolicy};
         const SEAT: &str = "h.e30.s";
         let mock = Arc::new(
@@ -572,6 +576,52 @@ mod tests {
             .await
             .unwrap();
         let _ = exec.service.set(svc.clone());
+        (dir, exec, svc)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_lists_only_this_workflow_and_thread() {
+        let (_dir, _exec, service) = connected(End::Cancel).await;
+        let coding = BrainDev {
+            kind: Kind::Coding,
+            service: service.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let debug = BrainDev {
+            kind: Kind::Debug,
+            service,
+            runtime: coding.runtime.clone(),
+        };
+        let ctx = RunContext {
+            device_id: String::new(),
+            thread_id: "thread-a".into(),
+            project_id: Some("project-a".into()),
+            request_id: None,
+            origin: "chat".into(),
+        };
+        let run = coding
+            .start("coding-project", &ctx, &StartSpec { labels: vec![] }, 0)
+            .unwrap();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            coding.block(async { std::panic::panic_any(37_u32) })
+        }))
+        .unwrap_err();
+        assert_eq!(interrupted.downcast_ref::<u32>(), Some(&37));
+        let active = coding.active(Some("thread-a")).unwrap().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(Some(&active[0].remote_run_id), run.remote_run_id.as_ref());
+        assert_eq!(active[0].waiting_for, "step");
+        assert_eq!(active[0].stage_id, "design");
+        assert!(debug.active(None).unwrap().unwrap().is_empty());
+        assert!(coding
+            .active(Some("another-thread"))
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    async fn cycle(end: End) -> (Vec<String>, Arc<tamma_brain_client::mock::MockBrain>) {
+        let (_dir, exec, svc) = connected(end).await;
         let params = serde_json::from_value(json!({
             "workflow_id": "coding-child.v1",
             "issue": {"title": "Greet the admin", "labels": ["tamma:revision"]},
@@ -580,7 +630,7 @@ mod tests {
         .unwrap();
         let _ = svc.run_start(params).await;
         let seen = exec.seen.lock().unwrap().clone();
-        (seen, mock)
+        (seen, exec.mock.clone())
     }
 
     /// A one-step `desktop-coding` policy for the mock: `design`, then `complete`.

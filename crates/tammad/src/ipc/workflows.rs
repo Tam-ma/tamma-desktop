@@ -576,4 +576,57 @@ mod tool_gate_tests {
         )
         .is_none());
     }
+    #[test]
+    fn unavailable_or_expired_agent_sessions_leave_project_work_and_tool_requests_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let cfg = crate::DaemonConfig::new(root);
+        let wf = Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap();
+        let threads =
+            tamma_threads::Threads::open(cfg.threads, tamma_threads::null_sink()).unwrap();
+        let turns =
+            tamma_providers::turns::ActiveTurnRegistry::new(tamma_providers::events::null_sink());
+        for (service, why) in [
+            (None, "agent threads are unavailable"),
+            (Some(&threads), "invalid or expired agent token"),
+        ] {
+            let params = json!({"agent_token":"expired"});
+            for error in [
+                agent_call(
+                    &wf,
+                    &turns,
+                    service,
+                    "fixture",
+                    "orc.agent.request",
+                    params.clone(),
+                )
+                .unwrap_err(),
+                git_tool_call(&wf, service, "orc.tool.git.commit", &params).unwrap_err(),
+                tool_caller(service, true, "fixture", &params).unwrap_err(),
+            ] {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, why);
+            }
+        }
+        for creds in [
+            json!({"turn_token":"expired"}),
+            json!({"turn_token":"expired","agent_token":"expired"}),
+            json!({"agent_token":"expired"}),
+        ] {
+            let mut args = creds;
+            args["turn_id"] = json!("never-started");
+            let err = agent_call(
+                &wf,
+                &turns,
+                Some(&threads),
+                "fixture",
+                "orc.agent.request",
+                args,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidRequest);
+        }
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+        assert_eq!(threads.running_attempts().unwrap(), 0);
+    }
 }

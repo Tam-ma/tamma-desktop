@@ -335,6 +335,8 @@ async fn pty_rpc_reattach_fencing_and_cleanup() {
     assert_eq!(term["cwd"], wt_path);
     assert_eq!(term["workflow_id"], "wf-term");
     let pid = term["pid"].clone();
+    let telemetry = a.call("daemon.telemetry", json!({})).await.unwrap();
+    assert_eq!(telemetry["pty"], json!({"total":1,"running":1}));
 
     // Client A writes; observer B reads without a lease.
     let lease_a = a
@@ -746,6 +748,24 @@ async fn worktree_list_reports_status_and_project_links() {
     assert_eq!(still_ok["ahead"], 1);
 
     daemon.shutdown().await;
+    let restarted = home.start().await;
+    let mut c = client(&restarted).await;
+    let events = c
+        .call("events.replay", json!({"after_seq":"0","limit":128}))
+        .await
+        .unwrap();
+    let repair = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.RECONCILE.SUCCEEDED")
+        .unwrap();
+    assert!(repair["payload"]["prunable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == &clean_id));
+    restarted.shutdown().await;
 }
 
 #[tokio::test]

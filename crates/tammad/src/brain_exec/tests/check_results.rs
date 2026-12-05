@@ -73,6 +73,19 @@ fn rejected_calls_leave_no_approval_for_the_delivery_step() {
         assert_eq!(report.note.as_deref(), Some(note));
         assert!(!exec.delivery.lock().unwrap().approved);
     }
+    exec.delivery.lock().unwrap().approved = true;
+    crate::test_support::poison(&exec.delivery);
+    assert_eq!(
+        exec.execute(&ctx, &mcp("unknown")).status,
+        CallStatus::Blocked
+    );
+    assert!(
+        !exec
+            .delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approved
+    );
     cancel.cancel();
     let report = exec.execute(&ctx, &mcp("get_pull_request_diff"));
     assert_eq!(report.status, CallStatus::Failed);
@@ -171,6 +184,7 @@ fn a_fresh_seat_keeps_unknown_runs_local_and_validates_planning_input() {
         .unwrap();
     let pids = tamma_core::agent_pids::AgentPidRegistry::new();
     let exec = DaemonExecutor::new(None, None, Weak::new(), None, pids.clone());
+    assert!(!format!("{exec:?}").contains("delivery"));
     let service = Arc::new(
         tamma_brain_client::BrainService::open(
             tamma_brain_client::BrainConfig::new(temp.path().into()),
@@ -203,6 +217,7 @@ fn a_fresh_seat_keeps_unknown_runs_local_and_validates_planning_input() {
         service: service.clone(),
         runtime: runtime.handle().clone(),
     };
+    assert_eq!(format!("{intake:?}"), "BrainRequirements");
     assert_eq!(intake.workflow_id(), "desktop-requirements");
     assert_eq!(intake.engine(), "brain");
     assert!(!intake.available());
@@ -213,6 +228,10 @@ fn a_fresh_seat_keeps_unknown_runs_local_and_validates_planning_input() {
             service: service.clone(),
             runtime: runtime.handle().clone(),
         };
+        assert_eq!(
+            format!("{driver:?}"),
+            format!("BrainDev {{ kind: {kind:?} }}")
+        );
         assert_eq!(driver.kind(), kind);
         assert_eq!(driver.engine(), "brain");
         let expected = match kind {

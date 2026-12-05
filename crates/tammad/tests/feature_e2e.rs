@@ -435,8 +435,8 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
         id,
         json!({"rules":[
             {"match":"## clarify","reply":{"summary":MARKER}},
-            {"match":"## plan","reply":{"summary":MARKER}},
-            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["First",{"title":"Second","summary":"unused"},{"summary":"Third"},{"description":"Fourth"},{"other":"skip"}]}},
+            {"match":"## implement","approval":"Bash","command":"git diff --check","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
             {"match":"## review","reply":{"verdict":"approve"}}
         ]}),
@@ -487,6 +487,10 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
         mock.receipts()
     );
     common::assert_ended(&run);
+    assert_eq!(
+        run["outputs"]["cloud_plan"]["tasks"],
+        json!(["First", "Second", "Third", "Fourth"])
+    );
     let receipts = mock.receipts();
     assert_eq!(receipts.len(), 5);
     assert!(

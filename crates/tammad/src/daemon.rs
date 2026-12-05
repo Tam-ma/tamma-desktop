@@ -1781,6 +1781,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod watchdog;
 
     /// Until the automation tutorial is finished, the background limits tick only reads
     /// accounts: it neither starts a model to re-check a limit nor resumes waiting work.

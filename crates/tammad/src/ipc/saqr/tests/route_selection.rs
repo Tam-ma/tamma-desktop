@@ -218,6 +218,13 @@ async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt
     assert!(error.message.contains("shutting down"));
 
     let mut state = build_state();
+    state.threads = Some(Arc::new(
+        tamma_threads::Threads::open(
+            tamma_threads::ThreadsConfig::for_state_root(&root),
+            tamma_threads::null_sink(),
+        )
+        .unwrap(),
+    ));
     state.workflows = Some(Arc::new(
         Workflows::open(
             WorkflowsConfig::new(dir.path().join("workflows"), state.agent_pids.clone()),
@@ -229,7 +236,25 @@ async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt
     let cell = Arc::new(OnceLock::new());
     cell.set(Arc::downgrade(&state)).unwrap();
     let executor = StoreExecutor(store.clone(), cell);
+    for (field, message) in [
+        ("command", "commandId must be a UUIDv7"),
+        ("principal", "invalid remote principal"),
+    ] {
+        let mut request = command("remote.ping", json!({}));
+        if field == "command" {
+            request.command_id.clear();
+        } else {
+            request.device_id = "x".repeat(1024);
+        }
+        assert_eq!(executor.execute(&request).unwrap_err().message, message);
+    }
     for (method, params) in [
+        ("peer.message.deliver", json!(null)),
+        ("peer.message.deliver", json!({})),
+        ("peer.message.reply", json!({})),
+        ("peer.message.ack", json!({})),
+        ("thread.read", json!({"thread_id":"missing"})),
+        ("orc.stop", json!({"thread_id":"missing"})),
         ("task.respond", json!(null)),
         (
             "task.respond",
@@ -246,4 +271,217 @@ async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt
         .unwrap();
     assert_eq!(list["workflows"], json!([]));
     assert_eq!(store.head().unwrap(), head);
+}
+
+#[tokio::test]
+async fn incomplete_pairing_reports_recoverable_errors_and_removes_only_expired_attempts() {
+    use super::super::{dispatch, PendingPeerPair, SaqrHost, ServerState};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+    let mut state = Arc::new(ServerState::new(
+        store.clone(),
+        root.clone(),
+        Default::default(),
+        std::time::Duration::from_secs(1),
+    ));
+    let unavailable = dispatch(&state, "remote.status", None).await.unwrap_err();
+    assert_eq!(unavailable.kind(), Some(ErrorCode::Internal));
+    let host = Arc::new(SaqrHost::new(
+        crate::DaemonConfig::new(root).saqr,
+        store.clone(),
+    ));
+    Arc::get_mut(&mut state).unwrap().saqr = Some(host.clone());
+    for (method, message) in [
+        ("device.peer.connect", "Paste a pairing link first."),
+        ("device.peer.complete", "pairingId is required"),
+    ] {
+        let err = dispatch(&state, method, None).await.unwrap_err();
+        assert_eq!(err.kind(), Some(ErrorCode::InvalidParams));
+        assert_eq!(err.message, message);
+    }
+    for (id, expiry) in [("live", u64::MAX), ("expired", 0)] {
+        host.pending_peer_pairs.lock().unwrap().insert(
+            id.into(),
+            PendingPeerPair {
+                keys: tamma_saqr::keys::DeviceKeys::generate(),
+                remote_host_id: "test-host".into(),
+                remote_noise_public: tamma_saqr::keys::DeviceKeys::generate().noise_public(),
+                route: String::new(),
+                relay_handle: String::new(),
+                sas: "ABCD".into(),
+                expires_at: expiry,
+            },
+        );
+    }
+    let head = store.head().unwrap();
+    for (id, code) in [
+        ("live", tamma_saqr::codes::SAS_MISMATCH),
+        ("expired", tamma_saqr::codes::INVITATION_EXPIRED),
+        ("expired", tamma_saqr::codes::REQUEST_UNKNOWN),
+    ] {
+        let err = dispatch(
+            &state,
+            "device.peer.complete",
+            Some(json!({"pairingId": id, "sas": "WXYZ"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], code);
+    }
+    let err = dispatch(
+        &state,
+        "device.peer.complete",
+        Some(json!({"pairingId":"live", "sas":"ABCD"})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.data.unwrap()["code"],
+        tamma_saqr::codes::ROUTE_UNAVAILABLE
+    );
+    assert!(host.pending_peer_pairs.lock().unwrap().contains_key("live"));
+    assert_eq!(store.head().unwrap(), head);
+    assert!(!host.provisioned());
+}
+
+#[tokio::test]
+async fn readers_report_store_outages_and_replay_the_same_committed_record_after_repair() {
+    use crate::ipc::{health, native, providers, router::ServerState, saqr::StoreExecutor};
+    use std::sync::{Arc, OnceLock};
+    use tamma_computer_use::AuditEvent;
+    use tamma_core::{CommandId, ErrorCode, StateRoot};
+    use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
+    use tamma_store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root.clone());
+    cfg.decision_vault = Some(Arc::new(tamma_connectors::vault::MemoryVault::new()));
+    let mut state = ServerState::new(
+        store.clone(),
+        root,
+        Default::default(),
+        std::time::Duration::from_secs(1),
+    );
+    state.decisions = Some(Arc::new(
+        crate::decisions::DecisionService::new(&cfg, store.clone()).with_benchmark(true),
+    ));
+    let state = Arc::new(state);
+    let registry = Arc::new(OnceLock::new());
+    registry.set(Arc::downgrade(&state)).unwrap();
+    let remote = StoreExecutor(store.clone(), registry);
+    let resume = RemoteCommand {
+        device_id: "fixture".into(),
+        device_label: "Fixture".into(),
+        command_id: CommandId::generate().to_string(),
+        method: "events.resume".into(),
+        params: json!({"storeId":store.store_id()}),
+        origin: Origin::Held,
+        generation: 1,
+    };
+    let proof = native::ConsentProof::mint(dir.path()).unwrap();
+    assert_eq!(format!("{proof:?}"), "ConsentProof(minted)");
+    assert_eq!(
+        format!("{:?}", native::ConsentProof::default()),
+        "ConsentProof(none)"
+    );
+    let sink = native::store_sink(store.clone());
+    sink(&AuditEvent::new(
+        "THREAD.STATE.CHANGED",
+        json!({"state":"waiting"}),
+    ))
+    .unwrap();
+    let decision =
+        || crate::decisions::dispatch(&state, "decision.jev_calls", Some(json!({"run_id":"run"})));
+    let usage = || providers::dispatch(&state, "provider.usage.turns", None);
+    let db = rusqlite::Connection::open(store.db_path()).unwrap();
+    let original_head = store.head().unwrap();
+    db.execute_batch("ALTER TABLE dcb_events RENAME TO events_offline")
+        .unwrap();
+    for error in [
+        health::dispatch(&state, "daemon.telemetry", None)
+            .await
+            .unwrap_err(),
+        usage().await.unwrap_err(),
+        decision().await.unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), Some(ErrorCode::Internal));
+        assert!(error.message.contains("dcb_events"), "{}", error.message);
+    }
+    assert_eq!(
+        remote.execute(&resume).unwrap_err().code,
+        tamma_saqr::codes::COMMAND_FAILED
+    );
+    db.execute_batch("ALTER TABLE events_offline RENAME TO dcb_events; ALTER TABLE dcb_events RENAME COLUMN schema_version TO version_offline").unwrap();
+    assert_eq!(store.head().unwrap(), original_head);
+    assert_eq!(usage().await.unwrap_err().kind(), Some(ErrorCode::Internal));
+    assert_eq!(
+        remote.execute(&resume).unwrap_err().code,
+        tamma_saqr::codes::COMMAND_FAILED
+    );
+    assert!(native::computer_use_history(&store).is_err());
+    db.execute_batch("ALTER TABLE dcb_events RENAME COLUMN version_offline TO schema_version")
+        .unwrap();
+    assert_eq!(
+        remote.execute(&resume).unwrap()["events"][0]["type"],
+        "THREAD.STATE.CHANGED"
+    );
+    assert_eq!(decision().await.unwrap()["run_id"], "run");
+    assert_eq!(usage().await.unwrap()["total_matching"], 0);
+    assert_eq!(store.head().unwrap(), original_head);
+}
+
+#[tokio::test]
+async fn a_worker_failure_keeps_an_unsent_reply_out_of_the_delivery_history() {
+    use super::super::{peer_complete, SaqrHost, SaqrPeerTransport};
+    use tamma_workflows::orc::peer::{PeerReplyEnvelope, PeerTransport, RemoteDelivery};
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+    let cfg = crate::DaemonConfig::new(root).saqr;
+    let host = std::sync::Arc::new(SaqrHost::new(cfg, store.clone()));
+    let raw = json!({"pairingId":"pair-attempt","sas":"ABCD"});
+    crate::test_support::poison(&host.pending_peer_pairs);
+    assert_eq!(
+        peer_complete(host.clone(), raw).await.unwrap_err().kind(),
+        Some(ErrorCode::Internal)
+    );
+    let transport = SaqrPeerTransport::new(host.clone(), None, tokio::runtime::Handle::current());
+    let (code, _) = transport.verify_peer("unknown").unwrap_err();
+    let head = store.head().unwrap();
+    assert!(!code.is_empty());
+    crate::test_support::poison(&host.slot);
+    let (code, why) = transport.verify_peer("unknown").unwrap_err();
+    let result = transport.send_reply(&PeerReplyEnvelope {
+        message_id: "message".into(),
+        from_project_id: "local".into(),
+        from_computer: "fixture".into(),
+        to_project_id: "other".into(),
+        to_device_id: "unknown".into(),
+        reply: "private fixture reply".into(),
+        metadata: json!({}),
+        replied_at: "2026-10-25T12:00:00Z".into(),
+    });
+    assert_eq!(result, RemoteDelivery::Refused { code, reason: why });
+    assert_eq!(store.head().unwrap(), head);
+    let debug = format!("{transport:?}");
+    assert!(debug.contains("SaqrHost"));
+    assert!(!debug.contains("private fixture reply"));
+}
+
+#[test]
+fn an_ack_uses_the_receivers_timestamp_or_the_authenticated_commit_time() {
+    use super::super::receipt_time;
+    let recorded = "2026-12-01T12:00:00Z";
+    assert_eq!(
+        receipt_time(&json!({"result":{"acked_at": recorded},"committedAt":0})).as_deref(),
+        Some(recorded)
+    );
+    assert_eq!(
+        receipt_time(&json!({"committedAt": 1234})).as_deref(),
+        Some("1970-01-01T00:00:01.234Z")
+    );
+    assert!(receipt_time(&json!({"result":{}, "committedAt":"unknown"})).is_none());
 }

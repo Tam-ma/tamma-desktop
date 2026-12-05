@@ -418,6 +418,24 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert!(mock.fan_in_verified());
     let run_id = run["run_id"].as_str().unwrap().to_owned();
 
+    let db =
+        rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE workflows RENAME TO disconnected_workflows")
+        .unwrap();
+    let error = c
+        .call("brain.run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .rpc()
+            .unwrap()
+            .message
+            .contains("workflow store error"),
+        "{error}"
+    );
+    db.execute_batch("ALTER TABLE disconnected_workflows RENAME TO workflows")
+        .unwrap();
     let status = c
         .call("brain.run.status", json!({"run_id": run_id}))
         .await
@@ -1629,6 +1647,24 @@ async fn no_command_in_events(c: &mut Client, ws: &std::path::Path) {
 async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_person_confirms() {
     let home = Home::new();
     let (mock, d, mut c, ws) = paid_without_test_command(&home).await;
+    let db = rusqlite::Connection::open(home.root.path().join("threads/threads.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE config_runtime RENAME TO offline_settings")
+        .unwrap();
+    let failure = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .rpc()
+            .unwrap()
+            .message
+            .contains("thread store error"),
+        "{failure}"
+    );
+    assert_eq!(starts(&mock), 0);
+    db.execute_batch("ALTER TABLE offline_settings RENAME TO config_runtime")
+        .unwrap();
 
     let first = c
         .call("brain.run.start", start_params(false))
@@ -1666,7 +1702,28 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
         .map(|a| a.as_str().unwrap())
         .collect::<Vec<_>>()
         .join(" ");
-    let r = respond(&mut c, &cards[0], "accept", json!({"feedback": shown})).await;
+    // If the catalog cannot save the answer the workflow must leave the same card pending.
+    db.execute_batch(
+        "CREATE TRIGGER deny_fixture_command BEFORE INSERT ON config_runtime
+        BEGIN SELECT RAISE(ABORT, 'fixture settings unavailable'); END",
+    )
+    .unwrap();
+    let request = json!({"task_id":task_id,"expected_revision":cards[0]["revision"],
+        "command_id":tamma_core::CommandId::generate().to_string(),"response":"accept","feedback":shown});
+    assert!(c
+        .call("task.respond", request.clone())
+        .await
+        .unwrap_err()
+        .rpc()
+        .is_some());
+    assert_eq!(
+        test_command_cards(&mut c).await[0]["revision"],
+        cards[0]["revision"]
+    );
+    assert_eq!(starts(&mock), 0);
+    db.execute_batch("DROP TRIGGER deny_fixture_command")
+        .unwrap();
+    let r = c.call("task.respond", request).await.unwrap();
     assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
     let project = c
         .call(

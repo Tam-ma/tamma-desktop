@@ -699,16 +699,7 @@ impl SaqrPeerTransport {
                     &receipt_bytes,
                 ) {
                     Ok(receipt) => {
-                        let acked_at = receipt["result"]["acked_at"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                receipt["committedAt"].as_u64().map(|ms| {
-                                    tamma_workflows::service::rfc3339_ms(
-                                        i64::try_from(ms).unwrap_or(i64::MAX),
-                                    )
-                                })
-                            });
+                        let acked_at = receipt_time(&receipt);
                         RemoteDelivery::Delivered {
                             computer_name: peer.label,
                             acked_at,
@@ -817,6 +808,18 @@ enum PeerWire {
 }
 
 /// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
+/// Timestamp returned to the sending project once the peer receipt has been verified.
+fn receipt_time(receipt: &Value) -> Option<String> {
+    receipt["result"]["acked_at"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            receipt["committedAt"].as_u64().map(|ms| {
+                tamma_workflows::service::rfc3339_ms(i64::try_from(ms).unwrap_or(i64::MAX))
+            })
+        })
+}
+
 fn saqr_failure(e: &SaqrError) -> PeerWire {
     match e.code {
         tamma_saqr::codes::DEVICE_REPAIR_REQUIRED

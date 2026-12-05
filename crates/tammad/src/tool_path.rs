@@ -136,17 +136,29 @@ pub fn watch(
     debounce: Duration,
     on_change: impl Fn(&Refreshed) + Send + 'static,
 ) -> std::io::Result<Watching> {
-    use notify::{RecursiveMode, Watcher};
+    watch_with::<notify::RecommendedWatcher>(cache, debounce, notify::Config::default(), on_change)
+}
+
+fn watch_with<W: notify::Watcher + Send + 'static>(
+    cache: &'static ToolPathCache,
+    debounce: Duration,
+    config: notify::Config,
+    on_change: impl Fn(&Refreshed) + Send + 'static,
+) -> std::io::Result<Watching> {
+    use notify::RecursiveMode;
     let (send, recv) = std::sync::mpsc::channel::<()>();
     let nudge = send.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            let _ = send.send(());
-        }
-    })
+    let mut watcher = W::new(
+        move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                let _ = send.send(());
+            }
+        },
+        config,
+    )
     .map_err(std::io::Error::other)?;
     let mut watched: Vec<PathBuf> = Vec::new();
-    let rewatch = move |watcher: &mut notify::RecommendedWatcher, watched: &mut Vec<PathBuf>| {
+    let rewatch = move |watcher: &mut W, watched: &mut Vec<PathBuf>| {
         let now = cache.watched_dirs();
         for gone in watched.iter().filter(|d| !now.contains(d)) {
             let _ = watcher.unwatch(gone);
@@ -243,27 +255,26 @@ mod tests {
         let (seen, changes) = mpsc::channel();
         let claude = local_bin.join("claude");
         let expected = claude.clone();
-        let _watch = watch(cache, Duration::from_millis(200), move |_| {
-            if lookup(cache).as_ref() == Some(&expected) {
-                let _ = seen.send(());
-            }
-        })
+        // PollWatcher completes its initial directory scan before watch() returns. A file
+        // published after that scan remains observable even if the worker is descheduled.
+        let _watching = watch_with::<notify::PollWatcher>(
+            cache,
+            Duration::ZERO,
+            notify::Config::default().with_poll_interval(Duration::from_millis(100)),
+            move |change| {
+                if change.fresh && lookup(cache).as_ref() == Some(&expected) {
+                    let _ = seen.send(());
+                }
+            },
+        )
         .unwrap();
-        // Publish an already executable file. If the initial rename races watcher startup,
-        // retry with a file change, allowing the backend and debounce to run between writes.
         let staged = home.join("claude");
         std::fs::write(&staged, "#!/bin/sh\necho 2.1.0\n").unwrap();
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::rename(staged, &claude).unwrap();
-        for version in 1..=5 {
-            match changes.recv_timeout(Duration::from_secs(3)) {
-                Ok(()) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) if version < 5 => {
-                    std::fs::write(&claude, format!("#!/bin/sh\necho 2.1.{version}\n")).unwrap();
-                }
-                Err(e) => panic!("the install folder change was not seen: {e}"),
-            }
-        }
+
+        changes.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(lookup(cache), Some(claude));
     }
 }
 

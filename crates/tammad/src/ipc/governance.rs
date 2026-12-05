@@ -2299,4 +2299,27 @@ mod tests {
             assert!(!unattended_setup(method, Some(params)), "refused row #{n}");
         }
     }
+    #[test]
+    fn unattended_consent_only_writes_the_runtime_setting() {
+        for (scope, allowed) in [("runtime", true), ("project", false), ("global", false)] {
+            assert_eq!(
+                unattended_setup(
+                    "config.set_local",
+                    Some(&json!({"path":"decisions.consent","value":true,"scope":scope}))
+                ),
+                allowed
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn process_snapshot_retry_delay_is_bounded_after_the_fourth_attempt() {
+        for (attempt, ms) in [(1, 5), (2, 10), (3, 20), (4, 40), (usize::MAX, 40)] {
+            assert_eq!(
+                default_snapshot_retry_delay(attempt),
+                Duration::from_millis(ms)
+            );
+        }
+    }
 }
