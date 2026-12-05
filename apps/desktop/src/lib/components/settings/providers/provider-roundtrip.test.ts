@@ -42,8 +42,7 @@ it("keeps successful probes window-local and associates them with the probed dri
   expect(new ProviderSettingsStore(localStorage).detectionsByInstance).toEqual({});
 });
 
-// BUG: the persistence reader omits the daemon's profile variable and folder source.
-it.fails("keeps the origin of a redirected normal folder when reopening settings offline", () => {
+it("keeps the origin of a redirected normal folder when reopening settings offline", () => {
   const instance = normalizeProviderInstance({
     instance_id: "build", driver: "codex", profile_env: "CODEX_HOME",
     account_folder: "/profiles/build", account_folder_source: "XDG_CONFIG_HOME",

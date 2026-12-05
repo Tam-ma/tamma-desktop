@@ -49,8 +49,7 @@ it("delivers a queued update once and disconnects the event sink on close", asyn
   expect(events).toEqual([update]);
 });
 
-// BUG: if fetching the pending menu action fails, the native listener is left attached.
-it.fails("detaches a failed startup subscription before retrying", async () => {
+it("detaches a failed startup subscription before retrying", async () => {
   const events: DaemonEvent[] = [];
   const shell = new TauriShell();
   host.unavailable = true;
@@ -61,15 +60,13 @@ it.fails("detaches a failed startup subscription before retrying", async () => {
   expect(events).toHaveLength(1);
 });
 
-// BUG: subscribe only records ownership after both asynchronous startup operations finish.
-it.fails("admits one app listener when startup calls overlap", async () => {
+it("admits one app listener when startup calls overlap", async () => {
   const shell = new TauriShell();
   const results = await Promise.allSettled([shell.subscribe(() => {}), shell.subscribe(() => {})]);
   expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
 });
 
-// BUG: close during listener registration leaves the late subscription active.
-it.fails("does not deliver menu actions after closing a shell during startup", async () => {
+it("does not deliver menu actions after closing a shell during startup", async () => {
   const events: DaemonEvent[] = [];
   const shell = new TauriShell();
   const pending = shell.subscribe((event) => events.push(event));

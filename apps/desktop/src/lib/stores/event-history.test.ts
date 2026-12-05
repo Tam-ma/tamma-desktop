@@ -32,8 +32,7 @@ it("shows the newest requested dial changes without reordering the projection", 
   expect(history.at(-1)?.new).toBe(75);
 });
 
-// BUG: slice(-0) returns the complete history.
-it.fails("shows no changes when the requested history limit is zero", () => {
+it("shows no changes when the requested history limit is zero", () => {
   expect(latestChanges(policyHistory(), 0)).toEqual([]);
 });
 

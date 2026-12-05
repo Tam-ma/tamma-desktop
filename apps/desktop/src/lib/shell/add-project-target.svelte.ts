@@ -99,9 +99,13 @@ class AddProjectTargets {
 
   /** Adds a target (a paired computer, later); returns its removal. This computer stays first. */
   register(target: AddProjectTarget): () => void {
-    if (!this.list.some((t) => t.id === target.id)) this.list = [...this.list, target];
+    if (this.list.some((t) => t.id === target.id)) return () => {};
+    this.list = [...this.list, target];
+    let active = true;
     return () => {
-      if (target.id !== THIS_COMPUTER) this.list = this.list.filter((t) => t.id !== target.id);
+      if (!active) return;
+      active = false;
+      if (target.id !== THIS_COMPUTER) this.list = this.list.filter((t) => t !== target);
     };
   }
 
