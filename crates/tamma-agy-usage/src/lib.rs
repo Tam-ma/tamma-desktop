@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::OpenFlags;
+use sha2::{Digest, Sha256};
 
 /// Larger databases, and larger WAL, shared-memory or journal files, are refused.
 const MAX_DB_BYTES: u64 = 1 << 30;
@@ -40,6 +41,9 @@ const MAX_RETRIES: usize = 64;
 const MAX_ROWS: i64 = 100_000;
 /// Calls kept per database.
 const MAX_CALLS: usize = 200_000;
+/// Longer response IDs are represented by a UTF-8 prefix and a digest.
+const MAX_RESPONSE_ID_BYTES: usize = 128;
+const RESPONSE_ID_FIELDS: [u64; 3] = [11, 12, 7];
 /// A database being written waits this long, then is reported busy.
 const BUSY_MS: u64 = 100;
 
@@ -216,6 +220,18 @@ struct Candidate {
     cache_write: u64,
 }
 
+fn response_key(id: &str) -> String {
+    if id.len() <= MAX_RESPONSE_ID_BYTES {
+        return id.to_owned();
+    }
+    let mut end = MAX_RESPONSE_ID_BYTES;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    // The digest suffix keeps this representation longer than any literal key.
+    format!("{}:sha256:{:x}", &id[..end], Sha256::digest(id.as_bytes()))
+}
+
 #[derive(Debug, Default)]
 struct Db {
     candidates: Vec<Candidate>,
@@ -345,11 +361,11 @@ fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
             .max(usage.uint(9).saturating_add(usage.uint(10)));
         let reasoning = usage.uint(9).min(total_out);
         let c = Candidate {
-            keys: [11, 12, 7]
-                .iter()
-                .map(|k| usage.text(*k))
+            keys: RESPONSE_ID_FIELDS
+                .into_iter()
+                .map(|field| usage.text(field))
                 .filter(|k| !k.is_empty())
-                .map(str::to_owned)
+                .map(response_key)
                 .collect(),
             fallback_id: format!("{session}:{source}:{rowid}:{slot}"),
             model_id,
@@ -496,7 +512,7 @@ fn read_database_inner(path: &Path, session: &str) -> rusqlite::Result<Option<Db
 /// One model call, merged from every row that recorded it.
 #[derive(Debug, Clone)]
 struct Merged {
-    /// Response ids and row ids: how this call is recognised again.
+    /// Response keys and row ids: how this call is recognised again.
     ids: Vec<String>,
     model_id: u64,
     name: String,
@@ -521,10 +537,12 @@ fn merge(candidates: Vec<Candidate>) -> Vec<Merged> {
     // Resolve every alias before accumulating usage, including links between earlier groups.
     // The smallest row index names each group, so aggregation keeps the original row order.
     let mut parents: Vec<usize> = (0..candidates.len()).collect();
+    let mut first_keys = vec![[true; RESPONSE_ID_FIELDS.len()]; candidates.len()];
     let mut by_key: HashMap<&str, usize> = HashMap::new();
     for (i, c) in candidates.iter().enumerate() {
-        for key in &c.keys {
+        for (key, first) in c.keys.iter().zip(&mut first_keys[i]) {
             if let Some(other) = by_key.insert(key, i) {
+                *first = false;
                 let left = root(&mut parents, i);
                 let right = root(&mut parents, other);
                 parents[left.max(right)] = left.min(right);
@@ -537,6 +555,11 @@ fn merge(candidates: Vec<Candidate>) -> Vec<Merged> {
     let mut group_indices = vec![None::<usize>; candidates.len()];
     for (i, c) in candidates.into_iter().enumerate() {
         let group = root(&mut parents, i);
+        let keys = c
+            .keys
+            .into_iter()
+            .zip(first_keys[i])
+            .filter_map(|(key, first)| first.then_some(key));
         match group_indices[group] {
             Some(i) => {
                 let m = &mut merged[i];
@@ -555,11 +578,11 @@ fn merge(candidates: Vec<Candidate>) -> Vec<Merged> {
                     m.model_id = c.model_id;
                 }
                 m.ids.push(c.fallback_id);
-                m.ids.extend(c.keys);
+                m.ids.extend(keys);
             }
             None => {
                 group_indices[group] = Some(merged.len());
-                let mut ids = c.keys;
+                let mut ids: Vec<_> = keys.collect();
                 ids.push(c.fallback_id);
                 merged.push(Merged {
                     ids,
@@ -600,7 +623,7 @@ fn model_for(m: &Merged, learned: &HashMap<u64, Option<String>>) -> Option<Strin
 /// One model call in a single conversation, with its model named from that conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
-    /// How this call is recognised again: `agy`'s response ids and its row ids.
+    /// How this call is recognised again: response keys and row ids.
     pub ids: Vec<String>,
     pub model: Option<String>,
     pub input: u64,
@@ -823,27 +846,40 @@ mod tests {
     }
 
     #[test]
-    fn response_ids_keep_their_suffix_after_a_shared_long_prefix() {
+    fn long_response_ids_remain_distinct_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("calls.db");
         let conn = db(&path);
-        let prefix = "r".repeat(128);
+        let literal = "r".repeat(MAX_RESPONSE_ID_BYTES);
+        let prefix = format!("{}💡{}", &literal[1..], "r".repeat(8 * 1024));
         let first = format!("{prefix}a");
         let second = format!("{prefix}b");
-        for (row, id, input) in [(1, &first, 2), (2, &second, 3), (3, &first, 2)] {
+        for (row, id, input) in [
+            (1, &first, 2),
+            (2, &second, 3),
+            (3, &first, 2),
+            (4, &literal, 4),
+        ] {
             put(
                 &conn,
                 "gen_metadata",
                 "data",
                 row,
-                &generation(1016, "", T, usage(1016, input, 0, 0, 0, id)),
+                &generation(1016, "", T, usage(1016, input, 0, 0, 0, id).text(12, id)),
             );
         }
         let calls = conversation_calls(&path).unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls.iter().map(|call| call.input).sum::<u64>(), 5);
-        assert!(calls[0].ids.contains(&first));
-        assert!(calls[1].ids.contains(&second));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.iter().map(|call| call.input).sum::<u64>(), 9);
+        assert!(calls[2].ids.contains(&literal));
+        assert_ne!(calls[0].ids[0], calls[1].ids[0]);
+        for (call, row_count) in calls.iter().take(2).zip([2, 1]) {
+            assert_eq!(call.ids.len(), row_count + 1);
+            let key = &call.ids[0];
+            assert!(key.len() > MAX_RESPONSE_ID_BYTES);
+            assert!(key.len() <= MAX_RESPONSE_ID_BYTES + ":sha256:".len() + 64);
+            assert!(key.starts_with(&format!("{}:sha256:", &literal[1..])));
+        }
     }
 
     #[test]
