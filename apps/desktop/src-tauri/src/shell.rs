@@ -58,7 +58,7 @@ fn as_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<R>> {
     items.iter().map(|i| i as &dyn IsMenuItem<R>).collect()
 }
 
-fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
+pub(crate) fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     let Some(action) = MenuAction::from_id(id) else {
         return;
     };

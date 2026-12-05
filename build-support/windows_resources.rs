@@ -1,3 +1,5 @@
+include!("resource_script.rs");
+
 // Shared by the `tammad` and `tamma` build scripts (`include!`d, so it is not a crate).
 //
 // On Windows it embeds Tamma's app icon (`apps/desktop/src-tauri/icons/icon.ico`, the same file
@@ -11,6 +13,7 @@ fn embed_windows_resources(bin: &str, description: &str) {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../build-support/windows_resources.rs");
+    println!("cargo:rerun-if-changed=../../build-support/resource_script.rs");
     // Build scripts run on the build machine: the target OS comes from Cargo, not `cfg`.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -36,38 +39,7 @@ fn embed_windows_resources(bin: &str, description: &str) {
         number("CARGO_PKG_VERSION_PATCH"),
     );
 
-    // Icon ID 1 is the exe's only icon group, so it is the one Windows shows.
-    let rc = format!(
-        r#"1 ICON "{icon}"
-
-1 VERSIONINFO
-FILEVERSION {major},{minor},{patch},0
-PRODUCTVERSION {major},{minor},{patch},0
-FILEFLAGSMASK 0x3F
-FILEFLAGS 0x0
-FILEOS 0x40004
-FILETYPE 0x1
-FILESUBTYPE 0x0
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "040904B0"
-    BEGIN
-      VALUE "FileDescription", "{description}"
-      VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "{bin}"
-      VALUE "OriginalFilename", "{bin}.exe"
-      VALUE "ProductName", "Tamma"
-      VALUE "ProductVersion", "{version}"
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x409, 1200
-  END
-END
-"#
-    );
+    let rc = resource_script(bin, description, &icon, &version, [major, minor, patch]);
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let rc_path = out_dir.join(format!("{bin}-resources.rc"));
     fs::write(&rc_path, rc).expect("write the Windows resource script");
