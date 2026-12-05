@@ -180,7 +180,6 @@ fn invalid_starts_leave_no_workflow_or_command_receipt() {
 }
 
 #[test]
-#[ignore = "BUG: requirements recovery clears the expired remote token but does not persist the local engine"]
 fn the_restarted_requirements_driver_reads_the_local_engine_after_remote_expiry() {
     let h = resumed_directory();
     let saved = h
@@ -528,7 +527,6 @@ fn legacy_reviewer_questions_resume_with_the_saved_choice_or_an_automatic_retry(
 }
 
 #[test]
-#[ignore = "BUG: requirements.list limits the project before filtering by thread and hides an open question"]
 fn the_requirements_thread_lists_its_run_even_when_another_thread_has_a_newer_run() {
     let h = Harness::new();
     let wf = h.open();
@@ -547,7 +545,6 @@ fn the_requirements_thread_lists_its_run_even_when_another_thread_has_a_newer_ru
 }
 
 #[test]
-#[ignore = "BUG: devruns.list applies its page limit before its thread and parent workflow filters"]
 fn a_workflow_lists_its_own_debug_run_when_the_latest_run_belongs_to_another_workflow() {
     let h = Harness::new();
     let wf = h.open();
@@ -606,7 +603,6 @@ fn routing_a_held_message_consumes_only_that_message_and_persists_its_text_in_th
 }
 
 #[test]
-#[ignore = "BUG: replaying requirements.respond returns a receipt without the run status and phase"]
 fn replaying_a_requirements_answer_returns_the_run_state_shown_for_the_first_answer() {
     let h = Harness::new();
     let wf = h.open();
@@ -624,7 +620,6 @@ fn replaying_a_requirements_answer_returns_the_run_state_shown_for_the_first_ans
 }
 
 #[test]
-#[ignore = "BUG: replaying devruns.respond returns a receipt without the run status and phase"]
 fn replaying_a_debug_answer_returns_the_run_state_shown_for_the_first_answer() {
     let h = Harness::new();
     let wf = h.open();

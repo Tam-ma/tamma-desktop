@@ -142,7 +142,6 @@ fn outbox_replay_keeps_the_first_valid_event() {
 }
 
 #[test]
-#[ignore = "BUG: the Saqr outbox acknowledges an unwritten event when its store writer has stopped"]
 fn a_closed_writer_leaves_the_saqr_outbox_event_pending_for_retry() {
     use super::super::store_sink;
     use tamma_store::{Store, StoreConfig};
