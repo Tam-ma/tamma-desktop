@@ -373,7 +373,10 @@ fn missing_export_files_and_invalid_manifests_leave_the_import_ledger_empty() {
     let err = t
         .call("import.legacy_v1", "test", json!({"archive_path":missing}))
         .unwrap_err();
-    assert!(err.to_string().contains("does not exist"), "{err}");
+    assert!(
+        err.to_string().contains("does not exist"),
+        "names the missing archive"
+    );
 }
 
 #[test]
@@ -416,7 +419,7 @@ fn signed_components_with_schema_errors_identify_the_field_before_any_commit() {
             .call("import.legacy_v1", "test", json!({"archive_path":file}))
             .unwrap_err();
         assert_eq!(err.stable_code(), Some("IMPORT.SCHEMA_INVALID"));
-        assert!(err.to_string().contains(detail), "{err}");
+        assert!(err.to_string().contains(detail), "{defect}: names {detail}");
         assert_eq!(table_counts(&fx)[0], 0);
     }
 }

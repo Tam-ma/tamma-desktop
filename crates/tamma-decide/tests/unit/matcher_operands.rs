@@ -1140,3 +1140,168 @@ fn a_git_commit_with_file_redirection_is_distinguished_from_one_using_standard_s
         );
     }
 }
+
+#[test]
+fn filters_using_their_standard_streams_are_distinguished_from_named_files() {
+    let matrix = crate::matrix::shipped_matrix();
+    for (stage, streams_only, redirects_file) in [
+        ("cat", true, false),
+        ("cat notes.txt", false, false),
+        ("printf Draft > /dev/stdout", true, false),
+        ("printf Draft > notes.txt", false, true),
+        ("cat < notes.txt", false, true),
+    ] {
+        assert_eq!(
+            super::segment_reads_no_files(matrix, stage),
+            streams_only,
+            "{stage}"
+        );
+        assert_eq!(
+            super::segment_has_file_redirect(stage),
+            redirects_file,
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_folder_walk_still_applies_the_configured_entry_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    std::fs::write(root.join("notes.txt"), b"Draft").unwrap();
+    let matrix = crate::matrix::shipped_matrix();
+    for (cap, expected) in [(0, Some("unknown")), (10, None)] {
+        let ctx = super::MatchContext::for_run(&root)
+            .with_tree_walk_entry_cap(cap)
+            .with_walk_budget(std::time::Duration::from_secs(5));
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cache = ctx.eval_state.lock().unwrap();
+            panic!("folder lookup interrupted")
+        }));
+        assert!(interrupted.is_err());
+        let result = super::scan_search_dir_for_protection(matrix, &ctx, &root);
+        assert_eq!(result.as_ref().map(|c| c.action_id.as_str()), expected);
+    }
+}
+
+#[test]
+fn separate_and_attached_split_string_options_keep_the_same_display_arguments() {
+    let original = ["printf", "%s", "release notes"]
+        .map(str::to_owned)
+        .to_vec();
+    for env in [
+        vec!["env", "-S", "printf %s 'release notes'"],
+        vec!["env", "-Sprintf %s 'release notes'"],
+        vec!["env", "--split-string=printf %s 'release notes'"],
+    ] {
+        let stripped = super::strip_shell_wrappers(env.into_iter().map(str::to_owned).collect());
+        assert!(stripped.argv.is_empty());
+        let nested = stripped.nested_scripts.first().unwrap();
+        assert_eq!(
+            super::shell_part_argvs(nested).unwrap(),
+            std::slice::from_ref(&original)
+        );
+    }
+}
+
+#[test]
+fn a_directory_created_since_path_lookup_is_included_in_the_recursive_search_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let docs = root.join("docs");
+    let ctx = super::MatchContext::for_run(&root).with_tree_walk_entry_cap(0);
+    assert!(ctx.cached_canonicalize(&docs).is_none());
+    std::fs::create_dir(&docs).unwrap();
+    let argv = ["grep", "-r", "intro", "docs"].map(str::to_owned);
+    let result = super::walk_recursive_search_targets(
+        crate::matrix::shipped_matrix(),
+        &ctx,
+        "grep",
+        &argv,
+        false,
+        &super::ShippedLevels,
+    )
+    .unwrap();
+    assert_eq!(result.action_id, "shell.run");
+}
+
+#[test]
+fn the_repository_home_setting_is_consulted_for_a_project_without_local_hooks() {
+    use std::{path::PathBuf, process::Command};
+    const CASE: &str = "TAMMA_MATCHER_TEST_HOME_HOOK_SETTINGS";
+    if let Some(home) = std::env::var_os(CASE) {
+        let home = PathBuf::from(home);
+        let project = home.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let mut ctx = super::MatchContext::for_run(project);
+        ctx.home_dir = None;
+        assert!(!super::git_hooks_present(&ctx));
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n hooksPath = custom-hooks\n",
+        )
+        .unwrap();
+        assert!(super::git_hooks_present(&ctx));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","matrix::matcher::matcher_operands::the_repository_home_setting_is_consulted_for_a_project_without_local_hooks"])
+        .env(CASE,dir.path()).env("HOME",dir.path()).env("GIT_CONFIG_NOSYSTEM","1")
+        .env("GIT_CONFIG_GLOBAL","").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS")
+        .env("XDG_CONFIG_HOME",dir.path().join("settings")).output().unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_folder_alias_for_a_regular_document_keeps_the_document_readable() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let project = base.join("project");
+    let docs = base.join("docs");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("notes.txt"), "Draft").unwrap();
+    symlink("notes.txt", docs.join("latest.txt")).unwrap();
+    let ctx = super::MatchContext::for_run(&project).with_read_roots([docs.clone()]);
+    let m = crate::matrix::shipped_matrix();
+    for file in ["latest.txt", "notes.txt"] {
+        let result = super::classify_call(
+            m,
+            &ctx,
+            &super::ToolCall::Read {
+                path: docs.join(file).to_str().unwrap().to_owned(),
+            },
+        );
+        assert_eq!(result.action_id, "fs.read", "{file}");
+    }
+}
+
+#[test]
+fn when_only_a_run_root_is_known_the_activity_view_places_the_next_command_in_the_selected_folder()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(base.join("notes")).unwrap();
+    std::fs::write(base.join("notes/draft.txt"), "Draft").unwrap();
+    let mut ctx = super::MatchContext::for_run(&base);
+    ctx.cwd = None;
+    let step = super::classify_call_with_map(
+        crate::matrix::shipped_matrix(),
+        &ctx,
+        &super::ToolCall::Bash {
+            command: "cd notes && cat draft.txt".to_owned(),
+        },
+        super::CommandMap::builtin_ref(),
+        &super::ShippedLevels,
+    );
+    let parts: Vec<_> = step
+        .part_decisions
+        .iter()
+        .map(|p| (p.command.as_str(), p.action_id.as_str()))
+        .collect();
+    assert_eq!(parts, [("cd", "fs.read"), ("cat", "fs.read")]);
+}

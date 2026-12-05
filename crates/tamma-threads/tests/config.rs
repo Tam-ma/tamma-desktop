@@ -1134,7 +1134,7 @@ fn an_unrepresentable_local_edit_preserves_the_active_file_and_generation() {
         error
             .message
             .starts_with("local config cannot be written as TOML:"),
-        "{error}"
+        "the TOML write error is reported"
     );
     assert_eq!(std::fs::read(path).unwrap(), file);
     let after = query();
@@ -1229,6 +1229,29 @@ fn a_project_folder_stays_registered_when_git_is_unavailable() {
             }
             assert_eq!(t.project_folders().unwrap(), before);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The project folder moves after the initial check and before registration.
+            // Git discovery runs between those operations, giving the fixture a deterministic boundary.
+            let incoming = dir.join("incoming");
+            std::fs::create_dir(&incoming).unwrap();
+            let bin = dir.join("empty-bin");
+            let git = bin.join("git");
+            std::fs::write(&git, b"#!/bin/sh\n/bin/mv \"$TAMMA_THREADS_TEST_WITHOUT_GIT/incoming\" \"$TAMMA_THREADS_TEST_WITHOUT_GIT/renamed\"\nexit 1\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let before = t.project_folders().unwrap();
+            let error = t
+                .call("project.add", "test", json!({"path":incoming}))
+                .unwrap_err();
+            assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams);
+            assert!(dir.join("renamed").is_dir());
+            assert_eq!(
+                error.message,
+                std::fs::canonicalize(incoming).unwrap_err().to_string()
+            );
+            assert_eq!(t.project_folders().unwrap(), before);
+        }
         return;
     }
     let dir = tempfile::Builder::new()
@@ -1236,6 +1259,7 @@ fn a_project_folder_stays_registered_when_git_is_unavailable() {
         .tempdir()
         .unwrap();
     std::fs::create_dir(dir.path().join("notes")).unwrap();
+    std::fs::create_dir(dir.path().join("empty-bin")).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

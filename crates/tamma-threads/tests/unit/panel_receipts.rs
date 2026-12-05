@@ -134,7 +134,10 @@ fn role_filters_and_admission_agree_on_aliases_and_unknown_roles() {
         ),
     ] {
         let err = threads.call(method, "test", args).unwrap_err();
-        assert!(err.to_string().contains("not-a-role"), "{err}");
+        assert!(
+            err.to_string().contains("not-a-role"),
+            "{method}: names the unknown role"
+        );
     }
     assert!(get(&threads, &parent)["children"]
         .as_array()
@@ -530,11 +533,7 @@ max_concurrent_instances = 3
         ),
     ] {
         let error = service.call(method, "test", input).unwrap_err();
-        assert_eq!(
-            error.stable_code(),
-            Some("ROLES.NEEDS_RANKING"),
-            "{method}: {error}"
-        );
+        assert_eq!(error.stable_code(), Some("ROLES.NEEDS_RANKING"), "{method}");
         assert_eq!(error.data.unwrap()["roles"], json!(["editor"]));
     }
     assert_eq!(get(&service, &parent)["children"], json!([]));

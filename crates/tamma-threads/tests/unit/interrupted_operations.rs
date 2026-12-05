@@ -160,7 +160,10 @@ fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
         Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
     let input = json!({"role":"tester","action":"write-tests","body":"Review samples"});
     let err = threads.config_prompt_set(input).unwrap_err();
-    assert!(err.message.contains("user config folder"), "{err}");
+    assert!(
+        err.message.contains("user config folder"),
+        "names the user config folder"
+    );
     assert!(!threads
         .role_prompt(None, "tester", "write-tests")
         .unwrap()

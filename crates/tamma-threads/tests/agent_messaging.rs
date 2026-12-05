@@ -641,3 +641,70 @@ fn a_suspension_without_a_reason_preserves_the_message_for_a_provider_switch() {
     assert_eq!(resumed["messages"][0]["message_id"], queued["message_id"]);
     assert_eq!(resumed["messages"][0]["state"], "done");
 }
+
+#[test]
+fn queued_work_retains_its_saved_role_after_that_role_leaves_the_catalog() {
+    let h = Harness::new("human");
+    let id = h.root("p");
+    ok(
+        &h.t,
+        "thread.queue",
+        json!({"thread_id":id,"text":"Edit the draft"}),
+    );
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET role_id='archived-editor' WHERE thread_id=?1",
+        [&id],
+    )
+    .unwrap();
+    let (join, req) = h.start(&id);
+    assert_eq!(req.role, "archived-editor");
+    assert!(req.input.contains("Edit the draft"));
+    h.end(join);
+    let saved = ok(&h.t, "thread.get", json!({"thread_id":id}));
+    assert_eq!(saved["thread"]["role_id"], "archived-editor");
+    assert_eq!(saved["attempts"][0]["state"], "completed");
+}
+
+#[test]
+fn a_token_with_a_blank_stored_identity_never_widens_what_the_agent_may_reach() {
+    let h = Harness::new("human");
+    let (id, token, join) = h.agent();
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    let set = |column: &str, value: &str| {
+        db.execute(&format!("UPDATE agent_tokens SET {column}=?1"), [value])
+            .unwrap();
+    };
+    let invalid = |t: &Threads| {
+        t.agent_session_info(&token)
+            .unwrap_err()
+            .stable_code()
+            .map(str::to_owned)
+    };
+
+    // A blank project falls back to the saved thread for the session, but list and get deny it.
+    set("project_id", "");
+    assert_eq!(h.t.agent_session_info(&token).unwrap().project_id, "p");
+    for (method, args) in [
+        ("thread.list", json!({"agent_token":token})),
+        ("thread.get", json!({"thread_id":id,"agent_token":token})),
+    ] {
+        let err = h.t.call(method, "test", args).unwrap_err();
+        assert_eq!(err.stable_code(), Some("THREAD.SCOPE_MISMATCH"), "{method}");
+        assert_eq!(err.message, "agent token is not bound to a project");
+    }
+    set("project_id", "p");
+
+    // A blank thread or attempt makes the token invalid for a session.
+    let attempt: String = db
+        .query_row("SELECT attempt_id FROM agent_tokens", [], |r| r.get(0))
+        .unwrap();
+    set("attempt_id", "");
+    assert_eq!(invalid(&h.t).as_deref(), Some("AGENT_TOKEN_INVALID"));
+    set("attempt_id", &attempt);
+    set("thread_id", "");
+    assert_eq!(invalid(&h.t).as_deref(), Some("AGENT_TOKEN_INVALID"));
+    set("thread_id", &id);
+    assert_eq!(h.t.agent_session_info(&token).unwrap().attempt_id, attempt);
+    h.end(join);
+}
