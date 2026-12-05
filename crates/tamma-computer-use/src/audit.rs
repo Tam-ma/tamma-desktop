@@ -295,3 +295,6 @@ mod tests {
         assert_eq!(*lock(&log), [paused, resumed]);
     }
 }
+
+#[cfg(test)]
+mod capacity_tests;

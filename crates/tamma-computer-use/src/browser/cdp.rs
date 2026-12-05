@@ -508,3 +508,6 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+mod command_tests;
