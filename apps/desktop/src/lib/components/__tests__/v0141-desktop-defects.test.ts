@@ -758,7 +758,7 @@ describe("Codex review regressions (PR #414 blockers & minors)", () => {
     });
   });
 
-  it("RightPane Decisions tab badge counts only the active project's pending decisions and approvals", () => {
+  it("RightPane Decisions tab badge counts pending decisions across projects to match displayed cards", () => {
     daemon.state.projects = [makeProject("gridcalc", "gridcalc-sort"), makeProject("other", "other-proj")];
     daemon.state.activeProjectId = "gridcalc";
     daemon.state.decisions = [
@@ -784,7 +784,8 @@ describe("Codex review regressions (PR #414 blockers & minors)", () => {
 
     ui.setRightTab("lawh");
     render(RightPane);
-    expect(screen.queryByTestId("right-tab-lawh-count")).toBeNull();
+    expect(screen.getByTestId("decision-task-other-proj")).toBeVisible();
+    expect(screen.getByTestId("right-tab-lawh-count")).toHaveTextContent("1");
   });
 
   it("demotes Approve and continue on plan escalations via structural metadata even without English summary", () => {
