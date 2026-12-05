@@ -1298,3 +1298,6 @@ fn a_fresh_read_after_the_reset_that_still_shows_it_used_up_wins() {
         "no trial turn"
     );
 }
+
+#[path = "account_limits/legacy_readings.rs"]
+mod legacy_readings;

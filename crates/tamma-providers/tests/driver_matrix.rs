@@ -139,6 +139,18 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
             mcp_servers: vec![],
             agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
         };
+        let credit = driver
+            .redeem_reset_credit(&ctx, "fixture-credit", None)
+            .unwrap_err();
+        assert_eq!(
+            credit.kind,
+            tamma_providers::driver::ErrorKind::Unsupported,
+            "{wire}"
+        );
+        assert!(
+            credit.to_string().contains("reset credits"),
+            "{wire}: {credit}"
+        );
         check_fallback_options(&kind, &ctx.instance.config);
         let login = match (family, &kind) {
             (ApiKey, _) => LoginMethod::ApiKey,
