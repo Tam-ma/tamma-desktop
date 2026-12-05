@@ -36,8 +36,7 @@ it("announces a failed native write", async () => {
   expect(ui.notice).toEqual({ level: "error", message: i18n.t("app.settingError") });
 });
 
-// BUG: the checkbox retains the browser's toggled value after a rejected native preference write.
-it.fails("restores the saved checkbox value when the native write is refused", async () => {
+it("restores the saved checkbox value when the native write is refused", async () => {
   vi.spyOn(daemon, "request").mockResolvedValueOnce({ closeBehavior: "quit" }).mockRejectedValueOnce(new Error("Refused"));
   render(PreferencesView, { props: { page: "window" } });
   const checkbox = screen.getByTestId("prefs-keep-running");

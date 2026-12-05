@@ -119,6 +119,10 @@ describe("protocol", () => {
     expect(
       parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"session","updatedPermissions":[]}'),
     ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "session", updatedPermissions: [] });
+    // The driver may narrow what an allowed tool runs with (Tamma keeps the sandbox on).
+    expect(
+      parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"ls"}}'),
+    ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "once", updatedInput: { command: "ls" } });
   });
 
   it("rejects anything off-protocol", () => {
@@ -129,6 +133,9 @@ describe("protocol", () => {
       '{"type":"user","text":1}',
       '{"type":"user","text":"x","extra":true}',
       '{"type":"approval","requestId":"a1","behavior":"maybe"}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":"ls"}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":["ls"]}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":null}',
       startFrame({ protocol: 2 }),
       startFrame({ forkSession: true }),
       startFrame({ mcpServers: { x: { command: "" } } }),
@@ -232,6 +239,26 @@ describe("runBridge", () => {
       { behavior: "allow", updatedInput: { file: "a" }, updatedPermissions: [{ type: "addRules" }] },
       { behavior: "deny", message: "writes need review" },
     ]);
+    s.lines.close();
+  });
+
+  it("runs an allowed tool with the driver's narrowed input when it sends one", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const signal = new AbortController().signal;
+      decisions.push(
+        await args.options.canUseTool("Bash", { command: "npm run lint", dangerouslyDisableSandbox: true }, { signal }),
+      );
+      yield result("ok");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("approval_request");
+    s.lines.push(
+      '{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"npm run lint"}}',
+    );
+    expect(await s.done).toBe(0);
+    expect(decisions).toEqual([{ behavior: "allow", updatedInput: { command: "npm run lint" } }]);
     s.lines.close();
   });
 

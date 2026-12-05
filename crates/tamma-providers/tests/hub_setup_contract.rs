@@ -342,7 +342,8 @@ fn discovered_fixture_sign_ins_name_the_account_already_using_each_folder() {
     use std::fs;
     let state = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let hub = setup_for_home(state.path(), dir.path(), Arc::new(|_| {}));
+    let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let hub = setup_for_home(state.path(), &home, Arc::new(|_| {}));
     for (id, mode) in [
         ("normal", json!("system")),
         ("separate", json!({"custom":"~/.codex-second"})),
@@ -356,7 +357,7 @@ fn discovered_fixture_sign_ins_name_the_account_already_using_each_folder() {
         .unwrap();
     }
     for name in [".codex", ".codex-second", ".codex-spare"] {
-        let folder = dir.path().join(name);
+        let folder = home.join(name);
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("auth.json"), b"fixture marker").unwrap();
     }

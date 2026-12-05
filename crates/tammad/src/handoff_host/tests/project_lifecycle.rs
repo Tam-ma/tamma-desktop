@@ -105,3 +105,65 @@ fn root_handoff_uses_the_project_folder_even_without_a_worktree_service() {
         .unwrap();
     assert_eq!(row["workspace_mode"], "shared");
 }
+
+#[test]
+fn the_first_projects_proposed_folder_uses_home_or_requests_a_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !crate::test_support::isolated(|c| {
+        c.env_remove("HOME");
+    }) {
+        return;
+    }
+    let root = tamma_core::StateRoot::open(tmp.path()).unwrap();
+    let cfg = tamma_threads::ThreadsConfig::for_state_root(&root);
+    let host = ThreadsHost {
+        threads: Arc::new(Threads::open(cfg, tamma_threads::null_sink()).unwrap()),
+    };
+    assert_eq!(
+        host.default_folder("Invoice").unwrap_err().message,
+        "Name the folder for the new project."
+    );
+    assert!(host.projects().unwrap().is_empty());
+}
+
+#[test]
+fn a_worktree_uses_a_known_base_and_falls_back_to_head_for_a_missing_ref() {
+    let tmp = tempfile::tempdir().unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-q", "-b", "fixture-base"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Fixture",
+        ],
+    ] {
+        git.cmd(tmp.path()).args(args).run().unwrap();
+    }
+    assert_eq!(base_or_head(tmp.path(), "fixture-base"), "fixture-base");
+    assert_eq!(base_or_head(tmp.path(), "unknown"), "HEAD");
+}
+
+#[test]
+fn the_first_project_is_proposed_under_the_persons_projects_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    if !crate::test_support::isolated(|child| {
+        child.env("HOME", dir.path());
+    }) {
+        return;
+    }
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let cfg = tamma_threads::ThreadsConfig::for_state_root(&root);
+    let host = ThreadsHost {
+        threads: Arc::new(Threads::open(cfg, tamma_threads::null_sink()).unwrap()),
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let folder = host.default_folder("Invoice check").unwrap();
+    assert_eq!(folder, home.join("Projects").join("Invoice-check"));
+    assert!(!folder.exists());
+}

@@ -798,6 +798,43 @@ mod tests {
     }
 
     #[test]
+    fn self_test_without_a_report_cleans_its_run_directories() {
+        let f = fixture();
+        let config = SandboxConfig {
+            probe: PathBuf::from("/bin/sh"),
+            state_root: f.policy.state_root().into(),
+            home: f.root.clone(),
+        };
+        let result = Sandbox::start_with(Arc::new(Script("exit 0".into())), &config);
+        assert_eq!(result.err(), Some(Unavailable::NoReport));
+        let dir = config.state_root.join(SANDBOX_DIR);
+        assert!(dir.join("canary").is_file());
+        assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("self-test-")));
+    }
+
+    #[test]
+    fn preparing_a_command_requires_the_policy_state_root_and_readable_canary() {
+        let f = fixture();
+        let other = fixture();
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(5));
+        let prepare = |policy: &Policy| sb.command(policy, Path::new("/bin/sh"), [""; 0]);
+        assert_eq!(
+            prepare(&other.policy).unwrap_err(),
+            Unavailable::PolicyInvalid
+        );
+        std::fs::write(&sb.canary, b"").unwrap();
+        assert_eq!(prepare(&f.policy).unwrap_err(), Unavailable::StateDir);
+        std::fs::remove_file(&sb.canary).unwrap();
+        std::fs::create_dir(&sb.canary).unwrap();
+        assert_eq!(prepare(&f.policy).unwrap_err(), Unavailable::StateDir);
+        assert!(sb.canary.is_dir());
+    }
+
+    #[test]
     fn a_bad_report_kills_the_whole_group() {
         let f = fixture();
         let pidfile = f.root.join("pid");

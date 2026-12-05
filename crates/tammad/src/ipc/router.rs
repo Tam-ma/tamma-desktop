@@ -1126,3 +1126,7 @@ async fn submit(
         .with_data(json!({"receipt": receipt, "replayed": outcome.replayed}))),
     }
 }
+
+#[cfg(test)]
+#[path = "router/tests/connection.rs"]
+mod connection_tests;

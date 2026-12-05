@@ -527,3 +527,19 @@ async fn restore(state: &Arc<ServerState>, p: RestoreParams) -> Result<Value, Rp
     .await;
     Ok(json!({"restored": result?}))
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_unrepresentable_native_reconciliation_path_returns_an_rpc_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut report = tamma_git::ReconcileReport::default();
+    report
+        .foreign_paths
+        .push(std::ffi::OsString::from_vec(vec![0xff]).into());
+    assert_eq!(
+        to_value(&report).unwrap_err().kind(),
+        Some(ErrorCode::Internal)
+    );
+    report.foreign_paths.clear();
+    assert_eq!(to_value(&report).unwrap()["foreign_paths"], json!([]));
+}

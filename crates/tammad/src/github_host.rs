@@ -280,6 +280,8 @@ mod tests {
             Duration::from_millis(150),
             Arc::new(move |p: &BTreeSet<String>| seen.lock().unwrap().push(p.clone())),
         );
+        assert!(format!("{d:?}").contains("window"));
+        crate::test_support::poison(&d.state);
         let a = BTreeSet::from(["a".to_owned()]);
         let ab = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
         d.offer(&a);
@@ -299,5 +301,30 @@ mod tests {
         // One trailing nudge for `a` covers the whole burst; `b` had nothing after its first.
         assert_eq!(c.len(), 3, "{c:?}");
         assert_eq!(c[2], a);
+    }
+    #[test]
+    fn missing_github_accounts_tell_the_project_where_to_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = tamma_connectors::ConnectorsConfig::new(dir.path().to_owned());
+        cfg.vault = Some(Arc::new(tamma_connectors::vault::MemoryVault::new()));
+        cfg.transport = Arc::new(tamma_connectors::testing::FakeProviders::new());
+        let connectors = Arc::new(Connectors::open(cfg, tamma_connectors::null_sink()).unwrap());
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&connectors)).unwrap();
+        let host = DaemonGithubHost::new(Weak::new(), Weak::new(), slot, None);
+        assert_eq!(
+            host.repo_id("project", "sample/project").unwrap_err(),
+            "Connect GitHub in Settings → Connectors so Tamma can find this repository."
+        );
+    }
+
+    #[test]
+    fn repository_lookup_requires_a_live_connector() {
+        let host = DaemonGithubHost::new(Weak::new(), Weak::new(), Arc::default(), None);
+        assert!(host.github_projects().is_empty());
+        assert_eq!(
+            host.repo_id("p", "sample/project").unwrap_err(),
+            "Connect GitHub in Settings → Connectors."
+        );
     }
 }

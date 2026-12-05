@@ -181,6 +181,14 @@ mod tests {
     #[test]
     fn garbled_records_and_stalls_fail_closed() {
         let (mut a, mut b) = pair();
+        let empty = a.encrypt(&[]).unwrap();
+        assert_eq!(
+            Reassembler::new(1000)
+                .push(&mut b, &empty, 0)
+                .unwrap_err()
+                .code,
+            codes::FRAME_MALFORMED
+        );
         let mut records = seal_frame(&mut a, &[7u8; 10]).unwrap();
         records[0][0] ^= 0xff;
         let mut re = Reassembler::new(1_000);

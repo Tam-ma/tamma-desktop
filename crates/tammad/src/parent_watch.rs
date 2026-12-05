@@ -105,13 +105,17 @@ pub fn arm_exit_deadline() {
         .spawn(move || {
             std::thread::sleep(EXIT_DEADLINE);
             tracing::error!("the background service did not finish stopping in time; exiting");
-            if crate::lock::read_pid_info(root).is_some_and(|info| info.pid == std::process::id()) {
-                let _ = std::fs::remove_file(root.pid_path());
-            }
+            unpublish_own_pid(root);
             std::process::exit(EXIT_STALLED);
         });
     if armed.is_err() {
         EXIT_ARMED.store(false, Ordering::SeqCst);
+    }
+}
+
+fn unpublish_own_pid(root: &StateRoot) {
+    if crate::lock::read_pid_info(root).is_some_and(|info| info.pid == std::process::id()) {
+        let _ = std::fs::remove_file(root.pid_path());
     }
 }
 
@@ -297,6 +301,29 @@ mod tests {
     use std::sync::Arc;
 
     const FAST: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn stalled_shutdown_unpublishes_only_its_own_attach_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let mut lock = crate::lock::InstanceLock::acquire(&root).unwrap();
+        let mut info = crate::lock::PidInfo {
+            pid: std::process::id().wrapping_add(1),
+            version: "test".into(),
+            protocol: tamma_core::PROTOCOL_VERSION,
+            endpoint: root.socket_path(),
+            store_id: "successor".into(),
+            started_at: tamma_core::now_rfc3339(),
+        };
+        lock.publish(&info).unwrap();
+        unpublish_own_pid(&root);
+        assert_eq!(crate::lock::read_pid_info(&root), Some(info.clone()));
+        info.pid = std::process::id();
+        lock.publish(&info).unwrap();
+        unpublish_own_pid(&root);
+        assert!(!root.pid_path().exists());
+        lock.release();
+    }
 
     #[test]
     fn the_test_runner_is_a_live_parent() {

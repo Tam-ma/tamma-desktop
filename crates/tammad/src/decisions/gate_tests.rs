@@ -242,6 +242,18 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
         )
         .await
         .unwrap();
+    // Withdrawing consent changes the next evaluation immediately without deleting earlier receipts.
+    settings["consent"] = json!(false);
+    client
+        .call(
+            "config.set_local",
+            json!({"path":"decisions","value":settings}),
+        )
+        .await
+        .unwrap();
+    let sent_before = wire.requests().len();
+    turns.probe(&["P1"], "Check the revised notes");
+    assert_eq!(wire.requests().len(), sent_before);
     drop(client);
     daemon.shutdown().await;
     // The real P1 and P2 callers run too, so count what reached Jev from the records.

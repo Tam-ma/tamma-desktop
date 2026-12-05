@@ -152,3 +152,134 @@ fn an_idle_thread_can_be_driven_again_after_driver_registry_interruption() {
         assert_eq!(detail["thread"]["work_state"], "idle");
     }
 }
+
+#[test]
+fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let input = json!({"role":"tester","action":"write-tests","body":"Review samples"});
+    let err = threads.config_prompt_set(input).unwrap_err();
+    assert!(
+        err.message.contains("user config folder"),
+        "names the user config folder"
+    );
+    assert!(!threads
+        .role_prompt(None, "tester", "write-tests")
+        .unwrap()
+        .contains("Review samples"));
+}
+
+#[test]
+fn retrying_one_outbox_row_preserves_its_delivery_identity_even_if_the_stored_key_is_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("threads.db")).unwrap();
+    conn.execute(
+        "INSERT INTO event_outbox(event_key,event_type,payload,tags,created_at)
+         VALUES ('damaged','THREAD.CREATED','{}','[]',?1)",
+        [tamma_core::now_rfc3339()],
+    )
+    .unwrap();
+    let read = || crate::events::pending(&conn, 1).unwrap().pop().unwrap();
+    let (first_row, first_event) = read();
+    let (next_row, next_event) = read();
+    assert_eq!(first_row, next_row);
+    assert_eq!(
+        first_event.key, next_event.key,
+        "redelivery must reuse the store receipt"
+    );
+}
+
+#[test]
+fn a_wait_after_an_interrupted_database_operation_still_reports_the_settled_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let thread = threads
+        .call(
+            "thread.create",
+            "test",
+            json!({"project_id":"sample", "title":"Draft", "role":"planner"}),
+        )
+        .unwrap();
+    interrupt(&threads.conn);
+    let reply = threads
+        .call(
+            "thread.wait",
+            "test",
+            json!({"thread_id":thread["thread_id"], "timeout_ms":1000}),
+        )
+        .unwrap();
+    assert_eq!(reply["timed_out"], false);
+    assert_eq!(reply["work_state"], "idle");
+    assert!(reply["last_attempt"].is_null());
+    let pending = threads
+        .call(
+            "thread.queue",
+            "test",
+            json!({"thread_id":thread["thread_id"],"text":"Draft a revision"}),
+        )
+        .unwrap();
+    let timed = threads.call("thread.wait","test",json!({
+        "thread_id":thread["thread_id"], "after_message_id":pending["message_id"], "timeout_ms":1000
+    })).unwrap();
+    assert_eq!(timed["timed_out"], true);
+    assert_eq!(timed["work_state"], "working");
+    assert!(timed["last_attempt"].is_null());
+}
+
+#[test]
+fn an_expired_turn_cannot_claim_a_pending_steer_after_an_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ThreadsConfig::new(dir.path().into());
+    cfg.auto_drive = false;
+    let threads = Threads::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    let created = threads
+        .call(
+            "thread.create",
+            "test",
+            json!({"project_id":"sample", "role":"planner", "title":"Plan"}),
+        )
+        .unwrap();
+    let id = created["thread_id"].as_str().unwrap();
+    threads
+        .call(
+            "thread.queue",
+            "test",
+            json!({"thread_id":id,"text":"Draft a plan"}),
+        )
+        .unwrap();
+    interrupt(&threads.driving);
+    interrupt(&threads.steer_channels);
+    let queued = threads
+        .call(
+            "thread.steer",
+            "test",
+            json!({"thread_id":id,"text":"Include estimates"}),
+        )
+        .unwrap();
+    let message = queued["message_id"].as_str().unwrap();
+    assert_eq!(queued["delivery"], "next_boundary");
+    let old = threads.steer_execution(id, "expired-attempt");
+    let (ack, result) = std::sync::mpsc::channel();
+    threads.steer_channels.lock().unwrap_err().into_inner()[id]
+        .send((message.to_owned(), ack))
+        .unwrap();
+    interrupt(&threads.conn);
+    assert!(old.try_steer().is_none());
+    assert_eq!(
+        result.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    let page = threads
+        .call("thread.messages", "test", json!({"thread_id":id}))
+        .unwrap();
+    let item = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["message_id"] == message)
+        .unwrap();
+    assert_eq!(item["state"], "pending");
+    assert_eq!(item["body"], "Include estimates");
+}

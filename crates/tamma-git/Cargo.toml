@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 tamma-core.workspace = true
 tamma-sensitive-paths.workspace = true
+flate2.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

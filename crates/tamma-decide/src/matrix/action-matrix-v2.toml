@@ -102,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token", "shell.run.unsandboxed"]   # owner answer v2-1: always ask, can never be overridden
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -4548,6 +4548,20 @@ app      = "fs"
 verb     = ["write"]
 where    = ["out"]
 note     = "Decision 1. Fallback for edits. Moved up from 90."
+
+[[action]]
+id       = "shell.run.unsandboxed"
+level    = 101
+about    = "Run a command without the sandbox, where it can read and change files outside the project."
+examples = ["Bash(npm run lint) with dangerouslyDisableSandbox: true"]
+match    = []
+judged   = true                 # picked by the engine from the request's own sandbox flag, never by a rule
+traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "user", cost = "low", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
+locked   = true                 # cannot be overridden
+note     = "A shell request that asks to turn the sandbox off (Claude Code's `dangerouslyDisableSandbox`), whatever command it carries. Above shell.run.elevated (95): it would lift every limit on reach, not one. Always asks; no session grant, override or dial value answers it. Tamma keeps its own sandbox on: an allowed request runs with the flag removed, at the same limits as the agent's other commands."
 
 [[action]]
 id       = "git.branch.delete.remote"

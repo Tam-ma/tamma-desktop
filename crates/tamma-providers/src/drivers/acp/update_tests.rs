@@ -42,3 +42,64 @@ fn finished_tool_updates_publish_structured_content_or_the_raw_fallback_once() {
         );
     }
 }
+
+#[test]
+fn quota_extensions_translate_window_aliases_fraction_and_reset_units() {
+    let events = acp_rate_limit_events(&json!({
+        "rateLimit":[{"status":"limited","window":"daily","usedPercent":130,"resetsAt":100}],
+        "rateLimits":{"id":"weekly","utilization":-0.1,"resetsAtMs":200},
+        "quota":{"windowId":"preferred","window":"ignored","id":"ignored","utilization":0.3}
+    }));
+    let mut observed = Vec::new();
+    for event in events {
+        let TurnEvent::RateLimitObserved {
+            status,
+            window_id,
+            resets_at_ms,
+            utilization,
+        } = event
+        else {
+            panic!("expected quota event")
+        };
+        observed.push((
+            status,
+            window_id.unwrap(),
+            resets_at_ms,
+            utilization.unwrap(),
+        ));
+    }
+    assert_eq!(
+        observed,
+        [
+            ("limited".into(), "daily".into(), Some(100000), 1.0),
+            ("allowed".into(), "weekly".into(), Some(200), 0.0),
+            ("allowed".into(), "preferred".into(), None, 0.3)
+        ]
+    );
+}
+
+#[test]
+fn mcp_session_arguments_and_environment_reach_the_acp_agent() {
+    let mut spec = McpServerSpec::new("fixture", "fake-server").arg("--read-only");
+    spec.env.insert("FIXTURE_MODE".into(), "catalog".into());
+    assert_eq!(
+        acp_mcp_servers(&[spec]),
+        json!([{"name":"fixture","command":"fake-server","args":["--read-only"],
+        "env":[{"name":"FIXTURE_MODE","value":"catalog"}]}])
+    );
+}
+
+#[test]
+fn updates_without_a_title_use_the_agent_tool_kind_or_generic_label() {
+    for (meta, label) in [(json!({"kind":"search"}), "search"), (json!({}), "tool")] {
+        let mut update = meta;
+        update["sessionUpdate"] = json!("tool_call");
+        update["toolCallId"] = json!("call-1");
+        let sink = Arc::new(CollectingSink::new());
+        let exec = TurnExecutionContext::new(sink.clone());
+        AcpTurn::default().on_update(&json!({"update":update}), &exec);
+        assert!(
+            matches!(sink.events().as_slice(), [TurnEvent::ToolCallStarted{name,call_id,..}] if name == label && call_id=="call-1")
+        );
+    }
+}

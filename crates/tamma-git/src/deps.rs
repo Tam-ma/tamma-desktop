@@ -26,6 +26,13 @@ use crate::runner::Git;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Maximum bytes read from a lockfile for hashing or script inspection (64 MiB).
 const MAX_LOCKFILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum decompressed bytes accepted when validating `.yarn/install-state.gz` (256 MiB).
+///
+/// Real Yarn Berry monorepo `install-state.gz` files (~67 KiB compressed) can legitimately
+/// decompress past [`MAX_LOCKFILE_BYTES`] (64 MiB). Validation streams into a fixed 8 KiB
+/// buffer without retaining decompressed data, so this separate budget bounds CPU work
+/// against gzip bombs without rejecting valid Yarn Berry state files.
+const MAX_YARN_INSTALL_STATE_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Allowlisted base environment variables for dependency installs.
 const INSTALL_BASE_ENV: &[&str] = &[
@@ -1240,8 +1247,7 @@ pub fn evaluate_match(
         return no_match(NoMatchReason::ManifestHashMismatch);
     }
 
-    let canonical_project = tamma_core::paths::canonicalize(project_root)
-        .unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical_project = canonical_project_path(project_root);
     MatchEvaluation::Matched(SharePlan {
         ecosystem: wt.ecosystem,
         lockfile_rel: wt_lock_rel,
@@ -1296,16 +1302,16 @@ pub fn verify_install_matches_lockfile(
     }
 }
 
+pub(super) fn canonical_project_path(root: &Path) -> PathBuf {
+    tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 fn lockfile_newer_than_marker(root: &Path, lockfile_rel: &str, marker_rel: &str) -> bool {
     let (Some(lock_path), Some(marker_path)) = (
         contained_regular_file(root, lockfile_rel),
-        resolve_contained_path_no_follow(
-            &tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-            marker_rel,
-            false,
-        )
-        .ok()
-        .flatten(),
+        resolve_contained_path_no_follow(&canonical_project_path(root), marker_rel, false)
+            .ok()
+            .flatten(),
     ) else {
         return true;
     };
@@ -2399,17 +2405,58 @@ fn verify_yarn_classic_install_matches_lockfile(project_root: &Path, lockfile_re
     !lockfile_newer_than_marker(project_root, lockfile_rel, "node_modules/.yarn-integrity")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GzipValidation {
+    Valid,
+    InvalidGzip,
+    BudgetExceeded,
+}
+
 fn verify_yarn_berry_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
     let Some(bytes) =
         read_contained_file(project_root, ".yarn/install-state.gz", MAX_LOCKFILE_BYTES)
     else {
         return false;
     };
-    // Valid gzip header (`1f 8b`) and non-empty payload.
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+    if validate_non_empty_gzip(&bytes, MAX_YARN_INSTALL_STATE_DECOMPRESSED_BYTES)
+        != GzipValidation::Valid
+    {
         return false;
     }
     !lockfile_newer_than_marker(project_root, lockfile_rel, ".yarn/install-state.gz")
+}
+
+/// Validates that `bytes` is a complete, well-formed gzip stream (header, deflate payload,
+/// CRC32/ISIZE trailer, and no trailing non-gzip garbage) whose decompressed payload is
+/// non-empty and within `max_decompressed_bytes`.
+fn validate_non_empty_gzip(bytes: &[u8], max_decompressed_bytes: u64) -> GzipValidation {
+    use std::io::Read;
+
+    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return GzipValidation::InvalidGzip;
+    }
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => {
+                return if total > 0 {
+                    GzipValidation::Valid
+                } else {
+                    GzipValidation::InvalidGzip
+                };
+            }
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_decompressed_bytes {
+                    return GzipValidation::BudgetExceeded;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return GzipValidation::InvalidGzip,
+        }
+    }
 }
 
 fn verify_bun_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
@@ -4970,4 +5017,109 @@ mod tests {
             assert!(collect_nested_node_modules_dirs(&pkg, &mut visited, &mut out).is_none());
         }
     }
+
+    #[test]
+    fn yarn_berry_install_state_requires_complete_non_empty_gzip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let gzip_bytes = |payload: &[u8]| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("yarn.lock"), "fixture").unwrap();
+        std::fs::create_dir_all(root.join(".yarn")).unwrap();
+        let state = root.join(".yarn/install-state.gz");
+
+        let valid = gzip_bytes(b"fixture");
+        let empty = gzip_bytes(b"");
+        let truncated = valid[..valid.len() - 4].to_vec();
+        let mut bad_crc = valid.clone();
+        let crc_idx = bad_crc.len() - 8;
+        bad_crc[crc_idx] ^= 0xff;
+        let mut trailing_garbage = valid.clone();
+        trailing_garbage.extend_from_slice(b"junk");
+
+        for (label, bytes) in [
+            ("fake header", b"\x1f\x8b\x08\x00fake-gzip-header".to_vec()),
+            ("empty gzip payload", empty),
+            ("truncated trailer", truncated),
+            ("corrupted crc", bad_crc),
+            ("trailing garbage", trailing_garbage),
+        ] {
+            assert_eq!(
+                validate_non_empty_gzip(&bytes, MAX_YARN_INSTALL_STATE_DECOMPRESSED_BYTES),
+                GzipValidation::InvalidGzip,
+                "expected {label} to classify as InvalidGzip"
+            );
+            std::fs::write(&state, bytes).unwrap();
+            assert!(
+                !verify_install_matches_lockfile(root, Ecosystem::YarnBerry, "yarn.lock", &[]),
+                "expected {label} to be rejected"
+            );
+        }
+
+        // Budget exhaustion is distinguished from invalid gzip.
+        let medium = gzip_bytes(&[b'a'; 4096]);
+        assert_eq!(
+            validate_non_empty_gzip(&medium, 4096),
+            GzipValidation::Valid
+        );
+        assert_eq!(
+            validate_non_empty_gzip(&medium, 4095),
+            GzipValidation::BudgetExceeded
+        );
+
+        // Complete valid gzip stream (matching PR #435's fixture record) is accepted.
+        let pr435_fixture: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 203, 172, 40, 41, 45, 74, 5, 0, 238, 64, 229, 5,
+            7, 0, 0, 0,
+        ];
+        for bytes in [valid.as_slice(), pr435_fixture] {
+            std::fs::write(&state, bytes).unwrap();
+            assert!(verify_install_matches_lockfile(
+                root,
+                Ecosystem::YarnBerry,
+                "yarn.lock",
+                &[],
+            ));
+        }
+
+        // Valid Yarn Berry install-state.gz decompressing past MAX_LOCKFILE_BYTES (64 MiB)
+        // must still be accepted under the dedicated Yarn install-state budget.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let large_valid = enc.finish().unwrap();
+        assert!(
+            (large_valid.len() as u64) < MAX_LOCKFILE_BYTES,
+            "compressed fixture should stay well below MAX_LOCKFILE_BYTES"
+        );
+        assert_eq!(
+            validate_non_empty_gzip(&large_valid, MAX_LOCKFILE_BYTES),
+            GzipValidation::BudgetExceeded
+        );
+        assert_eq!(
+            validate_non_empty_gzip(&large_valid, MAX_YARN_INSTALL_STATE_DECOMPRESSED_BYTES),
+            GzipValidation::Valid
+        );
+        std::fs::write(&state, &large_valid).unwrap();
+        assert!(verify_install_matches_lockfile(
+            root,
+            Ecosystem::YarnBerry,
+            "yarn.lock",
+            &[],
+        ));
+    }
 }
+
+#[cfg(test)]
+#[path = "deps_error_tests.rs"]
+mod error_tests;

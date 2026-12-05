@@ -417,3 +417,33 @@ fn role_discovery_reports_unconfigured_required_mounts_and_omits_servers_for_oth
         .iter()
         .any(|s| s["name"] == "shared" && s["required"] == false));
 }
+
+#[test]
+fn a_scalar_cannot_be_exported_as_a_toml_document() {
+    let error = tamma_threads::config::to_toml(&json!(true)).unwrap_err();
+    assert!(!error.trim().is_empty());
+    let source = json!({"project":{"label":"Sample"}});
+    let saved = tamma_threads::config::to_toml(&source).unwrap();
+    assert_eq!(
+        tamma_threads::config::parse_toml(&saved, "saved.toml").unwrap(),
+        source
+    );
+}
+
+#[test]
+fn a_malformed_governance_table_names_the_layer_that_supplied_it() {
+    for path in ["governance", "governance.panel"] {
+        let r = resolve(&Inputs {
+            runtime: vec![(path.into(), json!("draft"))],
+            ..Default::default()
+        });
+        assert!(r.has_errors());
+        let diagnostic = r
+            .errors()
+            .into_iter()
+            .find(|d| d.path == "governance" && d.code == "CONFIG.GOVERNANCE_FLOOR")
+            .unwrap();
+        assert_eq!(diagnostic.layer, Some("local"));
+        assert!(diagnostic.message.contains("must be tables"));
+    }
+}

@@ -642,3 +642,7 @@ mod quota_probe_tests {
 #[cfg(test)]
 #[path = "providers/tests/diagnostics.rs"]
 mod diagnostics_tests;
+
+#[cfg(test)]
+#[path = "providers/tests/waiting_work.rs"]
+mod waiting_work_tests;

@@ -508,6 +508,17 @@ fn plain(e: &BrainClientError) -> &'static str {
     }
 }
 
+fn confirmation_client<T>(
+    ready: BrainResult<()>,
+    client: impl FnOnce() -> BrainResult<T>,
+) -> Result<T, &'static str> {
+    ready.and_then(|()| client()).map_err(|e| plain(&e))
+}
+
+fn interval_active(until: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
+    until.is_some_and(|deadline| now < deadline)
+}
+
 fn confirm_message(e: &BrainClientError) -> &'static str {
     match (e, e.http_status()) {
         (BrainClientError::Invalid(_), _) | (_, Some(400)) => copy::CODE_SHAPE,
@@ -1001,10 +1012,10 @@ impl GithubApp {
             return Err(copy::CANCELLED);
         }
         // Tamma AI off, signed out or not set up: nothing is sent.
-        self.brain
-            .check_can_use(crate::engine::Engine::Full)
-            .map_err(|e| plain(&e))?;
-        let client = self.client_for(a).map_err(|e| plain(&e))?;
+        let client = confirmation_client(
+            self.brain.check_can_use(crate::engine::Engine::Full),
+            || self.client_for(a),
+        )?;
         let resp = self.guarded(a, client.github_confirm(ticket)).await;
         if !self.still(a) {
             return Err(copy::CANCELLED);
@@ -1449,7 +1460,7 @@ impl GithubApp {
                 Ok(s) if s.installation_id.is_some() => s.cursor,
                 _ => continue,
             };
-            let plain_mode = plain_until.is_some_and(|t| tokio::time::Instant::now() < t);
+            let plain_mode = interval_active(plain_until, tokio::time::Instant::now());
             if !plain_mode {
                 plain_until = None;
             }
@@ -1803,3 +1814,7 @@ mod tests {
         assert_eq!(k("https://g", &no_tenant), None);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/connect_status.rs"]
+mod connect_status_tests;

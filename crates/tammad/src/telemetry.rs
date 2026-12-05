@@ -247,6 +247,18 @@ impl HealthEngine {
         req: &HealRequest,
         trigger: &str,
     ) -> Result<Value, String> {
+        self.heal_with_checkpoint(inputs, req, trigger, |mode| inputs.store.checkpoint(mode))
+    }
+
+    fn heal_with_checkpoint(
+        &self,
+        inputs: &HealthInputs<'_>,
+        req: &HealRequest,
+        trigger: &str,
+        mut run_checkpoint: impl FnMut(
+            CheckpointMode,
+        ) -> tamma_store::Result<tamma_store::CheckpointReport>,
+    ) -> Result<Value, String> {
         let mut actions: Vec<&'static str> = Vec::new();
         let wal = inputs.store.wal_bytes();
         let mode = req.checkpoint.or(if wal > self.config.wal_truncate_bytes {
@@ -258,14 +270,11 @@ impl HealthEngine {
         });
         let mut checkpoint = None;
         if let Some(mode) = mode {
-            let mut report = inputs.store.checkpoint(mode).map_err(|e| e.to_string())?;
+            let mut report = run_checkpoint(mode).map_err(|e| e.to_string())?;
             // A truncate blocked by a reader degrades to a completed passive pass; the next
             // watchdog run retries the truncate.
             if report.busy && mode == CheckpointMode::Truncate {
-                report = inputs
-                    .store
-                    .checkpoint(CheckpointMode::Passive)
-                    .map_err(|e| e.to_string())?;
+                report = run_checkpoint(CheckpointMode::Passive).map_err(|e| e.to_string())?;
                 actions.push("wal_checkpoint_truncate_deferred");
             }
             actions.push(match report.mode {
@@ -332,6 +341,7 @@ impl HealthEngine {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    mod checkpoints;
 
     #[test]
     fn parses_platform_outputs() {

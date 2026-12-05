@@ -1723,6 +1723,12 @@
       "locked": false
     },
     {
+      "about": "Run a command without the sandbox, where it can read and change files outside the project.",
+      "id": "shell.run.unsandboxed",
+      "level": 101,
+      "locked": true
+    },
+    {
       "about": "Delete a remote branch that is unmerged, or that this run did not create.",
       "id": "git.branch.delete.remote",
       "level": 101,

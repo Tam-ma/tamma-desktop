@@ -72,3 +72,9 @@ pub use triage::{
     sanitize_desktop_triage_receipt, sanitize_desktop_triage_receipt_json, CellRunPresence,
     TriageReceipt, DESKTOP_TRIAGE_WORKFLOW_ID,
 };
+
+#[cfg(test)]
+#[path = "../tests/unit/test_locks.rs"]
+mod test_locks;
+#[cfg(test)]
+use test_locks::interrupt_lock_owner;

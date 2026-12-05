@@ -236,6 +236,7 @@ type FakeItems = BTreeMap<(String, String), (Vec<u8>, ItemAccess)>;
 struct Fake {
     items: Mutex<FakeItems>,
     exposed_adds: bool,
+    quiet_error: Option<OSStatus>,
     removed: Mutex<Vec<String>>,
     fail_remove: Option<String>,
 }
@@ -315,7 +316,10 @@ impl Store for Fake {
     }
 
     fn without_prompts<R>(&self, f: impl FnOnce() -> R) -> Result<R, OSStatus> {
-        Ok(f())
+        match self.quiet_error {
+            Some(code) => Err(code),
+            None => Ok(f()),
+        }
     }
 }
 
@@ -452,24 +456,69 @@ impl TempKeychain {
         self.keychain.find(SERVICE, account).unwrap().is_some()
     }
 
-    /// Writes an item the way a script would, trusting `trusted` and this test program (so the
-    /// test reads it without a prompt).
-    fn add_with_security_tool(&self, account: &str, value: &[u8], trusted: &str) {
-        let exe = std::env::current_exe().unwrap();
-        assert!(security(&[
-            "add-generic-password",
-            "-s",
-            SERVICE,
-            "-a",
-            account,
-            "-w",
-            std::str::from_utf8(value).unwrap(),
-            "-T",
-            trusted,
-            "-T",
-            exe.to_str().unwrap(),
-            self.path(),
-        ]));
+    /// Create the fixture under the test process's own keychain partition. An item created
+    /// by the security CLI can require an authorization dialog even when its ACL names
+    /// this executable, because the CLI and the test binary have different signing identities.
+    fn add_exposed(&self, account: &str, value: &[u8], trusted: &str) {
+        use std::ffi::{c_char, CString};
+        extern "C" {
+            fn SecTrustedApplicationCreateFromPath(
+                path: *const c_char,
+                app: *mut SecTrustedApplicationRef,
+            ) -> OSStatus;
+            fn SecAccessCreate(
+                label: CFStringRef,
+                trusted: CFArrayRef,
+                out: *mut SecAccessRef,
+            ) -> OSStatus;
+            static kSecAttrAccess: CFStringRef;
+        }
+
+        let other = CString::new(trusted).unwrap();
+        let applications = [ptr::null(), other.as_ptr()].map(|path| {
+            let mut app = ptr::null();
+            // SAFETY: null designates this process. The other path is a live C string.
+            // A successful Create returns one owned Core Foundation object.
+            unsafe {
+                assert_eq!(SecTrustedApplicationCreateFromPath(path, &mut app), 0);
+                CFType::wrap_under_create_rule(app)
+            }
+        });
+        let apps = CFArray::from_CFTypes(&applications);
+        let label = CFString::new("Temporary migration fixture");
+        let mut raw = ptr::null_mut();
+        // SAFETY: the arrays and label outlive Create, which returns an owned access object.
+        // The item belongs to this fixture's temporary keychain.
+        unsafe {
+            assert_eq!(
+                SecAccessCreate(
+                    label.as_concrete_TypeRef(),
+                    apps.as_concrete_TypeRef(),
+                    &mut raw
+                ),
+                0
+            );
+            let access = SecAccess::wrap_under_create_rule(raw);
+            use security_framework_sys::item::{
+                kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword,
+                kSecUseKeychain, kSecValueData,
+            };
+            use security_framework_sys::keychain_item::SecItemAdd;
+            let pairs = [
+                (
+                    kSecClass,
+                    CFString::wrap_under_get_rule(kSecClassGenericPassword).as_CFType(),
+                ),
+                (kSecUseKeychain, self.keychain.as_CFType()),
+                (kSecAttrAccess, access.as_CFType()),
+                (kSecAttrAccount, CFString::new(account).as_CFType()),
+                (kSecAttrService, CFString::new(SERVICE).as_CFType()),
+                (kSecValueData, CFData::from_buffer(value).as_CFType()),
+            ]
+            .map(|(key, value)| (CFString::wrap_under_get_rule(key), value));
+            let query = CFDictionary::from_CFType_pairs(&pairs);
+            assert_eq!(SecItemAdd(query.as_concrete_TypeRef(), ptr::null_mut()), 0);
+        }
     }
 }
 
@@ -510,7 +559,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
         ("tool", SECURITY_TOOL, "the security tool"),
         ("other", "/bin/ls", "another program"),
     ] {
-        kc.add_with_security_tool(account, FAKE, other);
+        kc.add_exposed(account, FAKE, other);
         assert_eq!(kc.exposure(account), Some(why));
         assert_eq!(migrate(k, SERVICE, account, &own), Ok(Outcome::Resaved));
         assert_eq!(kc.exposure(account), None);
@@ -536,7 +585,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
     assert!(!kc.exists(&staging("framework")));
 
     // Saving over an exposed item replaces it; over a clean one, updates it in place.
-    kc.add_with_security_tool("saved", b"old-fake", SECURITY_TOOL);
+    kc.add_exposed("saved", b"old-fake", SECURITY_TOOL);
     save(k, SERVICE, "saved", b"new-fake", &own).unwrap();
     assert_eq!(kc.exposure("saved"), None);
     assert_eq!(kc.value("saved").as_deref(), Some(&b"new-fake"[..]));
@@ -553,11 +602,11 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
 
     // The sweep takes this scope's key and its `scope/…` variables (a copy folded in), and
     // leaves other scopes and missing items alone.
-    kc.add_with_security_tool("scope", FAKE, SECURITY_TOOL);
-    kc.add_with_security_tool("scope/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
+    kc.add_exposed("scope", FAKE, SECURITY_TOOL);
+    kc.add_exposed("scope/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
     k.add(SERVICE, &staging("scope/acct/nonce/KEY/2"), FAKE)
         .unwrap();
-    kc.add_with_security_tool("other/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
+    kc.add_exposed("other/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
     let plan = Plan {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, true)),
@@ -580,4 +629,57 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
 #[should_panic(expected = "real OS keychain")]
 fn the_login_keychain_is_refused_in_tests() {
     sweep_login("scope", Some(true), true, false);
+}
+
+#[test]
+fn a_failed_startup_check_still_releases_readers_and_keeps_later_saves_serialized() {
+    use crate::test_support::{isolated, poison};
+    if !isolated(|_| {}) {
+        return;
+    }
+    poison(&GATE);
+    let hold = Hold::new();
+    assert_eq!(wait_ready(Duration::from_millis(1)), Err(NotReady));
+    release_waiters();
+    assert_eq!(wait_ready(Duration::from_secs(1)), Err(NotReady));
+    drop(hold);
+    assert_eq!(wait_ready(Duration::ZERO), Ok(()));
+
+    let store = Fake::default();
+    poison(&ACCOUNT_LOCKS);
+    poison(&account_lock(SERVICE, "fixture"));
+    save(&store, SERVICE, "fixture", FAKE, &Identity::default()).unwrap();
+    assert_eq!(
+        get(&store, SERVICE, "fixture")
+            .unwrap()
+            .as_deref()
+            .map(|s| &s[..]),
+        Some(FAKE)
+    );
+    delete(&store, SERVICE, "fixture").unwrap();
+    assert!(get(&store, SERVICE, "fixture").unwrap().is_none());
+}
+
+#[test]
+fn a_refused_quiet_check_preserves_the_value_and_reports_the_inspection_failure() {
+    let store = Fake {
+        quiet_error: Some(-25293),
+        ..Default::default()
+    };
+    store.add(SERVICE, "sample", FAKE).unwrap();
+    let inspected = sweep(
+        &store,
+        "sample",
+        Plan {
+            jev: Some((SERVICE, false)),
+            env: None,
+        },
+        &me(),
+    );
+    assert_eq!(
+        inspected,
+        vec![(SERVICE.into(), Err(Failure::Inspect(-25293)))]
+    );
+    assert_eq!(&get(&store, SERVICE, "sample").unwrap().unwrap()[..], FAKE);
+    assert!(store.removed.lock().unwrap().is_empty());
 }

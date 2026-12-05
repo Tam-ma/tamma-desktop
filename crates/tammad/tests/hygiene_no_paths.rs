@@ -442,13 +442,13 @@ async fn the_repository_check_never_lets_a_file_name_out() {
 /// database (the test has no provider turn to mint one).
 fn mint_agent_token(home: &std::path::Path, thread_id: &str, project: &str) -> String {
     use sha2::{Digest, Sha256};
-    let token = format!("tamma_agent_{}", "7".repeat(64));
+    let token = format!("tamma_agent_{}", hex::encode(Sha256::digest(thread_id)));
     let db = find_named(home, "threads.sqlite").expect("threads database");
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.busy_timeout(Duration::from_secs(5)).unwrap();
     conn.execute(
         "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
-         VALUES (?1, ?2, 'attempt-commit-test', ?3, 0, unixepoch() + 3600)",
+         VALUES (?1, ?2, 'attempt-' || ?2, ?3, 0, unixepoch() + 3600)",
         rusqlite::params![
             hex::encode(Sha256::digest(token.as_bytes())),
             thread_id,
@@ -544,6 +544,77 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
         .unwrap()
         .to_owned();
     let token = mint_agent_token(home.dir.path(), &thread, &project);
+    let own = c
+        .call(
+            "thread.get",
+            json!({"thread_id": thread, "agent_token":token}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own["thread"]["project_id"], project);
+    assert_eq!(own["thread"]["thread_id"], thread);
+    let other_project = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token":token,"project_id":"elsewhere","message":"Add notes"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(other_project.rpc().unwrap().message.contains("own project"));
+    let database =
+        rusqlite::Connection::open(find_named(home.dir.path(), "threads.sqlite").unwrap()).unwrap();
+    database
+        .execute_batch("ALTER TABLE thread_hook_baselines RENAME TO offline_baselines")
+        .unwrap();
+    let unavailable = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token":token,"message":"Add notes"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(unavailable
+        .rpc()
+        .unwrap()
+        .message
+        .contains("invalid or expired agent token"));
+    database
+        .execute_batch("ALTER TABLE offline_baselines RENAME TO thread_hook_baselines")
+        .unwrap();
+    let scratch = c
+        .call(
+            "thread.create",
+            json!({"title":"Notes","project_id":"notes-only"}),
+        )
+        .await
+        .unwrap();
+    let scratch_token = mint_agent_token(
+        home.dir.path(),
+        scratch["thread_id"].as_str().unwrap(),
+        "notes-only",
+    );
+    let no_checkout = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token":scratch_token,"message":"Add notes"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        no_checkout.rpc().unwrap().message,
+        "This agent is not working in a repository."
+    );
+    let checkout = c.call("thread.create",json!({"title":"Separate checkout","project_id":project,"workspace_mode":"worktree","repo_path":repo,"base_ref":"HEAD"})).await.unwrap();
+    let id = checkout["thread_id"].as_str().unwrap();
+    let work_token = mint_agent_token(home.dir.path(), id, &project);
+    let empty = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token":work_token,"message":"Add notes"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty["outcome"], "nothing-to-commit", "{empty}");
     let mut answers: Vec<(String, Value)> = Vec::new();
 
     // Only an agent's token commits through the tool.

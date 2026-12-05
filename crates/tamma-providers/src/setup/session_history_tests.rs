@@ -31,3 +31,50 @@ fn history_prunes_the_oldest_finished_login_and_keeps_pending_sessions() {
     assert!(sessions.latest_for("ongoing").is_none());
     assert!(sessions.latest_for("repeated").is_some());
 }
+
+#[test]
+fn simultaneous_sign_ins_use_the_login_id_to_break_the_timestamp_tie() {
+    let sessions = LoginRegistry::default();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (v, _, _) = sessions.begin("fixture", LoginMethod::OfficialCli, 4);
+        sessions.finish(&v.login_id, &Err(ProviderError::unsupported("fixture")), 4);
+        ids.push(v.login_id);
+    }
+    let most_recent = ids.iter().max().unwrap();
+    assert_eq!(
+        &sessions.latest_for("FIXTURE").unwrap().login_id,
+        most_recent
+    );
+    // A worker that unwinds while holding the registry leaves the other workflows accessible.
+    let lost = std::panic::catch_unwind(|| {
+        let _guard = sessions.entries.lock().unwrap();
+        panic!("fixture worker stopped");
+    });
+    assert!(lost.is_err());
+    assert_eq!(
+        &sessions.latest_for("fixture").unwrap().login_id,
+        most_recent
+    );
+}
+
+#[test]
+fn setup_cannot_run_serializes_the_reason_for_the_settings_view() {
+    use crate::driver::ReasonCode;
+    for code in [
+        None,
+        Some(ReasonCode::AgySignInUnconfirmed),
+        Some(ReasonCode::MultilineThroughBatchShim),
+        Some(ReasonCode::Other),
+    ] {
+        let mut error = ProviderError::new(ErrorKind::CannotRun, "fixture reason");
+        error.code = code;
+        let wire = serde_json::to_value(AuthStatus::cannot_run(&error)).unwrap();
+        assert_eq!(wire["state"], "cannot_run");
+        assert_eq!(wire["detail"], "fixture reason");
+        assert_eq!(
+            wire.get("code").and_then(Value::as_str),
+            code.map(ReasonCode::as_str)
+        );
+    }
+}

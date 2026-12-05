@@ -66,8 +66,7 @@ describe("command-line installer", () => {
     expect(screen.getByTestId("cli-install-panel")).toHaveTextContent("Destination: /usr/local/bin/tamma");
   });
 
-  // BUG: the status error is rendered only inside the branch requiring a successful status reply.
-  it.fails("displays the native error when the initial status check fails", async () => {
+  it("displays the native error when the initial status check fails", async () => {
     vi.spyOn(daemon, "request").mockImplementation(async command => {
       if (command === "detect_system_tools") return [];
       throw new Error("Status unavailable");

@@ -366,3 +366,52 @@ fn gitea_reviews_preserve_commit_and_line_side_for_each_decision() {
         Some("CONNECTOR.UNSUPPORTED")
     );
 }
+
+#[test]
+fn provider_review_and_merge_failures_retain_the_right_recovery_action() {
+    use tamma_connectors::forge::{ReviewEvent, ReviewSubmission};
+    let script = Scripted::new();
+    let secret = Secret::new("fixture").unwrap();
+    let budget = Budgets::new();
+    let api = api(
+        &script,
+        &secret,
+        &budget,
+        "https://fixture.invalid",
+        Auth::Bearer,
+    );
+    let gh = adapter(ConnectorKind::Github).unwrap();
+    let review = ReviewSubmission {
+        event: ReviewEvent::Comment,
+        body: "Review".into(),
+        commit_sha: HEAD.into(),
+        base_sha: None,
+        comments: vec![],
+    };
+    for (status, code) in [(422, "FORGE.STALE_ANCHOR"), (500, "CONNECTOR.UNCERTAIN")] {
+        script.on("POST", "/reviews", HttpResponse::json(status, &json!({})));
+        let failure = gh.review(&api, "acme/app", 4, &review).err().unwrap();
+        assert!(failure.stable_code() == Some(code));
+    }
+    let gt = adapter(ConnectorKind::Gitea).unwrap();
+    script.on("POST", "/merge", HttpResponse::json(409, &json!({})));
+    let failure = gt
+        .merge(&api, "acme/app", 4, HEAD, MergeStrategy::Merge)
+        .err()
+        .unwrap();
+    assert!(
+        failure.stable_code() == Some("FORGE.HEAD_MISMATCH")
+            && failure.data.unwrap()["expected_head_sha"] == HEAD
+    );
+    script.on(
+        "GET",
+        "/statuses",
+        HttpResponse::json(200, &json!([{"id":5,"context":"ci","state":"warning"}])),
+    );
+    let runs = gt.checks(&api, "acme/app", HEAD).unwrap();
+    assert!(
+        runs.len() == 1
+            && runs[0].conclusion.as_deref() == Some("neutral")
+            && runs[0].status == "completed"
+    );
+}

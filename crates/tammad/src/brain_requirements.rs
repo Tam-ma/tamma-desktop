@@ -509,4 +509,23 @@ mod tests {
         .unwrap();
         assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
     }
+    #[tokio::test]
+    async fn a_failed_backend_task_propagates_its_error_and_leaves_the_runtime_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = BrainService::open(
+            tamma_brain_client::BrainConfig::new(dir.path().into()),
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap();
+        let intake = BrainRequirements {
+            service: Arc::new(service),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            intake.block(async { std::panic::panic_any(41_u32) })
+        }))
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<u32>(), Some(&41));
+        assert!(intake.active(None).unwrap().is_none());
+    }
 }

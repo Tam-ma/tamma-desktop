@@ -2155,3 +2155,6 @@ retry_budget = 1
 
 #[cfg(test)]
 mod gate_tests;
+
+#[cfg(test)]
+mod recovery_tests;

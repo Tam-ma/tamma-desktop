@@ -135,7 +135,7 @@ pub async fn to_desktop(
         let launch_url = url.clone();
         tokio::task::spawn_blocking(move || desktop::launch(&launch_url))
             .await
-            .map_err(|e| CliError::internal(e.to_string()))?
+            .map_err(crate::worker_error)?
             .map_err(|e| e.with_workflow(workflow_id))?;
         body["launched"] = json!(true);
     }

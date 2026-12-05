@@ -954,6 +954,16 @@ mod fake_provider;
 
 #[tokio::test]
 async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
+    approval_reaches_completion(false).await;
+}
+
+#[tokio::test]
+#[ignore = "BUG: a workflow approval is consumed before its completion input is durable"]
+async fn an_approval_can_be_retried_after_the_completion_store_recovers() {
+    approval_reaches_completion(true).await;
+}
+
+async fn approval_reaches_completion(interrupt_store: bool) {
     let home = Home::new();
     let repo = test_repo(&home);
     let daemon = home.start().await;
@@ -993,12 +1003,22 @@ async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
     })
     .await
     .expect("the workflow turn asks for tool approval");
-    call(
-        &mut c,
-        "provider.turn.approval.respond",
-        json!({"turn_id":turn_id,"request_id":request_id,"decision":"allow_once"}),
-    )
-    .await;
+    let answer = json!({"turn_id":turn_id,"request_id":request_id,"decision":"allow_once"});
+    if interrupt_store {
+        let db = rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite"))
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER offline_inputs BEFORE INSERT ON completion_inputs BEGIN SELECT RAISE(FAIL, 'input store offline'); END").unwrap();
+        let err = c
+            .call("provider.turn.approval.respond", answer.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.rpc().unwrap().kind(),
+            Some(tamma_core::ErrorCode::Internal)
+        );
+        db.execute_batch("DROP TRIGGER offline_inputs").unwrap();
+    }
+    let retry = c.call("provider.turn.approval.respond", answer).await;
     call(
         &mut c,
         "workflow.cancel",
@@ -1009,7 +1029,8 @@ async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
 
     let db =
         rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
-    let input: String = db
+    use rusqlite::OptionalExtension;
+    let input: Option<String> = db
         .query_row(
             "SELECT text FROM completion_inputs WHERE workflow_id = ?1 AND input_id = ?2",
             rusqlite::params![
@@ -1018,8 +1039,13 @@ async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
             ],
             |row| row.get(0),
         )
+        .optional()
         .unwrap();
-    assert_eq!(input, "Tool approval: allow_once");
+    assert_eq!(
+        (retry.is_ok(), input.as_deref()),
+        (true, Some("Tool approval: allow_once")),
+        "reply after store recovery: {retry:?}"
+    );
 }
 
 #[tokio::test]
@@ -2302,6 +2328,21 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                 assert!(
                     mismatch_err.rpc().is_some(),
                     "mismatched agent_token + turn_id must be refused"
+                );
+
+                let bad_binding = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id":turn_id, "turn_token":turn_token, "agent_token":other_tok,
+                            "question":"Which notes apply?"
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    bad_binding.rpc().unwrap().message,
+                    "agent token does not match the running turn"
                 );
 
                 // 3. Authenticated stage turn asks a benign read-only question at dial 10 (< 15)

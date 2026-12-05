@@ -32,3 +32,30 @@ fn category_codes_match_the_names_used_in_reports() {
         assert!(gitignore_rules(empty).is_empty());
     }
 }
+
+#[test]
+fn ignore_proposals_keep_template_exceptions_and_escape_literal_paths() {
+    for (path, rules) in [
+        ("site/.env", vec![".env"]),
+        (
+            "site/.env.local",
+            vec![".env.*", "!.env.example", "!.env.sample", "!.env.template"],
+        ),
+        (
+            "etc/service-account-one.json",
+            vec!["service-account*.json"],
+        ),
+        ("home/id_ed25519_work", vec!["id_ed25519*", "!*.pub"]),
+        ("deep/.azure/cache", vec![".azure/"]),
+        ("key.pem/", vec!["/key.pem/"]),
+        ("folder/a?b* ", vec![r"/folder/a\?b\*\ "]),
+        ("dir[1]/", vec![r"/dir\[1\]/"]),
+    ] {
+        assert_eq!(gitignore_rules(path), rules, "{path}");
+    }
+    assert_eq!(classify(Path::new("")), None);
+    assert_eq!(
+        classify(Path::new("home/.config/gcloud/cache")),
+        Some(Category::Secret)
+    );
+}
