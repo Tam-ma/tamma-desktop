@@ -1260,6 +1260,21 @@ const MAX_FIX_HISTORY: usize = 10;
 /// Records a fix attempt in `state["fixes"]` (bounded to the latest `MAX_FIX_HISTORY` entries)
 /// while keeping a compact deduped `(provider_instance_id, model)` list in `state["fix_authors"]`
 /// so reviewer independence never forgets earlier authors across review or test fix waves.
+/// Preserve verification context for issues without an explicit coding-devrun reply.
+fn coding_revision_replies(review: &Value, notes: &str, fallback: Option<&str>) -> Vec<Value> {
+    let mut replies = crate::review_history::addressed_comments(review, &json!(notes));
+    if let Some(fallback) = fallback {
+        for issue in review["issues"].as_array().into_iter().flatten() {
+            if let Some(id) = issue["id"].as_str() {
+                if !replies.iter().any(|reply| reply["issueId"] == id) {
+                    replies.push(crate::review_history::comment_reply(issue, id, fallback));
+                }
+            }
+        }
+    }
+    replies
+}
+
 fn record_fix_entry(state: &mut Value, fix: &Value, entry: Value) {
     let mut fix_authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
     let mut authors_changed = false;
@@ -7272,10 +7287,6 @@ impl Workflows {
                         .chain(facts.notes.as_deref())
                         .filter(|s| !s.trim().is_empty())
                         .collect::<Vec<_>>();
-                    let mut addressed = crate::review_history::addressed_comments(
-                        &feedback,
-                        &json!(notes.join("\n")),
-                    );
                     let brief = notes
                         .iter()
                         .flat_map(|s| s.lines())
@@ -7287,26 +7298,14 @@ impl Workflows {
                         })
                         .unwrap_or(summary);
                     let brief: String = brief.chars().take(300).collect();
-                    // A completed revision can report verification without a reply by ID.
-                    // Preserve that context without claiming the individual issue is fixed.
-                    if facts.tests_passed == Some(true)
+                    let fallback = (facts.tests_passed == Some(true)
                         && state["green"]["test"].is_object()
-                        && facts.lint_passed != Some(false)
-                    {
-                        for id in feedback["issues"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|i| i["id"].as_str())
-                        {
-                            if !addressed.iter().any(|reply| reply["issueId"] == id) {
-                                addressed.push(json!({
-                                    "issueId": id,
-                                    "response": format!("Coding revision {run_id} passed verification. Check this issue against the diff. Revision notes: {brief}"),
-                                }));
-                            }
-                        }
-                    }
+                        && facts.lint_passed != Some(false))
+                        .then(|| format!(
+                            "Coding revision {run_id} passed verification. Check this issue against the diff. Revision notes: {brief}"
+                        ));
+                    let addressed =
+                        coding_revision_replies(&feedback, &notes.join("\n"), fallback.as_deref());
                     let author = facts.authors.last().or_else(|| run_authors.last());
                     let mut verification = state["green"].clone();
                     verification["summary"] = json!(brief);
@@ -8137,6 +8136,21 @@ mod settle_declarations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coding_revision_fallback_keeps_completion_repair_review_identity() {
+        let review = json!({"issues": [
+            {"id": "explicit", "review_id": "review-a", "original_issue_id": "R8"},
+            {"id": "repair-2", "review_id": "review-b", "original_issue_id": "R9"},
+        ]});
+        let notes = "explicit - fixed: Tested duplicate keys.";
+        let reply = "Coding revision passed verification.";
+        assert_eq!(coding_revision_replies(&review, notes, Some(reply)), json!([
+            {"issueId":"explicit","response":"fixed: Tested duplicate keys.","review_id":"review-a","original_issue_id":"R8"},
+            {"issueId":"repair-2","response":reply,"review_id":"review-b","original_issue_id":"R9"},
+        ]).as_array().unwrap().as_slice());
+        assert_eq!(coding_revision_replies(&review, notes, None).len(), 1);
+    }
 
     #[test]
     fn start_and_resume_context_reach_stage_and_devrun_inputs() {

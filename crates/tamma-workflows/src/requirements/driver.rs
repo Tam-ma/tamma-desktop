@@ -412,14 +412,11 @@ fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<sta
     let Ok(d) = store::data(conn, &id) else {
         return Ok(None);
     };
-    let mut open_points = d.seeds.clone();
-    if let Some(doc) = &d.document {
-        for p in stages::open_points(doc) {
-            if !open_points.contains(&p) {
-                open_points.push(p);
-            }
-        }
-    }
+    let open_points = d
+        .document
+        .as_deref()
+        .map(stages::open_points)
+        .unwrap_or(d.seeds);
     Ok(Some(stages::Earlier {
         run_id: id,
         request: match d
@@ -466,6 +463,7 @@ pub(crate) fn approved_requirements(
                 .iter()
                 .find(|a| a.question_id == question.id)
                 .map(|a| a.answer.as_str())
+                .filter(|text| !text.trim().is_empty())
                 .or(round.note.as_deref())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());

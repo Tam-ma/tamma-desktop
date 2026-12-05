@@ -977,12 +977,15 @@ impl Workspace {
             .index_tree
             .as_deref()
             .ok_or_else(|| GitError::Conflict("Missing failure index".into()))?;
-        let branch_ref = rec
+        let (branch_ref, branch) = rec
             .branch
             .as_deref()
-            .filter(|branch| branch.starts_with("refs/heads/"))
+            .and_then(|reference| {
+                reference
+                    .strip_prefix("refs/heads/")
+                    .map(|branch| (reference, branch))
+            })
             .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
-        let branch = branch_ref.trim_start_matches("refs/heads/");
         let tip = self
             .git
             .cmd(&rec.repo_common_dir)

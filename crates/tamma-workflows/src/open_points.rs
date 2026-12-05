@@ -61,6 +61,7 @@ pub(crate) fn question_answers(request: &Value, response: &Value) -> Vec<(String
                 .flatten()
                 .find(|a| a["questionId"] == q["questionId"])
                 .and_then(|a| a["answer"].as_str())
+                .filter(|text| !text.trim().is_empty())
                 .or(feedback)?
                 .trim();
             (!answer.is_empty()).then(|| (point.to_owned(), answer.to_owned()))

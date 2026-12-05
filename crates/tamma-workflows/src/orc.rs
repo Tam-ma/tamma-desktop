@@ -839,8 +839,7 @@ fn bounded_text(text: &str) -> Result<String> {
 
 fn submitted_message_text(text: &str) -> String {
     let text = tamma_core::redact::strip_control_and_bidi(text);
-    let text = tamma_core::redact::redact_contacts(&text);
-    tamma_core::redact::sanitize(&text, MAX_TEXT_CHARS)
+    tamma_core::redact::sanitize_history_text(&text, MAX_TEXT_CHARS)
 }
 
 /// Where the Orchestrator's shell runs. Without it, the model cd'd into the person's folder from
@@ -2928,6 +2927,27 @@ mod action_key_tests {
 #[cfg(test)]
 mod submitted_message_regression {
     use super::*;
+
+    #[test]
+    fn submitted_message_scrubs_home_and_absolute_paths() {
+        let message = submitted_message_text(
+            r"Read /Users/alex_example/private.txt /home/rita_example/cache C:\Users\toni_example\draft /srv/private/team C:\data\private\notes and src/lib.rs or https://example.com/docs/repo.",
+        );
+        for private in [
+            "alex_example",
+            "rita_example",
+            "toni_example",
+            "/srv/private/team",
+            r"C:\data\private\notes",
+        ] {
+            assert!(!message.contains(private), "{message}");
+        }
+        assert!(message.contains("src/lib.rs"), "{message}");
+        assert!(
+            message.contains("https://example.com/docs/repo"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn submitted_message_keeps_words_and_scrubs_contact_details() {

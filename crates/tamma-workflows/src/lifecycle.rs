@@ -513,10 +513,6 @@ fn agent_input(d: &StoredDocument) -> AgentInput {
     }
 }
 
-/// Prefix of the review note that carries the person's own words when they ask for another
-/// revision after the review rounds ran out.
-const PERSON_NOTE: &str = "The person asked for another revision: ";
-
 /// How the reviewer of a document judges it. Without these rules a fresh reviewer each
 /// round found new hardening to ask for (limits, old data, more tests) and the plan never
 /// converged.
@@ -3158,8 +3154,10 @@ impl Workflows {
                     run.context.record_decision(question, answer);
                 }
                 if gate == "clarification" {
-                    for (question, answer) in crate::open_points::question_answers(&bm.request, &response) {
-                        run.context.record_decision(Some(&question), &answer);
+                    if decision == "accept" {
+                        for (question, answer) in crate::open_points::question_answers(&bm.request, &response) {
+                            run.context.record_decision(Some(&question), &answer);
+                        }
                     }
                     crate::open_points::record_answers(tx, &ctx.workflow_id, &bm.request, &response)?;
                 }
@@ -3210,7 +3208,6 @@ impl Workflows {
                         let mut notes = review
                             .map(|r| review_issue_notes(&r.envelope.body))
                             .unwrap_or_default();
-                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
                         if notes.is_empty() {
                             notes.push(String::new());
                         }
@@ -3370,7 +3367,6 @@ impl Workflows {
                         let mut notes = review
                             .map(|r| review_issue_notes(&r.envelope.body))
                             .unwrap_or_default();
-                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
                         if notes.is_empty() {
                             notes.push(String::new());
                         }
@@ -3390,11 +3386,9 @@ impl Workflows {
                                 None => None,
                             },
                         };
-                        let mut notes = review
+                        run.context.notes = review
                             .map(|r| review_issue_notes(&r.envelope.body))
                             .unwrap_or_default();
-                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
-                        run.context.notes = notes;
                         run.context.review_budget_from = run.round;
                         run.context.needs_person_rounds = 0;
                         run.context.settle_rounds = 0;
@@ -3405,11 +3399,9 @@ impl Workflows {
                             Some(id) => get_document(tx, id)?,
                             None => None,
                         };
-                        let mut notes = review
+                        run.context.notes = review
                             .map(|r| review_issue_notes(&r.envelope.body))
                             .unwrap_or_default();
-                        notes.extend(feedback.iter().cloned());
-                        run.context.notes = notes;
                     } else {
                         run.context.notes.clear();
                     }

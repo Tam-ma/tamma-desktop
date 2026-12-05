@@ -56,7 +56,6 @@ fn missing_test_command_reports_the_same_card_and_gate_in_status_and_events() {
 }
 
 #[test]
-#[ignore = "BUG: devrun_status returns an error for absent IDs with a valid coding or debug prefix"]
 fn a_missing_dev_run_has_no_status_regardless_of_its_prefix() {
     let h = Harness::new();
     let wf = h.open();
@@ -429,7 +428,6 @@ fn scripted_hub(h: &Harness) -> std::sync::Arc<tamma_providers::ProviderHub> {
 }
 
 #[test]
-#[ignore = "BUG: requirements turns return daemon_stopping instead of the code their driver parks on"]
 fn requirements_turns_report_shutdown_before_contacting_a_provider() {
     use std::sync::Arc;
     use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};

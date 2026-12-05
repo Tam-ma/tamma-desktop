@@ -1156,10 +1156,13 @@ impl Workflows {
         root: &Path,
         run_id: &str,
         kind: Kind,
-        edits: bool,
+        stage: &str,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let edits = stages::edits(kind, stage);
         let mut policy = match work {
-            Some(wf) if kind == Kind::Coding || edits => self.implement_policy(wf)?,
+            Some(wf) if kind == Kind::Coding || edits || stage == debug::VERIFY => {
+                self.implement_policy(wf)?
+            }
             Some(wf) => self.approval_policy(wf)?,
             None => {
                 let read_roots = self
@@ -1537,8 +1540,8 @@ impl Workflows {
             base_oid: base,
             work: work_text,
         };
-        let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), &root, &row.run_id, kind, edits)?;
+        let approval_policy =
+            self.devrun_policy(work.as_ref(), &root, &row.run_id, kind, &stage)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");
@@ -2831,9 +2834,13 @@ mod tests {
                 start_from_origin: false,
             })
             .unwrap();
-        for edits in [false, true] {
+        for (kind, stage, edits) in [
+            (Kind::Coding, coding::DESIGN, false),
+            (Kind::Coding, coding::GREEN, true),
+            (Kind::Debug, debug::VERIFY, false),
+        ] {
             let policy = service
-                .devrun_policy(Some(&row), &checkout.worktree_path, id, Kind::Coding, edits)
+                .devrun_policy(Some(&row), &checkout.worktree_path, id, kind, stage)
                 .unwrap();
             assert!(policy.project_checks.is_some());
             assert!(policy.declared_checks);

@@ -271,9 +271,22 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
 /// or settler superseded by accepting a later review of the same stage.
 pub(crate) fn unanswered_review_issues(reviews: &[Value]) -> Vec<(&Value, &Value)> {
     let mut settled_stages = std::collections::HashSet::new();
+    let mut accepted_plan_generations = std::collections::HashMap::new();
     let mut open = Vec::new();
     for review in reviews.iter().rev() {
         let stage = review["stage"].as_str().or(review["kind"].as_str());
+        let generation = review["generation"].as_i64();
+        if generation
+            .zip(accepted_plan_generations.get(&stage).copied())
+            .is_some_and(|(prior, accepted)| prior < accepted)
+        {
+            continue;
+        }
+        if review["accepted_plan"] == true && review["verdict"] == "approve" {
+            if let Some(generation) = generation {
+                accepted_plan_generations.entry(stage).or_insert(generation);
+            }
+        }
         if review["settled"] == "accept" {
             settled_stages.insert(stage);
             continue;
@@ -282,9 +295,8 @@ pub(crate) fn unanswered_review_issues(reviews: &[Value]) -> Vec<(&Value, &Value
             continue;
         }
         for issue in review["issues"].as_array().into_iter().flatten().rev() {
-            let requires_response =
-                matches!(issue["severity"].as_str(), Some("major" | "blocking"))
-                    || issue["escalated"] == true;
+            let requires_response = !matches!(issue["severity"].as_str(), Some("minor" | "nit"))
+                || issue["escalated"] == true;
             if requires_response
                 && !review["responses"]
                     .as_array()
@@ -2904,6 +2916,22 @@ mod tests {
         let out = report("wf-1", checks, vec![], 1, "", None, None);
         assert_eq!(out["summary"], "1 review comment still needs a response.");
         assert_eq!(out["next_step"]["action"], "address_review");
+    }
+
+    #[test]
+    fn a_newly_accepted_plan_supersedes_an_earlier_generation_of_the_same_stage() {
+        let reviews = [
+            json!({"stage":"plan","generation":0,"verdict":"request_changes",
+                "issues":[{"id":"old","severity":"major"}]}),
+            json!({"stage":"other_plan","generation":0,"verdict":"request_changes",
+                "issues":[{"id":"unknown","severity":"unexpected"},{"id":"missing"}]}),
+            json!({"stage":"plan","generation":1,"accepted_plan":true,"verdict":"approve"}),
+        ];
+        let ids: Vec<_> = unanswered_review_issues(&reviews)
+            .into_iter()
+            .map(|(_, issue)| issue["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["unknown", "missing"]);
     }
 
     #[test]

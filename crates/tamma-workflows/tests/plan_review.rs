@@ -2065,3 +2065,38 @@ fn plan_revision_recovers_required_review_text_when_ephemeral_notes_were_lost() 
         "{revision}"
     );
 }
+
+#[test]
+fn plan_only_completion_repair_supersedes_the_old_plan_review() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::Review,
+        review(
+            "approve",
+            vec![issue("R9", "major", "Describe resetting the rate window.")],
+        ),
+    );
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        started["escalation"]["failed_checks"],
+        json!(["review"]),
+        "{started}"
+    );
+    let prior_generation = started["review_history"][0]["generation"].as_i64().unwrap();
+    respond(&wf, &pending_task(&wf, id), "request_revision", json!({}));
+    let fixed = status(&wf, id);
+    let history = fixed["review_history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[0]["stage"], history[1]["stage"]);
+    assert_eq!(history[0]["generation"], prior_generation);
+    assert_eq!(history[1]["generation"], prior_generation + 1);
+    let review = fixed["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "review")
+        .unwrap();
+    assert_eq!(review["ok"], true, "{fixed}");
+}

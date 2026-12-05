@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::documents::{DocumentEnvelope, DocumentTypeKey};
@@ -369,14 +369,22 @@ pub(crate) fn addressed_comments(review: &Value, summary: &Value) -> Vec<Value> 
                 let (key, text) = line.split_once(" - ")?;
                 (key.trim() == id && !text.trim().is_empty()).then_some(text.trim())
             })?;
-            let mut response = json!({"issueId": id, "response": reply});
-            if let Some(source) = issue["review_id"].as_str() {
-                response["review_id"] = json!(source);
-                response["original_issue_id"] = issue["original_issue_id"].clone();
-            }
-            Some(response)
+            Some(comment_reply(issue, id, reply))
         })
         .collect()
+}
+
+/// Associate a reply to a repair issue with the original review and issue.
+pub(crate) fn comment_reply(issue: &Value, id: &str, reply: &str) -> Value {
+    let mut response = json!({"issueId": id, "response": reply});
+    if let (Some(review), Some(original)) = (
+        issue["review_id"].as_str(),
+        issue["original_issue_id"].as_str(),
+    ) {
+        response["review_id"] = json!(review);
+        response["original_issue_id"] = json!(original);
+    }
+    response
 }
 
 /// Older diff reviews have only the settle event and the stage advancement. Plan reviews
@@ -458,8 +466,8 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         WHERE r.workflow_id=?1 AND o.status='done' AND
         ((o.kind='produce' AND o.document_id=?2) OR (o.kind='review' AND json_extract(o.output,'$.body.subject.id')=?3))
         ORDER BY o.rowid")?;
-    let mut diff_stage = conn.prepare(
-        "SELECT r.stage_id FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
+    let mut producing_stage = conn.prepare(
+        "SELECT r.stage_id, r.generation FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
          WHERE r.workflow_id = ?1 AND o.document_id = ?2 AND o.kind = 'produce' LIMIT 1",
     )?;
     let fixes: Vec<_> = wf
@@ -552,25 +560,32 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
                 }
             }
         }
-        let stage = match plan {
-            Some(plan) => plan.lineage_id.clone(),
-            None => {
-                use rusqlite::OptionalExtension;
-                let id: Option<String> = diff_stage
-                    .query_row(rusqlite::params![wf.workflow_id, review.document_id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                id.map(|id| {
-                    let canonical = id
-                        .rsplit_once("-r")
+        let subject_document_id =
+            plan.map_or(review.document_id.as_str(), |p| p.document_id.as_str());
+        let stage_run: Option<(String, i64)> = producing_stage
+            .query_row(
+                rusqlite::params![wf.workflow_id, subject_document_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (stage, generation) = match stage_run {
+            Some((id, generation)) => {
+                let stage = if plan.is_some() {
+                    id
+                } else {
+                    id.rsplit_once("-r")
                         .filter(|(_, n)| n.parse::<u64>().is_ok())
-                        .map_or(id.as_str(), |(stage, _)| stage);
-                    canonical.to_owned()
-                })
-                .unwrap_or_else(|| "diff_review".into())
+                        .map_or(id.as_str(), |(stage, _)| stage)
+                        .to_owned()
+                };
+                (stage, Some(generation))
             }
+            None => (
+                plan.map_or_else(|| "diff_review".into(), |p| p.lineage_id.clone()),
+                None,
+            ),
         };
+        let accepted_plan = plan.is_some_and(|p| wf.accepted.get(&stage) == Some(&p.document_id));
         for reply in fixes
             .iter()
             .flat_map(|fix| fix["addressedComments"].as_array().into_iter().flatten())
@@ -605,7 +620,7 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
             }
         }
         let mut round = json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
-            "stage":stage,"subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
+            "stage":stage,"generation":generation,"accepted_plan":accepted_plan,"subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
             "reviewers":reviewers,"responses":responses,"changes":changes,
             "revision_requested":revision_requested});
         if let Some(settlement) = settlements.get(&review.document_id) {
