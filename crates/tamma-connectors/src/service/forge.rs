@@ -1107,22 +1107,22 @@ impl Connectors {
             return Some(val);
         }
 
-        let pending: Option<(String, String, String)> = self
+        let pending: Option<(String, String, String, String)> = self
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT scope, account_id, target FROM outbox_mutations
+                    "SELECT scope, account_id, target, payload_digest FROM outbox_mutations
                      WHERE command_id = ?1
                        AND scope IN ('forge.pr.create', 'forge.pr.merge')
                        AND state IN ('dispatched', 'uncertain')
                      LIMIT 1",
                     [command_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?)
             })
             .ok()
             .flatten();
-        let (scope, account_id, target) = pending?;
+        let (scope, account_id, target, payload_digest) = pending?;
         let account = self.require_account(&account_id).ok()?;
         let (repo, tail) = parse_pr_target(&account_id, &target)?;
 
@@ -1146,15 +1146,23 @@ impl Connectors {
                     "pr": pr_json(&pr),
                     "reconciled": true,
                 });
+                let response_text = serde_json::to_string(&response).ok()?;
                 let now = tamma_core::now_rfc3339();
-                let _ = self.tx(|tx| {
+                self.tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (scope, command_id) DO NOTHING",
+                        params![scope, command_id, payload_digest, response_text, now],
+                    )?;
                     tx.execute(
                         "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
                          WHERE scope = ?1 AND command_id = ?2",
                         params![scope, command_id, now],
                     )?;
                     Ok(())
-                });
+                })
+                .ok()?;
                 Some(response)
             }
             "forge.pr.create" => {
@@ -1163,23 +1171,32 @@ impl Connectors {
                     .with_api(&account, None, |api| forge.list_prs(api, repo))
                     .ok()?;
                 let pr = prs.into_iter().find(|p| p.head_ref == tail)?;
+                let response = json!({
+                    "mode": "github",
+                    "repo": repo,
+                    "account_id": account_id,
+                    "pr": pr_json(&pr),
+                    "reconciled": true,
+                });
+                let response_text = serde_json::to_string(&response).ok()?;
                 let now = tamma_core::now_rfc3339();
-                let _ = self.tx(|tx| {
+                self.tx(|tx| {
                     upsert_pr(tx, &account_id, repo, &pr, &now)?;
+                    tx.execute(
+                        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (scope, command_id) DO NOTHING",
+                        params![scope, command_id, payload_digest, response_text, now],
+                    )?;
                     tx.execute(
                         "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
                          WHERE scope = ?1 AND command_id = ?2",
                         params![scope, command_id, now],
                     )?;
                     Ok(())
-                });
-                Some(json!({
-                    "mode": "github",
-                    "repo": repo,
-                    "account_id": account_id,
-                    "pr": pr_json(&pr),
-                    "reconciled": true,
-                }))
+                })
+                .ok()?;
+                Some(response)
             }
             _ => None,
         }

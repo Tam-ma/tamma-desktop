@@ -52,6 +52,91 @@ fn workflow_reconciliation_reads_the_pr_receipt_and_cached_branch_after_restart(
 }
 
 #[test]
+fn reconciled_uncertain_pr_create_and_merge_remain_replayable_offline_after_restart() {
+    let mut fx = common::Fx::new();
+    fx.bind_github("gh", common::GH_TOKEN_A);
+    let head = "1".repeat(40);
+    fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
+    fx.fake.gh_set_branch("team/app", "fix", &head);
+
+    let create_params = json!({
+        "repo": "team/app",
+        "head": "fix",
+        "base": "main",
+        "title": "Fix",
+        "command_id": "open-lost-1",
+    });
+    fx.fake.lose_after_apply("POST /repos/team/app/pulls");
+    assert!(fx
+        .err("forge.pr.create", create_params.clone())
+        .is_uncertain());
+
+    fx.restart();
+    let recovered_create = fx.svc.reconcile_workflow_effect("open-lost-1").unwrap();
+    let number = recovered_create["pr"]["number"].as_u64().unwrap();
+    assert_eq!(recovered_create["reconciled"], true);
+    assert_eq!(recovered_create["repo"], "team/app");
+    assert_eq!(recovered_create["account_id"], "gh");
+
+    // Second restart while offline: receipt is still durably replayable by command_id.
+    fx.restart();
+    fx.fake.set_offline(true);
+    let replayed_create = fx.svc.reconcile_workflow_effect("open-lost-1").unwrap();
+    assert_eq!(
+        replayed_create["pr"]["number"],
+        recovered_create["pr"]["number"]
+    );
+    assert_eq!(replayed_create["pr"]["url"], recovered_create["pr"]["url"]);
+    assert_eq!(replayed_create["repo"], "team/app");
+    assert_eq!(replayed_create["account_id"], "gh");
+    assert_eq!(replayed_create["reconciled"], true);
+
+    // Calling forge.pr.create again with the same command_id replays the settled receipt offline,
+    // while reusing the command_id with different parameters is refused.
+    let call_replay = fx.call("forge.pr.create", create_params);
+    assert_eq!(call_replay["replayed"], true);
+    assert_eq!(call_replay["pr"]["number"], number);
+    let reuse_err = fx.err(
+        "forge.pr.create",
+        json!({
+            "repo": "team/app",
+            "head": "fix",
+            "base": "main",
+            "title": "Different title",
+            "command_id": "open-lost-1",
+        }),
+    );
+    assert_eq!(reuse_err.stable_code(), Some("CONNECTOR.COMMAND_ID_REUSE"));
+
+    // Uncertain merge reconciliation also persists a receipt replayable offline after restart.
+    fx.fake.set_offline(false);
+    let merge_params = json!({
+        "repo": "team/app",
+        "number": number,
+        "expected_head_sha": head,
+        "command_id": "merge-lost-1",
+    });
+    fx.fake.lose_after_apply("/merge");
+    assert!(fx.err("forge.pr.merge", merge_params).is_uncertain());
+
+    fx.restart();
+    let recovered_merge = fx.svc.reconcile_workflow_effect("merge-lost-1").unwrap();
+    assert_eq!(recovered_merge["merged"], true);
+    assert_eq!(recovered_merge["pr_number"], number);
+
+    fx.restart();
+    fx.fake.set_offline(true);
+    let replayed_merge = fx.svc.reconcile_workflow_effect("merge-lost-1").unwrap();
+    assert_eq!(replayed_merge["merged"], true);
+    assert_eq!(replayed_merge["pr_number"], number);
+    assert_eq!(replayed_merge["head"], head);
+    assert_eq!(replayed_merge["base"], "main");
+    assert_eq!(replayed_merge["repo"], "team/app");
+    assert_eq!(replayed_merge["account_id"], "gh");
+    assert_eq!(fx.fake.gh_pr("team/app", number).unwrap().merge_attempts, 1);
+}
+
+#[test]
 fn provider_failure_status_distinguishes_unknown_write_outcomes_from_failed_reads() {
     use tamma_connectors::{
         error::codes,
