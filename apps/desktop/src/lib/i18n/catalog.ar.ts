@@ -909,7 +909,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.denyReasonLabel": "لماذا ترفض هذا؟ سيقرأ الوكيل السبب.",
   "approval.denySend": "رفض وإرسال السبب",
   "approval.denyReasonCancel": "إلغاء",
-  "approval.denyReasonRoom": "المساحة المتبقية: {left}",
+  "approval.denyReasonRoom": "المساحة المتبقية: {left} بايت",
   "approval.denyReasonTooLong": "أطول من المسموح بمقدار {over}. اختصره لإرساله.",
   "approval.expires": "سيُرفض تلقائيًا خلال {time}",
   "approval.failClosed": "الطلبات التي لا يُردّ عليها تُرفض.",

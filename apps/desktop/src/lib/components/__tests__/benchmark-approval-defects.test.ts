@@ -187,6 +187,35 @@ describe("a long command can be read in full (v0.1.40 gridcalc n=397)", () => {
     expect(screen.getByRole("button", { name: i18n.t("approval.showAllLines") })).toBeInTheDocument();
   });
 
+  it("re-measures when the box is resized, and stops watching once the card is gone", async () => {
+    const watched = new Set<() => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly onResize: () => void) {}
+        observe() {
+          watched.add(this.onResize);
+        }
+        disconnect() {
+          watched.delete(this.onResize);
+        }
+        unobserve() {}
+      },
+    );
+    try {
+      const view = render(ApprovalCard, { props: { approval: approvalFor(LONG_COMMAND), now: 0 } });
+      expect(screen.queryByRole("button", { name: i18n.t("approval.showAllLines") })).toBeNull();
+      // The card narrows: the same command now runs past the cap.
+      commandOverflows();
+      watched.forEach((resize) => resize());
+      expect(await screen.findByRole("button", { name: i18n.t("approval.showAllLines") })).toBeInTheDocument();
+      view.unmount();
+      expect(watched.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("offers no extra button or tab stop for a command that fits", () => {
     render(ApprovalCard, { props: { approval: approvalFor("npm test"), now: 0 } });
     expect(screen.queryByRole("button", { name: i18n.t("approval.showAllLines") })).toBeNull();

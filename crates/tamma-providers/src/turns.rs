@@ -191,7 +191,8 @@ impl TurnStartSpec {
 }
 
 /// The longest deny reason, in UTF-8 bytes, that reaches the agent. The desktop refuses a
-/// longer one before sending, so a reason it accepts is never cut short here.
+/// longer one before sending. Redaction runs first and can lengthen secret-shaped text
+/// (`password=ab` becomes `password=[REDACTED]`), so only such a reason can still be cut here.
 pub const DENY_REASON_MAX_BYTES: usize = 2_000;
 
 /// `allow_once` | `deny` (decision 15: "allow for this session" is removed).
