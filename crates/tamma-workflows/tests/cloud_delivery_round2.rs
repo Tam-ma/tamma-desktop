@@ -1,0 +1,300 @@
+//! Exercise the persisted handoff between cloud verification, Git and delivery.
+#![allow(clippy::unwrap_used)]
+mod common;
+
+use common::{git, status, Harness};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tamma_workflows::{engine::WorkflowRow, service::CloudPlanner, Result, Workflows};
+
+#[derive(Default)]
+struct Capture {
+    row: Mutex<Option<WorkflowRow>>,
+    stop_after_start: bool,
+    expired: bool,
+}
+
+impl CloudPlanner for Capture {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, row: &WorkflowRow, _: &str) -> Result<String> {
+        *self.row.lock().unwrap() = Some(row.clone());
+        Ok("remote-fixture".into())
+    }
+    fn status(&self, _: &str) -> Result<String> {
+        if self.stop_after_start {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                tamma_workflows::ports::DAEMON_STOPPING,
+                "Stopped at the cloud checkpoint",
+            ));
+        }
+        Ok(if self.expired { "expired" } else { "completed" }.into())
+    }
+    fn cancel(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Run {
+    h: Harness,
+    repo: PathBuf,
+    wf: Workflows,
+    row: WorkflowRow,
+    tree: PathBuf,
+    change: Value,
+}
+
+impl Run {
+    fn new(local: bool) -> Self {
+        let (h, repo) = Harness::new().with_git();
+        let mut cfg = h.config();
+        if local {
+            cfg.ports.forge = Arc::new(common::LocalMergeForge);
+        }
+        let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+        let capture = Arc::new(Capture::default());
+        wf.set_cloud_planner(capture.clone());
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        wf.set_project_config(Arc::new(|_| {
+            Ok(json!({"test_command":["cargo","test"], "confirmed_commands":[["cargo","test"]]}))
+        }));
+        wf.workflow_start(
+            json!({"definition_id":"tamma-ai.issue-to-pr","repo_path":repo,
+            "project_id":"shop","brief":"Update the greeting.","test_command":["cargo","test"]}),
+            "local:test",
+        )
+        .unwrap();
+        let row = capture.row.lock().unwrap().take().unwrap();
+        let tree = wf.cloud_worktree(&row).unwrap();
+        std::fs::write(tree.join("README.md"), "hello from the branch\n").unwrap();
+        let change = wf.cloud_commit(&row, "greeting").unwrap();
+        Self {
+            h,
+            repo,
+            wf,
+            row,
+            tree,
+            change,
+        }
+    }
+
+    fn saved(&self) -> Value {
+        status(&self.h.open(), &self.row.workflow_id)["outputs"].clone()
+    }
+}
+
+#[test]
+fn syncing_a_moving_base_replaces_the_reviewed_tree_only_after_a_clean_merge() {
+    for conflict in [true, false] {
+        let run = Run::new(true);
+        let file = if conflict { "README.md" } else { "base.txt" };
+        std::fs::write(run.repo.join(file), "landed on main\n").unwrap();
+        git(&run.repo, &["add", file]);
+        git(&run.repo, &["commit", "-qm", "advance base"]);
+        let (outcome, updated) = run.wf.cloud_sync(&run.row, Some(&run.change)).unwrap();
+        if conflict {
+            assert!(matches!(
+                outcome,
+                tamma_git::BranchSyncOutcome::Conflict { .. }
+            ));
+            assert!(updated.is_none());
+            assert_eq!(run.saved()["implement"], run.change);
+            assert!(run.wf.cloud_checkout_matches(&run.row, &run.change));
+        } else {
+            assert!(matches!(
+                outcome,
+                tamma_git::BranchSyncOutcome::Synced { changed: true, .. }
+            ));
+            let updated = updated.unwrap();
+            assert_ne!(updated["head"], run.change["head"]);
+            assert_eq!(run.saved()["implement"], updated);
+            assert!(run.wf.cloud_checkout_matches(&run.row, &updated));
+            assert!(!run.wf.cloud_checkout_matches(&run.row, &run.change));
+            assert_eq!(
+                std::fs::read_to_string(run.tree.join(file)).unwrap(),
+                "landed on main\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_verification_holds_delivery_until_checks_on_the_same_tree_pass() {
+    for local in [true, false] {
+        let run = Run::new(local);
+        run.h.runner.outcomes(&[false]);
+        assert!(!run
+            .wf
+            .cloud_deliver(&run.row, &run.change, || false)
+            .unwrap());
+        let saved = run.saved();
+        assert_eq!(saved["premerge_check"]["revision"], run.change["head"]);
+        assert_eq!(saved["premerge_check"]["passed"], false);
+        assert!(saved.get("push").is_none());
+        run.h.runner.outcomes(&[true]);
+        assert!(run
+            .wf
+            .cloud_deliver(&run.row, &run.change, || false)
+            .unwrap());
+        let saved = run.saved();
+        assert_eq!(saved["premerge_check"]["passed"], true);
+        assert!(saved["pr"].is_object());
+        if local {
+            assert_eq!(saved["merge"]["merged"], true);
+            assert_eq!(
+                std::fs::read_to_string(run.repo.join("README.md")).unwrap(),
+                "hello from the branch\n"
+            );
+        } else {
+            assert!(saved.get("merge").is_none());
+            let effects = run.h.forge.performed();
+            assert!(run
+                .wf
+                .cloud_deliver(&run.row, &run.change, || false)
+                .unwrap());
+            assert_eq!(run.h.forge.performed().len(), effects.len());
+        }
+    }
+}
+
+#[test]
+fn a_cloud_operation_reads_the_answer_to_its_own_approval() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(Arc::new(|_| {}));
+    let capture = Arc::new(Capture {
+        stop_after_start: true,
+        ..Default::default()
+    });
+    wf.set_cloud_planner(capture.clone());
+    let stopped = wf
+        .workflow_start(
+            json!({"definition_id":"tamma-ai.issue-to-pr",
+        "project_id":"shop","brief":"Refresh the greeting."}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(
+        stopped.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
+    let row = capture.row.lock().unwrap().clone().unwrap();
+    let action = "document-type:plan";
+    wf.governance_dial_set(json!({"value":0}), "local:test")
+        .unwrap();
+    let mut previous = Value::Null;
+    for (response, expected) in [("accept", true), ("reject", false)] {
+        let handled = std::cell::Cell::new(false);
+        let allowed = wf
+            .authorize_cloud_action(Some(&row), action, "Approve this plan", || {
+                let card = common::pending_task(&wf, &row.workflow_id);
+                if !card.is_null() {
+                    assert_eq!(card["action_key"], action);
+                    assert_ne!(card["task_id"], previous);
+                    common::respond(&wf, &card, response, json!({}));
+                    assert!(!handled.replace(true));
+                }
+                false
+            })
+            .unwrap();
+        assert!(handled.get());
+        assert_eq!(allowed, expected);
+        let inbox = wf
+            .task_inbox(json!({"workflow_id":row.workflow_id,"state":"all"}))
+            .unwrap();
+        previous = inbox["tasks"][0]["task_id"].clone();
+    }
+    let mut stale = row.clone();
+    stale.generation += 1;
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    assert!(!wf
+        .authorize_cloud_action(Some(&stale), action, "Stale", || false)
+        .unwrap());
+    assert!(wf
+        .authorize_cloud_action(Some(&row), action, "Current", || false)
+        .unwrap());
+    assert!(!wf
+        .authorize_cloud_action(Some(&row), action, "Cancelled", || true)
+        .unwrap());
+}
+
+#[test]
+fn missing_worktree_inputs_preserve_the_reviewed_snapshot() {
+    let run = Run::new(true);
+    let mut cfg = run.h.config();
+    cfg.ports.workspace = None;
+    let no_workspace = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    let mut no_repo = run.row.clone();
+    no_repo.params["repo_path"] = Value::Null;
+    for (wf, row, expected) in [
+        (&no_workspace, &run.row, tamma_core::ErrorCode::Conflict),
+        (&run.wf, &no_repo, tamma_core::ErrorCode::InvalidParams),
+    ] {
+        for error in [
+            wf.cloud_worktree(row).unwrap_err(),
+            wf.cloud_commit(row, "next").unwrap_err(),
+            wf.cloud_sync(row, Some(&run.change)).unwrap_err(),
+        ] {
+            assert_eq!(error.code, expected);
+        }
+        assert_eq!(run.saved()["implement"], run.change);
+    }
+    assert!(!no_workspace.cloud_checkout_matches(&run.row, &run.change));
+    assert!(!run.wf.cloud_checkout_matches(&run.row, &json!({})));
+    let replay = run.wf.cloud_commit(&run.row, "greeting").unwrap();
+    assert_eq!(replay, run.change);
+}
+
+#[test]
+fn recovery_rearms_a_cloud_backoff_then_resumes_the_same_stage_once() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.set_delayed_kicker(Arc::new(|_, _| {}));
+    wf.set_cloud_planner(Arc::new(Capture {
+        expired: true,
+        ..Default::default()
+    }));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let run = wf.workflow_start(json!({
+        "definition_id":"tamma-ai.issue-to-pr", "issue_id":"EXAMPLE-40", "project_id":"shop",
+        "repo_path":repo, "brief":"Review the invoice total."
+    }), "local:test").unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    assert_eq!(run["status"], "waiting");
+    let checkpoint = &run["outputs"]["issue-to-pr"];
+    assert_eq!(checkpoint["continuations"], 1);
+    let delay = checkpoint["retry_after_ms"].as_i64().unwrap() - h.clock_now();
+    assert!(delay > 1);
+    drop(wf);
+
+    h.clock.advance(1);
+    let reopened = h.open();
+    reopened.set_cloud_planner(Arc::new(Capture::default()));
+    reopened.set_kicker(Arc::new(|_| {}));
+    let timers = Arc::new(Mutex::new(Vec::new()));
+    let sink = timers.clone();
+    reopened.set_delayed_kicker(Arc::new(move |id, ms| sink.lock().unwrap().push((id, ms))));
+    reopened.recover().unwrap();
+    let deadlines = timers.lock().unwrap().clone();
+    assert!(!deadlines.is_empty());
+    let expected = (id.to_owned(), u64::try_from(delay - 1).unwrap());
+    assert!(deadlines.iter().all(|deadline| deadline == &expected));
+    assert!(!reopened.resume_backoff(id).unwrap());
+    assert_eq!(status(&reopened, id)["outputs"]["issue-to-pr"], *checkpoint);
+    h.clock.advance(delay - 1);
+    assert!(reopened.resume_backoff(id).unwrap());
+    assert!(!reopened.resume_backoff(id).unwrap());
+    reopened.drive(id).unwrap();
+    assert_eq!(status(&reopened, id)["stages"][0]["state"], "done");
+}
