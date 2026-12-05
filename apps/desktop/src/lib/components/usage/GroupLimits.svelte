@@ -9,10 +9,10 @@
   let { windows, now = Date.now() }: { windows: readonly LimitWindow[]; now?: number } = $props();
   const groups = $derived(limitGroups(windows));
 
-  const left = (w: LimitWindow) => Math.round(100 - (w.usedPct ?? 0));
+  const left = (usedPct: number) => Math.round(100 - usedPct);
   const text = (w: LimitWindow) => {
     if (w.usedPct === null) return i18n.t("limits.unknown");
-    const percent = i18n.t("limits.group.left", { percent: left(w) });
+    const percent = i18n.t("limits.group.left", { percent: left(w.usedPct) });
     if (w.resetsAt === null) {
       // agy gives no reset time for a window that hasn't been used yet.
       return w.usedPct === 0 ? `${percent} · ${i18n.t("limits.group.noResetPending")}` : `${percent} · ${i18n.t("limits.noReset")}`;
@@ -20,7 +20,7 @@
     const time = formatResetTime(w.resetsAt, now);
     return w.usedPct >= 100 ? i18n.t("limits.outUntil", { time }) : `${percent} · ${i18n.t("limits.reset", { time })}`;
   };
-  const tone = (w: LimitWindow) => ((w.usedPct ?? 0) >= 100 ? "bg-danger" : (w.usedPct ?? 0) >= 90 ? "bg-warn" : "bg-accent");
+  const tone = (usedPct: number) => (usedPct >= 100 ? "bg-danger" : usedPct >= 90 ? "bg-warn" : "bg-accent");
 </script>
 
 {#each groups as g (g.name)}
@@ -36,9 +36,9 @@
             aria-label="{g.name}, {windowName(w)}: {text(w)}"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={left(w)}
+            aria-valuenow={left(w.usedPct)}
           >
-            <div class="h-full {tone(w)}" style="width: {left(w)}%" data-testid="limit-group-fill"></div>
+            <div class="h-full {tone(w.usedPct)}" style="width: {left(w.usedPct)}%" data-testid="limit-group-fill"></div>
           </div>
         {/if}
         <span class={(w.usedPct ?? 0) >= 100 ? "text-danger" : ""} data-testid="limit-group-text">{text(w)}</span>

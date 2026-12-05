@@ -18,6 +18,29 @@
   const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
   const gathering = $derived(requirements.inProject(projectId));
   const hunting = $derived(devruns.inProject(projectId));
+  const DEFAULT_COMPOSER_HEIGHT = 96;
+  let composerWrap = $state<HTMLDivElement | null>(null);
+  let composerHeight = $state(DEFAULT_COMPOSER_HEIGHT);
+
+  function readComposerHeight(el: HTMLElement, entry?: ResizeObserverEntry): number {
+    const borderBox = entry?.borderBoxSize?.[0]?.blockSize;
+    const contentBox = entry?.contentRect?.height;
+    const rectHeight = el.getBoundingClientRect?.().height ?? 0;
+    const measured = borderBox || contentBox || rectHeight;
+    return measured > 0 ? Math.ceil(measured) : DEFAULT_COMPOSER_HEIGHT;
+  }
+
+  $effect(() => {
+    const el = composerWrap;
+    if (!el) return;
+    composerHeight = readComposerHeight(el);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      composerHeight = readComposerHeight(el, entries[0]);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
 
   // Opening a thread picks up its requirements runs where they stopped (once per thread and
   // tammad instance).
@@ -44,8 +67,9 @@
     </div>
   {:else}
     {#key projectId}
-      <VirtualStream {items} label={i18n.t("chat.message")} class="pt-2 pb-6" testId="orc-stream"
+      <VirtualStream {items} label={i18n.t("chat.message")} class="pt-2" testId="orc-stream"
         estimateSize={52}
+        bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
@@ -65,5 +89,7 @@
     {/each}
     <Approvals projectId={daemon.chatProjectId} />
   </div>
-  <Composer />
+  <div bind:this={composerWrap} class="shrink-0" data-testid="composer-container">
+    <Composer />
+  </div>
 </div>
