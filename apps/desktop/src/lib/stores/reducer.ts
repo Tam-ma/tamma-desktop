@@ -143,8 +143,8 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
-  /** Last seen `PROVIDER.LIMIT.NOTICE` `"out"` window key per account (lowercased id), for once-per-window deduplication. */
-  seenLimitNotices: Record<string, string>;
+  /** Seen `PROVIDER.LIMIT.NOTICE` `"out"` window keys per account (lowercased id), cleared on `"back"`. */
+  seenLimitNotices: Record<string, string[]>;
   /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
   completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
@@ -813,7 +813,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       effects.push({ type: "announce", family: "transport", params: { state: event.state } });
       return;
     case "tammad.events":
-      applyStoredEvents(state, event.events, event.reset, effects);
+      applyStoredEvents(state, event.events, event.reset, effects, event.replay ?? event.reset);
       return;
     case "shell.lifecycle":
       state.lifecycle = event.state;

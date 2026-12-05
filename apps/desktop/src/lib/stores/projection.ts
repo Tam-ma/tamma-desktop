@@ -1423,16 +1423,29 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "PROVIDER.LIMIT.NOTICE": {
       // The hub posts each "out" / "back" once per account and window; deduplicate
       // in the UI projection too so re-delivered or replayed events never re-pop.
+      // Matches hub.rs: remember every seen window key until "back", and treat
+      // unnamed ("any") <-> named transitions as the same outage.
       const acct = upsertAccount(state, p);
       if (!acct) return;
       const acctKey = acct.id.toLowerCase();
       const name = formatAccountDisplayName(acct.provider, acct.account);
       const resetsAt = num(p, "resetsAt");
-      const windowKey = `${str(p, "windowId") ?? str(p, "window") ?? "any"}:${resetsAt ?? ""}`;
+      const windowName = str(p, "windowId") ?? str(p, "window") ?? "any";
+      const windowKey = `${windowName}:${resetsAt ?? ""}`;
       if (p["notice"] === "out") {
         acct.status = "exhausted";
-        if (state.seenLimitNotices[acctKey] !== windowKey) {
-          state.seenLimitNotices[acctKey] = windowKey;
+        const seen = (state.seenLimitNotices[acctKey] ??= []);
+        const unnamedIdx = seen.findIndex((k) => k.startsWith("any:"));
+        const alreadySeen =
+          seen.includes(windowKey) ||
+          unnamedIdx >= 0 ||
+          (windowName === "any" && seen.length > 0);
+        if (unnamedIdx >= 0 && windowName !== "any") {
+          seen[unnamedIdx] = windowKey;
+        } else if (!seen.includes(windowKey) && (windowName !== "any" || seen.length === 0)) {
+          seen.push(windowKey);
+        }
+        if (!alreadySeen) {
           effects.push({
             type: "notice",
             level: "error",
@@ -2292,13 +2305,20 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 }
 
 /** Apply a `tammad.events` batch: dedupe by seq, keep a bounded raw log. */
-export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
+export function applyStoredEvents(
+  state: DaemonState,
+  events: readonly StoredEvent[],
+  reset: boolean,
+  effects: Effect[],
+  replay = reset,
+): void {
   if (reset) resetLiveProjection(state);
+  const suppressTransients = reset || replay;
   const testCommandCards = new Set<string>();
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
-  const eventEffects: Effect[] = reset ? [] : effects;
+  const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
@@ -2320,18 +2340,18 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
         if (id) hookCards.add(id);
       }
     }
-    if (!reset && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
+    if (!suppressTransients && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
       effects.push({ type: "roles.appended" });
     }
-    if (!reset && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
+    if (!suppressTransients && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
       const id = str(ev.payload as Payload, "accountId");
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
     // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
     const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
-    if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+    if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
-  if (reset) {
+  if (suppressTransients) {
     // Replayed history hydrates state and background fetches, never transient toast notifications.
     for (const effect of eventEffects) {
       if (effect.type !== "notice" && effect.type !== "policy" && effect.type !== "announce") {

@@ -45,11 +45,26 @@
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let viewportHeight = $state(0);
   let atBottom = $state(untrack(() => followTail));
   const BOTTOM_SLOP_PX = 48;
-  const effectiveBottomPadding = $derived(followTail ? Math.max(0, Math.round(bottomPadding)) : 0);
+  const MAX_UNMEASURED_BOTTOM_PADDING = 160;
+  const MAX_BOTTOM_PADDING_RATIO = 0.4;
+  const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+  const effectiveBottomPadding = $derived.by(() => {
+    if (!followTail) return 0;
+    const requested = Math.max(0, Math.round(bottomPadding));
+    const cap =
+      viewportHeight > 0
+        ? Math.floor(viewportHeight * MAX_BOTTOM_PADDING_RATIO)
+        : MAX_UNMEASURED_BOTTOM_PADDING;
+    return Math.min(requested, cap);
+  });
 
   let programmaticScroll = false;
+  let expectedProgrammaticScrollTop: number | null = null;
+  let scrollToTargetIndex: number | null = null;
+  let scrollToSettleRaf: number | null = null;
   let lastScrollTop = 0;
   let lastScrollHeight = 0;
   let lastClientHeight = 0;
@@ -81,33 +96,83 @@
     lastClientHeight = el.clientHeight;
   }
 
-  function cancelPendingPin(): void {
+  function clearScrollToWatch(): void {
+    scrollToTargetIndex = null;
+    if (scrollToSettleRaf !== null) {
+      cancelAnimationFrame(scrollToSettleRaf);
+      scrollToSettleRaf = null;
+    }
+  }
+
+  function cancelPendingPin(cancelVirtualScroll = false): void {
     pinSeq += 1;
     if (pinRaf !== null) {
       cancelAnimationFrame(pinRaf);
       pinRaf = null;
     }
-    untrack(() => $virtualizer).cancelScroll?.();
+    expectedProgrammaticScrollTop = null;
+    if (cancelVirtualScroll) {
+      clearScrollToWatch();
+      untrack(() => $virtualizer).cancelScroll?.();
+    }
+  }
+
+  function watchScrollToSettle(targetIndex: number): void {
+    clearScrollToWatch();
+    scrollToTargetIndex = targetIndex;
+    if (typeof requestAnimationFrame !== "function") {
+      queueMicrotask(() => {
+        if (scrollToTargetIndex === targetIndex) scrollToTargetIndex = null;
+      });
+      return;
+    }
+    const startedAt = Date.now();
+    let lastOffset = scrollEl?.scrollTop ?? -1;
+    let stableFrames = 0;
+    const check = (): void => {
+      scrollToSettleRaf = null;
+      const el = scrollEl;
+      if (!el || scrollToTargetIndex !== targetIndex) return;
+      const v = untrack(() => $virtualizer);
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const rawTarget = v.getOffsetForIndex(targetIndex, "start")?.[0];
+      const clampedTarget = rawTarget !== undefined ? Math.min(maxTop, Math.max(0, rawTarget)) : null;
+      const atTarget = clampedTarget !== null && Math.abs(el.scrollTop - clampedTarget) <= 2;
+      if (el.scrollTop === lastOffset && atTarget) {
+        stableFrames += 1;
+      } else {
+        stableFrames = 0;
+        lastOffset = el.scrollTop;
+      }
+      if (stableFrames >= 3 || Date.now() - startedAt > 2000) {
+        scrollToTargetIndex = null;
+        return;
+      }
+      scrollToSettleRaf = requestAnimationFrame(check);
+    };
+    scrollToSettleRaf = requestAnimationFrame(check);
   }
 
   function pinToBottomNow(): void {
     const el = scrollEl;
     if (!el || !followTail || !atBottom || items.length === 0) return;
-    programmaticScroll = true;
     const v = untrack(() => $virtualizer);
     // Never call scrollToIndex(last, { align: "end" }): virtual-core's async
     // reconcileScroll targets maxOffset - paddingEnd and can snap scrollTop
     // backward over the tail item/composer clearance. Cancel any in-flight
     // virtualizer scroll and advance directly to the true scroll end.
+    clearScrollToWatch();
     v.cancelScroll?.();
     const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
     if (el.scrollTop < targetTop) {
+      programmaticScroll = true;
+      expectedProgrammaticScrollTop = targetTop;
       el.scrollTop = targetTop;
+      queueMicrotask(() => {
+        programmaticScroll = false;
+      });
     }
     syncScrollMetrics(el);
-    queueMicrotask(() => {
-      programmaticScroll = false;
-    });
   }
 
   function schedulePinToBottom(): void {
@@ -131,6 +196,14 @@
     const count = items.length;
     const _el = scrollEl;
     const os = overscan;
+    const _rawPad = bottomPadding;
+    void _rawPad;
+    if (_el) {
+      const measuredViewport = _el.clientHeight;
+      if (measuredViewport > 0 && measuredViewport !== untrack(() => viewportHeight)) {
+        viewportHeight = measuredViewport;
+      }
+    }
     const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
     const v = untrack(() => $virtualizer);
@@ -156,8 +229,7 @@
         } else if (itemsGrew && followTail && atBottom) {
           userScrollHold = false;
           schedulePinToBottom();
-        } else if (paddingGrew && followTail && atBottom && lastScrollHeight - lastScrollTop - lastClientHeight <= 1) {
-          userScrollHold = false;
+        } else if (paddingGrew && followTail && atBottom && !userScrollHold) {
           schedulePinToBottom();
         }
       });
@@ -171,7 +243,8 @@
     if (index >= 0) {
       atBottom = false;
       userScrollHold = true;
-      cancelPendingPin();
+      cancelPendingPin(true);
+      watchScrollToSettle(index);
       untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
     }
     onScrolled?.();
@@ -202,7 +275,7 @@
   );
 
   // Re-pin when streaming or async row measurements increase totalSize while following tail
-  // (never after a manual user scroll until a new message arrives or the user jumps to latest).
+  // (never after a manual user scroll until the user returns to the end, jumps to latest, or a new message arrives).
   $effect(() => {
     const size = totalSize;
     const grew = size > prevTotalSize;
@@ -216,23 +289,45 @@
     }
   });
 
-  // Re-pin when the scroll viewport shrinks (e.g. DevRunCard, RequirementsCard, or SubThreadDock opens).
+  // Re-pin when the scroll viewport shrinks (e.g. DevRunCard, RequirementsCard, or SubThreadDock opens),
+  // only while actively following the tail (!userScrollHold).
   $effect(() => {
     const el = scrollEl;
     if (!el) return;
+    viewportHeight = el.clientHeight;
     syncScrollMetrics(el);
+    const onPointerOrWheel = () => onUserScrollIntent();
+    const onKey = (event: KeyboardEvent) => onUserScrollIntent(event);
+    el.addEventListener("wheel", onPointerOrWheel, { passive: true });
+    el.addEventListener("pointerdown", onPointerOrWheel, { passive: true });
+    el.addEventListener("touchstart", onPointerOrWheel, { passive: true });
+    el.addEventListener("keydown", onKey, { passive: true });
+    const removeIntentListeners = () => {
+      el.removeEventListener("wheel", onPointerOrWheel);
+      el.removeEventListener("pointerdown", onPointerOrWheel);
+      el.removeEventListener("touchstart", onPointerOrWheel);
+      el.removeEventListener("keydown", onKey);
+    };
     if (typeof ResizeObserver === "undefined") {
       return () => {
-        cancelPendingPin();
+        removeIntentListeners();
+        cancelPendingPin(true);
       };
     }
     let prevHeight = el.clientHeight;
     const ro = new ResizeObserver(() => {
       const nextHeight = el.clientHeight;
-      const shrank = nextHeight < prevHeight;
+      const priorHeight = prevHeight > 0 ? prevHeight : lastClientHeight;
+      const shrank = nextHeight < priorHeight;
       prevHeight = nextHeight;
-      if (followTail && atBottom && items.length > 0 && (shrank || (!userScrollHold && el.scrollHeight - el.scrollTop - nextHeight > 1))) {
-        if (shrank) userScrollHold = false;
+      viewportHeight = nextHeight;
+      if (
+        followTail &&
+        atBottom &&
+        !userScrollHold &&
+        items.length > 0 &&
+        (shrank || el.scrollHeight - el.scrollTop - nextHeight > 1)
+      ) {
         schedulePinToBottom();
       } else {
         syncScrollMetrics(el);
@@ -240,35 +335,67 @@
     });
     ro.observe(el);
     return () => {
+      removeIntentListeners();
       ro.disconnect();
-      cancelPendingPin();
+      cancelPendingPin(true);
     };
   });
+
+  function onUserScrollIntent(event?: KeyboardEvent): void {
+    if (event && !SCROLL_KEYS.has(event.key)) return;
+    cancelPendingPin(true);
+  }
 
   function onScroll(): void {
     const el = scrollEl;
     if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (programmaticScroll) {
       syncScrollMetrics(el);
       return;
     }
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (
+      expectedProgrammaticScrollTop !== null &&
+      Math.abs(el.scrollTop - expectedProgrammaticScrollTop) <= 2
+    ) {
+      expectedProgrammaticScrollTop = null;
+      syncScrollMetrics(el);
+      if (followTail && atBottom && !userScrollHold && distanceFromBottom > 1) {
+        schedulePinToBottom();
+      }
+      return;
+    }
+    expectedProgrammaticScrollTop = null;
     if (
       followTail &&
       atBottom &&
+      !userScrollHold &&
+      scrollToTargetIndex === null &&
       el.scrollTop >= lastScrollTop - 1 &&
       (el.scrollHeight > lastScrollHeight || el.clientHeight < lastClientHeight)
     ) {
-      // Content grew or viewport shrank without the user scrolling up — stay pinned to bottom.
-      userScrollHold = false;
+      // Content grew or viewport shrank while following the tail — stay pinned to bottom.
       schedulePinToBottom();
       syncScrollMetrics(el);
       return;
     }
-    // Genuine manual user scroll: cancel any pending programmatic pin so the view never snaps back.
-    cancelPendingPin();
-    userScrollHold = true;
-    atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
+    // Cancel any pending programmatic bottom pin so the view never snaps back.
+    // Do not call virtualizer.cancelScroll() here so scrollToId reconciliation can finish;
+    // genuine user interaction (wheel/pointer/touch/key) cancels in-flight commands immediately.
+    cancelPendingPin(false);
+    if (scrollToTargetIndex !== null) {
+      userScrollHold = true;
+      atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
+      syncScrollMetrics(el);
+      return;
+    }
+    if (distanceFromBottom <= 1) {
+      userScrollHold = false;
+      atBottom = true;
+    } else {
+      userScrollHold = true;
+      atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
+    }
     syncScrollMetrics(el);
   }
 
@@ -318,14 +445,19 @@
     </div>
   </div>
   {#if followTail && !atBottom && items.length > 0}
-    <button
-      type="button"
-      class="pop-surface btn btn-sm absolute end-4 bottom-3 z-10 shadow-md"
-      onclick={jumpToLatest}
-      data-testid="virtual-stream-jump-latest"
+    <div
+      class="flex shrink-0 justify-end border-t border-line px-4 py-1.5"
+      data-testid="virtual-stream-jump-latest-bar"
     >
-      <Icon name="chevronDown" size={13} />
-      {i18n.t("stream.jumpToLatest")}
-    </button>
+      <button
+        type="button"
+        class="pop-surface btn btn-sm shadow-sm"
+        onclick={jumpToLatest}
+        data-testid="virtual-stream-jump-latest"
+      >
+        <Icon name="chevronDown" size={13} />
+        {i18n.t("stream.jumpToLatest")}
+      </button>
+    </div>
   {/if}
 </div>
