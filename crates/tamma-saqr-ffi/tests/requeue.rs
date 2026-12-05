@@ -33,7 +33,6 @@ fn requeued_command_survives_restart_and_reuses_its_id() {
 }
 
 #[test]
-#[ignore = "BUG: requeue revives non-retryable failures without an explicit retry"]
 fn expired_failure_stays_terminal_during_transport_requeue() {
     let q = queue();
     let expired = q.expire(50);
@@ -43,7 +42,6 @@ fn expired_failure_stays_terminal_during_transport_requeue() {
 }
 
 #[test]
-#[ignore = "BUG: expiry reports an attempted command as never delivered after restart"]
 fn restored_unconfirmed_send_cannot_expire_as_never_sent() {
     let q = queue();
     q.mark_sending("one".into(), 1).unwrap();

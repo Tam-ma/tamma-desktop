@@ -459,7 +459,6 @@ fn proposed_rules_hide_literal_glob_names_and_local_build_output() {
 }
 
 #[test]
-#[ignore = "BUG: shared lowercase ignore rules miss mixed-case findings on case-sensitive Git"]
 fn proposed_rules_hide_mixed_case_local_file_findings() {
     check_finding_rule("logs/build.LOG");
 }

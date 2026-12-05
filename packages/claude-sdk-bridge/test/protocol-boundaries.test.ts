@@ -8,8 +8,7 @@ it("accepts a line exactly at the inbound byte budget", () => {
   expect(() => parseInbound(line + " ")).toThrow("frame too large");
 });
 
-// BUG: the protocol limit counts UTF-16 code units instead of the UTF-8 bytes on stdin.
-it.fails("enforces the inbound byte budget on multibyte steering text", () => {
+it("enforces the inbound byte budget on multibyte steering text", () => {
   const line = JSON.stringify({ type: "user", text: "é".repeat(MAX_LINE_BYTES / 2) });
   expect(() => parseInbound(line)).toThrow("frame too large");
 });

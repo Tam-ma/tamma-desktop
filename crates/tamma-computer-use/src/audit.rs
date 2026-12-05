@@ -126,28 +126,24 @@ impl AuditOutbox {
 
     fn retry(&mut self, sink: &AuditSink, now_ms: u64, force: bool) -> RetryReport {
         let mut report = RetryReport::default();
-        let mut keep = VecDeque::with_capacity(self.pending.len());
-        let mut sink_down = false;
-        while let Some(mut p) = self.pending.pop_front() {
-            if sink_down || (!force && p.next_attempt_ms > now_ms) {
-                report.deferred += 1;
-                keep.push_back(p);
-                continue;
+        while let Some(p) = self.pending.front_mut() {
+            if !force && p.next_attempt_ms > now_ms {
+                break;
             }
             match sink(&p.event) {
-                Ok(()) => report.delivered += 1,
+                Ok(()) => {
+                    self.pending.pop_front();
+                    report.delivered += 1;
+                }
                 Err(_) => {
                     p.attempts = p.attempts.saturating_add(1);
                     p.next_attempt_ms = now_ms + backoff_ms(p.attempts);
-                    report.deferred += 1;
-                    keep.push_back(p);
-                    // Preserve order: stop trying the rest of this pass.
-                    sink_down = true;
+                    break;
                 }
             }
         }
-        self.pending = keep;
         report.remaining = self.pending.len();
+        report.deferred = report.remaining;
         report.dropped_total = self.dropped;
         report
     }
@@ -197,12 +193,18 @@ impl Auditor {
         })
     }
 
-    /// Best-effort: queues the event for retry when the sink fails.
+    /// Best-effort: retries earlier outcomes before recording this event.
     pub fn record(&self, event: AuditEvent) {
+        let mut outbox = lock(&self.outbox);
+        let now = self.now_ms();
+        outbox.retry(&self.sink, now, false);
+        if !outbox.is_empty() {
+            outbox.push(event, now);
+            return;
+        }
         if (self.sink)(&event).is_err() {
             tracing::warn!(event_type = %event.event_type, "audit sink unavailable; queued for retry");
-            let now = self.now_ms();
-            lock(&self.outbox).push(event, now);
+            outbox.push(event, now);
         }
     }
 
@@ -260,6 +262,37 @@ mod tests {
         assert_eq!(report.delivered, 2);
         assert_eq!(report.remaining, 0);
         assert_eq!(*lock(&seen), vec!["A.B.C".to_owned(), "A.B.D".to_owned()]);
+    }
+
+    #[test]
+    fn newer_outcomes_wait_for_the_head_of_the_outbox() {
+        let (accept, log) = memory_sink();
+        let online = Arc::new(AtomicBool::new(false));
+        let flag = online.clone();
+        let clock = ManualClock::new(0);
+        let auditor = Auditor::new(
+            Arc::new(move |event| {
+                if flag.load(Ordering::SeqCst) {
+                    accept(event)
+                } else {
+                    Err("down".into())
+                }
+            }),
+            Arc::new(clock.clone()),
+        );
+        let paused = AuditEvent::new("LEASE.PAUSED", Value::Null);
+        let resumed = AuditEvent::new("LEASE.RESUMED", Value::Null);
+        auditor.record(paused.clone());
+        clock.set(500);
+        assert_eq!(auditor.retry_outbox(false).deferred, 1);
+        online.store(true, Ordering::SeqCst);
+        auditor.record(resumed.clone());
+        clock.set(1000);
+        assert_eq!(auditor.retry_outbox(false).deferred, 2);
+        assert!(lock(&log).is_empty());
+        clock.set(1500);
+        assert_eq!(auditor.retry_outbox(false).delivered, 2);
+        assert_eq!(*lock(&log), [paused, resumed]);
     }
 }
 
