@@ -477,10 +477,13 @@ export class DaemonStore {
     return this.transport.request(command, args);
   }
 
+  projectSelectSeq = $state(0);
+
   selectProject(projectId: string): void {
     if (this.state.projects.some((p) => p.id === projectId)) {
       const changed = this.state.activeProjectId !== projectId;
       this.state.activeProjectId = projectId;
+      this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
@@ -1342,11 +1345,12 @@ export class DaemonStore {
       : undefined;
     const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
     const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
+    const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
       title: plainDecisionTitle(rawTitle, existing),
-      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? ""),
+      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? "", existing),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,
@@ -1354,6 +1358,7 @@ export class DaemonStore {
       options,
       myVote: existing?.myVote ?? null,
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
       ...(notDone ? { notDone } : {}),

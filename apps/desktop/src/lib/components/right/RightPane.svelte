@@ -10,6 +10,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
+  import ApprovalCard from "../canvas/ApprovalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -38,6 +39,7 @@
   $effect(() => {
     if (daemon.connection.phase === "connected" && ui.rightTab === "lawh") {
       void daemon.refreshDecisions().catch(() => {});
+      void daemon.refreshTasks().catch(() => {});
     }
   });
   const projectDecisions = $derived(
@@ -45,6 +47,14 @@
       .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)
       .slice()
       .sort((a, b) => (a.id === ui.focusDecision ? -1 : b.id === ui.focusDecision ? 1 : a.status === b.status ? b.at - a.at : a.status === "pending" ? -1 : 1)),
+  );
+  const projectApprovals = $derived(
+    daemon.approvals.filter(
+      (a) => !daemon.state.activeProjectId || !a.projectId || a.projectId === daemon.state.activeProjectId,
+    ),
+  );
+  const pendingLawhCount = $derived(
+    projectDecisions.filter((d) => d.status === "pending").length + projectApprovals.length,
   );
 
   // -- Browser (persisted URL + device across sessions) -----------------------
@@ -194,6 +204,9 @@
         >
           <Icon name={tab.icon} size={15} />
           <span class="truncate">{tab.short}</span>
+          {#if tab.id === "lawh" && pendingLawhCount > 0}
+            <span class="rounded-full bg-accent/15 px-1.5 font-mono text-2xs font-semibold text-accent tabular-nums" aria-hidden="true" data-testid="right-tab-lawh-count">{pendingLawhCount}</span>
+          {/if}
           {#if ui.attentionBadges[tab.id]}<span class="absolute top-1 right-1 size-1.5 rounded-full bg-accent" aria-label="new"></span>{/if}
         </Tabs.Trigger>
       {/each}
@@ -222,21 +235,42 @@
     <!-- Lawh ---------------------------------------------------------------->
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
+        {#if projectApprovals.length}
+          <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="right-pane-approvals">
+            {#each projectApprovals as approval (approval.turnId + "/" + approval.requestId)}
+              {@const proj = daemon.state.projects.find((p) => p.id === approval.projectId) ?? null}
+              <ApprovalCard
+                {approval}
+                now={daemon.approvalTime}
+                projectName={proj?.name ?? null}
+                projectRoot={proj?.repoPath ?? null}
+                projectId={approval.projectId || null}
+                onResolved={() => {
+                  daemon.approvals = daemon.approvals.filter(
+                    (a) => a.turnId !== approval.turnId || a.requestId !== approval.requestId,
+                  );
+                }}
+              />
+            {/each}
+          </section>
+        {/if}
         {#if projectDecisions[0]}
           {@const top = projectDecisions[0]}
           {#if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
         {/if}
-        {#each projectDecisions as d (d.id)}
-          <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
-        {:else}
+        {#if projectDecisions.length}
+          {#each projectDecisions as d (d.id)}
+            <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
+          {/each}
+        {:else if !projectApprovals.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}
           </div>
-        {/each}
-        {#if daemon.state.decisions.length}
+        {/if}
+        {#if daemon.state.decisions.length || daemon.approvals.length}
           <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>
         {/if}
       </div>

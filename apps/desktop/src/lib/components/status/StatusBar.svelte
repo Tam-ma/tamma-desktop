@@ -18,7 +18,7 @@
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  const pending = $derived(daemon.pendingDecisions.length);
+  const pending = $derived(daemon.pendingDecisions.length + daemon.approvals.length);
   const failovers = $derived(daemon.state.failover.length);
   const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
   const recovered = $derived(isCrossCompanyRecovery(lastFailover, daemon.state.accounts));

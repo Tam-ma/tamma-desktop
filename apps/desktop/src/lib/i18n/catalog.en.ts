@@ -1964,6 +1964,19 @@ export const en = {
   "devruns.expired": "This question timed out. Tamma is moving on.",
   "worktrees.loading": "Loading worktrees…",
   "worktrees.unavailable": "Worktrees are unavailable.",
+  "decision.notDoneNoteLabel": "Optional note before checking again",
+  "decision.notDoneNotePlaceholder": "Add optional guidance, or leave blank and confirm to start repairing…",
+  "decision.clarifyLoading": "Loading clarification questions…",
+  "decision.acceptAnyway": "Accept anyway (proceed to merge)",
+  "decision.acceptAnywayPlan": "Accept anyway",
+  "decision.acceptAnywayWarning": "The reviewer requested changes. Accepting anyway skips fixing them. Proceed?",
+  "decision.acceptAnywayWarningOne": "The reviewer requested changes (1 open issue remains). Accepting anyway skips fixing it. Proceed?",
+  "decision.acceptAnywayWarningCount": "The reviewer requested changes ({count} open issues remain). Accepting anyway skips fixing them. Proceed?",
+  "decision.reviewRequestChangesSummary": "The reviewer requested changes. Request a revision to send this back for fixes, or accept anyway to proceed.",
+  "decision.title.clarifyRequirements": "Clarify requirements",
+  "reading.approvalsHeading": "Tool approvals waiting for you",
+  "stream.jumpToLatest": "Jump to latest",
+  "devruns.notConfigured": "Not configured",
 } as const;
 
 export type MessageKey = keyof typeof en;
