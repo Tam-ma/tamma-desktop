@@ -265,8 +265,8 @@ jobs:
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
@@ -411,8 +411,8 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       # The desktop host against a real tammad process, not one started inside the test.
       - name: Smoke test against a real tammad
         run: |
@@ -468,8 +468,8 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       # The desktop host against a real tammad process, not one started inside the test.
       - name: Smoke test against a real tammad
         run: |
