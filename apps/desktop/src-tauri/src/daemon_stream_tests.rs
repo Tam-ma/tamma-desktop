@@ -35,8 +35,11 @@ fn listen(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> std::sync::mpsc::
     rx
 }
 
-fn batch(events: Value, water: u64, reset: bool) -> Value {
-    json!({"kind":"tammad.events","highWater":water.to_string(),"events":events,"reset":reset})
+/// `reset` clears the webview projection (first page of a full hydration);
+/// `replay` marks every page of that historical hydration so the webview
+/// suppresses live-only side effects for page 2+ as well.
+fn batch(events: Value, water: u64, reset: bool, replay: bool) -> Value {
+    json!({"kind":"tammad.events","highWater":water.to_string(),"events":events,"reset":reset,"replay":replay})
 }
 
 #[tokio::test]
@@ -113,15 +116,15 @@ async fn socket_replay_and_notifications_drive_the_webview_projection() {
     assert_eq!(
         events.try_iter().collect::<Vec<_>>(),
         vec![
-            batch(json!([{"seq":"5"}]), 5, true),
-            batch(json!([{"seq":"6"}]), 6, false),
-            batch(json!([{"seq":"7"}]), 7, false),
-            batch(json!([{"seq":"9"}]), 9, false),
+            batch(json!([{"seq":"5"}]), 5, true, true),
+            batch(json!([{"seq":"6"}]), 6, false, true),
+            batch(json!([{"seq":"7"}]), 7, false, false),
+            batch(json!([{"seq":"9"}]), 9, false, false),
             lost("stream paused"),
             lost("subscription failed"),
-            batch(json!([]), 9, false),
-            batch(json!([{"seq":"4"}]), 4, false),
-            batch(json!([{"seq":"2"}]), 2, true),
+            batch(json!([]), 9, false, false),
+            batch(json!([{"seq":"4"}]), 4, false, false),
+            batch(json!([{"seq":"2"}]), 2, true, true),
         ]
     );
 }
@@ -158,7 +161,7 @@ async fn replay_or_subscription_failure_reaches_the_connection_indicator() {
         forward(app.handle().clone(), client, notes).await;
         server.await.unwrap();
         if !fails_at_replay {
-            assert_eq!(events.try_recv().unwrap(), batch(json!([]), 0, true));
+            assert_eq!(events.try_recv().unwrap(), batch(json!([]), 0, true, true));
         }
         let event = events.try_recv().unwrap();
         assert_eq!(event["state"], "disconnected");
@@ -202,7 +205,7 @@ async fn sync_modes_preserve_cursor_or_rebuild_from_replay() {
     server.await.unwrap();
     assert_eq!(
         events.try_recv().unwrap(),
-        batch(json!([{"seq":"1"}]), 1, true)
+        batch(json!([{"seq":"1"}]), 1, true, true)
     );
 }
 
