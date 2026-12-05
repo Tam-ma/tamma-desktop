@@ -73,7 +73,7 @@ it("shows estimated costs only for the selected run when an earlier totals reque
       }),
     );
   const view = render(RunCostLine, { runId: "previous" });
-  await view.rerender({ runId: "current", compact: true });
+  await view.rerender({ runId: "current" });
   const estimate = await screen.findByText("Some prices are estimates.");
   reject(new Error("Old run unavailable"));
   await new Promise<void>((resolve) => {
