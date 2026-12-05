@@ -264,7 +264,7 @@ fn claim_within(
         if left.is_zero() {
             return Ok(Claim::Unanswered);
         }
-        let sent = rt.block_on(tokio::time::timeout(left, hand_off(key, &bytes)));
+        let sent = rt.block_on(async { tokio::time::timeout(left, hand_off(key, &bytes)).await });
         if matches!(sent, Ok(Ok(()))) {
             return Ok(Claim::Forwarded);
         }
@@ -797,6 +797,26 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), test)
             .await
             .expect("live single-instance test timed out");
+    }
+
+    #[test]
+    fn synchronous_claim_delivers_payload_to_the_primary() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let rt = runtime.handle();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = canonical_home(tmp.path());
+        let Claim::Primary(first) = claim(&home, &payload("first"), rt).unwrap() else {
+            panic!("first launch must own its home");
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _serving = first.serve(rt, move |p| tx.send(p).is_ok());
+        let second = payload("tamma://inbox");
+
+        assert!(matches!(
+            claim(&home, &second, rt).unwrap(),
+            Claim::Forwarded
+        ));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), second);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
