@@ -628,10 +628,14 @@ pub fn classify(
     class_of(account, model, &authors.known)
 }
 
-/// The reviewer order for a ranking: different provider first, then a different model from
-/// the same provider, then the same model in a fresh session — each group in ranking order,
-/// another account before the author's own. When the ranking names no different model, each
-/// ranked account's first other model that the role's rules allow (`permits`) is added, so a
+/// The reviewer order for a ranking. A model Tamma suggests for some kind of work
+/// ([`crate::suggestions::listed_model`]) reviews before one it does not know (a small local
+/// model, or an account's unnamed default): being independent of the author never earns an
+/// unknown model the review over a known one. Within each of those two groups: a different
+/// provider first, then a different model from the same provider, then the same model in a
+/// fresh session — each in ranking order, another account before the author's own. When the
+/// ranking names no listed different model, each ranked account's first other model that the
+/// role's rules allow (`permits`) is added, a listed one before any other, so a
 /// single-provider setup still gets a second opinion. Never empty when `entries` is not.
 pub fn reviewer_order(
     registry: &Registry,
@@ -646,28 +650,41 @@ pub fn reviewer_order(
                 class_of(account, &e.model, &authors.known)
             })
     };
+    let listed = |e: &ChainEntry| {
+        registry
+            .get(&e.instance_id)
+            .is_some_and(|account| crate::suggestions::listed_model(account, &e.model))
+    };
     let mut out = entries;
     if !out
         .iter()
-        .any(|e| class(e) == ReviewerIndependence::CrossModel)
+        .any(|e| class(e) == ReviewerIndependence::CrossModel && listed(e))
     {
         let mut extra: Vec<ChainEntry> = Vec::new();
         for e in &out {
             let Some(account) = registry.get(&e.instance_id) else {
                 continue;
             };
-            let other = account.models.iter().find(|m| {
-                !m.trim().is_empty()
-                    && permits(account, m)
-                    && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
-                    && !out.iter().chain(&extra).any(|x| {
-                        x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
-                    })
-            });
+            let others: Vec<&String> = account
+                .models
+                .iter()
+                .filter(|m| {
+                    !m.trim().is_empty()
+                        && permits(account, m)
+                        && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
+                        && !out.iter().chain(&extra).any(|x| {
+                            x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
+                        })
+                })
+                .collect();
+            let other = others
+                .iter()
+                .find(|m| crate::suggestions::listed_model(account, m))
+                .or(others.first());
             if let Some(model) = other {
                 extra.push(ChainEntry {
                     instance_id: e.instance_id.clone(),
-                    model: model.clone(),
+                    model: (*model).clone(),
                     tier: None,
                     allow_roles: e.allow_roles.clone(),
                     deny_roles: e.deny_roles.clone(),
@@ -678,7 +695,7 @@ pub fn reviewer_order(
     }
     // Stable: ranking order is kept within each group. Within a group another signed-in
     // account goes before the author's own (its sessions and history are separate).
-    out.sort_by_key(|e| (class(e), authors.wrote_with(&e.instance_id)));
+    out.sort_by_key(|e| (!listed(e), class(e), authors.wrote_with(&e.instance_id)));
     out
 }
 

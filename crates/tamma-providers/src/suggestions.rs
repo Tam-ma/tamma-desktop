@@ -282,6 +282,20 @@ pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &s
         .map_or_else(|| normalize_model(model), |p| p.model.to_ascii_lowercase())
 }
 
+/// Whether `account` on `model` (empty: the account's default) is a model the shipped table
+/// lists for some kind of work: the models Tamma has looked at and suggests. An unknown model
+/// (a local model, or a default the account never names) is not. Aliases resolve through the
+/// shipped price table, as the suggestions themselves do.
+pub fn listed_model(account: &ProviderInstance, model: &str) -> bool {
+    static PRICING: OnceLock<Pricing> = OnceLock::new();
+    let resolved = canonical(PRICING.get_or_init(Pricing::shipped), account, model);
+    !resolved.is_empty()
+        && SuggestionTable::shipped()
+            .families
+            .iter()
+            .any(|f| f.matches(&resolved))
+}
+
 /// Whether `account` on `model` is the developer's own account and model.
 fn is_developer(
     pricing: &Pricing,

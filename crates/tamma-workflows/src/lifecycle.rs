@@ -418,6 +418,22 @@ fn op_dispatch(conn: &Connection, op_id: &str, run_id: &str, kind: &str, now: &s
     Ok(())
 }
 
+/// The finished review's title in the sub-agent panel: who reviewed, and, when no model Tamma
+/// suggests could review, the model that did and that it is not one Tamma suggests.
+fn review_title(output: &AgentOutput) -> String {
+    let by = match output.provider.as_deref() {
+        Some("codex") => "Review by Codex".to_owned(),
+        Some("claude") => "Review by Claude".to_owned(),
+        Some(name) => format!("Review by {name}"),
+        None => "Review".to_owned(),
+    };
+    match (output.reviewer_model_listed, output.model.as_deref()) {
+        (Some(false), Some(model)) => format!("{by} on {model}, not a model Tamma suggests"),
+        (Some(false), None) => format!("{by}, not on a model Tamma suggests"),
+        _ => by,
+    }
+}
+
 fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) -> Result<Value> {
     let stored = json!({
         "body": output.body,
@@ -429,6 +445,7 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "output_tokens": output.output_tokens,
         "model": output.model,
         "reviewer_independence": output.reviewer_independence,
+        "reviewer_model_listed": output.reviewer_model_listed,
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -1396,13 +1413,7 @@ impl Workflows {
         let now = self.now();
         self.tx(|tx| {
             if kind == "review" {
-                let title: String = match output.provider.as_deref() {
-                    Some("codex") => "Review by Codex".into(),
-                    Some("claude") => "Review by Claude".into(),
-                    Some(name) => format!("Review by {name}"),
-                    None => "Review".into(),
-                };
-                review_status(tx, "done", &title, None)?;
+                review_status(tx, "done", &review_title(&output), None)?;
             }
             op_complete(tx, op_id, &output, &now)
         })
@@ -1439,6 +1450,7 @@ impl Workflows {
             output_tokens: 0,
             model: None,
             reviewer_independence: None,
+            reviewer_model_listed: None,
         }))
     }
 
@@ -2064,6 +2076,7 @@ impl Workflows {
                 "provider": out["provider"],
                 "model": out["model"],
                 "reviewer_independence": out["reviewer_independence"],
+                "reviewer_model_listed": out["reviewer_model_listed"],
             }));
             match body {
                 Some(mut b) => {
@@ -3821,6 +3834,39 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_title_names_a_model_tamma_does_not_suggest() {
+        let out = |provider: Option<&str>, model: Option<&str>, listed: Option<bool>| AgentOutput {
+            provider: provider.map(str::to_owned),
+            body: None,
+            raw: String::new(),
+            provider_instance_id: None,
+            native_thread_id: None,
+            account_label: None,
+            output_tokens: 0,
+            model: model.map(str::to_owned),
+            reviewer_independence: None,
+            reviewer_model_listed: listed,
+        };
+        assert_eq!(
+            review_title(&out(Some("claude"), Some("claude-sonnet-5-5"), Some(true))),
+            "Review by Claude"
+        );
+        assert_eq!(review_title(&out(None, None, None)), "Review");
+        assert_eq!(
+            review_title(&out(
+                Some("opencode"),
+                Some("ollama/qwen2.5:7b"),
+                Some(false)
+            )),
+            "Review by opencode on ollama/qwen2.5:7b, not a model Tamma suggests"
+        );
+        assert_eq!(
+            review_title(&out(Some("codex"), None, Some(false))),
+            "Review by Codex, not on a model Tamma suggests"
+        );
+    }
 
     /// A team member votes on the account of its accepted turn only: the reviewer's repair
     /// turn when its review was valid, else its first turn; a review of another document or
