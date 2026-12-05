@@ -297,11 +297,20 @@ async fn the_designer_makes_a_design_and_another_role_cannot() {
     let reviewer = fx.agent("th-reviewer", "reviewer", "proj-a");
     let implementer = fx.agent("th-implementer", "implementer", "proj-a");
 
-    // create → wait → download, as the designer.
-    let made = call(
+    // Making a design spends credits, so the designer's request asks the person, who
+    // confirms it at Desktop. Then wait → download, as the designer.
+    let held = call(
         &mut mcp,
         "orc.tool.juice.create_generation",
         json!({"agent_token": designer, "prompt": "A settings screen"}),
+    )
+    .await;
+    assert_eq!(held["outcome"], "approval_needed", "{held}");
+    assert_eq!(fx.fake.juice().count("create_generation"), 0);
+    let made = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        json!({"project_id": "proj-a", "prompt": "A settings screen", "confirmed": true}),
     )
     .await;
     assert_eq!(made["outcome"], "ok", "{made}");
@@ -396,7 +405,7 @@ async fn the_designer_makes_a_design_and_another_role_cannot() {
     assert_eq!(
         fx.fake.juice().credits(),
         99,
-        "only the designer's one design was paid for"
+        "only the one design the person confirmed was paid for"
     );
 
     // A forged token is no caller at all.
@@ -443,11 +452,24 @@ async fn each_action_is_held_at_its_level_and_only_the_person_confirms() {
         args
     };
 
-    // The default level (75): reads and creating run; sharing and deleting ask.
-    let made = call(
+    // The default level (75): reads run; creating, sharing and deleting ask.
+    let held = call(
         &mut mcp,
         "orc.tool.juice.create_generation",
         as_designer(json!({"prompt": "A page"})),
+    )
+    .await;
+    assert_eq!(
+        (&held["status"], &held["outcome"]),
+        (&json!("needs_you"), &json!("approval_needed")),
+        "{held}"
+    );
+    assert_eq!(held["action_id"], "design.generation.create");
+    assert_eq!(juice.count("create_generation"), 0);
+    let made = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        json!({"project_id": "proj-a", "prompt": "A page", "confirmed": true}),
     )
     .await;
     assert_eq!(made["outcome"], "ok", "{made}");
@@ -477,19 +499,13 @@ async fn each_action_is_held_at_its_level_and_only_the_person_confirms() {
         assert_eq!(juice.count(op), 0);
     }
 
-    // Below 75, creating asks too; below 40, so does cancelling; below 3, even reading.
+    // Creating asks even at 100; below 40, cancelling asks; below 3, even reading.
     for (dial, op, args, runs) in [
         (
-            74,
+            100,
             "create_generation",
             json!({"prompt": "Another page"}),
             false,
-        ),
-        (
-            75,
-            "create_generation",
-            json!({"prompt": "Another page"}),
-            true,
         ),
         (39, "cancel_generation", json!({"id": id}), false),
         (40, "cancel_generation", json!({"id": id}), true),
@@ -546,10 +562,16 @@ async fn each_juice_failure_reaches_the_caller_as_its_own_outcome() {
         .unwrap();
     let designer = fx.agent("th-designer", "ux-designer", "proj-a");
     let juice = fx.fake.juice();
-    let create = json!({"agent_token": designer, "prompt": "A page"});
+    // Spending credits always asks, so each create here is one the person confirmed.
+    let create = json!({"project_id": "proj-a", "prompt": "A page", "confirmed": true});
 
     // Not signed in.
-    let out = call(&mut mcp, "orc.tool.juice.create_generation", create.clone()).await;
+    let out = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        create.clone(),
+    )
+    .await;
     assert_eq!(
         (&out["status"], &out["outcome"]),
         (&json!("needs_you"), &json!("not_signed_in")),
@@ -560,7 +582,12 @@ async fn each_juice_failure_reaches_the_caller_as_its_own_outcome() {
 
     // Out of credits.
     juice.set_credits(0);
-    let out = call(&mut mcp, "orc.tool.juice.create_generation", create.clone()).await;
+    let out = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        create.clone(),
+    )
+    .await;
     assert_eq!(
         (&out["status"], &out["outcome"]),
         (&json!("needs_you"), &json!("out_of_credits")),
@@ -573,8 +600,8 @@ async fn each_juice_failure_reaches_the_caller_as_its_own_outcome() {
     juice.set_credits(10);
 
     // A refused prompt.
-    let refused = json!({"agent_token": designer, "prompt": "A forbidden page"});
-    let out = call(&mut mcp, "orc.tool.juice.create_generation", refused).await;
+    let refused = json!({"project_id": "proj-a", "prompt": "A forbidden page", "confirmed": true});
+    let out = call(&mut desktop, "orc.tool.juice.create_generation", refused).await;
     assert_eq!(
         (&out["status"], &out["outcome"]),
         (&json!("failed"), &json!("prompt_refused")),
@@ -583,9 +610,19 @@ async fn each_juice_failure_reaches_the_caller_as_its_own_outcome() {
 
     // Too many jobs, then a wait that runs out.
     juice.set_max_active(1).set_checks_to_finish(3);
-    let first = call(&mut mcp, "orc.tool.juice.create_generation", create.clone()).await;
+    let first = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        create.clone(),
+    )
+    .await;
     let id = first["result"]["id"].as_str().unwrap().to_owned();
-    let out = call(&mut mcp, "orc.tool.juice.create_generation", create.clone()).await;
+    let out = call(
+        &mut desktop,
+        "orc.tool.juice.create_generation",
+        create.clone(),
+    )
+    .await;
     assert_eq!(
         (&out["status"], &out["outcome"]),
         (&json!("failed"), &json!("too_many_jobs")),
