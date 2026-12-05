@@ -9,11 +9,12 @@ use tamma_core::ErrorCode;
 fn malformed_parameters_cannot_commit_connector_effects() {
     let fx = common::Fx::new();
     for method in METHODS {
-        let err = fx
+        let code = fx
             .svc
             .call(method, "test", json!("invalid parameters"))
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidParams, "{method}: {err}");
+            .err()
+            .map(|err| err.code);
+        assert_eq!(code, Some(ErrorCode::InvalidParams), "{method}");
     }
     assert!(fx.events.lock().unwrap().is_empty());
 }
