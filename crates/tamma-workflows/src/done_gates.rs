@@ -835,6 +835,32 @@ pub(crate) fn needs_command_confirmation(request: &Value) -> bool {
         .is_some_and(|commands| !commands.is_empty())
 }
 
+/// Keep change requests from a repair reply. Checks the person attested to are
+/// recorded against the original revision by `answers`.
+pub(crate) fn remediation_feedback(request: &Value, note: &str) -> String {
+    static MANUAL_CHECK: OnceLock<Regex> = OnceLock::new();
+    let manual_check = MANUAL_CHECK.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:i\s+)?(?:manually\s+)?(?:checked|tested|verified|confirmed)\b")
+            .expect("manual check pattern")
+    });
+    note.split_inclusive(['.', ';', '!', '?', '\n'])
+        .filter(|sentence| {
+            if needs_command_confirmation(request) && confirms_commands(sentence) {
+                return false;
+            }
+            !(manual_check.is_match(sentence)
+                && request["criteria_missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|id| affirmed(sentence).iter().any(|s| names_criterion(id, s))))
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 /// The answers people gave to this run's not-done questions. A reply to "check again" whose
 /// note names a criterion's id records a manual check of it; a note that says "confirm"
 /// allows the commands that question listed, for the commit it named.
@@ -1328,6 +1354,27 @@ pub(crate) fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remediation_feedback_keeps_changes_and_leaves_confirmations_to_the_done_gates() {
+        let request = json!({"needs_confirmation": ["cmd-digest"], "criteria_missing": ["AC-1"]});
+        assert_eq!(remediation_feedback(&request, "\n  "), "");
+        assert_eq!(
+            remediation_feedback(&request, "I confirm the command. I checked AC-1 by hand."),
+            ""
+        );
+        assert_eq!(
+            remediation_feedback(
+                &request,
+                "I confirm the command. I checked AC-1 by hand. Keep the original error text."
+            ),
+            "Keep the original error text."
+        );
+        assert_eq!(
+            remediation_feedback(&request, "Fix AC-1. Keep the original error text."),
+            "Fix AC-1. Keep the original error text."
+        );
+    }
 
     const DOC: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Given admins, when they export, then a file arrives.\n\n## Out of scope\n\n- PDF\n";
 

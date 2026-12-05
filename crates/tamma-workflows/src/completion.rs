@@ -672,6 +672,21 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
     Ok(sources)
 }
 
+pub(crate) fn record_input(
+    conn: &Connection,
+    workflow_id: &str,
+    input_id: &str,
+    text: &str,
+    at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO completion_inputs (workflow_id,input_id,text,created_at)
+         SELECT workflow_id,?2,?3,?4 FROM workflows WHERE workflow_id=?1",
+        params![workflow_id, input_id, tamma_core::redact::redact(text), at],
+    )?;
+    Ok(())
+}
+
 // A completion repair starts at the landed commit. Verify the whole delivery against the
 // original base so tests and criteria satisfied by the first merge still count.
 pub(crate) fn comparison_base<'a>(
@@ -1381,19 +1396,7 @@ impl Workflows {
 
     /// Preserve operator input sent directly to a workflow-owned provider turn.
     pub fn record_turn_input(&self, workflow: &str, input_id: &str, text: &str) -> Result<()> {
-        self.tx(|tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO completion_inputs (workflow_id,input_id,text,created_at)
-                        SELECT workflow_id,?2,?3,?4 FROM workflows WHERE workflow_id=?1",
-                params![
-                    workflow,
-                    input_id,
-                    tamma_core::redact::redact(text),
-                    self.now()
-                ],
-            )?;
-            Ok(())
-        })
+        self.tx(|tx| record_input(tx, workflow, input_id, text, &self.now()))
     }
 
     /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
@@ -2404,9 +2407,9 @@ impl Workflows {
                         "When present, Approved requirements, the original request and subsequent steering ",
                         "messages are the authoritative specification. Earlier clarification answers are ",
                         "supporting context. Mark an earlier answer done when the approved requirements ",
-                        "incorporate it or the implementation satisfies its intent, including equivalent ",
-                        "wording (Sort A→Z and Sort A to Z when the latter was approved) and choices ",
-                        "delegated to the implementer's best judgment (such as data-testid names). ",
+                        "incorporate it or the implementation satisfies its intent. Honor minor punctuation ",
+                        "or wording variations settled by the approved requirements, and accept choices ",
+                        "the person explicitly left to the implementer's judgment. ",
                         "Do not fail an earlier answer as a conflicting duplicate of an approved choice. ",
                         "Mark an item false only when a real requested capability, behavior, bug fix or ",
                         "explicit requirement is missing, broken or unverified in the landed result. ",

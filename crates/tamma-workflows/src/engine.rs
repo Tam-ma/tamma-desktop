@@ -921,9 +921,11 @@ fn revisit_implementation_tx(
 pub(crate) fn start_completion_remediation(
     tx: &Connection,
     wf: &WorkflowRow,
-    request: &Value,
+    bookmark: &crate::tasks::Bookmark,
     feedback: Option<&str>,
+    now: &str,
 ) -> Result<bool> {
+    let request = &bookmark.request;
     let gap = |id: &str| {
         request["failed_checks"]
             .as_array()
@@ -989,8 +991,12 @@ pub(crate) fn start_completion_remediation(
         "summary": "The landed result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
         "issues": issues,
     });
-    if let Some(feedback) = feedback.map(str::trim).filter(|s| !s.is_empty()) {
-        review[crate::ports::PERSON_FEEDBACK] = json!(crate::ports::person_feedback(feedback));
+    let steering = feedback
+        .map(|note| crate::done_gates::remediation_feedback(request, note))
+        .filter(|note| !note.is_empty())
+        .map(|note| crate::ports::person_feedback(&note));
+    if let Some(note) = &steering {
+        review[crate::ports::PERSON_FEEDBACK] = json!(note);
     }
     let previous = wf.outputs.get("completion_remediation");
     let generation = wf.generation + 1;
@@ -1026,20 +1032,26 @@ pub(crate) fn start_completion_remediation(
             "pending_review_id": format!("completion-repair-{generation}"),
             "pending_review": review,
             "fixes": implement["fixes"],
-            "fix_authors": implement["fix_authors"],
+            "fix_authors": implementation_authors(implement).into_iter()
+                .map(|(id, model)| json!({"provider_instance_id": id, "model": model}))
+                .collect::<Vec<_>>(),
+            "devrun_authors": implement["devrun_authors"],
         }),
     );
-    outputs.insert("completion_remediation".into(), json!({
-        "source_generation": previous.and_then(|r| r["source_generation"].as_i64()).unwrap_or(wf.generation),
-        "revision": revision,
-        "integration_branch": base_branch,
-        "comparison_base": base,
-        "previous_worktree_id": implement["worktree_id"],
-        "previous_head": implement["head"],
-        "mode": merge["mode"],
-        "settled_reviews": settlements,
-    }));
-    tx.execute(
+    outputs.insert(
+        "completion_remediation".into(),
+        json!({
+            "source_generation": source_generation(wf),
+            "revision": revision,
+            "integration_branch": base_branch,
+            "comparison_base": base,
+            "previous_worktree_id": implement["worktree_id"],
+            "previous_head": implement["head"],
+            "mode": merge["mode"],
+            "settled_reviews": settlements,
+        }),
+    );
+    let changed = tx.execute(
         "UPDATE workflows SET outputs=?2, accepted=?3, stage_index=?4, generation=?5
          WHERE workflow_id=?1 AND status='running' AND generation=?6",
         params![
@@ -1051,6 +1063,12 @@ pub(crate) fn start_completion_remediation(
             wf.generation
         ],
     )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    if let Some(note) = &steering {
+        crate::completion::record_input(tx, &wf.workflow_id, &bookmark.bookmark_id, note, now)?;
+    }
     let updated = load_workflow(tx, &wf.workflow_id)?;
     sub_thread(
         tx,
@@ -1072,6 +1090,44 @@ pub(crate) fn start_completion_remediation(
         }),
     )?;
     Ok(true)
+}
+
+/// Authors of the whole reviewed change, including older turns when a repair starts from
+/// the landed commit. Keep account/model pairs aligned even in legacy output with no model.
+fn implementation_authors(state: &Value) -> Vec<(String, String)> {
+    let mut authors: Vec<(String, String)> = Vec::new();
+    let mut add = |id: &str, model: &str| {
+        if !authors
+            .iter()
+            .any(|(a, m)| a.eq_ignore_ascii_case(id) && m == model)
+        {
+            authors.push((id.to_owned(), model.to_owned()));
+        }
+    };
+    for step in [&state["red"], &state["green"]]
+        .into_iter()
+        .chain(state["fixes"].as_array().into_iter().flatten())
+        .chain(state["fix_authors"].as_array().into_iter().flatten())
+        .chain(state["devrun_authors"].as_array().into_iter().flatten())
+    {
+        if let Some(id) = step["provider_instance_id"].as_str() {
+            add(id, step["model"].as_str().unwrap_or_default());
+        }
+    }
+    for (index, id) in state["authors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(id) = id.as_str() {
+            add(
+                id,
+                state["author_models"][index].as_str().unwrap_or_default(),
+            );
+        }
+    }
+    authors
 }
 
 struct DriveClaim<'a> {
@@ -2653,7 +2709,7 @@ impl Workflows {
             Ok(c.query_row(
                 "SELECT 1 FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
                    AND gate = ?3 AND json_extract(response, '$.decision') = 'accept'",
-                params![wf.workflow_id, wf.generation, REVIEWER_GATE],
+                params![wf.workflow_id, source_generation(wf), REVIEWER_GATE],
                 |_| Ok(()),
             )
             .optional()?
@@ -4530,7 +4586,7 @@ impl Workflows {
         let output = wf.outputs.get(src);
         let head = output.and_then(|o| o["head"].as_str()).unwrap_or_default();
         let base = output
-            .and_then(|o| o["base_oid"].as_str())
+            .and_then(|o| crate::completion::comparison_base(wf, o))
             .unwrap_or_default();
         const MAX_DIFF: usize = 32 * 1024;
         let diff = output
@@ -6851,27 +6907,8 @@ impl Workflows {
                 .map_err(git_err)?,
         };
         // Who wrote the change, and with which model: the reviewer is chosen against both.
-        let mut authors: Vec<String> = Vec::new();
-        let mut author_models: Vec<String> = Vec::new();
-        for step in [&state["red"], &state["green"]]
-            .into_iter()
-            .chain(state["fixes"].as_array().into_iter().flatten())
-            .chain(state["fix_authors"].as_array().into_iter().flatten())
-            .chain(state["devrun_authors"].as_array().into_iter().flatten())
-        {
-            // One account that wrote with two models is two authors: neither model reviews.
-            if let Some(id) = step["provider_instance_id"].as_str() {
-                let model = step["model"].as_str().unwrap_or_default();
-                if !authors
-                    .iter()
-                    .zip(&author_models)
-                    .any(|(a, m)| a.eq_ignore_ascii_case(id) && m == model)
-                {
-                    authors.push(id.to_owned());
-                    author_models.push(model.to_owned());
-                }
-            }
-        }
+        let (authors, author_models): (Vec<_>, Vec<_>) =
+            implementation_authors(&state).into_iter().unzip();
         let tree = &sealed
             .after
             .as_ref()

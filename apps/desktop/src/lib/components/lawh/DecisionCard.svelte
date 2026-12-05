@@ -143,16 +143,18 @@
   });
 
   function closeMoreMenuOnEscape(event: KeyboardEvent): void {
-    if (event.key !== "Escape" || !moreMenuOpen) return;
+    if (event.key !== "Escape" || !moreMenuOpen || event.defaultPrevented) return;
+    // Bits UI handles Escape on the document first. The fallback only closes this menu
+    // when no modal is open, including when WebKit sends the event outside the portal.
+    if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[aria-modal="true"]:not([hidden]):not([data-state="closed"])')) return;
     event.preventDefault();
-    event.stopPropagation();
     moreMenuOpen = false;
   }
 
   $effect(() => {
     if (!moreMenuOpen) return;
-    window.addEventListener("keydown", closeMoreMenuOnEscape, true);
-    return () => window.removeEventListener("keydown", closeMoreMenuOnEscape, true);
+    window.addEventListener("keydown", closeMoreMenuOnEscape);
+    return () => window.removeEventListener("keydown", closeMoreMenuOnEscape);
   });
 
   $effect(() => {
@@ -260,7 +262,7 @@
     <DropdownMenu.Root bind:open={moreMenuOpen}>
       <DropdownMenu.Trigger type="button" aria-expanded={moreMenuOpen} class="icon-btn !size-6" aria-label={i18n.t("decision.more", { title: displayTitle })}><Icon name="chevronDown" size={13} /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end" preventScroll={false} trapFocus={false}>
+        <DropdownMenu.Content class="z-50 min-w-48 pop-surface p-1 text-xs" align="end" preventScroll={false}>
           <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => act(flags.pinned ? "unpin" : "pin")}>
             <Icon name="target" size={13} />{i18n.t(flags.pinned ? "action.unpin" : "action.pin")}
           </DropdownMenu.Item>

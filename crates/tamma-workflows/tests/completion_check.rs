@@ -423,7 +423,7 @@ impl ChatModel for SortRequirementsChat {
         let acceptance: Value = serde_json::from_str(sources[3].as_str().unwrap()).unwrap();
         assert_eq!(acceptance["answer"]["feedback"], "Keep the sort stable.");
         assert!(instructions.contains("supporting context"));
-        assert!(instructions.contains("Sort A→Z and Sort A to Z"));
+        assert!(instructions.contains("wording variations settled by the approved requirements"));
         CompletionChat::all_done().reply(req)
     }
 }
@@ -515,6 +515,7 @@ fn completion_uses_requirements_and_clarifications_without_gate_confirmations_or
 #[derive(Debug)]
 struct CompletionRepairChat {
     fail_task: bool,
+    feedback: Option<&'static str>,
 }
 
 impl ChatModel for CompletionRepairChat {
@@ -527,8 +528,17 @@ impl ChatModel for CompletionRepairChat {
         let diff = evidence["merged_diff"].as_str().unwrap();
         // The second check still sees the first change.
         assert!(diff.contains("pub fn page_count()"), "{diff}");
-        assert_eq!(evidence["sources"].as_array().unwrap().len(), 1);
         let needs_repair = !diff.contains("pub fn range_error()");
+        let sources = evidence["sources"].as_array().unwrap();
+        let follow_up = self.feedback.filter(|_| !needs_repair);
+        assert_eq!(
+            sources.len(),
+            1 + usize::from(follow_up.is_some()),
+            "{sources:?}"
+        );
+        if let Some(note) = follow_up {
+            assert_eq!(sources[1], note);
+        }
         CompletionChat {
             landing_goal: "local_merge".into(),
             missing_item: (needs_repair && !self.fail_task).then(|| "Keep the RangeError".into()),
@@ -548,10 +558,12 @@ fn checking_again_repairs_landed_ask_and_task_gaps_even_without_feedback() {
         let (h, repo) = Harness::new().with_git();
         let chat = Arc::new(CompletionRepairChat {
             fail_task: failed == "tasks",
+            feedback,
         });
         let wf = open_with_local_forge(&h, None, Some(chat));
         wf.governance_dial_set(json!({"value": 100}), "local:test")
             .unwrap();
+        h.implementer.set_route("original-author", "original-model");
         h.implementer.on(
             ImplementPhase::Green,
             &[
@@ -581,6 +593,7 @@ fn checking_again_repairs_landed_ask_and_task_gaps_even_without_feedback() {
         );
         let id = first["workflow_id"].as_str().unwrap();
         let old_head = git(&repo, &["rev-parse", "HEAD"]);
+        h.implementer.set_route("repair-author", "repair-model");
         let task = common::pending_task(&wf, id);
         let response = common::respond(
             &wf,
@@ -615,6 +628,22 @@ fn checking_again_repairs_landed_ask_and_task_gaps_even_without_feedback() {
             "{diagnosis}"
         );
         assert_eq!(diagnosis["personFeedback"].as_str(), feedback);
+        let reviews: Vec<_> = h
+            .agent
+            .calls()
+            .into_iter()
+            .filter(|call| call.stage_id.as_deref() == Some("diff_review"))
+            .collect();
+        assert_eq!(reviews.len(), 2, "{reviews:?}");
+        let original = &reviews[0];
+        assert_eq!(original.review_authors, ["original-author"]);
+        assert_eq!(original.review_author_models, ["original-model"]);
+        let repair = &reviews[1];
+        assert_eq!(repair.review_authors, ["repair-author", "original-author"]);
+        assert_eq!(
+            repair.review_author_models,
+            ["repair-model", "original-model"]
+        );
         let stages: Vec<_> = h
             .events_of("WORKFLOW.STAGE.COMPLETED")
             .into_iter()

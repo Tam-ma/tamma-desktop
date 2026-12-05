@@ -1073,7 +1073,7 @@ impl Workflows {
                         ) {
                             repaired = p.response == TaskResponse::RequestRevision
                                 && crate::done_gates::by_person(principal)
-                                && crate::engine::start_completion_remediation(tx, &wf, &bm.request, p.feedback.as_deref())?;
+                                && crate::engine::start_completion_remediation(tx, &wf, &bm, p.feedback.as_deref(), &now)?;
                             let retest = confirm_commands
                                 || (crate::done_gates::needs_command_confirmation(&bm.request)
                                     && p.feedback.as_deref().is_some_and(crate::done_gates::confirms_commands))
