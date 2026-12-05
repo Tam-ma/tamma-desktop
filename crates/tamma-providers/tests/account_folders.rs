@@ -309,10 +309,15 @@ exit 1
     };
     let mut config = HubConfig::new(home.join(".tamma/providers"));
     config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+    let (refreshed, done) = std::sync::mpsc::channel();
     let hub = Arc::new(
         ProviderHub::open(
             config,
-            Arc::new(|_| {}),
+            Arc::new(move |event| {
+                if event.event_type == tamma_providers::events::ACCOUNT_MODELS_REFRESHED {
+                    let _ = refreshed.send(event.payload["provider_instance_id"].clone());
+                }
+            }),
             tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
@@ -331,6 +336,13 @@ exit 1
             .unwrap(),
         )
         .unwrap();
+        // Registration refreshes the catalog on a worker. Finish that operation before
+        // isolating the version probes issued by the explicit checks below.
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap(),
+            id
+        );
     }
     let detect = |id: &str| {
         hub.detect(serde_json::from_value(json!({"instance_id": id})).unwrap())
