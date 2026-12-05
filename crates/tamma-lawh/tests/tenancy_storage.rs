@@ -530,3 +530,38 @@ fn scoped_routes_and_arabic_search() {
         json!({"workspace": a, "project": "open", "page": "visible"}),
     );
 }
+
+#[test]
+fn invalid_file_uploads_leave_the_declared_file_available_to_stage() {
+    let h = H::new();
+    let body = page("fixture", &[]);
+    let start=h.call("alice","lawh.publish_start",json!({"page":"staged","title":"Fixture","files":[{"path":"index.html","size":body.len(),"sha256":sha_hex(body.as_bytes())}]}));
+    let id = &start["uploadId"];
+    for (mut params, message) in [
+        (json!({"content":"a"}), "upload needs path"),
+        (
+            json!({"path":"index.html","content_base64":"!!"}),
+            "not valid base64",
+        ),
+        (
+            json!({"path":"undeclared.html","content":"a"}),
+            "not declared",
+        ),
+        (
+            json!({"path":"index.html","content":"a","content_base64":"YQ=="}),
+            "exactly one",
+        ),
+    ] {
+        params["upload_id"] = id.clone();
+        let err = h.err("alice", "lawh.publish_upload", params);
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains(message), "{err}");
+    }
+    h.call(
+        "alice",
+        "lawh.publish_upload",
+        json!({"upload_id":id,"path":"index.html","content":body}),
+    );
+    let committed = h.call("alice", "lawh.publish_commit", json!({"upload_id":id}));
+    assert_eq!(committed["version"], 1);
+}
