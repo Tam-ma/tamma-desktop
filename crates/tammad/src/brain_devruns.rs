@@ -74,10 +74,14 @@ impl BrainDev {
 
 /// A stage's receipt on the wire. The runtime's receipt already has the cells' shape (closed
 /// values, hashes, Desktop's own counts); the Brain client refuses anything outside it.
-pub(crate) fn wire_receipt(r: &StepReceipt) -> Result<WireReceipt> {
+///
+/// Both types are in this build: every field and enum variant of `tamma_workflows`'
+/// `StepReceipt` has a field or variant of the same name and type in the Brain client's, so the
+/// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
     serde_json::to_value(r)
         .and_then(serde_json::from_value)
-        .map_err(|_| WorkflowError::internal("the step's receipt does not fit the cell"))
+        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
 
 /// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
@@ -229,7 +233,7 @@ impl DevBackend for BrainDev {
             run_token: token.to_owned(),
             step_seq,
             stage_id: stage_id.to_owned(),
-            receipt: wire_receipt(receipt)?,
+            receipt: wire_receipt(receipt),
         };
         match self.block(self.service.devrun_next_step(&req)) {
             Ok(r) => Ok(advance(r)),
@@ -367,13 +371,109 @@ mod tests {
             }]),
             ..CodingReceipt::default()
         });
-        let wire = wire_receipt(&r).unwrap();
+        let wire = wire_receipt(&r);
         assert!(wire.debug.as_ref().unwrap().is_closed());
         assert!(wire.coding.as_ref().unwrap().is_closed());
         let v = serde_json::to_value(&wire).unwrap();
         assert_eq!(v["documents"][0]["kind"], "test_report");
         assert!(v["documents"][0].get("summary").is_none());
         assert_eq!(v["coding"]["tests_failed"], 2);
+    }
+
+    /// `wire_receipt`'s invariant: every field and every enum variant converts. The struct
+    /// literals name every field (no `..Default`), so a field added to the runtime's receipt
+    /// stops this test compiling until it is filled here too.
+    #[test]
+    fn every_receipt_field_fits_the_cell() {
+        use tamma_workflows::devruns::receipt::{
+            ActionOutcome, DebugCheck, ExperimentResult, WireQuestion,
+        };
+        let debug = DebugReceipt {
+            verdict: Some("ready".into()),
+            environment: Some("local".into()),
+            questions: Some(vec![WireQuestion {
+                id: Some("q1".into()),
+                text: "q-ab12".into(),
+                options: vec!["option 1".into()],
+            }]),
+            reproduced: Some(true),
+            hypotheses: Some(vec![HypothesisRef {
+                id: "h1".into(),
+                rank: 1,
+            }]),
+            results: Some(vec![ExperimentResult {
+                id: "h1".into(),
+                result: "confirmed".into(),
+                predicted: true,
+                variables: 1,
+            }]),
+            repro_passed: Some(true),
+            masking: Some(vec!["catch_all".into()]),
+            matches_root_cause: Some(true),
+            checks: Some(vec![DebugCheck {
+                check: "logs".into(),
+                status: "done".into(),
+                commands: 2,
+            }]),
+            evidence: Some("enough".into()),
+            instrumentation_added: Some(true),
+            instrumentation: Some("removed".into()),
+            sections: Some(vec!["cause".into()]),
+        };
+        let coding = CodingReceipt {
+            checks: Some(vec![CodingCheck {
+                id: "acceptance".into(),
+                status: "done".into(),
+                evidence: format!("sha256:{}", "a".repeat(64)),
+            }]),
+            tests_written: Some(2),
+            tests_failed: Some(0),
+            fail_reason: Some("none".into()),
+            red_tests_sha256: Some("b".repeat(64)),
+            red_change_reason: Some("spec_changed".into()),
+        };
+        let kinds = [
+            DocKind::Plan,
+            DocKind::Patch,
+            DocKind::Review,
+            DocKind::TestReport,
+            DocKind::Summary,
+            DocKind::Other,
+        ];
+        let statuses = [
+            Status::Succeeded,
+            Status::Failed,
+            Status::NeedsRevision,
+            Status::Blocked,
+        ];
+        let actions = [
+            ActionOutcome::Done,
+            ActionOutcome::NeedsApproval,
+            ActionOutcome::Denied,
+        ];
+        for (i, status) in statuses.into_iter().enumerate() {
+            let r = StepReceipt {
+                status,
+                documents: kinds.iter().map(|k| DocSummary::of(*k, "text")).collect(),
+                tests_passed: Some(true),
+                lint_passed: Some(false),
+                review_approved: Some(true),
+                action_outcome: Some(actions[i % actions.len()]),
+                debug: Some(debug.clone()),
+                coding: Some(coding.clone()),
+            };
+            let wire = wire_receipt(&r);
+            assert_eq!(wire.documents.len(), kinds.len());
+            assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
+            assert_eq!(
+                wire.coding.as_ref().unwrap().red_change_reason,
+                coding.red_change_reason
+            );
+            assert_eq!(
+                serde_json::to_value(&r).unwrap()["status"],
+                serde_json::to_value(&wire).unwrap()["status"]
+            );
+        }
     }
 
     #[test]

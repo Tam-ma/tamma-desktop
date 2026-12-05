@@ -1573,10 +1573,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 .block_on(self.service.run_from_chat(params, exec)),
         }
         .map_err(workflow_error)?;
-        run["run_id"]
+        // `run_with_executor` builds this answer in this process: either its own `json!` with
+        // the started run's `String` id, or, on a replay, `run_status` over the stored
+        // `RunRecord`, whose `run_id` is a `String` too.
+        Ok(run["run_id"]
             .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| tamma_workflows::WorkflowError::invalid("Missing run ID"))
+            .expect("a started Brain run always carries its run_id")
+            .to_owned())
     }
 
     fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {

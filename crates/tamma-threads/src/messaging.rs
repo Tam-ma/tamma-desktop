@@ -186,11 +186,20 @@ impl Threads {
     pub fn agent_identity(&self, token: &str) -> Result<(String, String)> {
         let token = AgentToken(token.to_owned());
         let sender = self.read(|c| token.resolve(c))?;
-        // `agent_tokens.thread_id` and `project_id` are NOT NULL, so a resolved token has both.
-        Ok((
-            sender.thread_id.unwrap_or_default(),
-            sender.project.unwrap_or_default(),
-        ))
+        // `agent_tokens.thread_id` and `project_id` are NOT NULL but may hold `''`: a blank
+        // thread is an invalid token and a blank project is unbound, as `agent_session_info`
+        // and `caller_project` treat them.
+        let thread_id = sender
+            .thread_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
+            })?;
+        let project_id = sender
+            .project
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| ThreadsError::denied("agent token is not bound to a project"))?;
+        Ok((thread_id, project_id))
     }
 
     /// Full running-attempt session identity for an `agent_token` (thread, attempt, project,
