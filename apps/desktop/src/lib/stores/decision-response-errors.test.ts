@@ -60,8 +60,7 @@ describe("task documents", () => {
     expect(store.state.decisions[0]).toMatchObject({ documentType: "review", documentBody: { title: "Release" } });
   });
 
-  // BUG: a document read started on a pending card can undo the confirmed answer for that card.
-  it.fails("keeps a confirmed task answer when its earlier document read finishes", async () => {
+  it("keeps a confirmed task answer when its earlier document read finishes", async () => {
     const store = new DaemonStore();
     const id = "task-review";
     store.state.decisions = [{ ...card(id), documentId: "doc" }];

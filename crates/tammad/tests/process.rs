@@ -135,8 +135,8 @@ fn status_and_stop_subcommands() {
     assert_eq!(first_line(&mut daemon)["status"], "ready");
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
         .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
-        .args(["status", "--home"])
-        .arg(home.dir.path())
+        .env(tamma_core::paths::TAMMA_HOME_ENV, home.dir.path())
+        .arg("status")
         .output()
         .unwrap();
     assert!(out.status.success());

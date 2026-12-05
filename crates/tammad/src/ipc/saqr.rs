@@ -627,17 +627,8 @@ impl SaqrPeerTransport {
             }
             Err(e) => return saqr_failure(&e),
         };
-        let device_id = target.device_id.clone();
         let auth_failure = std::cell::RefCell::new(None);
-        let auth = |htu: &str| {
-            rt.peer_relay_auth(&device_id, htu).map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    let message = e.message.clone();
-                    *auth_failure.borrow_mut() = Some(e);
-                    message.into()
-                },
-            )
-        };
+        let auth = |htu: &str| relay_auth(rt, &target.device_id, htu, &auth_failure);
         let sent = self.runtime.block_on(send_peer_via_relay(
             RelayPeerSend {
                 base: &base,
@@ -706,16 +697,7 @@ impl SaqrPeerTransport {
                     &receipt_bytes,
                 ) {
                     Ok(receipt) => {
-                        let acked_at = receipt["result"]["acked_at"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                receipt["committedAt"].as_u64().map(|ms| {
-                                    tamma_workflows::service::rfc3339_ms(
-                                        i64::try_from(ms).unwrap_or(i64::MAX),
-                                    )
-                                })
-                            });
+                        let acked_at = receipt_time(&receipt);
                         RemoteDelivery::Delivered {
                             computer_name: peer.label,
                             acked_at,
@@ -823,6 +805,31 @@ enum PeerWire {
     Unreachable(String),
 }
 
+/// Timestamp returned to the sending project once the peer receipt has been verified.
+fn receipt_time(receipt: &Value) -> Option<String> {
+    receipt["result"]["acked_at"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            receipt["committedAt"].as_u64().map(|ms| {
+                tamma_workflows::service::rfc3339_ms(i64::try_from(ms).unwrap_or(i64::MAX))
+            })
+        })
+}
+
+fn relay_auth(
+    rt: &Saqr,
+    device: &str,
+    htu: &str,
+    failure: &std::cell::RefCell<Option<SaqrError>>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    rt.peer_relay_auth(device, htu).map_err(|e| {
+        let message = e.message.clone();
+        *failure.borrow_mut() = Some(e);
+        message.into()
+    })
+}
+
 /// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
 fn saqr_failure(e: &SaqrError) -> PeerWire {
     match e.code {
@@ -875,7 +882,7 @@ fn peer_command_id(
 
 impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
     fn local_computer_name(&self) -> String {
-        tamma_saqr::util::computer_name().unwrap_or_else(|| "This computer".to_owned())
+        computer_label(tamma_saqr::util::computer_name())
     }
 
     fn verify_peer(&self, to_device_id: &str) -> Result<String, (String, String)> {
@@ -987,6 +994,19 @@ fn pick_peer_route(
     .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE})))
 }
 
+fn computer_label(os_name: Option<String>) -> String {
+    os_name.unwrap_or_else(|| "This computer".into())
+}
+
+async fn pairing_task<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, SaqrError> + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
+        .map_err(rpc_error)
+}
+
 async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError> {
     let uri = raw["uri"]
         .as_str()
@@ -999,7 +1019,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
     let route = pick_peer_route(&qr, explicit_route.as_deref())?;
 
     let host_for_owner = host.clone();
-    let (local_host_id, local_owner) = tokio::task::spawn_blocking(move || {
+    let (local_host_id, local_owner) = pairing_task(move || {
         let rt = host_for_owner.runtime()?;
         let owner = host_for_owner.sync_owner(&rt);
         let Some(owner) = owner else {
@@ -1010,9 +1030,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         };
         Ok((rt.host_id()?, owner))
     })
-    .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
-    .map_err(rpc_error)?;
+    .await?;
 
     if qr.host_id == local_host_id {
         return Err(RpcError::new(
@@ -1056,7 +1074,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         .map_err(rpc_error)?;
 
     let peer_keys = tamma_saqr::keys::DeviceKeys::generate();
-    let local_label = tamma_saqr::util::computer_name().unwrap_or_else(|| "This computer".into());
+    let local_label = computer_label(tamma_saqr::util::computer_name());
     let expires_at = qr.expires_at_ms;
     let remote_host_id = qr.host_id.clone();
     let pairing = tamma_saqr::client::PairingClient::new(
@@ -1259,7 +1277,7 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
     let label = custom_label.unwrap_or_else(|| "Paired computer".to_owned());
 
     let host_for_reg = host.clone();
-    let registered = tokio::task::spawn_blocking(move || {
+    let registered = pairing_task(move || {
         let rt = host_for_reg.runtime()?;
         let _ = host_for_reg.sync_owner(&rt);
         rt.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
@@ -1278,9 +1296,7 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
             relay_signing_seed: Some(&relay_seed),
         })
     })
-    .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
-    .map_err(rpc_error)?;
+    .await?;
 
     if let Ok(mut map) = host.pending_peer_pairs.lock() {
         map.remove(&pairing_id);

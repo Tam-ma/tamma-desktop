@@ -865,31 +865,29 @@ fn classify_step_with_inner(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
-    if calls.is_empty() {
+    let Some((first, rest)) = calls.split_first() else {
         return unknown_classification(1);
-    }
+    };
     let mut child_ctx = ctx.clone();
     child_ctx.log_fallbacks = false;
 
-    let mut best: Option<Classification> = None;
-    let mut total_parts: u16 = 0;
-    let mut any_elevated = false;
-    let mut any_opaque = false;
-    let mut total_unknown: u16 = 0;
+    let mut winner = classify_call_with_map(matrix, &child_ctx, first, map, resolver);
+    let mut total_parts: u16 = winner.parts.max(1);
+    let mut any_elevated = winner.elevated;
+    let mut any_opaque = winner.opaque_wrapper;
+    let mut total_unknown: u16 = winner.facts_unknown;
 
-    for call in calls {
-        let mut c = classify_call_with_map(matrix, &child_ctx, call, map, resolver);
+    for call in rest {
+        let c = classify_call_with_map(matrix, &child_ctx, call, map, resolver);
         total_parts = total_parts.saturating_add(c.parts.max(1));
         any_elevated |= c.elevated;
         any_opaque |= c.opaque_wrapper;
         total_unknown = total_unknown.saturating_add(c.facts_unknown);
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
-            c.parts = total_parts;
-            best = Some(c);
+        if c.level > winner.level {
+            winner = c;
         }
     }
 
-    let mut winner = best.unwrap_or_else(|| unknown_classification(1));
     winner.parts = total_parts.max(1);
     winner.elevated = any_elevated;
     winner.opaque_wrapper = any_opaque;

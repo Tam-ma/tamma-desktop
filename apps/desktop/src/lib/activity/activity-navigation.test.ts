@@ -92,8 +92,7 @@ describe("activity navigation", () => {
     expect(screen.queryByText("Proceed")).toBeNull();
   });
 
-  // BUG: the status chip for an earlier step stays beside the new step until its state arrives.
-  it.fails("removes the previous step's outcome while the new state loads", async () => {
+  it("removes the previous step's outcome while the new state loads", async () => {
     vi.spyOn(daemon, "call").mockImplementation(async op => {
       if (op.op === "activity_replay") return { steps: [event, { ...event, seq: 2, id: "two", title: "Next step starts" }] };
       if (op.op === "activity_replay_state" && op.seq === "1") return { run: { id: "run", status: "Stopped" } };

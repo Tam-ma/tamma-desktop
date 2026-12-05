@@ -69,3 +69,135 @@ fn fragmented_event_survives_interleaved_ping_and_pong() {
     assert_eq!(&pong[..2], &[0x8a, 0x81]);
     assert_eq!(pong[6] ^ pong[2], b'k');
 }
+
+#[test]
+fn cdp_endpoint_format_errors_distinguish_missing_and_invalid_ports() {
+    for (endpoint, reason) in [
+        ("ws://[::1", "IPv6"),
+        ("ws://[::1]/page", "port missing"),
+        ("ws://localhost/page", "port missing"),
+        ("ws://127.0.0.1:xyz/page", "invalid CDP port"),
+    ] {
+        assert!(parse_loopback_ws_url(endpoint)
+            .unwrap_err()
+            .message
+            .contains(reason));
+    }
+}
+
+#[test]
+fn commands_accept_an_empty_result_and_surface_decoding_and_disconnect_errors() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let mut client = CdpClient::from_test_socket(socket).unwrap();
+    let msg = br#"{"id":1}"#;
+    peer.write_all(&[0x81, msg.len() as u8]).unwrap();
+    peer.write_all(msg).unwrap();
+    assert_eq!(
+        client.send(None, "Page.enable", json!({})).unwrap(),
+        json!({})
+    );
+    peer.write_all(&[0x81, 1, b'{']).unwrap();
+    assert!(client
+        .send(None, "Page.enable", json!({}))
+        .unwrap_err()
+        .message
+        .contains("invalid JSON"));
+    client.writer.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(client
+        .send(None, "Page.enable", json!({}))
+        .unwrap_err()
+        .message
+        .contains("write failed"));
+}
+
+#[test]
+fn connection_setup_reports_connect_and_header_read_errors() {
+    let error = CdpClient::connect("ws://127.0.0.1:0/", Duration::ZERO)
+        .err()
+        .unwrap();
+    assert!(error.message.contains("CDP connect failed"));
+    let err = read_http_headers(&mut std::io::repeat(0).take(0)).unwrap_err();
+    assert!(err.message.contains("closed during handshake"));
+    struct Closed;
+    impl Read for Closed {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    assert!(read_http_headers(&mut Closed)
+        .unwrap_err()
+        .message
+        .contains("handshake read failed"));
+    assert!(resolve_loopback("192.0.2.1", 80)
+        .unwrap_err()
+        .message
+        .contains("did not resolve to loopback"));
+    assert!(resolve_loopback("bad\0host", 80)
+        .unwrap_err()
+        .message
+        .contains("resolve"));
+}
+
+#[test]
+fn declared_frame_larger_than_the_limit_is_refused_before_a_body_is_read() {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let mut client = CdpClient::from_test_socket(socket).unwrap();
+    client.read_buf.extend_from_slice(&[0x81, 127]);
+    client
+        .read_buf
+        .extend_from_slice(&(MAX_FRAME_BYTES as u64 + 1).to_be_bytes());
+    assert!(client
+        .try_pop_frame()
+        .unwrap_err()
+        .message
+        .contains("size limit"));
+}
+
+#[test]
+fn handshake_reports_a_writer_that_disconnects_before_or_during_flush() {
+    struct BrokenWriter {
+        before_flush: bool,
+    }
+    impl Write for BrokenWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.before_flush {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(b.len())
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    for (before_flush, stage) in [(true, "write"), (false, "flush")] {
+        let err =
+            write_upgrade_request(&mut BrokenWriter { before_flush }, "localhost", 80, "/tab")
+                .unwrap_err();
+        assert!(err.message.contains(&format!("handshake {stage} failed")));
+    }
+}
+
+#[test]
+fn socket_setup_stops_at_the_first_rejected_operation() {
+    for (stop, stage) in [
+        (0, "set_read_timeout"),
+        (1, "set_write_timeout"),
+        (2, "clone tcp stream"),
+    ] {
+        let next = std::cell::Cell::new(0);
+        let step = || {
+            let n = next.get();
+            next.set(n + 1);
+            if n == stop {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        };
+        let err = prepare_socket(step, step, step).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::Internal);
+        assert!(err.message.starts_with(stage));
+        assert_eq!(next.get(), stop + 1);
+    }
+}

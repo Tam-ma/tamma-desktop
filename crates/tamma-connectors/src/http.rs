@@ -654,6 +654,10 @@ pub fn encode_segment(raw: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/http_recovery.rs"]
+mod http_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

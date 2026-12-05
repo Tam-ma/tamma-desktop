@@ -167,3 +167,36 @@ fn xcode_bridge_discovery_reports_the_reason_tool_listing_is_unavailable() {
         assert!(runner.calls().is_empty());
     }
 }
+
+#[test]
+fn planning_simulator_commands_validates_the_target_before_execution() {
+    use tamma_computer_use::xcode::{parse_diagnostics, plan, XcodeCommand};
+    assert!(plan(None, &XcodeCommand::Clean, &[], &[])
+        .unwrap_err()
+        .message
+        .contains("target"));
+    let launch = |udid: &str, id: &str| {
+        plan(
+            None,
+            &XcodeCommand::SimLaunch {
+                udid: udid.into(),
+                bundle_id: id.into(),
+            },
+            &[],
+            &[],
+        )
+    };
+    assert!(launch("beef-1234", "org.example.app").is_ok());
+    for (id, bundle) in [("zz", "org.example.app"), ("beef-1234", "two words")] {
+        assert_eq!(
+            launch(id, bundle).unwrap_err().kind,
+            tamma_computer_use::ErrorKind::Invalid
+        );
+    }
+    let report = parse_diagnostics("folder:source.swift:7: warning: deprecated");
+    assert_eq!(
+        report.diagnostics[0].file.as_deref(),
+        Some("folder:source.swift")
+    );
+    assert_eq!(report.diagnostics[0].line, Some(7));
+}

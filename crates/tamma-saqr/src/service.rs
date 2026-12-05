@@ -380,17 +380,20 @@ fn emit(
     device_id: Option<&str>,
 ) -> Result<()> {
     debug_assert!(EVENT_TYPES.contains(&event_type), "{event_type}");
-    let mut tags = Vec::new();
-    if let Some(d) = device_id {
-        tags.push(("deviceId".to_owned(), d.to_owned()));
-    }
+    let tags = match device_id {
+        Some(d) => Value::Array(vec![Value::Array(vec![
+            Value::String("deviceId".to_owned()),
+            Value::String(d.to_owned()),
+        ])]),
+        None => Value::Array(Vec::new()),
+    };
     conn.execute(
         "INSERT INTO outbox (event_key, event_type, payload, tags) VALUES (?1, ?2, ?3, ?4)",
         params![
             uuid::Uuid::now_v7().to_string(),
             event_type,
             payload.to_string(),
-            serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into())
+            tags.to_string()
         ],
     )?;
     Ok(())
@@ -2734,7 +2737,11 @@ impl Saqr {
             None
         };
         let now = self.now();
+        // Acquire locks in canonical order (`conn` -> `mem` -> `identity`) before mutating SQLite
+        // so a poisoned in-memory lock fails without persisting a partial restore.
         let mut conn = self.db()?;
+        let mut mem = self.mem()?;
+        let mut identity = self.identity.write().map_err(|_| poisoned())?;
         let tx = conn.transaction()?;
         let old_epoch: i64 = tx.query_row(
             "SELECT identity_epoch FROM host_identity WHERE id = 1",
@@ -2834,18 +2841,17 @@ impl Saqr {
         )?;
         let sync = allowlist_sync(&tx, allowlist_generation)?;
         tx.commit()?;
-        let sessions_closed = {
-            let mut mem = self.mem()?;
-            let n = mem.sessions.len();
-            mem.sessions.clear();
-            mem.replay = ReplayCache::new(
-                self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
-                1024,
-                4096,
-            );
-            n
-        };
-        *self.identity.write().map_err(|_| poisoned())? = bundle.identity;
+        let sessions_closed = mem.sessions.len();
+        mem.sessions.clear();
+        mem.replay = ReplayCache::new(
+            self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
+            1024,
+            4096,
+        );
+        *identity = bundle.identity;
+        drop(identity);
+        drop(mem);
+        drop(conn);
         let mut out = preview;
         out["identityEpoch"] = json!(identity_epoch);
         out["routingEpoch"] = json!(routing_epoch);
@@ -2986,6 +2992,9 @@ fn restrict_dir(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn restrict_dir(_path: &std::path::Path) {}
+
+#[cfg(test)]
+mod storage_failure_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

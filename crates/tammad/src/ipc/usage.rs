@@ -170,6 +170,34 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_usage_reader_preserves_the_last_committed_total() {
+        if !crate::test_support::isolated(|_| {}) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(
+            &dir.path().join("t.db"),
+            &dir.path().join("blobs"),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let event = NewEvent::new(
+            EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED).unwrap(),
+            record("one", "reviewer", None, Some(12)),
+        );
+        store.append(AppendRequest::events(vec![event])).unwrap();
+        let saved = turn_records(&store).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(std::thread::spawn(|| {
+            let _cache = record_cache();
+            panic!("fixture reader stopped");
+        })
+        .join()
+        .is_err());
+        assert!(Arc::ptr_eq(&saved, &turn_records(&store).unwrap()));
+    }
+
+    #[test]
     fn totals_and_turns_read_the_stored_records() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_at(

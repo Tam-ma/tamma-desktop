@@ -13,6 +13,7 @@ fn activity_shows_the_action_label_for_each_recorded_decision() {
         ("fs.write.agent_permissions", "Edit agent permission files"),
         ("shell.run", "Run a command"),
         ("shell.run.elevated", "Run an administrator command"),
+        ("shell.run.unsandboxed", "Run a command without the sandbox"),
         ("shell.run.sandboxed", "Run a sandboxed command"),
         ("test.run", "Run tests"),
         ("git.read", "Check repository state"),

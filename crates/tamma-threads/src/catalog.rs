@@ -268,11 +268,9 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
 
 /// Atomic write of `local.toml` (temp file + rename, `0600`).
 fn write_local(repo: &Path, doc: &Value) -> Result<()> {
+    let dir = config::local_dir(repo);
     let path = config::local_path(repo);
-    let dir = path
-        .parent()
-        .ok_or_else(|| ThreadsError::internal("local config has no parent directory"))?;
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(&dir)?;
     let body = config::to_toml(doc).map_err(|e| {
         ThreadsError::invalid(format!("local config cannot be written as TOML: {e}"))
     })?;
@@ -712,14 +710,16 @@ impl Threads {
                 }
             }
         }
-        if !matches!(scope, "local" | "runtime") {
-            return Err(ThreadsError::invalid("scope must be local or runtime"));
-        }
-        if scope == "local" && repo.is_none() {
-            return Err(ThreadsError::invalid(
-                "scope `local` needs repo_path (local.toml lives in the repository)",
-            ));
-        }
+        let local_repo = match (scope, repo) {
+            ("local", Some(r)) => Some(r),
+            ("local", None) => {
+                return Err(ThreadsError::invalid(
+                    "scope `local` needs repo_path (local.toml lives in the repository)",
+                ));
+            }
+            ("runtime", _) => None,
+            _ => return Err(ThreadsError::invalid("scope must be local or runtime")),
+        };
         let _guard = self.config_lock.lock().unwrap_or_else(|p| p.into_inner());
         let key = project_key(repo);
         let current_gen = self.read(|c| generation(c, &key))?;
@@ -738,10 +738,8 @@ impl Threads {
         let touches_decisions = edits
             .iter()
             .any(|e| e.path == "decisions" || e.path.starts_with("decisions."));
-        if scope == "local" {
-            let mut doc = repo
-                .map(|r| config::load_local(r).doc)
-                .unwrap_or_else(|| json!({}));
+        if let Some(local_repo) = local_repo {
+            let mut doc = config::load_local(local_repo).doc;
             if !doc.is_object() {
                 doc = json!({});
             }
@@ -828,10 +826,8 @@ impl Threads {
         };
         // Side effect (file write) first for `local`, then the activation commit; a crash in
         // between leaves a valid file that the next resolve picks up.
-        if scope == "local" {
-            if let (Some(repo), Some(doc)) = (repo, &candidate.local_candidate) {
-                write_local(repo, doc)?;
-            }
+        if let (Some(local_repo), Some(doc)) = (local_repo, &candidate.local_candidate) {
+            write_local(local_repo, doc)?;
         }
         let new_gen = current_gen + 1;
         let paths: Vec<String> = edits.iter().map(|e| e.path.clone()).collect();

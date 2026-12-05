@@ -91,3 +91,86 @@ fn manager_folders_use_the_resolvers_xdg_setting_for_mise() {
         .known_dirs()
         .contains(&dir.path().join("mise/shims")));
 }
+
+#[test]
+fn the_current_integration_binary_is_recognized_before_any_keychain_operation() {
+    use tamma_core::os_keychain::{is_test_binary_path, is_test_harness};
+    let exe = std::env::current_exe().unwrap();
+    assert!(is_test_binary_path(&exe), "{}", exe.display());
+    assert!(is_test_harness());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_gui_launch_chooses_the_configured_shell_or_the_default_zsh() {
+    use std::path::Path;
+    use tamma_core::tool_path::Resolver;
+    const CASE: &str = "TAMMA_TEST_GUI_SHELL";
+    if let Ok(expected) = std::env::var(CASE) {
+        let resolver = Resolver::from_process(&[], None).unwrap();
+        assert_eq!(resolver.shell.as_deref(), Some(Path::new(&expected)));
+        return;
+    }
+    for shell in [Some("/bin/bash"), None] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "a_gui_launch_chooses_the_configured_shell_or_the_default_zsh",
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .env(CASE, shell.unwrap_or("/bin/zsh"))
+            .env_remove("SHELL");
+        if let Some(shell) = shell {
+            child.env("SHELL", shell);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn registry_path_uses_the_process_folder_when_both_registry_scopes_omit_it() {
+    use std::{sync::Arc, time::Duration};
+    use tamma_core::tool_path::{EnvScope, LoginShell, MemoryRegistry, Resolver};
+
+    const CASE: &str = "TAMMA_TEST_REGISTRY_PROCESS_PATH";
+    if std::env::var_os(CASE).is_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "registry_path_uses_the_process_folder_when_both_registry_scopes_omit_it",
+            ])
+            .env(CASE, folder.path())
+            .env("TAMMA_TEST_INSTALL_FOLDER", folder.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let registry = Arc::new(MemoryRegistry::default());
+    registry.set(EnvScope::User, "Path", "%TAMMA_TEST_INSTALL_FOLDER%", true);
+    let resolver = Resolver {
+        inherited: None,
+        home: None,
+        shell: None,
+        npm_prefix: None,
+        excluded: vec![],
+        shell_env: vec![],
+        timeout: Duration::ZERO,
+        registry: Some(registry),
+        windows: None,
+        manager_vars: vec![],
+    };
+    let folder = std::env::var(CASE).unwrap();
+    assert!(matches!(resolver.resolve().login_shell, LoginShell::Found(value) if value == folder));
+}

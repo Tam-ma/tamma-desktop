@@ -117,3 +117,57 @@ fn all_terminal_errors_have_their_client_code_and_lease_detail() {
         );
     }
 }
+
+#[test]
+fn a_failed_seal_reports_spawn_failure_and_leaves_the_supervisor_empty() {
+    use std::sync::{mpsc, Arc};
+    use tamma_pty::{PtySupervisor, SpawnRequest, SupervisorConfig, TerminalEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    pids.set_seal_hook(|| Err(std::io::Error::other("fixture seal failure")));
+    let sup = PtySupervisor::new(SupervisorConfig::default(), pids);
+    let (tx, rx) = mpsc::channel();
+    sup.set_event_sink(Arc::new(move |e| tx.send(e).unwrap()));
+    let err = sup
+        .spawn(
+            dir.path().into(),
+            SpawnRequest {
+                workflow_id: Some("test-run".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err,PtyError::Spawn(ref reason) if reason.contains("fixture seal failure")));
+    match rx.try_recv().unwrap() {
+        TerminalEvent::SpawnFailed { workflow_id, error } => {
+            assert_eq!(workflow_id.as_deref(), Some("test-run"));
+            assert_eq!(error, err.to_string());
+        }
+        e => panic!("unexpected event {e:?}"),
+    }
+    assert!(sup.list().is_empty());
+}
+
+#[test]
+fn missing_shell_environment_selects_the_platform_default() {
+    // Run the fallback in a fresh process so other spawn tests keep their environment.
+    const CHILD: &str = "TAMMA_TEST_DEFAULT_SHELL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "missing_shell_environment_selects_the_platform_default",
+            ])
+            .env(CHILD, "1")
+            .env_remove("SHELL")
+            .env_remove("COMSPEC")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    } else {
+        assert_eq!(
+            tamma_pty::default_shell(),
+            if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }
+        );
+    }
+}
