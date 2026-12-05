@@ -45,7 +45,7 @@ fn restarted_issue_lists_page_the_same_project_and_initiative_without_losing_an_
     let mut fx = Fx::new();
     fx.bind_linear();
     let demo = fx.fake.linear_seed_demo();
-    let mut expected = vec![demo.epic, demo.child_a, demo.child_b];
+    let mut expected = [demo.epic, demo.child_a, demo.child_b];
     expected.sort();
     fx.call("connector.sync.run", json!({"resource":"linear"}));
     fx.restart();
