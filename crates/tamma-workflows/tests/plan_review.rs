@@ -1147,8 +1147,8 @@ fn accepting_with_a_protected_issue_open_asks_the_person_at_the_default_dial() {
     let turns = settle_turns(&h);
     assert_eq!(turns.len(), 2);
     assert!(
-        turns[1].prompt.contains("\"revise\""),
-        "another revision wave remains allowed"
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
     );
     let events = settled(&h);
     assert_eq!(events.len(), 2);
@@ -1570,19 +1570,35 @@ fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
             })
             .collect(),
     );
-    // Both settles allow the team majority to grant another revision wave until approved.
+    // The first settle: the majority grants the extra round. The second: revise is no longer
+    // allowed, so no vote counts and the Orchestrator's revise is refused.
     team_votes(&h, ["revise", "revise", "revise"]);
     team_votes(&h, ["revise", "revise", "revise"]);
-    let _s = start_from_chat(&wf);
-    assert_eq!(calls_of(&h, K::Plan).len(), 5, "both extra revisions ran");
+    settle_reply(&h, "revise", "Looks complete and ready to ship.");
+    let s = start_from_chat(&wf);
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["reason"], "RoundsExhausted");
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("No more revision rounds are allowed."),
+        "{summary}"
+    );
+    assert!(!summary.contains("ready to ship"), "{summary}");
+    assert!(!summary.contains("handed it to you"), "{summary}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 4, "exactly one extra revision");
     let events = settled(&h);
     assert_eq!(
         (&events[0]["decision"], &events[0]["decided_by"]),
         (&json!("revise"), &json!("majority"))
     );
     assert_eq!(
-        (&events[1]["decision"], &events[1]["decided_by"]),
-        (&json!("revise"), &json!("majority"))
+        (
+            &events[1]["decision"],
+            &events[1]["decided_by"],
+            &events[1]["invalid_answer"],
+            &events[1]["valid_votes"]
+        ),
+        (&json!("person"), &json!("rule"), &json!(true), &json!(0))
     );
 
     // No scripted answer at all: neither the votes nor the Orchestrator's reply count.
@@ -1658,8 +1674,8 @@ fn approving_a_gated_revise_grants_exactly_that_round() {
         "the same budget: settle runs right after the next review"
     );
     assert!(
-        turns[1].prompt.contains("\"revise\""),
-        "another revision wave remains allowed"
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
     );
     let events = settled(&h);
     assert_eq!(
@@ -1667,7 +1683,7 @@ fn approving_a_gated_revise_grants_exactly_that_round() {
             &events[1]["extra_rounds_used"],
             &events[1]["revise_allowed"]
         ),
-        (&json!(1), &json!(true))
+        (&json!(1), &json!(false))
     );
 }
 

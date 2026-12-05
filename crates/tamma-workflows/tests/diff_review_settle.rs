@@ -29,6 +29,37 @@ fn adl(wf: &tamma_workflows::Workflows, repo: &std::path::Path) -> Value {
     .unwrap()
 }
 
+#[test]
+fn diff_review_declares_pinned_project_checks_without_worktree_edits() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    common::git(&repo, &["add", "Cargo.toml"]);
+    common::git(&repo, &["commit", "-qm", "declare project checks"]);
+    let base = common::git(&repo, &["rev-parse", "HEAD"]);
+
+    let wf = h.open();
+    set_dial(&wf, 100);
+    adl(&wf, &repo);
+
+    let review = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|call| {
+            call.stage_id.as_deref() == Some("diff_review") && call.document_type == K::Review
+        })
+        .expect("diff review turn");
+    let policy = review.approval_policy;
+    let pin = policy.project_checks.expect("project checks pinned");
+    assert_eq!(pin.base_oid.as_deref(), Some(base.as_str()));
+    assert!(policy.declared_checks);
+    assert!(!policy.worktree_edits);
+}
+
 /// Gives the implementer and diff reviewer distinct accounts and models from the Orchestrator
 /// (`scripted`/`scripted-chat`), so each seat is a distinct voter.
 fn distinct_accounts(h: &Harness) {
@@ -882,10 +913,12 @@ fn extra_revision_round_stays_limited_across_restart_and_gated_revise() {
             )],
         ));
         push_diff_reviews(&h, rounds);
-        // Round 2 settle: majority grants an extra revision round.
+        // Round 2 settle: majority grants the 1 extra round.
         team_votes(&h, ["revise", "revise", "revise"]);
-        // Round 3 settle (after restart): revise stays allowed across waves so work keeps going.
+        // Round 3 settle (after restart): revise is no longer allowed; all votes + Orchestrator
+        // attempt `revise` and must be refused by rule with the fixed message.
         team_votes(&h, ["revise", "revise", "revise"]);
+        settle_reply(&h, "revise", "Model wants another round.");
 
         h.faults.arm("engine.diff_settle.after_commit", 1);
         let err = wf
@@ -914,11 +947,24 @@ fn extra_revision_round_stays_limited_across_restart_and_gated_revise() {
     let wf = h.open();
     wf.recover().unwrap();
     let st = status(&wf, &id);
-    assert_eq!(st["outputs"]["implement"]["review_round"], 4, "{st}");
+    assert_eq!(st["status"], "waiting", "{st}");
     assert_eq!(
         fixes(&h).len(),
-        4,
-        "extra revision rounds continue across restart"
+        3,
+        "exactly one extra fix round across restart"
+    );
+
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("No more revision rounds are allowed."),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("Model wants another round"),
+        "refused revise must show fixed message: {summary}"
     );
 
     let events = settled_events(&h);
@@ -935,15 +981,25 @@ fn extra_revision_round_stays_limited_across_restart_and_gated_revise() {
         (
             &events[1]["decision"],
             &events[1]["decided_by"],
+            &events[1]["invalid_answer"],
             &events[1]["extra_rounds_used"],
             &events[1]["revise_allowed"],
+            &events[1]["valid_votes"],
         ),
         (
-            &json!("revise"),
-            &json!("majority"),
-            &json!(1),
+            &json!("person"),
+            &json!("rule"),
             &json!(true),
+            &json!(1),
+            &json!(false),
+            &json!(0),
         )
+    );
+    let orch = orchestrator_settle_turns(&h);
+    assert_eq!(orch.len(), 1);
+    assert!(
+        !orch[0].prompt.contains("\"revise\""),
+        "revise option omitted after extra round spent"
     );
 
     // 2. Dial-gated revise (dial 20 < 30): approving grants exactly that one round inside
@@ -1005,7 +1061,7 @@ fn extra_revision_round_stays_limited_across_restart_and_gated_revise() {
             &events[1]["extra_rounds_used"],
             &events[1]["revise_allowed"]
         ),
-        (&json!(1), &json!(true))
+        (&json!(1), &json!(false))
     );
 }
 

@@ -228,7 +228,7 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
 /// research keeps `worktree_edits = false` and still refuses unconfirmed commands or a modified
 /// check script.
 #[test]
-fn only_the_implement_turn_runs_the_projects_own_checks() {
+fn project_checks_follow_each_stages_approval_policy() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     std::fs::write(
@@ -320,11 +320,13 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
         .iter()
         .filter(|c| !matches!(c.document_type, K::UxSpec | K::Findings))
     {
-        assert!(
-            !call.approval_policy.declared_checks,
+        let diff_review = call.stage_id.as_deref() == Some("diff_review");
+        assert_eq!(
+            call.approval_policy.declared_checks, diff_review,
             "{:?}",
             call.document_type
         );
+        assert!(!call.approval_policy.worktree_edits);
         assert!(!at_75(&call.approval_policy), "{:?}", call.document_type);
     }
     let implement = h.implementer.calls();

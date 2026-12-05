@@ -1616,6 +1616,19 @@ impl Workflows {
             }
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
+                if run.repair_attempt >= self.cfg.limits.max_repairs {
+                    report.violations.truncate(25);
+                    self.escalate(
+                        tx,
+                        ctx,
+                        spec,
+                        &mut run,
+                        LifecycleOutcome::ValidationExhausted,
+                        json!({"violations": report.violations}),
+                        &now,
+                    )?;
+                    return Ok(true);
+                }
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
                 lifecycle_event(
                     tx,
@@ -2290,13 +2303,19 @@ impl Workflows {
                         .saturating_sub(run.context.review_budget_from)
                         .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
-                        // The stage's settler decides whether it is good enough or asks for
-                        // another revision wave. Without a settler, start a fresh revision wave.
                         if spec.settle.is_some() {
                             run.phase = Phase::Settle;
                             return save_run(tx, &run, None, &now);
                         }
-                        run.context.review_budget_from = run.round;
+                        return self.escalate(
+                            tx,
+                            ctx,
+                            spec,
+                            &mut run,
+                            LifecycleOutcome::RoundsExhausted,
+                            json!({"review_id": env.document_id}),
+                            &now,
+                        );
                     }
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());

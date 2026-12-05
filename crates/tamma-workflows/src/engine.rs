@@ -3998,6 +3998,9 @@ impl Workflows {
                             ws.active_path(id)
                                 .map_err(|e| WorkflowError::conflict(e.to_string()))?,
                         );
+                        // Keep the stage's read-only policy and its existing check pin.
+                        ctx.approval_policy.declared_checks =
+                            ctx.approval_policy.project_checks.is_some();
                         let head = output["head"]
                             .as_str()
                             .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
