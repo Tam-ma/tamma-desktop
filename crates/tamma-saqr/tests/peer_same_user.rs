@@ -625,3 +625,6 @@ fn relay_device_key_signs_as_the_paired_device_and_is_deleted_on_revoke() {
             .unwrap();
     assert_eq!(row, (None, None));
 }
+
+#[path = "peer_same_user/configuration.rs"]
+mod configuration;

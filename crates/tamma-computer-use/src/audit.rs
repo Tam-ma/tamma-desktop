@@ -262,3 +262,6 @@ mod tests {
         assert_eq!(*lock(&seen), vec!["A.B.C".to_owned(), "A.B.D".to_owned()]);
     }
 }
+
+#[cfg(test)]
+mod capacity_tests;
