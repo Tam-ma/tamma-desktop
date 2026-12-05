@@ -804,6 +804,10 @@ fn missing_credential_fails_before_any_network_effect() {
         sink.events().last(),
         Some(TurnEvent::TurnFailed(_))
     ));
+    let blocking = http_driver(HttpApi::Anthropic)
+        .run_turn(&ctx, &req("m", "x"))
+        .unwrap_err();
+    assert_eq!(blocking.kind, e.kind);
     let h = http_driver(HttpApi::Anthropic).health(&ctx);
     assert_eq!(h.status, HealthStatus::Degraded);
     let (_t2, bound) = mk_ctx("openrouter", json!({}), Some(CANARY));
@@ -1824,3 +1828,7 @@ fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
         assert!(connector.launches.lock().unwrap().is_empty(), "{h:?}");
     }
 }
+
+#[cfg(unix)]
+#[path = "http_and_extra_harnesses/local_catalog_tests.rs"]
+mod local_catalog_tests;

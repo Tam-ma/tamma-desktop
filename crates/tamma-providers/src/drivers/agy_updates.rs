@@ -379,6 +379,8 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(cached_listed(), Some(Some("1.5.30".to_owned())));
         assert_eq!(cached_hint(), Some(Some(listed(HintSource::Updater))));
+        assert_eq!(latest_hint(), Some(listed(HintSource::Updater)));
+        assert_eq!(latest_listed().as_deref(), Some("1.5.30"));
 
         // A failed reading is kept for minutes, not hours.
         let old = Instant::now()

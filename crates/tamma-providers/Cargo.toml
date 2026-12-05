@@ -58,3 +58,9 @@ libc = "0.2"
 
 [target."cfg(windows)".dependencies]
 junction = "2.1.0"
+
+# The test executable also serves as the sandbox's probe subprocess.
+[[test]]
+name = "sandbox_account_context"
+path = "tests/sandbox_account_context.rs"
+harness = false
