@@ -318,6 +318,15 @@ fn event(tx: &Connection, event_type: &'static str, row: &DevRunRow, extra: Valu
         .emit(tx)
 }
 
+/// Says on the work run's stage sub-thread whether this run (or another of the same work)
+/// now asks the person something. The row must already be saved.
+fn sync_work_sub_thread(tx: &Connection, row: &DevRunRow) -> Result<()> {
+    match row.work_workflow_id.as_deref() {
+        Some(work) if !work.is_empty() => crate::engine::sync_coding_sub_thread(tx, work),
+        _ => Ok(()),
+    }
+}
+
 /// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
 /// document).
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
@@ -2069,6 +2078,7 @@ impl Workflows {
             };
             let mut after = After::Nothing;
             let mut retry_delay_ms: Option<u64> = None;
+            let mut resync = false;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
                     // Only clear the consecutive `unknown_instance` streak after a post-start
@@ -2120,6 +2130,8 @@ impl Workflows {
                     row.waiting_for = if handoff { "debug".into() } else { "human".into() };
                     let (wait_id, reason, questions) = (w.wait_id.clone(), w.reason_code.clone(), w.questions.len());
                     row.wait = Some(w);
+                    // Its work run's stage now waits on the person (or, for a hand-off, not).
+                    resync = fresh || recovered;
                     if fresh {
                         event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                         let note = match reason.as_deref() {
@@ -2245,6 +2257,9 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
+            if resync {
+                sync_work_sub_thread(tx, &row)?;
+            }
             store::save_facts(tx, run_id, &data.facts)?;
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
@@ -2465,6 +2480,7 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
+            sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;

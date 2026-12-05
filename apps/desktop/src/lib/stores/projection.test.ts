@@ -199,6 +199,49 @@ describe("live projection", () => {
     expect(s.workflowRuns["wf-1"]!.codingWait).toBeUndefined();
   });
 
+  it("shows the stage sub-thread waiting on you only while something is asked of the person", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    const dev = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", parentRunId: null, status: "active", ...payload })], false, fx);
+    const stage = { subThreadId: "wf-1:implement", workflowId: "wf-1", projectId: "shop", agent: "implementer", title: "Implement" };
+    const sub = () => s.subThreads.find((t) => t.id === "wf-1:implement")!;
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    applyStoredEvents(s, [ev("SUBTHREAD.SPAWN.RECORDED", { ...stage, status: "running" })], false, fx);
+    // As an older daemon says it: the run waits on its own coding run, then the sub-thread "waits".
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "start" } });
+    expect(sub().status).toBe("running");
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting" })], false, fx);
+    expect(sub().status).toBe("running");
+    dev("DEVRUN.RUN.STEPPED", { stage: "red" });
+    expect(sub().status).toBe("running");
+
+    // The coding run asks you something: now it waits on you, until you answer.
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "no_root_cause" });
+    expect(sub().status).toBe("waiting");
+    dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
+    expect(sub().status).toBe("running");
+    // Its own debug hand-off is not a question for you.
+    dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug" });
+    expect(sub().status).toBe("running");
+
+    // A task gate (a decision for you) still waits on you, and resuming clears it.
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "test_command" });
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting" })], false, fx);
+    expect(sub().status).toBe("waiting");
+    work("WORKFLOW.RUN.RESUMED", { status: "running", stage_id: "implement" });
+    expect(sub().status).toBe("running");
+  });
+
+  it("refreshes requirements when a held message is resolved", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [ev("REQUIREMENTS.ROUTE.RESOLVED", { projectId: "shop", runId: "req-1", messageId: "m-1", route: "dismiss" })], false, fx);
+    expect(fx).toContainEqual({ type: "requirements.refresh", projectId: "shop" });
+  });
+
   it("says from workflow.status whether a coding run is busy, stalled or waits for you", () => {
     expect(codingStatusLines({ status: "waiting" } as never)).toEqual([]);
     const coding = { kind: "coding", step: "red", running: true, waiting_for_person: false, pending_approvals: 0, stalled: false };

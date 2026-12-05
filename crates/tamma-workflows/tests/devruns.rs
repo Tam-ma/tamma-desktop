@@ -3005,3 +3005,80 @@ fn devruns_respond_replay_preserves_status_phase_and_sets_replayed() {
     conflicting["note"] = json!("Different note");
     assert!(h.open().devruns_respond(conflicting, "local:test").is_err());
 }
+
+// ---------------------------------------------------------------------------------------
+// The implement sub-thread says "waiting" (Desktop: "Waiting on you") only while something is
+// asked of the person, never while its coding run works on its own.
+
+/// The latest status the events gave the work run's implement sub-thread.
+fn implement_sub_thread_status(h: &Harness, work: &str) -> Value {
+    let id = format!("{work}:implement");
+    let mut status = Value::Null;
+    for e in h.events.lock().unwrap().iter() {
+        if matches!(
+            e.event_type.as_str(),
+            "SUBTHREAD.SPAWN.RECORDED" | "SUBTHREAD.STATUS.CHANGED"
+        ) && e.payload["subThreadId"] == id.as_str()
+        {
+            status = e.payload["status"].clone();
+        }
+    }
+    status
+}
+
+#[test]
+fn a_work_run_waiting_on_its_coding_run_shows_its_sub_thread_working_not_waiting_on_you() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here: it is busy on its own.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    assert_eq!(waiting.last().unwrap()["gate"], "devrun");
+    // Nothing is asked of the person: the sub-thread works.
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+#[test]
+fn a_question_from_the_coding_run_marks_the_sub_thread_waiting_and_the_answer_clears_it() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    // The debug hand-off asks the person a question: now something waits on the person.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // Answered: the sub-thread works again (it is not left saying "waiting").
+    // (Nothing drives the debug run after the answer here: it works on its own again, with
+    // nothing asked of the person.)
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    respond(&wf, &child_id, "proceed");
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(
+        work_status(&wf, &work),
+        "waiting",
+        "still on the implement stage"
+    );
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}

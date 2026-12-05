@@ -1553,6 +1553,48 @@ fn sub_thread(
     .emit(conn)
 }
 
+/// What a waiting stage's sub-thread says: `waiting` (Desktop: "Waiting on you") only when
+/// the wait may be on the person. A stage waiting on its own coding run while that run works
+/// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
+fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
+    match (gate, waiting_on) {
+        ("devrun", Some("coding")) | ("cloud_backoff", _) => "running",
+        _ => "waiting",
+    }
+}
+
+/// Says again on the work run's stage sub-thread whether its coding run asks the person
+/// something, as the coding (or debug) run's own wait opens or is answered: `waiting` while
+/// one of them waits on the person, `running` once nothing does. Nothing for a work run that
+/// is not waiting on a coding run.
+pub(crate) fn sync_coding_sub_thread(conn: &Connection, workflow_id: &str) -> Result<()> {
+    let Some(wf) = conn
+        .query_row(
+            &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+            [workflow_id],
+            row_to_workflow,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if wf.status != "waiting" {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    let runs = crate::devruns::store::open_for_work(conn, &wf.workflow_id)?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let asks = runs
+        .iter()
+        .any(|r| r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human");
+    let status = if asks { "waiting" } else { "running" };
+    sub_thread(conn, &wf, stage, "SUBTHREAD.STATUS.CHANGED", status, None)
+}
+
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -4322,8 +4364,9 @@ impl Workflows {
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
                         }
+                        let sub_status = sub_thread_wait_status(&kind, payload["waiting_on"].as_str());
                         wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
-                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", sub_status, None)?;
                     }
                     Ok(retry_after_ms)
                 })?;

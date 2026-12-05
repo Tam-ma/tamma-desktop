@@ -142,6 +142,7 @@ export const PROJECTED_TYPES = [
   "REQUIREMENTS.RUN.HALTED",
   "REQUIREMENTS.RUN.CANCELLED",
   "REQUIREMENTS.ROUTE.ASKED",
+  "REQUIREMENTS.ROUTE.RESOLVED",
   "DEVRUN.RUN.STARTED",
   "DEVRUN.RUN.STEPPED",
   "DEVRUN.RUN.WAITING",
@@ -479,6 +480,29 @@ function clearCodingRun(run: WorkflowRunState): void {
 }
 
 /**
+ * A waiting run's stage sub-thread waits on you only while something is asked of you: a run
+ * that waits only on its own coding run (busy on its own) works.
+ */
+function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
+  return run.status === "waiting" && run.codingWait !== undefined ? "running" : "waiting";
+}
+
+/** Whether sub-thread `id` is the current stage of a run busy on its own coding run. */
+function busyCodingStage(state: DaemonState, id: string, workflowId: string | null): boolean {
+  const run = workflowId ? state.workflowRuns[workflowId] : undefined;
+  return !!run && run.currentStageId !== null && id === `${run.workflowId}:${run.currentStageId}` && waitingStageStatus(run) === "running";
+}
+
+/** Says the coding run's state on its stage's sub-thread: asking you, or busy on its own. */
+function syncCodingStageSubThread(state: DaemonState, run: WorkflowRunState): void {
+  if (run.status !== "waiting" || !run.currentStageId) return;
+  if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
+  const id = `${run.workflowId}:${run.currentStageId}`;
+  const sub = state.subThreads.find((s) => s.id === id);
+  if (sub && sub.status !== "done" && sub.status !== "error") sub.status = waitingStageStatus(run);
+}
+
+/**
  * The `workflow.status` lines about the run's coding run: busy (not waiting for you), stalled,
  * or waiting for you on a question or tool approvals. Nothing when it has no active coding run.
  */
@@ -546,6 +570,7 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
       delete run.codingAsks;
       delete run.codingStalled;
   }
+  syncCodingStageSubThread(state, run);
   syncProjectWorkflowStatus(state, run.projectId);
 }
 
@@ -556,13 +581,12 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   proj.activeSubThreads = activeSubs.length;
 
   const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
-  // A run that waits only on its own coding run is busy, not waiting on you.
+  // A run that waits only on its own coding run is busy, not waiting on you (its stage's
+  // sub-thread says "running" for the same reason).
   const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && r.codingWait !== undefined;
   const waitingRun = runs.find((r) => (r.status === "waiting" && !coding(r)) || r.status === "escalated");
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
-  // Its stage's sub-thread says "waiting" too, for the same coding run.
-  const codingRuns = new Set(runs.filter(coding).map((r) => r.workflowId));
-  const waitingSub = activeSubs.some((s) => s.status === "waiting" && !(s.workflowId && codingRuns.has(s.workflowId)));
+  const waitingSub = activeSubs.some((s) => s.status === "waiting");
 
   if (waitingRun || proj.pendingDecisions > 0 || waitingSub) {
     proj.status = "waiting_decision";
@@ -1073,7 +1097,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "REQUIREMENTS.RUN.ESCALATED":
     case "REQUIREMENTS.RUN.HALTED":
     case "REQUIREMENTS.RUN.CANCELLED":
-    case "REQUIREMENTS.ROUTE.ASKED": {
+    case "REQUIREMENTS.ROUTE.ASKED":
+    case "REQUIREMENTS.ROUTE.RESOLVED": {
       // Events carry ids, stages and counts only: the run itself is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "requirements.refresh", projectId });
@@ -1222,7 +1247,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const parentThreadId = str(p, "parentThreadId") ?? str(p, "parent_thread_id");
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
       if (existing) {
-        if (status) existing.status = status;
+        // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
+        // nothing is asked of you, so it stays working.
+        if (status) existing.status = status === "waiting" && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -1245,7 +1272,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(isLead !== null ? { isLead } : {}),
         workflowStage: !!str(p, "workflowId") && !parentThreadId,
         title: stageTitle ?? "",
-        status: status ?? "running",
+        status: status === "waiting" && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
       return;
@@ -1789,7 +1816,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           workflowId: run.workflowId,
           projectId: run.projectId,
           stageId,
-          status: "waiting",
+          status: isEscalated ? "waiting" : waitingStageStatus(run),
         });
       }
       syncProjectWorkflowStatus(state, run.projectId);
