@@ -287,7 +287,7 @@ export type DaemonOp =
       op: "devruns_respond";
       run_id: string;
       wait_id: string;
-      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort";
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort";
       answers?: { question_id: string; answer: string }[];
       note?: string;
       command_id?: string;
