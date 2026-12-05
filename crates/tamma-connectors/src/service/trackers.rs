@@ -437,6 +437,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target: format!("ghp:{}:{}:{}", acct, project, item),
+                metadata: None,
             },
             || {
                 let (op, query, root, input) = match &value {
@@ -732,6 +733,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target: format!("jira:{acct}:{key}"),
+                metadata: None,
             },
             || {
                 let mut body = json!({"transition": {"id": chosen.id}});
