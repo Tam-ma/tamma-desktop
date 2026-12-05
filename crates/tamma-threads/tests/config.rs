@@ -1143,7 +1143,6 @@ fn an_unrepresentable_local_edit_preserves_the_active_file_and_generation() {
 }
 
 #[test]
-#[ignore = "BUG: a successful local config edit can write an unsigned integer the TOML reader rejects"]
 fn every_applied_project_revision_is_readable_after_the_service_reopens() {
     let fx = Fx::new();
     let service = fx.threads();
