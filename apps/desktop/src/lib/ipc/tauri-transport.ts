@@ -15,24 +15,61 @@ export const EVENT_CHANNEL = "tammad:events";
 export class TauriShell {
   readonly name = "tauri";
   private unlisten: Unsubscribe | null = null;
+  private activeToken: symbol | null = null;
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
-    if (this.unlisten) throw new Error("TauriShell supports a single app-level subscription");
+    if (this.activeToken !== null) {
+      throw new Error("TauriShell supports a single app-level subscription");
+    }
+    const token = Symbol("tauri-subscription");
+    this.activeToken = token;
+    let un: Unsubscribe | null = null;
+    const isActive = () => this.activeToken === token;
+
+    const detach: Unsubscribe = () => {
+      if (un) {
+        const fn = un;
+        un = null;
+        fn();
+      }
+      if (this.activeToken === token) {
+        this.activeToken = null;
+        this.unlisten = null;
+      }
+    };
+
     // Consume a native menu click exactly once, including clicks that opened
     // this window while its event listener was still starting.
     const deliverUpdateRequest = async () => {
-      if (await invoke<boolean>("take_update_request")) sink({ kind: "shell.menu", action: "check_updates" });
+      if (await invoke<boolean>("take_update_request") && isActive()) {
+        sink({ kind: "shell.menu", action: "check_updates" });
+      }
     };
-    const un = await listen<DaemonEvent>(EVENT_CHANNEL, (e) => {
-      if (e.payload.kind === "shell.menu" && e.payload.action === "check_updates") void deliverUpdateRequest();
-      else sink(e.payload);
-    });
-    await deliverUpdateRequest();
-    this.unlisten = () => {
-      un();
-      this.unlisten = null;
-    };
-    return this.unlisten;
+
+    try {
+      un = await listen<DaemonEvent>(EVENT_CHANNEL, (e) => {
+        if (!isActive()) return;
+        if (e.payload.kind === "shell.menu" && e.payload.action === "check_updates") {
+          void deliverUpdateRequest();
+        } else {
+          sink(e.payload);
+        }
+      });
+      if (!isActive()) {
+        detach();
+        return () => {};
+      }
+      this.unlisten = detach;
+      await deliverUpdateRequest();
+      if (!isActive()) {
+        detach();
+        return () => {};
+      }
+      return detach;
+    } catch (err) {
+      detach();
+      throw err;
+    }
   }
 
   async request<K extends CommandName>(command: K, args: CommandArgs<K>): Promise<CommandResult<K>> {
@@ -44,6 +81,9 @@ export class TauriShell {
   }
 
   close(): void {
-    this.unlisten?.();
+    this.activeToken = null;
+    const fn = this.unlisten;
+    this.unlisten = null;
+    fn?.();
   }
 }

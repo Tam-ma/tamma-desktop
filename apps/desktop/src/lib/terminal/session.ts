@@ -18,8 +18,53 @@ export const DEFAULT_MAX_BYTES = 1_000_000;
 // never interpreted, so output cannot spoof UI chrome.
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+// Trailing incomplete escape sequence buffered across output pages (bare ESC, partial CSI, or partial OSC).
+// eslint-disable-next-line no-control-regex
+const TRAILING_ANSI = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?)?$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const MAX_PENDING_ESCAPE_CHARS = 4096;
+const UTF8 = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return UTF8.encode(text).byteLength;
+}
+
+function codePointUtf8Bytes(cp: number): number {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function trimStartToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !text) return "";
+  let used = 0;
+  let start = text.length;
+  while (start > 0) {
+    let step = 1;
+    let cp = text.charCodeAt(start - 1);
+    if (cp >= 0xdc00 && cp <= 0xdfff && start >= 2) {
+      const hi = text.charCodeAt(start - 2);
+      if (hi >= 0xd800 && hi <= 0xdbff) {
+        cp = ((hi - 0xd800) << 10) + (cp - 0xdc00) + 0x10000;
+        step = 2;
+      }
+    }
+    const size = codePointUtf8Bytes(cp);
+    if (used + size > maxBytes) break;
+    used += size;
+    start -= step;
+  }
+  return text.slice(start);
+}
+
+function collapseCarriageReturns(raw: string): string {
+  if (!raw.includes("\r")) return raw;
+  const trailingCr = raw.endsWith("\r");
+  const last = raw.split("\r").filter(Boolean).at(-1) ?? "";
+  return trailingCr ? `${last}\r` : last;
+}
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI, "").replace(CONTROL, "");
@@ -33,6 +78,7 @@ export interface RingLine {
 export class ScrollbackRing {
   private lines: RingLine[] = [];
   private partial = "";
+  private pendingEscape = "";
   private bytes = 0;
   private nextId = 1;
   /** Lines evicted to honour the caps (shown as a "trimmed" marker). */
@@ -44,20 +90,32 @@ export class ScrollbackRing {
   ) {}
 
   append(chunk: string): void {
-    const text = stripAnsi(chunk.replace(/\r\n/g, "\n"));
+    let combined = (this.pendingEscape + chunk).replace(/\r\n/g, "\n");
+    this.pendingEscape = "";
+    const trailing = TRAILING_ANSI.exec(combined);
+    if (trailing && trailing[0].length <= MAX_PENDING_ESCAPE_CHARS) {
+      this.pendingEscape = trailing[0];
+      combined = combined.slice(0, trailing.index);
+    }
+    const text = stripAnsi(combined);
     const parts = (this.partial + text).split("\n");
-    this.partial = parts.pop() ?? "";
+    this.partial = collapseCarriageReturns(parts.pop() ?? "");
     for (const raw of parts) {
       // A bare \r rewrites the line (progress bars): keep the last frame.
       const line = raw.includes("\r") ? (raw.split("\r").filter(Boolean).at(-1) ?? "") : raw;
       this.lines.push({ id: this.nextId++, text: line });
-      this.bytes += line.length + 1;
+      this.bytes += utf8ByteLength(line) + 1;
     }
-    while (this.lines.length > this.maxLines || this.bytes > this.maxBytes) {
+    let partialBytes = utf8ByteLength(this.partial);
+    while (this.lines.length > this.maxLines || this.bytes + partialBytes > this.maxBytes) {
       const gone = this.lines.shift();
       if (!gone) break;
-      this.bytes -= gone.text.length + 1;
+      this.bytes -= utf8ByteLength(gone.text) + 1;
       this.dropped += 1;
+    }
+    if (partialBytes > this.maxBytes) {
+      this.partial = trimStartToUtf8Bytes(this.partial, this.maxBytes);
+      partialBytes = utf8ByteLength(this.partial);
     }
   }
 
@@ -72,12 +130,13 @@ export class ScrollbackRing {
   }
 
   get byteSize(): number {
-    return this.bytes + this.partial.length;
+    return this.bytes + utf8ByteLength(this.partial);
   }
 
   clear(): void {
     this.lines = [];
     this.partial = "";
+    this.pendingEscape = "";
     this.bytes = 0;
   }
 }

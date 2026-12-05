@@ -15,19 +15,27 @@
   let role = $state<(typeof ROLES)[number]>("coder");
   let sim = $state<RouteSimulation | null>(null);
   let error = $state<string | null>(null);
+  let requestSeq = 0;
 
   async function run(r: (typeof ROLES)[number]): Promise<void> {
+    const seq = ++requestSeq;
     role = r;
     error = null;
     try {
-      sim = normalizeSimulation(await daemon.request("daemon_call", { op: { op: "routing_simulate", role: r } }));
+      const next = normalizeSimulation(await daemon.request("daemon_call", { op: { op: "routing_simulate", role: r } }));
+      if (seq !== requestSeq) return;
+      sim = next;
     } catch (e) {
+      if (seq !== requestSeq) return;
       sim = null;
       error = e instanceof Error ? e.message : String(e);
     }
   }
   $effect(() => {
     void run("coder");
+    return () => {
+      requestSeq += 1;
+    };
   });
 </script>
 
