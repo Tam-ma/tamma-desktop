@@ -10,15 +10,15 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
     let seen_marker = file("seen");
     let pgids_dir = file("groups");
     std::fs::create_dir(&pgids_dir).unwrap();
+    // The turn's scratch folder belongs to the policy, not the launcher.
+    let scratch = file("scratch");
+    std::fs::create_dir(&scratch).unwrap();
     write_private_file_atomic(&script_path, b"fixture", 0o700).unwrap();
     write_private_file_atomic(&config_path, b"{}", 0o600).unwrap();
     let failure_marker_id =
         marker_identity(&write_private_file(&failure_marker, b"", 0o600).unwrap());
     let seen_marker_id = marker_identity(&write_private_file(&seen_marker, b"", 0o600).unwrap());
     std::fs::write(file("next-turn"), b"keep").unwrap();
-    // The scratch folder belongs to the turn's policy, not the launcher.
-    let scratch = file("scratch");
-    std::fs::create_dir(&scratch).unwrap();
     {
         let guard = LauncherGuard {
             script_path,
@@ -29,8 +29,9 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
             seen_marker_id,
             seen_nonce: random_hex(32).unwrap(),
             pgids_dir,
-            scratch,
+            scratch: scratch.clone(),
         };
+        assert_eq!(guard.scratch(), scratch.as_path());
         assert_eq!(std::fs::read(guard.script_path()).unwrap(), b"fixture");
         assert!(matches!(
             inspect_failure_marker(guard.failure_marker(), Some(guard.failure_marker_id())),
@@ -54,7 +55,10 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
         assert!(!file(name).exists(), "{name}");
     }
     assert_eq!(std::fs::read(file("next-turn")).unwrap(), b"keep");
-    assert!(file("scratch").is_dir());
+    assert!(
+        scratch.is_dir(),
+        "dropping the launcher must not remove the scratch folder"
+    );
 }
 
 #[test]
