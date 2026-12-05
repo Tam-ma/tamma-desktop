@@ -12,6 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Exercise the real executable. The fake checks selected public arguments before replying.
 async fn invoke(args: &[&str], method: &str, params: Value, reply: Value) -> (i32, String) {
+    invoke_sequence(args, vec![(method, params, reply)]).await
+}
+
+async fn invoke_sequence(args: &[&str], calls: Vec<(&str, Value, Value)>) -> (i32, String) {
     let home = common::Home::new();
     let mut lock = InstanceLock::acquire(&home.root).unwrap();
     let mut listener = Listener::bind(&home.root).unwrap();
@@ -35,22 +39,22 @@ async fn invoke(args: &[&str], method: &str, params: Value, reply: Value) -> (i3
                 "brain",
                 "config",
                 "workflows",
+                "saqr",
             ]
             .map(str::to_owned),
         );
         let hello = json!({"protocol":PROTOCOL_VERSION,"server":{"name":"fixture","version":"1"},
             "encoding":"json","capabilities":capabilities,"store_id":"fixture","head":"0"});
-        for (name, data) in [("daemon.hello", hello), (method, reply)] {
+        let handshake = std::iter::once(("daemon.hello", json!({}), hello));
+        for (name, params, data) in handshake.chain(calls) {
             let size = stream.read_u32().await.unwrap() as usize;
             assert!((2..65536).contains(&size));
             let mut frame = vec![0; size];
             stream.read_exact(&mut frame).await.unwrap();
             let req: Value = serde_json::from_slice(&frame[1..]).unwrap();
             assert!(req["method"] == name, "expected RPC {name}");
-            if name == method {
-                for (field, value) in params.as_object().unwrap() {
-                    assert!(&req["params"][field] == value, "argument {field} of {name}");
-                }
+            for (field, value) in params.as_object().unwrap() {
+                assert!(&req["params"][field] == value, "argument {field} of {name}");
             }
             let response = json!({"jsonrpc":"2.0","id":req["id"],"result":data});
             let bytes = encode_json(&serde_json::to_vec(&response).unwrap()).unwrap();
@@ -568,4 +572,65 @@ async fn a_file_answer_is_trimmed_for_the_wait_consumer_and_omitted_when_blank()
         assert_eq!(exit, 0);
         assert!(human.contains("answered wait-2 on run-1 with ok"));
     }
+}
+
+#[tokio::test]
+async fn pairing_invitation_payload_requires_the_explicit_output_flag() {
+    for show in [false, true] {
+        let mut args = vec!["pair", "--json"];
+        if show {
+            args.push("--show-payload");
+        }
+        let (code,text) = invoke(&args, "device.pair.start", json!({}), json!({
+            "invitationId":"invite-1","expiresAt":"soon","hostId":"h1",
+            "signingFingerprint":"public-fingerprint","noiseFingerprint":"public-noise","uri":"fixture-invitation"
+        })).await;
+        assert_eq!(code, 0);
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert!(result["sessionId"] == "invite-1" && result["hostId"] == "h1");
+        assert_eq!(result.get("payload").is_some(), show);
+        assert!(
+            show == text.contains("fixture-invitation"),
+            "invitation visibility disagrees with flag"
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_list_combines_the_registry_with_pending_requests_and_revoke_names_its_target() {
+    for populated in [true, false] {
+        let (devices, pending) = if populated {
+            (
+                json!([{"deviceId":"paired-id","label":"Phone","platform":"iOS","status":"active"}]),
+                json!([{"requestId":"request-42","deviceId":"new-id","label":"Tablet","sas":"WXYZ"}]),
+            )
+        } else {
+            (json!([]), json!([]))
+        };
+        let (code, text) = invoke_sequence(
+            &["devices", "list"],
+            vec![
+                ("device.list", json!({}), json!({"devices":devices})),
+                ("device.pair.pending", json!({}), json!({"pending":pending})),
+            ],
+        )
+        .await;
+        assert_eq!(code, 0);
+        if populated {
+            for field in ["paired-id", "Phone", "request-42", "Tablet", "WXYZ"] {
+                assert!(text.contains(field), "device information missing");
+            }
+        } else {
+            assert!(text.contains("no paired devices") && !text.contains("pending approval"));
+        }
+    }
+    let (code, text) = invoke(
+        &["devices", "revoke", "old-id"],
+        "device.revoke",
+        json!({"deviceId":"old-id"}),
+        json!({"status":"revoked"}),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(text.contains("revoked old-id"));
 }
