@@ -153,7 +153,7 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
       const r = await tenantCall(env, tenantId, { op: "publish", account, project, page, files, decisions: body["decisions"] ?? [], expectedBaseVersion: body["expectedBaseVersion"] });
       if (!r.ok) {
         // Compensate: a failed commit leaves no orphaned objects behind.
-        await Promise.all(written.map((key) => bucket.delete(key)));
+        await Promise.allSettled(written.map((key) => bucket.delete(key)));
         return r;
       }
       const out = (await r.json()) as { pageId: string; projectId: string; version: number };

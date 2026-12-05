@@ -244,24 +244,24 @@ pub fn gitignore_rules(path: &str) -> Vec<String> {
             if is_dir {
                 return vec![anchored(&norm)];
             }
-            if lower == ".env" {
+            if last == ".env" {
                 return owned(&[".env"]);
             }
-            if lower.starts_with(".env.") {
+            if last.starts_with(".env.") {
                 return owned(&[".env.*", "!.env.example", "!.env.sample", "!.env.template"]);
             }
-            if lower.starts_with("service-account") && lower.ends_with(".json") {
+            if last.starts_with("service-account") && last.ends_with(".json") {
                 return owned(&["service-account*.json"]);
             }
             for prefix in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
-                if lower.starts_with(prefix) {
+                if last.starts_with(prefix) {
                     return vec![format!("{prefix}*"), "!*.pub".to_owned()];
                 }
             }
             if SECRET_NAMES.contains(&lower.as_str()) {
                 return vec![escape(last)];
             }
-            if let Some(suffix) = SECRET_SUFFIXES.iter().find(|s| lower.ends_with(*s)) {
+            if let Some(suffix) = SECRET_SUFFIXES.iter().find(|s| last.ends_with(*s)) {
                 return vec![format!("*{suffix}")];
             }
             vec![anchored(&norm)]
@@ -292,6 +292,8 @@ fn mixed_case_local_files_use_the_exact_escaped_path() {
     );
     assert_eq!(gitignore_rules("logs/.ds_store"), ["/logs/.ds_store"]);
     assert_eq!(gitignore_rules("logs/build.log"), ["*.log"]);
+    assert_eq!(gitignore_rules(".ENV"), ["/.ENV"]);
+    assert_eq!(gitignore_rules("certs/tls.KEY"), ["/certs/tls.KEY"]);
 }
 
 /// Escapes glob and comment characters so a name matches only itself.
