@@ -593,6 +593,8 @@ export interface LawhDecision {
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
   taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "peer_message" | "reviewer" | "help" | "test_command";
+  /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
+  subjectKind?: string;
   notDone?: boolean;
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;

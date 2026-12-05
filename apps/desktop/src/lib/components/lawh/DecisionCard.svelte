@@ -171,30 +171,37 @@
   $effect(() => {
     if (!isClarification || locked || questions.length > 0) return;
     const id = decision.id;
-    if (lastClarificationFetchId === id) return;
     const phase = daemon.connection.phase;
     if (phase === "connecting") return;
     if (phase !== "connected") {
+      if (lastClarificationFetchId === id) lastClarificationFetchId = null;
       clarificationFetch = { id, status: "failed" };
       return;
     }
+    if (lastClarificationFetchId === id) return;
     lastClarificationFetchId = id;
     clarificationFetch = { id, status: "loading" };
     let cancelled = false;
+    let settled = false;
     void daemon
       .refreshTasks(decision.workflowId ? { state: "pending", workflowId: decision.workflowId } : { state: "pending" })
       .then(() => {
+        settled = true;
         if (!cancelled) {
           clarificationFetch = { id, status: "loaded" };
         }
       })
       .catch(() => {
+        settled = true;
         if (!cancelled) {
           clarificationFetch = { id, status: "failed" };
         }
       });
     return () => {
       cancelled = true;
+      if (!settled && lastClarificationFetchId === id) {
+        lastClarificationFetchId = null;
+      }
     };
   });
 
@@ -266,7 +273,11 @@
     try {
       const trimmedFeedback = feedback.trim();
       const soleClarificationReply =
-        isClarification && optionId === "request_revision" && questions.length === 1 && trimmedFeedback.length > 0;
+        isClarification &&
+        decision.subjectKind === "requirements" &&
+        optionId === "request_revision" &&
+        questions.length === 1 &&
+        trimmedFeedback.length > 0;
       const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
       const notes = soleClarificationReply
         ? ""

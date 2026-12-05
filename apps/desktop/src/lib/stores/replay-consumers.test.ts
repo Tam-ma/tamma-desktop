@@ -139,8 +139,7 @@ it("projects agent delivery, steering and acknowledgements onto the same message
   expect(state.subThreads[0]?.lines.slice(1)).toMatchObject([{ who: "tool", text: "Output" }, { who: "agent", text: "Reply" }]);
 });
 
-// BUG: the fallback target match can finish a newer wait even when the event identifies an older one.
-it.fails("finishes the named wait when two waits share a target", () => {
+it("finishes the named wait when two waits share a target", () => {
   const state = initialDaemonState();
   const pair = { fromThreadId: "owner", targetThreadId: "reviewer" };
   applyBatch(state, [

@@ -1276,7 +1276,8 @@ export class DaemonStore {
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
     const subject = obj(o["subject"]);
-    const notDone = subject["kind"] === "not_done" || existing?.notDone === true;
+    const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
+    const notDone = subjectKind === "not_done" || existing?.notDone === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
@@ -1367,6 +1368,7 @@ export class DaemonStore {
       ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
+      ...(subjectKind ? { subjectKind } : {}),
       ...(notDone ? { notDone } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),

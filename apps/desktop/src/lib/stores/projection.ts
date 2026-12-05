@@ -1427,7 +1427,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "peer_message", "reviewer", "help", "test_command"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
-      const notDone = subject?.["kind"] === "not_done";
+      const subjectKind = subject ? str(subject, "kind") : null;
+      const notDone = subjectKind === "not_done";
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
@@ -1461,6 +1462,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),
         ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
+        ...(subjectKind ? { subjectKind } : existing?.subjectKind ? { subjectKind: existing.subjectKind } : {}),
         ...(notDone ? { notDone } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),

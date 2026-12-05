@@ -849,6 +849,7 @@ describe("PR #413 & PR #415 UI audit bug fixes", () => {
       severity: "always_escalate",
       source: "task",
       taskKind: "clarification",
+      subjectKind: "requirements",
       taskRevision: 7,
       questions: [{ id: "op-2", text: "Which units?", impact: "high" }],
       options: [
@@ -1055,5 +1056,145 @@ describe("PR #413 & PR #415 UI audit bug fixes", () => {
       { id: "first", status: "finished" },
       { id: "next", status: "waiting" },
     ]);
+  });
+
+  it("recovers out of clarification loading when daemon disconnects mid-fetch and retries on reconnect", async () => {
+    let resolveFirst!: (v: LawhDecision[]) => void;
+    const firstFetch = new Promise<LawhDecision[]>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const refreshSpy = vi
+      .spyOn(daemon, "refreshTasks")
+      .mockReturnValueOnce(firstFetch)
+      .mockResolvedValueOnce([]);
+
+    const decision: LawhDecision = {
+      id: "task-clarify-disc",
+      projectId: "gridcalc",
+      workflowId: "wf-disc",
+      title: "Clarify requirements",
+      summary: "Open questions.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "clarification",
+      taskRevision: 1,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    render(DecisionCard, { props: { decision } });
+    expect(screen.getByTestId("clarification-loading")).toBeInTheDocument();
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    // Disconnect mid-fetch: spinner clears and fallback actions appear immediately.
+    daemon.connection.phase = "error";
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-request_revision")).toBeEnabled();
+
+    // Settling the stale discarded promise does not break state; reconnecting retries once cleanly.
+    resolveFirst([]);
+    daemon.connection.phase = "connected";
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+  });
+
+  it("keeps ordinary single-question clarity-check free-text replies on request_revision while requirements open points send accept + answers", async () => {
+    const responses: Record<string, unknown>[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: Record<string, unknown> };
+      if (op["op"] === "task_respond") {
+        responses.push(op);
+        return { task: { task_id: op["task_id"], state: "resolved", revision: 8, response: { decision: op["response"] } } };
+      }
+      return {};
+    });
+
+    const docClarification: LawhDecision = {
+      id: "task-clar-doc",
+      projectId: "gridcalc",
+      workflowId: "wf-doc",
+      title: "Clarify requirements",
+      summary: "1 open question.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "clarification",
+      subjectKind: "document",
+      taskRevision: 7,
+      questions: [{ id: "q-1", text: "Which sort order?", impact: "high" }],
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+    daemon.state.decisions = [docClarification];
+
+    render(DecisionCard, { props: { decision: docClarification } });
+    await fireEvent.click(screen.getByRole("button", { name: "Reply in your own words" }));
+    await fireEvent.input(screen.getByTestId("decision-feedback"), { target: { value: "Rerun with ascending order." } });
+    await fireEvent.click(screen.getByTestId("decision-confirm-submit"));
+
+    expect(responses).toEqual([
+      {
+        op: "task_respond",
+        task_id: "task-clar-doc",
+        expected_revision: 7,
+        response: "request_revision",
+        feedback: "Rerun with ascending order.",
+      },
+    ]);
+  });
+
+  it("PrPanel preserves review summary text typed while a previous pr_review submission is in flight", async () => {
+    let finishPost!: () => void;
+    const pendingPost = new Promise<void>((resolve) => {
+      finishPost = resolve;
+    });
+    const sentBodies: string[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: { op: string; body?: string } };
+      if (op.op === "pr_read") return { pr: { number: 8, title: "Sort", head_sha: "1234567" } };
+      if (op.op === "pr_review") {
+        sentBodies.push(op.body ?? "");
+        return pendingPost;
+      }
+      return {};
+    });
+
+    render(PrPanel, { props: { repo: "sample/gridcalc", number: 8, stackId: "gridcalc" } });
+    await screen.findByRole("button", { name: "Add comment on 1234567" });
+
+    await fireEvent.input(screen.getByLabelText("Comment file path"), { target: { value: "src/sort.ts" } });
+    await fireEvent.input(screen.getByLabelText("Comment line"), { target: { value: "12" } });
+    await fireEvent.input(screen.getByLabelText("Comment body"), { target: { value: "Initial note" } });
+    await fireEvent.click(screen.getByRole("button", { name: /Add comment on/ }));
+
+    const summaryInput = screen.getByLabelText("Review summary") as HTMLInputElement;
+    await fireEvent.input(summaryInput, { target: { value: "First review summary" } });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Post review" }));
+
+    // Edit summary while the first request is still in flight.
+    await fireEvent.input(summaryInput, { target: { value: "Draft summary for next review" } });
+
+    finishPost();
+    await tick();
+    await waitFor(() => expect(screen.getByRole("status")).toBeVisible());
+    expect(sentBodies).toEqual(["First review summary"]);
+    expect(summaryInput.value).toBe("Draft summary for next review");
   });
 });
