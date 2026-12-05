@@ -56,13 +56,14 @@ fn review_labels_and_tool_names_map_to_closed_categories() {
 #[test]
 fn text_sizes_count_characters_and_lines_at_every_boundary() {
     use SizeBucket::*;
-    for (bucket, chars, lines) in [
-        (Tiny, 0..=199, 0..=3),
-        (Small, 200..=999, 4..=15),
-        (Medium, 1000..=3999, 16..=60),
-        (Large, 4000..=15999, 61..=200),
-        (Huge, 16000..=16001, 201..=202),
-    ] {
+    for bucket in [Tiny, Small, Medium, Large, Huge] {
+        let (chars, lines) = match bucket {
+            Tiny => (0..=199, 0..=3),
+            Small => (200..=999, 4..=15),
+            Medium => (1000..=3999, 16..=60),
+            Large => (4000..=15999, 61..=200),
+            Huge => (16000..=16001, 201..=202),
+        };
         for n in [*chars.start(), *chars.end()] {
             let text = "é".repeat(n);
             assert_eq!(ChatIntentState::of(&text).message_size, bucket);

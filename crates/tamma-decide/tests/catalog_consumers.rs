@@ -329,14 +329,16 @@ fn shell_part_and_target_metadata_reach_the_decision_audit_payload() {
         CommandMap::builtin_ref(),
         &ShippedLevels,
     );
-    assert_eq!(classified.net_target, Some(probe));
+    assert_eq!(classified.net_target.as_ref(), Some(&probe));
     assert!(!classified.part_decisions.is_empty());
-    let action = ActionRef::single(&classified.action_id, "Fetch", classified.level)
+    let mut action = ActionRef::single(&classified.action_id, "Fetch", classified.level)
         .with_parts(classified.part_decisions);
+    action.net_target = classified.net_target;
     let request = PlannedAction::from_action("Fetch", DecisionKind::ToolApproval, action).request;
     let (_, audit) = DecisionModule::with_rules(75).decide_with_audit(&request);
     let payload = audit.to_payload();
     assert_eq!(payload["shape"]["parts"][0]["command"], "curl");
+    assert_eq!(payload["net_target"], serde_json::to_value(probe).unwrap());
 }
 
 #[test]
