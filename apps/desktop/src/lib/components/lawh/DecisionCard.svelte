@@ -25,6 +25,7 @@
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { resumeEscalatedRun } from "../../workflows/resume";
+  import { optionLabel } from "../../lawh/decided";
   import Icon from "../primitives/Icon.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
   import CollapsibleSummary from "./CollapsibleSummary.svelte";
@@ -538,15 +539,21 @@
       <div class="mt-3 flex flex-col gap-1.5">
         {#each decision.options as o (o.id)}
           {@const final = decision.lockedOption === o.id}
-          <div class="flex items-center gap-2 rounded-lg border px-3 py-2 {final ? 'border-ok bg-ok/5' : 'border-line opacity-60'}">
+          <div class="flex items-center gap-2 rounded-lg border px-3 py-2 {final ? 'border-ok bg-ok/5' : 'border-line opacity-60'}" data-testid={final ? "decision-locked-option" : undefined}>
             <Icon name={final ? "lock" : "circleDashed"} size={14} class={final ? "text-ok" : "text-faint"} />
             <span class="min-w-0 flex-1">
-              <span class="font-medium">{o.label}</span>
+              <span class="font-medium">{optionLabel(decision, o)}</span>
               {#if o.detail && !compact}<span class="block text-2xs text-muted">{o.detail}</span>{/if}
             </span>
           </div>
         {/each}
       </div>
+      {#if decision.answerNote}
+        <div class="mt-2 rounded-lg border border-line px-3 py-2" data-testid="decision-answer-note">
+          <p class="text-2xs text-muted">{i18n.t("decision.yourReply")}</p>
+          <p class="mt-0.5 whitespace-pre-wrap">{decision.answerNote}</p>
+        </div>
+      {/if}
       {#if decision.decidedBy}
         <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
       {/if}

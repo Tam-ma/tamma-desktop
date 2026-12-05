@@ -1278,6 +1278,7 @@ export class DaemonStore {
     const state = s(o["state"], "pending");
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
+    const answerNote = state !== "pending" ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"]) ?? existing?.answerNote ?? null) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
     const notDone = subjectKind === "not_done" || existing?.notDone === true;
@@ -1368,6 +1369,7 @@ export class DaemonStore {
       options,
       myVote: existing?.myVote ?? null,
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      ...(answerNote ? { answerNote } : {}),
       ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
@@ -1611,6 +1613,7 @@ export class DaemonStore {
           ...current,
           status: "decided",
           lockedOption: optionId,
+          ...(note ? { answerNote: note } : {}),
           taskRevision: current.taskRevision + 1,
         };
       this.upsertConfirmedDecision(confirmed);
