@@ -5746,6 +5746,7 @@ mod tests {
                 argv("npm run test"),
                 argv("npm run lint"),
                 argv("yarn test -- -u"),
+                argv("pnpm run test -- --verbose"),
                 argv("bun run test"),
             ],
             ..Default::default()
@@ -5755,6 +5756,8 @@ mod tests {
             ("npm test", true),
             ("npm run test", true),
             ("yarn run test -- -u", true),
+            ("pnpm test -- --verbose", true),
+            ("pnpm test -- --silent", false),
             ("npm test -- -u", false),
             ("pnpm test", false),
             ("bun test", false),

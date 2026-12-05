@@ -218,3 +218,49 @@ fn model_discovery_distinguishes_an_interrupted_body_from_invalid_catalog_json()
         assert_eq!(err.message, detail);
     }
 }
+
+#[test]
+fn chat_error_shapes_deliver_the_correct_terminal_reason_to_routing() {
+    for (value, kind, detail) in [
+        (
+            json!({"code":"billing_error","message":"quota reached"}),
+            ErrorKind::QuotaExhausted,
+            "quota reached",
+        ),
+        (
+            json!({"type":"authentication_error","message":"sign in"}),
+            ErrorKind::AuthExpired,
+            "sign in",
+        ),
+        (
+            json!({"code":702,"message":"fixture error"}),
+            ErrorKind::Unknown,
+            "702",
+        ),
+        (
+            json!("fixture failure"),
+            ErrorKind::Unknown,
+            "fixture failure",
+        ),
+        (
+            json!({}),
+            ErrorKind::Unknown,
+            "the stream reported an error",
+        ),
+    ] {
+        for (wire, api) in [
+            ("openrouter", HttpApi::OpenRouter),
+            ("lmstudio", HttpApi::LmStudio),
+        ] {
+            let (err, sink) = run_error(
+                wire,
+                api,
+                Canned::sse(vec![sse_data(&json!({"error":value}))]),
+            );
+            assert_eq!(err.kind, kind);
+            assert!(err.message.contains(detail));
+            assert!(err.outcome_uncertain);
+            assert!(matches!(sink.events().last(),Some(TurnEvent::TurnFailed(e)) if e == &err));
+        }
+    }
+}
