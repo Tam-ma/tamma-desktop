@@ -431,3 +431,21 @@ fn a_scalar_cannot_be_exported_as_a_toml_document() {
         source
     );
 }
+
+#[test]
+fn a_malformed_governance_table_names_the_layer_that_supplied_it() {
+    for path in ["governance", "governance.panel"] {
+        let r = resolve(&Inputs {
+            runtime: vec![(path.into(), json!("draft"))],
+            ..Default::default()
+        });
+        assert!(r.has_errors());
+        let diagnostic = r
+            .errors()
+            .into_iter()
+            .find(|d| d.path == "governance" && d.code == "CONFIG.GOVERNANCE_FLOOR")
+            .unwrap();
+        assert_eq!(diagnostic.layer, Some("local"));
+        assert!(diagnostic.message.contains("must be tables"));
+    }
+}

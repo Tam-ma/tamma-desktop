@@ -2072,9 +2072,14 @@ mod tests {
         // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
         write_exec(
             &shell,
-            "#!/bin/sh\necho 'profile says hi'\nPATH=/home/dev/.local/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+            "#!/bin/sh\necho 'profile says hi'\nPATH=\"$FIXTURE_TOOLS\":/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
         );
-        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(5));
+        let got = login_shell_path(
+            &shell,
+            tmp.path(),
+            &[("FIXTURE_TOOLS", "/home/dev/.local/bin".into())],
+            Duration::from_secs(5),
+        );
         assert_eq!(
             got,
             LoginShell::Found("/home/dev/.local/bin:/usr/bin".into())
@@ -3136,6 +3141,19 @@ mod manager_tests {
         assert_eq!(
             with_own_node_first(&path, Path::new("claude.cmd"), &[]),
             path
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_node_folder_containing_the_path_separator_leaves_the_callers_path_intact() {
+        let tmp = neutral_tempdir();
+        let folder = dir(&tmp.path().canonicalize().unwrap().join("node:tools"));
+        file(&folder.join("node"));
+        let inherited = "/usr/bin:/bin";
+        assert_eq!(
+            with_own_node_first(inherited, &folder.join("tool"), &[]),
+            inherited
         );
     }
 

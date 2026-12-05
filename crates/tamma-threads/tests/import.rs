@@ -394,3 +394,49 @@ fn signed_components_with_schema_errors_identify_the_field_before_any_commit() {
         assert_eq!(table_counts(&fx)[0], 0);
     }
 }
+
+#[test]
+fn a_damaged_configured_exporter_key_produces_an_untrusted_key_diagnostic() {
+    use tamma_threads::import::{archive::verify, TrustedKey};
+    let id = "fixture";
+    let archive = sample("export").build(&signing_key(), id);
+    let key = TrustedKey {
+        key_id: id.into(),
+        public_key: [2; 32],
+    };
+    let err = verify(&archive, &[key]).unwrap_err();
+    assert_eq!(err.stable_code(), Some("IMPORT.UNTRUSTED_KEY"));
+    assert_eq!(err.message, "trusted key is not a valid ed25519 public key");
+}
+
+#[test]
+fn conflicting_stored_entity_rolls_back_the_incoming_import_and_keeps_its_original_content() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let id = "export-collision";
+    let path = write_archive(
+        &fx,
+        "sample.tar.gz",
+        &sample(id).build(&signing_key(), "legacy-exporter-test"),
+    );
+    let conn = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let key = tamma_threads::events::derived_uuid(&["tamma-import-v1", id, "roles", "qa-lead"])
+        .to_string();
+    conn.execute(
+        "INSERT INTO imported_entities(kind,target_id,import_id,content,content_sha256,state) VALUES('roles',?1,'original','{}','old','imported')",
+        [&key],
+    ).unwrap();
+    assert_eq!(
+        err_code(&t, "import.legacy_v1", json!({"archive_path":path})),
+        "IMPORT.ID_COLLISION"
+    );
+    let (owner, content): (String, String) = conn
+        .query_row(
+            "SELECT import_id,content FROM imported_entities WHERE target_id=?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((owner.as_str(), content.as_str()), ("original", "{}"));
+    assert_eq!(&table_counts(&fx)[..3], [0, 0, 1]);
+}

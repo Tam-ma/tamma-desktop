@@ -203,3 +203,87 @@ fn waits_reject_a_cursor_from_another_thread_without_starting_a_waiter() {
     );
     assert_eq!(get(&t, &parent)["thread"]["work_state"], "idle");
 }
+
+#[test]
+fn a_saved_worktree_link_prefers_its_owner_and_suppresses_empty_legacy_workflow_ids() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let owner = root(&fx, &t, false);
+    let fallback = root(&fx, &t, false);
+    let conn = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE threads SET worktree_id='wt-plan', root_workflow_id='flow-plan' WHERE thread_id=?1",
+        [&owner],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE threads SET root_workflow_id='' WHERE thread_id=?1",
+        [&fallback],
+    )
+    .unwrap();
+    let reopened = fx.threads();
+    let primary = reopened
+        .worktree_link("wt-plan", &fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary.thread_id, owner);
+    assert_eq!(primary.project_id.as_deref(), Some("payments"));
+    assert_eq!(primary.root_workflow_id.as_deref(), Some("flow-plan"));
+    let secondary = reopened
+        .worktree_link("unlinked", &fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(secondary.thread_id, fallback);
+    assert_eq!(secondary.root_workflow_id, None);
+    assert!(reopened
+        .worktree_link("unlinked", "missing")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn rejecting_an_approval_by_id_queues_the_revision_once_across_a_restart() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let child = ok(&t, "thread.delegate", json!({"parent_thread_id":parent, "role":"architect", "task":"Draft a plan", "requires_approval":true}))["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(&t, "thread.drive", json!({"thread_id":child}));
+    let approval = get(&t, &child)["approvals"][0]["approval_id"].clone();
+    assert!(approval.is_string());
+    let params = json!({"approval_id":approval, "decision":"reject", "response":"Add estimates", "command_id":"edit-plan"});
+    let result = ok(&t, "thread.respond", params.clone());
+    assert_eq!(result["thread_id"], child);
+    assert_eq!(result["work_state"], "working");
+    let reopened = fx.threads();
+    assert_eq!(ok(&reopened, "thread.respond", params), result);
+    let saved = get(&reopened, &child);
+    assert_eq!(saved["approvals"][0]["state"], "rejected");
+    let transcript = ok(&reopened, "thread.messages", json!({"thread_id":child}));
+    let revisions: Vec<_> = transcript["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["body"] == "Revision requested: Add estimates")
+        .collect();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0]["state"], "queued");
+}
+
+#[test]
+fn restored_projects_expose_the_saved_repository_and_default_damaged_thread_options() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let id = root(&fx, &t, true);
+    let conn = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    conn.execute("UPDATE threads SET options='{' WHERE thread_id=?1", [&id])
+        .unwrap();
+    let reopened = fx.threads();
+    assert_eq!(get(&reopened, &id)["thread"]["options"], json!({}));
+    let (title, repo) = reopened.project_repository("payments").unwrap().unwrap();
+    assert_eq!(title, "Ship payments");
+    assert_eq!(
+        tamma_core::paths::canonicalize(repo).unwrap(),
+        tamma_core::paths::canonicalize(&fx.repo).unwrap()
+    );
+    assert_eq!(reopened.project_repository("unregistered").unwrap(), None);
+}

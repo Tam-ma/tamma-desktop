@@ -840,3 +840,53 @@ fn archive_and_editor_output_paths_keep_only_the_files_or_folders_the_tool_chang
         );
     }
 }
+
+#[test]
+fn recursive_project_globs_return_files_at_each_depth_and_preserve_unmatched_names() {
+    use std::path::PathBuf;
+    let root = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(root.path()).unwrap();
+    let sub = base.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for file in [
+        base.join("intro.md"),
+        sub.join("notes.md"),
+        sub.join("notes.txt"),
+    ] {
+        std::fs::write(file, b"notes").unwrap();
+    }
+    for (pattern, expected) in [
+        (
+            "**/*.md",
+            vec![
+                PathBuf::from("intro.md"),
+                PathBuf::from("sub").join("notes.md"),
+            ],
+        ),
+        (
+            "sub/*.missing",
+            vec![PathBuf::from("sub").join("*.missing")],
+        ),
+        (
+            "**/notes.txt",
+            vec![
+                PathBuf::from("notes.txt"),
+                PathBuf::from("sub").join("notes.txt"),
+            ],
+        ),
+    ] {
+        let ctx = super::MatchContext::for_run(&base);
+        let resolved = super::ResolvedPath {
+            path: base.join(pattern),
+            raw_joined: base.join(pattern),
+            expanded_raw: pattern.to_owned(),
+            unplaceable: false,
+        };
+        let mut found: Vec<_> = super::expand_on_disk_glob(resolved, &ctx)
+            .into_iter()
+            .map(|hit| hit.path.strip_prefix(&base).unwrap().to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, expected, "{pattern}");
+    }
+}

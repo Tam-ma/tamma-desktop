@@ -529,3 +529,35 @@ fn damaged_envelopes_identify_the_unreadable_field() {
         b"sample"
     );
 }
+
+#[test]
+fn invalid_verification_key_reports_the_configured_key_id() {
+    let signing = test_signing_key(31);
+    let id = "fixture";
+    let keys = [TrustedKey {
+        key_id: id,
+        public_key: [2; 32],
+    }];
+    let policy = EnvelopePolicy {
+        domain: COMMAND_MAP_DOMAIN,
+        expected_kind: COMMAND_MAP_KIND,
+        expected_schema_version: 1,
+        max_envelope_bytes: 4096,
+        max_payload_bytes: 256,
+        trusted_keys: &keys,
+        min_accepted_version: 1,
+    };
+    let envelope = sign_envelope_for_tests(
+        &signing,
+        policy.domain,
+        policy.expected_kind,
+        id,
+        1,
+        1,
+        "2026-01-01T00:00:00Z",
+        b"sample",
+    )
+    .expect("signed fixture");
+    let error = verify_signed_envelope(&envelope, &policy).expect_err("invalid configured key");
+    assert!(matches!(error, EnvelopeError::InvalidPublicKey {key_id} if key_id == id));
+}
