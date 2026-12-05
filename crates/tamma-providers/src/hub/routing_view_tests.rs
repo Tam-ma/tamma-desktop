@@ -167,3 +167,122 @@ fn old_roleless_orders_publish_the_inherited_rankings_once() {
     assert!(ProviderHub::set_up_roles(&mut persisted).is_empty());
     assert_eq!(persisted.revision, 5);
 }
+
+#[test]
+fn removing_an_account_scrubs_only_its_rules_redemptions_and_waiting_routes() {
+    let mut state = HubState::default();
+    let removed = state
+        .registry
+        .create(
+            serde_json::from_value(json!({
+                "instance_id":"Work","driver":"codex"
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap()
+        .clone();
+    let rules = json!({
+        "allow":["OpenAI/default#WORK#default","OpenAI/m#backup","OpenAI"],
+        "deny":["OpenAI/m#Work","OpenAI/default#backup#default"]
+    });
+    state.chains = serde_json::from_value(json!({
+        "revision":6,"tiers":{}, "default_policy":{"role_models":rules},
+        "chains":{"team":{"id":"team","policy":{"role_models":rules},
+            "entries":[{"instance_id":"work","model":"m"},{"instance_id":"backup","model":"m"}]}}
+    }))
+    .unwrap();
+    for id in ["WORK", "backup"] {
+        state.credits.insert(
+            serde_json::from_value(json!({
+                "command_id":id,"instance_id":id,"credit_id":"reset","credential_generation":1,
+                "status":"uncertain","dispatched":true,"requested_at_ms":2
+            }))
+            .unwrap(),
+        );
+        let pick = json!({"instance_id":id,"model":"m","position":0});
+        state.routes.insert(id.into(), serde_json::from_value(json!({
+            "workflow_id":id,"chain_id":"team","chain_revision":6,"task":"test","request":{},
+            "current":pick,"manual_model":true,"via_failover":true,"review_authors":["work","backup"],
+            "suspended":{"decisions":[],"reason":"switch_offered","detail":"fixture","at_ms":3,
+                "proposed":pick,"waiting_on":["work","backup"]}
+        })).unwrap());
+    }
+    let events = state.forget_account(&removed);
+    let persisted: HubState =
+        serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].payload["chain"],
+        serde_json::to_value(&persisted.chains.chains["team"]).unwrap()
+    );
+    assert_eq!(events[0].payload["revision"], 7);
+    let chain = &persisted.chains.chains["team"];
+    assert_eq!(chain.entries.len(), 1);
+    assert_eq!(chain.entries[0].instance_id, "backup");
+    for rules in [
+        &chain.policy.role_models,
+        &persisted.chains.default_policy.role_models,
+    ] {
+        let rules = rules.as_ref().unwrap();
+        assert_eq!(rules.allow, ["OpenAI/m#backup", "OpenAI"]);
+        assert_eq!(rules.deny, ["OpenAI/default#backup#default"]);
+    }
+    for (id, route) in &persisted.routes {
+        let retained = id == "backup";
+        assert_eq!(route.current.is_some(), retained);
+        assert_eq!(route.manual_model, retained);
+        assert_eq!(route.via_failover, retained);
+        assert_eq!(
+            route.review_authors,
+            [
+                format!("removed:{}", removed.instance_nonce),
+                "backup".into()
+            ]
+        );
+        let waiting = route.suspended.as_ref().unwrap();
+        assert_eq!(waiting.waiting_on, ["backup"]);
+        assert_eq!(waiting.proposed.is_some(), retained);
+        assert_eq!(persisted.credits.blocking(id, "reset").is_some(), retained);
+    }
+}
+
+#[test]
+fn approval_and_offer_notices_name_the_candidate_even_when_selection_is_absent() {
+    let selection = Selection {
+        instance_id: "backup".into(),
+        model: "m".into(),
+        position: 0,
+        tier: None,
+    };
+    for (reason, no_selection) in [
+        ("approval_required", "a target"),
+        (SWITCH_OFFERED, "the next account"),
+    ] {
+        for pick in [None, Some(selection.clone())] {
+            let expected = if pick.is_some() {
+                "`backup`"
+            } else {
+                no_selection
+            };
+            let view = suspension(reason, "team", &[], pick.clone(), 3);
+            assert!(view.detail.contains(expected), "{}", view.detail);
+            assert_eq!(view.proposed, pick);
+            assert!(view.waiting_on.is_empty());
+        }
+    }
+}
+
+#[test]
+fn routing_request_carries_the_default_chat_role_and_work_id() {
+    for (role, expected) in [(None, "orchestrator"), (Some("reviewer"), "reviewer")] {
+        let spec: RouteSpec = serde_json::from_value(
+            json!({"workflow_id":"workflow","role":role,"project_id":"project"}),
+        )
+        .unwrap();
+        let req = spec.request();
+        assert_eq!(req.work_id.as_deref(), Some("workflow"));
+        assert_eq!(req.project.as_deref(), Some("project"));
+        assert_eq!(req.role.as_deref(), Some(expected));
+    }
+}
