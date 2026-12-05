@@ -29,6 +29,7 @@
     store: "connectors.juice.error.store",
     invalid_key: "connectors.juice.error.invalid_key",
     key_refused: "connectors.juice.error.key_refused",
+    key_unchecked: "connectors.juice.error.key_unchecked",
   };
 
   let status = $state<JuiceStatus | null>(null);

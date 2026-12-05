@@ -44,10 +44,13 @@ pub enum SignInError {
     InvalidKey,
     /// Juice did not accept the key.
     KeyRefused,
+    /// Juice gave no answer that proves the key (it timed out, or the reply was lost or said
+    /// nothing about the account), so the key was not saved.
+    KeyUnchecked,
 }
 
 impl SignInError {
-    pub const ALL: [SignInError; 10] = [
+    pub const ALL: [SignInError; 11] = [
         SignInError::Unreachable,
         SignInError::NotSupported,
         SignInError::Denied,
@@ -58,6 +61,7 @@ impl SignInError {
         SignInError::Store,
         SignInError::InvalidKey,
         SignInError::KeyRefused,
+        SignInError::KeyUnchecked,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -72,6 +76,7 @@ impl SignInError {
             SignInError::Store => "store",
             SignInError::InvalidKey => "invalid_key",
             SignInError::KeyRefused => "key_refused",
+            SignInError::KeyUnchecked => "key_unchecked",
         }
     }
 
@@ -94,6 +99,9 @@ impl SignInError {
             SignInError::InvalidKey => "That is not a Juice API key. Keys start with ms_live_.",
             SignInError::KeyRefused => {
                 "Juice did not accept that key. Check that it has not expired or been revoked."
+            }
+            SignInError::KeyUnchecked => {
+                "Tamma couldn't check the key with Juice, so it was not saved. Try again."
             }
         }
     }

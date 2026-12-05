@@ -771,6 +771,7 @@ export const ar: Record<MessageKey, string> = {
   "connectors.juice.error.store": "تعذّر استخدام سلسلة مفاتيح هذا الحاسوب.",
   "connectors.juice.error.invalid_key": "هذا ليس مفتاح Juice API. تبدأ المفاتيح بـ ms_live_.",
   "connectors.juice.error.key_refused": "لم يقبل Juice هذا المفتاح. تحقق من أنه لم تنتهِ صلاحيته ولم يُلغَ.",
+  "connectors.juice.error.key_unchecked": "تعذّر على Tamma التحقق من المفتاح مع Juice، لذا لم يُحفظ. حاول مرة أخرى.",
   "connectors.signedInAs": "تم تسجيل الدخول باسم {login}",
   "connectors.emptyTitle": "لا حسابات موصلات",
   "connectors.emptyBody": "اربط GitHub أو Linear أو Jira لجلب مهامك إلى Tamma",

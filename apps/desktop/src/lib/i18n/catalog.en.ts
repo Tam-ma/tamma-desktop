@@ -726,6 +726,7 @@ export const en = {
   "connectors.juice.error.store": "This computer’s keychain could not be used.",
   "connectors.juice.error.invalid_key": "That is not a Juice API key. Keys start with ms_live_.",
   "connectors.juice.error.key_refused": "Juice did not accept that key. Check that it has not expired or been revoked.",
+  "connectors.juice.error.key_unchecked": "Tamma couldn't check the key with Juice, so it was not saved. Try again.",
   "connectors.signedInAs": "Signed in as {login}",
   "connectors.emptyTitle": "No connector accounts",
   "connectors.emptyBody": "Connect GitHub, Linear or Jira to bring your issues into Tamma",

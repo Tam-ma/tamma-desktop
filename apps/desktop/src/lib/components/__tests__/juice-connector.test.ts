@@ -80,7 +80,7 @@ async function openCard(transport: JuiceTransport): Promise<HTMLElement> {
   return card;
 }
 
-const REASONS = ["unreachable", "not_supported", "denied", "bad_callback", "timed_out", "exchange", "store", "invalid_key", "key_refused"] as const;
+const REASONS = ["unreachable", "not_supported", "denied", "bad_callback", "timed_out", "exchange", "store", "invalid_key", "key_refused", "key_unchecked"] as const;
 
 describe("Juice connector card", () => {
   beforeEach(() => {

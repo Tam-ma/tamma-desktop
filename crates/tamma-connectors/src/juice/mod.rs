@@ -369,12 +369,15 @@ impl Juice {
             )
         });
         match checked.map_err(|e| e.failure) {
+            // Juice answered for this key's account: the key is good.
+            Ok(_) | Err(JuiceFailure::OutOfCredits | JuiceFailure::TooManyJobs) => {}
             Err(JuiceFailure::NotSignedIn | JuiceFailure::AccessDisabled) => {
                 return Err(SignInError::KeyRefused)
             }
             Err(JuiceFailure::Unavailable) => return Err(SignInError::Unreachable),
-            // Any other answer came from Juice for this key: the key is good.
-            Ok(_) | Err(_) => {}
+            // A timeout, a lost reply, or an answer that says nothing about the account does
+            // not prove the key, so nothing is saved.
+            Err(_) => return Err(SignInError::KeyUnchecked),
         }
         self.supersede(Phase::Idle);
         self.store(&Credential::ApiKey {

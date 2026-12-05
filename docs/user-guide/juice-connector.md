@@ -13,7 +13,7 @@ Only the **UX designer** role, in its design steps: drafting a user flow, writin
 Open **Settings → Connectors → Accounts** and find the **Juice** card.
 
 - **Sign in with browser** opens Juice's sign-in page. Approve it there and the card shows **Signed in with browser**. Use **Cancel** to stop waiting.
-- **Use an API key instead** takes a Juice key (it starts with `ms_live_`). Tamma checks the key with Juice before saving it.
+- **Use an API key instead** takes a Juice key (it starts with `ms_live_`). Tamma checks the key with Juice before saving it. If Juice does not confirm the key, for example because it did not answer in time, nothing is saved and the card asks you to try again.
 
 The sign-in is stored only in your operating system's credential store (macOS Keychain, Windows Credential Manager, or the Linux system keyring). Tamma never shows a saved key again, never writes it to a file, and never puts it in logs or events. If this computer has no credential store Tamma can use, the card says so and nothing can be saved.
 

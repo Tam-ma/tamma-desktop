@@ -274,6 +274,56 @@ fn a_key_juice_answers_for_is_kept_even_when_the_answer_is_an_error() {
 }
 
 #[test]
+fn a_key_juice_did_not_confirm_is_not_saved() {
+    // The key check got no answer that proves the key: a timeout, a lost reply, or a reply
+    // that says nothing about the account.
+    #[derive(Debug)]
+    struct Answers(FakeJuice, Result<crate::http::HttpResponse, &'static str>);
+    impl HttpTransport for Answers {
+        fn send(
+            &self,
+            req: &HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+            if req.json_body()["method"] == "tools/call" {
+                return self
+                    .1
+                    .clone()
+                    .map_err(|e| crate::http::TransportError::LostAfterSend(e.into()));
+            }
+            self.0.send(req)
+        }
+    }
+    let json = |status: u16, code: &str| {
+        Ok(crate::http::HttpResponse::json(
+            status,
+            &json!({"error": {"code": code}}),
+        ))
+    };
+    for (name, answer) in [
+        ("timeout", json(504, "TIMEOUT")),
+        ("lost reply", Err("timed out waiting for the reply")),
+        ("not found", json(404, "NOT_FOUND")),
+        ("bad request", json(400, "INVALID_REQUEST")),
+    ] {
+        let fake = FakeJuice::new();
+        fake.add_api_key(KEY);
+        let vault = Arc::new(MemoryVault::new());
+        let juice = Juice::new(Arc::new(Answers(fake, answer)), Some(vault.clone()));
+        assert_eq!(
+            juice.set_api_key(KEY),
+            Err(SignInError::KeyUnchecked),
+            "{name}"
+        );
+        assert!(stored(&vault).is_none(), "{name}: nothing was saved");
+        assert!(!juice.status().connected, "{name}");
+    }
+    assert!(SignInError::KeyUnchecked
+        .message()
+        .to_lowercase()
+        .contains("try again"));
+}
+
+#[test]
 fn signing_out_forgets_the_credential() {
     let f = keyed();
     let status = f.juice.sign_out().unwrap();
