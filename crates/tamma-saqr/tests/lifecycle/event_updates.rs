@@ -56,3 +56,42 @@ fn event_updates_reach_the_session_reader_and_stop_on_close() {
         codes::SESSION_UNKNOWN
     );
 }
+
+#[test]
+fn invalid_event_resume_results_do_not_advance_the_receivers_cursor() {
+    struct Reply(Value);
+    impl CommandExecutor for Reply {
+        fn execute(&self, _: &RemoteCommand) -> tamma_saqr::Result<Value> {
+            Ok(self.0.clone())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut session = h.session(&phone).unwrap();
+    for (reply, message) in [
+        (json!({"seq":4}), "missing store ID"),
+        (json!({"storeId":"s"}), "missing event cursor"),
+    ] {
+        h.saqr.set_executor(Arc::new(Reply(reply)));
+        let err = h
+            .saqr
+            .event_update(&session.session_id, "s", 3)
+            .unwrap_err();
+        assert_eq!(err.kind, tamma_saqr::ErrorKind::Internal);
+        assert_eq!(err.message, message);
+    }
+    h.saqr
+        .set_executor(Arc::new(Reply(json!({"storeId":"s","seq":4}))));
+    let (wire, store, seq) = h
+        .saqr
+        .event_update(&session.session_id, "s", 3)
+        .unwrap()
+        .unwrap();
+    assert_eq!((store.as_str(), seq), ("s", 4));
+    assert_eq!(
+        session.read_reply(&wire, h.now()).unwrap()["result"],
+        json!({"storeId":"s","seq":4})
+    );
+}
