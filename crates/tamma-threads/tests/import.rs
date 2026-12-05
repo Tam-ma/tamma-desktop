@@ -145,6 +145,32 @@ fn signed_archive_imports_once_and_replays_identically() {
     );
 }
 
+#[test]
+fn an_export_with_an_undecodable_filename_reports_the_entry_and_commits_nothing() {
+    use std::io::Write;
+
+    let mut header = tar::Header::new_gnu();
+    header.set_path("manifest.json").unwrap();
+    header.as_mut_bytes()[0] = 0xff;
+    header.set_mode(0o600);
+    header.set_size(2);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append(&header, &b"{}"[..]).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&archive.into_inner().unwrap()).unwrap();
+
+    let fx = Fx::new();
+    let service = fx.threads();
+    let path = write_archive(&fx, "bad-name.tar.gz", &gz.finish().unwrap());
+    let error = service
+        .call("import.legacy_v1", "test", json!({"archive_path":path}))
+        .unwrap_err();
+    assert_eq!(error.stable_code(), Some("IMPORT.ARCHIVE_UNSAFE"));
+    assert_eq!(error.message, "archive entry path is not valid UTF-8");
+    assert_eq!(&table_counts(&fx)[..5], &[0; 5]);
+}
+
 fn tampered(f: impl Fn(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
     let mut entries = sample("exp-2025-002").entries(&signing_key(), "legacy-exporter-test");
     f(&mut entries);
@@ -292,4 +318,175 @@ fn raw_tar_gz(entries: &[(String, Vec<u8>)], evil: &str) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&tar).unwrap();
     gz.finish().unwrap()
+}
+
+#[test]
+fn missing_export_files_and_invalid_manifests_leave_the_import_ledger_empty() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let cases = [
+        ("empty", pack(&[]), "IMPORT.UNSUPPORTED_FORMAT"),
+        (
+            "invalid-json",
+            pack(&[("manifest.json".into(), b"{".to_vec())]),
+            "IMPORT.UNSUPPORTED_FORMAT",
+        ),
+        (
+            "missing-id",
+            sample("").build(&signing_key(), "legacy-exporter-test"),
+            "IMPORT.SCHEMA_INVALID",
+        ),
+        (
+            "missing-component",
+            tampered(|entries| {
+                entries.pop();
+            }),
+            "IMPORT.CHECKSUM_MISMATCH",
+        ),
+        (
+            "missing-field",
+            sample("sample")
+                .component("roles", vec![json!({"display_name":"Sample"})])
+                .build(&signing_key(), "legacy-exporter-test"),
+            "IMPORT.SCHEMA_INVALID",
+        ),
+        (
+            "empty-signature",
+            tampered(|entries| {
+                let mut manifest: Value = serde_json::from_slice(&entries[0].1).unwrap();
+                manifest["signature"]["value"] = json!("");
+                entries[0].1 = serde_json::to_vec(&manifest).unwrap();
+            }),
+            "IMPORT.SIGNATURE_INVALID",
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let file = write_archive(&fx, name, &bytes);
+        assert_eq!(
+            err_code(&t, "import.legacy_v1", json!({"archive_path":file})),
+            expected,
+            "{name}"
+        );
+        assert_eq!(&table_counts(&fx)[..5], &[0, 0, 0, 0, 0]);
+    }
+    let missing = fx.base.join("missing-export.tar.gz");
+    let err = t
+        .call("import.legacy_v1", "test", json!({"archive_path":missing}))
+        .unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+}
+
+#[test]
+fn signed_components_with_schema_errors_identify_the_field_before_any_commit() {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    use tamma_threads::import::{archive::signing_payload, builder::ExportBuilder};
+    let fx = Fx::new();
+    let t = fx.threads();
+    for (defect, detail) in [
+        ("list", "components must be a list"),
+        ("json", "not valid JSON"),
+        ("items", "no items list"),
+    ] {
+        let key = signing_key();
+        let mut entries = ExportBuilder::new("sample")
+            .component("roles", vec![])
+            .entries(&key, "legacy-exporter-test");
+        let mut manifest: Value = serde_json::from_slice(&entries[0].1).unwrap();
+        if defect == "list" {
+            manifest["components"] = Value::Null;
+        } else {
+            entries[1].1 = if defect == "json" {
+                b"{".to_vec()
+            } else {
+                b"{}".to_vec()
+            };
+            manifest["components"][0]["bytes"] = json!(entries[1].1.len());
+            manifest["components"][0]["sha256"] = json!(hex::encode(Sha256::digest(&entries[1].1)));
+        }
+        let payload = signing_payload(&manifest);
+        manifest["signature"]["canonical_digest"] =
+            json!(format!("sha256:{}", hex::encode(Sha256::digest(&payload))));
+        manifest["signature"]["value"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(key.sign(&payload).to_bytes()));
+        entries[0].1 = serde_json::to_vec(&manifest).unwrap();
+        let file = write_archive(&fx, defect, &pack(&entries));
+        let err = t
+            .call("import.legacy_v1", "test", json!({"archive_path":file}))
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some("IMPORT.SCHEMA_INVALID"));
+        assert!(err.to_string().contains(detail), "{err}");
+        assert_eq!(table_counts(&fx)[0], 0);
+    }
+}
+
+#[test]
+fn a_damaged_configured_exporter_key_produces_an_untrusted_key_diagnostic() {
+    use tamma_threads::import::{archive::verify, TrustedKey};
+    let id = "fixture";
+    let archive = sample("export").build(&signing_key(), id);
+    let key = TrustedKey {
+        key_id: id.into(),
+        public_key: [2; 32],
+    };
+    let err = verify(&archive, &[key]).unwrap_err();
+    assert_eq!(err.stable_code(), Some("IMPORT.UNTRUSTED_KEY"));
+    assert_eq!(err.message, "trusted key is not a valid ed25519 public key");
+}
+
+#[test]
+fn conflicting_stored_entity_rolls_back_the_incoming_import_and_keeps_its_original_content() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let id = "export-collision";
+    let path = write_archive(
+        &fx,
+        "sample.tar.gz",
+        &sample(id).build(&signing_key(), "legacy-exporter-test"),
+    );
+    let conn = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let key = tamma_threads::events::derived_uuid(&["tamma-import-v1", id, "roles", "qa-lead"])
+        .to_string();
+    conn.execute(
+        "INSERT INTO imported_entities(kind,target_id,import_id,content,content_sha256,state) VALUES('roles',?1,'original','{}','old','imported')",
+        [&key],
+    ).unwrap();
+    assert_eq!(
+        err_code(&t, "import.legacy_v1", json!({"archive_path":path})),
+        "IMPORT.ID_COLLISION"
+    );
+    let (owner, content): (String, String) = conn
+        .query_row(
+            "SELECT import_id,content FROM imported_entities WHERE target_id=?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((owner.as_str(), content.as_str()), ("original", "{}"));
+    assert_eq!(&table_counts(&fx)[..3], [0, 0, 1]);
+}
+
+#[test]
+fn an_interrupted_export_reports_the_truncated_entry_and_leaves_import_tables_unchanged() {
+    let content = b"sample data ".repeat(1024);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o600);
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut archive = tar::Builder::new(gzip);
+    archive
+        .append_data(&mut header, "manifest.json", content.as_slice())
+        .unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    let fx = Fx::new();
+    let service = fx.threads();
+    let before = table_counts(&fx);
+    let path = write_archive(&fx, "partial.tar.gz", &bytes[..bytes.len() / 2]);
+    let error = service
+        .call("import.legacy_v1", "test", json!({"archive_path":path}))
+        .unwrap_err();
+    assert_eq!(error.message, "archive entry is truncated");
+    assert_eq!(error.stable_code(), Some("IMPORT.ARCHIVE_UNSAFE"));
+    assert_eq!(table_counts(&fx)[..5], before[..5]);
 }

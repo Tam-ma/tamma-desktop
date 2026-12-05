@@ -80,6 +80,13 @@ impl Fx {
     }
 
     pub fn with_clock(clock: Arc<dyn Clock>) -> Fx {
+        Self::with_servers(clock, Vec::new())
+    }
+
+    pub fn with_servers(
+        clock: Arc<dyn Clock>,
+        servers: Vec<tamma_providers::driver::McpServerSpec>,
+    ) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let home = base.join("home");
@@ -111,7 +118,7 @@ impl Fx {
                     factory: factory.clone(),
                     clock,
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-                    default_mcp_servers: Vec::new(),
+                    default_mcp_servers: servers,
                     env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
                     sign_in_keychain: std::sync::Arc::new(
                         tamma_providers::sign_ins::NoKeychainItems,
