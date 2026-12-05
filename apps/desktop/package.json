@@ -1,6 +1,6 @@
 {
   "name": "@tamma/desktop",
-  "version": "0.1.40",
+  "version": "0.1.41",
   "private": true,
   "description": "TammaDesktop — Tauri 2 + Svelte 5 (Runes) native control plane for tammad (Story D5-1).",
   "license": "UNLICENSED",
