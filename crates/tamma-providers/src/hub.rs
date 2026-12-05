@@ -7468,12 +7468,12 @@ impl ProviderHub {
         let Some((generation, nonce)) = started_for else {
             return;
         };
-        let refreshed = self.models_refresh(id);
+        let refresh_failed = self.models_refresh(id).is_err();
         // Signed in (newly added or signed in again): it joins the saved rankings as their
         // last fallback, on the models it now lists.
         self.offer_account(id, generation, &nonce);
-        if let Err(error) = refreshed {
-            tracing::warn!(code = ?error.code, "could not complete account model discovery");
+        if refresh_failed {
+            tracing::warn!("could not complete account model discovery");
             self.note_discovery_failure(id, generation, &nonce);
         }
     }
@@ -7583,7 +7583,7 @@ impl ProviderHub {
                     Err(ErrorKind::RateLimited) => "too many requests",
                     Err(_) => "the provider is unavailable",
                 };
-                tracing::warn!(driver = %inst.driver.wire(), reason, "model discovery failed");
+                tracing::warn!(reason, "model discovery failed");
                 (
                     known_models(&inst.driver)
                         .iter()
@@ -8642,7 +8642,10 @@ mod account_reuse_tests {
                 .discovery_error = Some(detail.into());
             let view = hub.models_view_for(Some("shop"), Some("claude"), None, false);
             let error = view["accounts"][0]["discoveryError"].as_str().unwrap();
-            assert!(!error.contains(hidden), "{error}");
+            assert!(
+                !error.contains(hidden),
+                "saved diagnostic exposed sensitive text"
+            );
         }
     }
 
