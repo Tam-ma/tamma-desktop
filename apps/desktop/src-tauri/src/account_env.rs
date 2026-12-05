@@ -320,3 +320,24 @@ mod tests {
         assert_eq!(options.shows_hidden, cfg!(target_os = "macos"));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn duplicate_launch_variables_keep_the_first_nonempty_value() {
+    let vars = [
+        ("CLAUDE_CONFIG_DIR", ""),
+        ("claude_config_dir", "first"),
+        ("CLAUDE_CONFIG_DIR", "second"),
+        ("CODEX_HOME", "other"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        inherited_tool_folders(&vars),
+        [
+            ("CLAUDE_CONFIG_DIR".into(), "first".into()),
+            ("CODEX_HOME".into(), "other".into())
+        ]
+    );
+}
