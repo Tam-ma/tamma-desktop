@@ -1355,3 +1355,46 @@ fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
     let err = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap_err();
     assert_eq!(err.message, "turn timed out");
 }
+
+/// Tamma keeps its own sandbox on for every agent command: a request that asked to turn the
+/// sandbox off and was allowed is answered with the flag removed, on both transports, so
+/// Claude Code's own sandbox (when the person has it on) stays on too. Other requests are
+/// answered exactly as before.
+#[test]
+fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
+    let off = ApprovalRequest {
+        request_id: "s1".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}),
+        tool_use_id: None,
+        suggestions: Some(json!([{"type": "addRules"}])),
+    };
+    let plain = ApprovalRequest {
+        request_id: "s2".into(),
+        input: json!({"command": "npm run lint"}),
+        ..off.clone()
+    };
+    for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
+        let f = StreamJsonWire.approval_frame(&off, &decision);
+        let r = &f["response"]["response"];
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["updatedInput"], json!({"command": "npm run lint"}), "{f}");
+        let b = BridgeWire.approval_frame(&off, &decision);
+        assert_eq!(b["behavior"], "allow");
+        assert_eq!(b["updatedInput"], json!({"command": "npm run lint"}), "{b}");
+    }
+    // A plain request keeps its input on stream-json and sends no `updatedInput` to the bridge.
+    let f = StreamJsonWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        f["response"]["response"]["updatedInput"],
+        json!({"command": "npm run lint"})
+    );
+    let b = BridgeWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
+    assert_eq!(
+        b,
+        json!({"type": "approval", "requestId": "s2", "behavior": "allow", "scope": "once"})
+    );
+    // A deny carries no input at all.
+    let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
+    assert!(d.get("updatedInput").is_none());
+}

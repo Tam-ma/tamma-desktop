@@ -32,6 +32,9 @@ pub const EXEC_MARKER: &str = "tamma-sandbox-exec";
 /// Environment variable Claude Code uses to wrap every spawned shell command.
 pub const CLAUDE_SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 
+/// Folder Claude Code uses for its per-command cwd file (`claude-*-cwd`); defaults to `/tmp`.
+pub const CLAUDE_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
+
 /// Per-turn random token passed only to Tamma's own injected `tamma mcp` stdio server so the
 /// launcher lets that exact control-plane bridge connect to `tammad`'s socket while confining
 /// every agent shell command.
@@ -286,6 +289,7 @@ impl CommandSandbox {
                 seen_marker_id,
                 seen_nonce,
                 pgids_dir,
+                scratch: policy.scratch().to_path_buf(),
             })
         }
     }
@@ -355,11 +359,19 @@ pub struct LauncherGuard {
     seen_marker_id: MarkerIdentity,
     seen_nonce: String,
     pgids_dir: PathBuf,
+    scratch: PathBuf,
 }
 
 impl LauncherGuard {
     pub fn script_path(&self) -> &Path {
         &self.script_path
+    }
+
+    /// The turn's sandbox scratch folder, writable by confined commands. Claude Code must use
+    /// it as `CLAUDE_CODE_TMPDIR`: every Bash call ends with `pwd -P >| <tmpdir>/claude-*-cwd`,
+    /// and a write to the default `/tmp` is denied inside the sandbox, failing every command.
+    pub fn scratch(&self) -> &Path {
+        &self.scratch
     }
 
     pub fn failure_marker(&self) -> &Path {
@@ -1102,6 +1114,49 @@ fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
     }
 }
 
+/// Shell for a command the provider passed as one string (Claude Code's
+/// `CLAUDE_CODE_SHELL_PREFIX` always does). The string is written for the person's zsh or bash:
+/// it starts with `source <shell snapshot> 2>/dev/null || true`. POSIX `sh` (macOS `/bin/sh` is
+/// bash in POSIX mode) treats a failing `source` as fatal and exits 1 before `|| true` runs, and
+/// the snapshot under the real home is unreadable inside the sandbox, so every command died
+/// silently. Use the person's zsh/bash from a system folder the sandbox can read, else
+/// `/bin/bash`; POSIX `sh` only as a last resort. A zsh elsewhere (e.g. Homebrew) maps to the
+/// system zsh, since the command string is zsh-flavoured.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn single_command_shell(shell_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    use std::path::Component;
+    let usable = |p: &Path| {
+        // `starts_with` compares components without resolving `..`: `/bin/../tmp/zsh` would pass.
+        let plain = p.is_absolute()
+            && p.components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        let system = p.starts_with("/bin") || p.starts_with("/usr/bin");
+        let name_ok = matches!(p.file_name().and_then(|n| n.to_str()), Some("zsh" | "bash"));
+        plain && system && name_ok && p.is_file()
+    };
+    let wanted = shell_env.map(Path::new);
+    if let Some(p) = wanted {
+        if usable(p) {
+            return p.to_path_buf();
+        }
+    }
+    let prefers_zsh = wanted
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "zsh");
+    let order: [&str; 4] = if prefers_zsh {
+        ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash"]
+    } else {
+        ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh"]
+    };
+    for candidate in order {
+        let p = Path::new(candidate);
+        if usable(p) {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
 fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unavailable> {
     #[cfg(not(unix))]
     {
@@ -1133,7 +1188,7 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
 
         let (program, args): (PathBuf, Vec<OsString>) = if cmd_args.len() == 1 {
             (
-                PathBuf::from("/bin/sh"),
+                single_command_shell(std::env::var_os("SHELL").as_deref()),
                 vec![OsString::from("-c"), cmd_args[0].clone()],
             )
         } else if Path::new(&cmd_args[0]).is_absolute() {
@@ -1813,6 +1868,41 @@ fn write_private_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn single_string_commands_never_run_under_posix_sh_when_a_full_shell_exists() {
+        use std::ffi::OsStr;
+        let fallback = single_command_shell(None);
+        if Path::new("/bin/bash").is_file() || Path::new("/bin/zsh").is_file() {
+            assert_ne!(fallback, Path::new("/bin/sh"));
+        }
+        if Path::new("/bin/zsh").is_file() {
+            assert_eq!(
+                single_command_shell(Some(OsStr::new("/bin/zsh"))),
+                Path::new("/bin/zsh")
+            );
+        }
+        // Shells outside system folders may be unreadable in the sandbox; unknown shells may
+        // not understand the provider's zsh/bash command string.
+        for other in ["/bin/fish", "/bin/sh", "", "/bin/../tmp/bash"] {
+            assert_eq!(
+                single_command_shell(Some(OsStr::new(other))),
+                fallback,
+                "{other}"
+            );
+        }
+        // A zsh outside system folders still gets a zsh: the command string is zsh-flavoured.
+        if Path::new("/bin/zsh").is_file() {
+            for zsh in ["/opt/homebrew/bin/zsh", "zsh", "/bin/../tmp/zsh"] {
+                assert_eq!(
+                    single_command_shell(Some(OsStr::new(zsh))),
+                    Path::new("/bin/zsh"),
+                    "{zsh}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_exec_args_validates_shape() {

@@ -708,6 +708,22 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
+                // Turning the sandbox off is its own action whatever the command is: the card
+                // and the audit name it, and no rule for the ordinary command answers it. The
+                // command's own parts stay in the shape.
+                let sandbox_off = disables_sandbox(req);
+                if sandbox_off {
+                    let off = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: SANDBOX_OFF_ACTION.into(),
+                        },
+                    );
+                    cls.action_id = off.action_id;
+                    cls.about = off.about;
+                    cls.level = cls.level.max(off.level);
+                }
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
@@ -730,7 +746,12 @@ impl ReadPolicy {
                 } else if shell_reads_only(&cls) {
                     abs.traits.insert(ActionTrait::ReadOnly);
                 }
-                if cls.action_missing() {
+                if sandbox_off {
+                    entry = entry.with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                } else if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     entry = entry.with_force_human(
                         true,
@@ -2250,6 +2271,38 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
     paid(&entry.action_id) || parts.iter().any(|p| paid(&p.action_id))
 }
 
+/// The tool-input flag with which an agent asks to run a shell command without the sandbox
+/// (Claude Code's Bash tool).
+pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
+
+/// The action a request to run a command without the sandbox is, whatever command it carries.
+pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
+
+/// True when the request asks to run its command with the sandbox turned off. Any value other
+/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
+/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
+pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
+    !matches!(
+        req.input.get(SANDBOX_OFF_FLAG),
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    )
+}
+
+/// The input an allowed request runs with: the same, minus any request to turn the sandbox
+/// off. Tamma does not turn its sandbox off for one command, so an allowed
+/// [`SANDBOX_OFF_ACTION`] runs with the same limits as the agent's other commands, and
+/// Claude Code's own sandbox (when the person has it on) stays on too.
+pub fn without_sandbox_escape(input: &serde_json::Value) -> serde_json::Value {
+    match input {
+        serde_json::Value::Object(map) if map.contains_key(SANDBOX_OFF_FLAG) => {
+            let mut map = map.clone();
+            map.remove(SANDBOX_OFF_FLAG);
+            serde_json::Value::Object(map)
+        }
+        other => other.clone(),
+    }
+}
+
 /// A shell request asking for more than the run's own folder gives (network approval, extra
 /// permissions, no sandbox) always asks.
 fn shell_forces_human(req: &ApprovalRequest) -> bool {
@@ -2260,7 +2313,7 @@ fn shell_forces_human(req: &ApprovalRequest) -> bool {
             .input
             .get("additionalPermissions")
             .is_some_and(|v| !v.is_null())
-        || req.input.get("dangerouslyDisableSandbox") == Some(&serde_json::Value::Bool(true))
+        || disables_sandbox(req)
 }
 
 /// A generic Windows shell (PowerShell, cmd) quotes and redirects differently from the POSIX
@@ -6527,6 +6580,12 @@ fn v2_shell_decides_live_part_by_part() {
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
+    // No sandbox is its own level-101 action (`shell.run.unsandboxed`).
+    assert_eq!(d.action_id, SANDBOX_OFF_ACTION);
+    assert_eq!(d.reason.code(), ReasonCode::AlwaysHuman);
+    let mut net_wide = bash("ls");
+    net_wide.input["networkApprovalContext"] = json!({"host": "example.com"});
+    let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
     assert_eq!(d.reason.code(), ReasonCode::PolicyHumanRequired);
 
     // M12: an "allow for this session" never answers a request that must ask a person: it
