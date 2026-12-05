@@ -423,3 +423,73 @@ fn a_kept_build_folder_stays_kept() {
     assert!(f.items.is_empty(), "{:?}", paths(&f));
     assert_eq!(r.outcome, CheckOutcome::Clean);
 }
+
+fn check_finding_rule(path: &str) {
+    let fx = Fx::new();
+    git(&fx.repo, &["config", "core.ignoreCase", "false"]);
+    let rules = tamma_sensitive_paths::gitignore_rules(path);
+    write(&fx.repo, path, "fixture");
+    let visible = || {
+        git(
+            &fx.repo,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                path,
+            ],
+        )
+    };
+    assert_eq!(visible(), path);
+    write(&fx.repo, ".gitignore", rules.join("\n") + "\n");
+    assert!(visible().is_empty(), "{path} with {rules:?}");
+}
+
+#[test]
+fn proposed_rules_hide_literal_glob_names_and_local_build_output() {
+    for path in [
+        "docs/[draft] notes",
+        "nested/dist/index.js",
+        "logs/build.log",
+    ] {
+        check_finding_rule(path);
+    }
+}
+
+#[test]
+#[ignore = "BUG: shared lowercase ignore rules miss mixed-case findings on case-sensitive Git"]
+fn proposed_rules_hide_mixed_case_local_file_findings() {
+    check_finding_rule("logs/build.LOG");
+}
+
+#[test]
+fn commit_candidates_include_edits_as_well_as_staged_files() {
+    use tamma_git::{hygiene, repo_guard};
+    let fx = Fx::new();
+    let git = Git::system().unwrap();
+    assert!(!repo_guard::own_checkout_drivers(&git, &fx.repo).unwrap());
+    let guarded = repo_guard::for_checks(&git, &fx.repo, false).unwrap();
+    assert!(hygiene::propose(&guarded, &fx.repo, &[])
+        .unwrap()
+        .is_empty());
+    write(&fx.repo, "draft.txt", "staged");
+    guarded
+        .cmd(&fx.repo)
+        .args(["add", "draft.txt"])
+        .run()
+        .unwrap();
+    write(&fx.repo, "README.md", "edited");
+    let set = hygiene::commit_candidates(&guarded, &fx.repo).unwrap();
+    let paths: Vec<_> = set.entries.iter().map(|p| p.path.as_str()).collect();
+    assert!(
+        paths.contains(&"README.md") && paths.contains(&"draft.txt"),
+        "{paths:?}"
+    );
+    git.cmd(&fx.repo)
+        .args(["config", "merge.fixture.driver", "true"])
+        .run()
+        .unwrap();
+    assert!(repo_guard::own_checkout_drivers(&git, &fx.repo).unwrap());
+}
