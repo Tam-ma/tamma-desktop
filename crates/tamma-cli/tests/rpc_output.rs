@@ -3,71 +3,22 @@
 mod common;
 
 use serde_json::{json, Value};
-use tamma_core::{Capabilities, PROTOCOL_VERSION};
-use tammad::{
-    ipc::{codec::encode_json, transport::Listener},
-    lock::{InstanceLock, PidInfo},
-};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+#[path = "common/scripted.rs"]
+mod scripted;
 /// Exercise the real executable. The fake checks selected public arguments before replying.
 async fn invoke(args: &[&str], method: &str, params: Value, reply: Value) -> (i32, String) {
     invoke_sequence(args, vec![(method, params, reply)]).await
 }
 
 async fn invoke_sequence(args: &[&str], calls: Vec<(&str, Value, Value)>) -> (i32, String) {
-    let home = common::Home::new();
-    let mut lock = InstanceLock::acquire(&home.root).unwrap();
-    let mut listener = Listener::bind(&home.root).unwrap();
-    lock.publish(&PidInfo {
-        pid: std::process::id(),
-        version: "1".into(),
-        protocol: PROTOCOL_VERSION,
-        endpoint: listener.endpoint().into(),
-        store_id: "fixture".into(),
-        started_at: "fixture".into(),
-    })
-    .unwrap();
-    let serve = async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut capabilities = Capabilities::server();
-        capabilities.features.extend(
-            [
-                "providers",
-                "threads",
-                "lawh",
-                "brain",
-                "config",
-                "workflows",
-                "saqr",
-            ]
-            .map(str::to_owned),
-        );
-        let hello = json!({"protocol":PROTOCOL_VERSION,"server":{"name":"fixture","version":"1"},
-            "encoding":"json","capabilities":capabilities,"store_id":"fixture","head":"0"});
-        let handshake = std::iter::once(("daemon.hello", json!({}), hello));
-        for (name, params, data) in handshake.chain(calls) {
-            let size = stream.read_u32().await.unwrap() as usize;
-            assert!((2..65536).contains(&size));
-            let mut frame = vec![0; size];
-            stream.read_exact(&mut frame).await.unwrap();
-            let req: Value = serde_json::from_slice(&frame[1..]).unwrap();
-            assert!(req["method"] == name, "expected RPC {name}");
-            for (field, value) in params.as_object().unwrap() {
-                assert!(&req["params"][field] == value, "argument {field} of {name}");
-            }
-            let response = json!({"jsonrpc":"2.0","id":req["id"],"result":data});
-            let bytes = encode_json(&serde_json::to_vec(&response).unwrap()).unwrap();
-            stream.write_all(&bytes).await.unwrap();
-        }
-    };
-    let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        tokio::join!(common::tamma_async(home.path(), args), serve)
-    })
+    scripted::run(
+        args,
+        calls
+            .into_iter()
+            .map(|(method, params, result)| (method, params, Ok(result)))
+            .collect(),
+    )
     .await
-    .unwrap();
-    listener.cleanup();
-    (common::code(&out), String::from_utf8(out.stdout).unwrap())
 }
 
 #[tokio::test]
