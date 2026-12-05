@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::outcome::{JuiceError, JuiceFailure};
-use crate::http::{retry_after_seconds, HttpRequest, HttpResponse, HttpTransport};
+use crate::http::{retry_after_seconds, HttpRequest, HttpResponse, HttpTransport, TransportError};
 
 /// The protocol revision this client speaks.
 pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -65,7 +65,13 @@ impl McpHttp<'_> {
         let response = self
             .transport
             .send_with_timeout(&self.request(bearer, session, body), timeout)
-            .map_err(|_| JuiceError::new(JuiceFailure::Unavailable))?;
+            .map_err(|error| match error {
+                // Sent, but no usable reply: Juice may have acted on it.
+                TransportError::LostAfterSend(_) | TransportError::ResponseTooLarge => {
+                    JuiceError::new(JuiceFailure::OutcomeUnknown)
+                }
+                TransportError::Offline(_) => JuiceError::new(JuiceFailure::Unavailable),
+            })?;
         if response.is_success() {
             Ok(response)
         } else {
@@ -89,7 +95,9 @@ impl McpHttp<'_> {
                 "clientInfo": {"name": "tamma-desktop", "version": env!("CARGO_PKG_VERSION")},
             },
         });
-        let response = self.post(bearer, &Session::default(), &hello, timeout)?;
+        let response = self
+            .post(bearer, &Session::default(), &hello, timeout)
+            .map_err(nothing_was_done)?;
         rpc_result(&response, 0)?;
         let session = Session {
             initialized: true,
@@ -99,7 +107,8 @@ impl McpHttp<'_> {
                 .map(str::to_owned),
         };
         let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        self.post(bearer, &session, &ready, timeout)?;
+        self.post(bearer, &session, &ready, timeout)
+            .map_err(nothing_was_done)?;
         Ok(session)
     }
 
@@ -120,6 +129,16 @@ impl McpHttp<'_> {
         });
         let response = self.post(bearer, session, &call, timeout)?;
         tool_value(&rpc_result(&response, 1)?)
+    }
+}
+
+/// A lost reply to a call that changes nothing on Juice (opening a session, a read) is only
+/// "could not be reached": trying again is safe.
+pub(crate) fn nothing_was_done(error: JuiceError) -> JuiceError {
+    if error.failure == JuiceFailure::OutcomeUnknown {
+        JuiceError::new(JuiceFailure::Unavailable)
+    } else {
+        error
     }
 }
 

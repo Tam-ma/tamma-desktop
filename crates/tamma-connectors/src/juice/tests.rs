@@ -851,8 +851,38 @@ fn provoke(failure: JuiceFailure) -> JuiceError {
             f.fake.set_offline(true);
             create(&f, "A page")
         }
+        JuiceFailure::OutcomeUnknown => {
+            f.fake.set_lose_replies(true);
+            create(&f, "A page")
+        }
     };
     result.expect_err("the fake must refuse")
+}
+
+#[test]
+fn a_create_whose_reply_is_lost_after_sending_is_outcome_unknown_not_retry_later() {
+    let f = keyed();
+    f.fake.set_lose_replies(true);
+    let error = f
+        .juice
+        .call(JuiceOp::CreateGeneration, &json!({"prompt": "A page"}))
+        .unwrap_err();
+    assert_eq!(error.failure, JuiceFailure::OutcomeUnknown);
+    // Juice did make it and charge for it: retrying blindly would pay twice.
+    assert_eq!(f.fake.count("create_generation"), 1);
+    assert_eq!(f.fake.credits(), 99);
+    assert!(!error.failure.retry_later());
+    assert!(error.message().contains("list_generations"));
+    // A read whose reply is lost changed nothing, so trying again is safe.
+    let read = f
+        .juice
+        .call(JuiceOp::ListGenerations, &json!({}))
+        .unwrap_err();
+    assert_eq!(read.failure, JuiceFailure::Unavailable);
+    // Once replies come back, the design is there to find.
+    f.fake.set_lose_replies(false);
+    let listed = f.juice.call(JuiceOp::ListGenerations, &json!({})).unwrap();
+    assert!(listed.to_string().contains("gen_"), "{listed}");
 }
 
 #[test]

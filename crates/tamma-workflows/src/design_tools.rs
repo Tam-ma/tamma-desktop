@@ -197,6 +197,9 @@ impl DesignOutcome {
                     "This design has no page. Make a new one if it is still needed."
                 }
                 JuiceFailure::Unavailable => "Juice could not be reached. Try again in a moment.",
+                JuiceFailure::OutcomeUnknown => {
+                    "Do not create again yet. Call juice.list_generations and look for this design among the recent ones; create again only if it is not there."
+                }
             },
         }
     }

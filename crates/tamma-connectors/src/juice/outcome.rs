@@ -34,11 +34,14 @@ pub enum JuiceFailure {
     Canceled,
     /// Juice could not be reached, or answered with something this client cannot read.
     Unavailable,
+    /// A create was sent but its reply was lost: Juice may have made the design and charged
+    /// for it. It is never retried blindly; the recent designs say whether it exists.
+    OutcomeUnknown,
 }
 
 impl JuiceFailure {
     /// Every variant, for table-driven callers and tests.
-    pub const ALL: [JuiceFailure; 12] = [
+    pub const ALL: [JuiceFailure; 13] = [
         JuiceFailure::NotSignedIn,
         JuiceFailure::OutOfCredits,
         JuiceFailure::PromptRefused,
@@ -51,6 +54,7 @@ impl JuiceFailure {
         JuiceFailure::GenerationFailed,
         JuiceFailure::Canceled,
         JuiceFailure::Unavailable,
+        JuiceFailure::OutcomeUnknown,
     ];
 
     /// The stable id used in tool results and events.
@@ -68,6 +72,7 @@ impl JuiceFailure {
             JuiceFailure::GenerationFailed => "generation_failed",
             JuiceFailure::Canceled => "canceled",
             JuiceFailure::Unavailable => "unavailable",
+            JuiceFailure::OutcomeUnknown => "outcome_unknown",
         }
     }
 
@@ -112,6 +117,9 @@ impl JuiceFailure {
             JuiceFailure::GenerationFailed => "Juice could not make the design.",
             JuiceFailure::Canceled => "The design was canceled before it finished.",
             JuiceFailure::Unavailable => "Juice could not be reached.",
+            JuiceFailure::OutcomeUnknown => {
+                "The request reached Juice but its reply was lost, so Juice may have made the design and spent credits. Check the recent designs with juice.list_generations before creating again."
+            }
         }
     }
 
@@ -334,7 +342,8 @@ mod tests {
                 | JuiceFailure::NotCompleted
                 | JuiceFailure::InvalidRequest
                 | JuiceFailure::GenerationFailed
-                | JuiceFailure::Canceled => (false, false),
+                | JuiceFailure::Canceled
+                | JuiceFailure::OutcomeUnknown => (false, false),
             };
             assert_eq!(failure.needs_person(), person, "{failure}");
             assert_eq!(failure.retry_later(), later, "{failure}");

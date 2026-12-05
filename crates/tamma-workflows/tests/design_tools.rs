@@ -490,6 +490,10 @@ fn every_failure_is_a_distinct_typed_answer() {
                 f.fake.set_offline(true);
                 create("A page")
             }
+            JuiceFailure::OutcomeUnknown => {
+                f.fake.set_lose_replies(true);
+                create("A page")
+            }
         };
         let outcome = DesignOutcome::Failed(failure);
         assert_eq!(out["outcome"], failure.as_str(), "{out}");

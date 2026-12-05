@@ -40,6 +40,7 @@ struct PendingCode {
 #[derive(Debug)]
 struct State {
     offline: bool,
+    lose_replies: bool,
     event_stream: bool,
     sessions: bool,
     access_disabled: bool,
@@ -383,6 +384,7 @@ impl FakeJuice {
         FakeJuice {
             state: Mutex::new(State {
                 offline: false,
+                lose_replies: false,
                 event_stream: false,
                 sessions: false,
                 access_disabled: false,
@@ -457,6 +459,12 @@ impl FakeJuice {
     /// Nothing reaches Juice.
     pub fn set_offline(&self, offline: bool) -> &Self {
         self.lock().offline = offline;
+        self
+    }
+
+    /// Tool calls reach Juice and take effect, but the reply never comes back.
+    pub fn set_lose_replies(&self, on: bool) -> &Self {
+        self.lock().lose_replies = on;
         self
     }
 
@@ -747,6 +755,17 @@ impl HttpTransport for FakeJuice {
         if self.lock().offline {
             return Err(TransportError::Offline("fake juice is offline".into()));
         }
-        Ok(self.handle(req))
+        let response = self.handle(req);
+        let tool_call = req
+            .body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            .is_some_and(|body| body["method"] == "tools/call");
+        if tool_call && self.lock().lose_replies {
+            return Err(TransportError::LostAfterSend(
+                "fake juice dropped the reply".into(),
+            ));
+        }
+        Ok(response)
     }
 }

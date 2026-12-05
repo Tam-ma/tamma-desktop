@@ -56,6 +56,7 @@ Tamma never quietly designs without Juice once you have connected it. Each probl
 | The design did not finish in time | Tells the designer, which can keep waiting |
 | Juice could not make the design, or it was canceled | Tells the designer, which can ask again |
 | Juice could not be reached | Tells the designer to try again later |
+| A request to make a design reached Juice, but its reply was lost | Tells the designer to check its recent designs before making one again, so the same design is not paid for twice |
 
 ## Turn it off
 

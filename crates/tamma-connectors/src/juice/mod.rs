@@ -550,7 +550,14 @@ impl Juice {
             *lock(&self.session) = opened.clone();
             opened
         };
-        mcp.call_tool(bearer, &session, op.tool(), arguments, op.timeout())
+        let called = mcp.call_tool(bearer, &session, op.tool(), arguments, op.timeout());
+        // Only a create spends credits, so only its lost reply is left unknown; any other
+        // call is safe to send again.
+        if op == JuiceOp::CreateGeneration {
+            called
+        } else {
+            called.map_err(mcp::nothing_was_done)
+        }
     }
 
     /// Runs one Juice operation with the stored credential. A wait whose job failed, was
