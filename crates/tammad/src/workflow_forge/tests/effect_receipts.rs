@@ -111,7 +111,6 @@ fn incomplete_effect_requests_return_failures_without_creating_a_pull_request() 
 }
 
 #[test]
-#[ignore = "BUG: a completed forge merge loses the PR record when the daemon refreshes it through an unknown connector method"]
 fn a_settled_merge_returns_the_forge_record_for_the_next_workflow_stage() {
     let f = setup_pr_mode();
     let create = EffectRequest {
