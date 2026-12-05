@@ -447,3 +447,17 @@ fn a_malformed_governance_table_names_the_layer_that_supplied_it() {
         assert!(diagnostic.message.contains("must be tables"));
     }
 }
+
+#[test]
+fn every_parsed_toml_value_converts_to_json() {
+    let value = tamma_threads::config::parse_toml(
+        "a = nan\nb = -inf\nc = 1979-05-27T07:32:00Z\nd = 07:32:00\n[t]\nx = [1, 2.5, \"s\", true]\n[[arr]]\ny = {}\n",
+        "values.toml",
+    )
+    .unwrap();
+    assert!(value["a"].is_null());
+    assert!(value["b"].is_null());
+    assert!(!value["c"].is_null());
+    assert_eq!(value["t"]["x"][3], serde_json::json!(true));
+    assert!(value["arr"][0]["y"].is_object());
+}

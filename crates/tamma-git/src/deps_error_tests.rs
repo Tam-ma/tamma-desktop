@@ -13,28 +13,54 @@ fn dependency_destinations_exist_when_parent_creation_is_requested() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let dest = "nested/cache";
+    assert_eq!(resolve_contained_path_no_follow(&root, dest).unwrap(), None);
     assert_eq!(
-        resolve_contained_path_no_follow(&root, dest, false).unwrap(),
-        None
+        create_contained_path_no_follow(&root, dest).unwrap(),
+        root.join(dest)
     );
-    for create in [true, false] {
+    assert!(root.join("nested").is_dir());
+    assert_eq!(
+        resolve_contained_path_no_follow(&root, dest).unwrap(),
+        Some(root.join(dest))
+    );
+    write(&root, "regular", "data");
+    for (path, kind) in [
+        ("regular/child", std::io::ErrorKind::PermissionDenied),
+        ("", std::io::ErrorKind::InvalidInput),
+        (".", std::io::ErrorKind::InvalidInput),
+        ("../escape", std::io::ErrorKind::InvalidInput),
+        ("a/.GIT/b", std::io::ErrorKind::PermissionDenied),
+    ] {
         assert_eq!(
-            resolve_contained_path_no_follow(&root, dest, create).unwrap(),
-            Some(root.join(dest))
+            resolve_contained_path_no_follow(&root, path)
+                .unwrap_err()
+                .kind(),
+            kind,
+            "lookup {path:?}"
         );
-        write(&root, "regular", "data");
-        for (path, kind) in [
-            ("regular/child", std::io::ErrorKind::PermissionDenied),
-            ("", std::io::ErrorKind::InvalidInput),
-            (".", std::io::ErrorKind::InvalidInput),
+        assert_eq!(
+            create_contained_path_no_follow(&root, path)
+                .unwrap_err()
+                .kind(),
+            kind,
+            "create {path:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        for result in [
+            resolve_contained_path_no_follow(&root, "link/child").map(|_| ()),
+            create_contained_path_no_follow(&root, "link/child").map(|_| ()),
+            create_contained_path_no_follow(&root, "link/new/child").map(|_| ()),
         ] {
             assert_eq!(
-                resolve_contained_path_no_follow(&root, path, create)
-                    .unwrap_err()
-                    .kind(),
-                kind
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
             );
         }
+        assert!(!outside.path().join("new").exists());
     }
     assert!(lockfile_newer_than_marker(
         &root.join("missing"),

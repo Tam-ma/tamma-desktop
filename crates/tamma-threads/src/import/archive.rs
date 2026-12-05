@@ -84,9 +84,11 @@ fn allowed_path(p: &str) -> bool {
 fn stage(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     let gz = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(gz.take(MAX_EXPANDED_BYTES + 1));
+    // `entries` reads nothing yet; it fails only when the reader has moved past position 0,
+    // and this archive was just created. Bad bytes surface from each entry below.
     let entries = archive
         .entries()
-        .map_err(|_| fail(codes::IMPORT_ARCHIVE, "archive is not a readable tar.gz"))?;
+        .expect("a fresh tar archive lists its entries");
     let mut out = BTreeMap::new();
     let mut total: u64 = 0;
     for entry in entries {

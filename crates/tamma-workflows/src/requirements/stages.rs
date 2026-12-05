@@ -192,9 +192,9 @@ impl StageOutput {
 fn block_closer() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\[([ \t]*)/([ \t]*[A-Za-z0-9_-]+[ \t]*)\]").unwrap_or_else(|_| {
-            Regex::new("$^").unwrap_or_else(|_| unreachable!("a constant regex compiles"))
-        })
+        // A constant pattern: a broken one must fail loudly, never fall back to matching
+        // nothing and leave block closers un-neutralised.
+        Regex::new(r"\[([ \t]*)/([ \t]*[A-Za-z0-9_-]+[ \t]*)\]").expect("a constant regex compiles")
     })
 }
 
@@ -216,7 +216,9 @@ fn path_like() -> &'static Regex {
             | (?:[A-Za-z]:)?(?:[~.]{0,2}[\\/])?(?:[\w.@+-]+[\\/])+[\w.@+-]*   # a path
             | \b[\w-]+\.(?:rs|ts|tsx|js|jsx|svelte|py|go|java|kt|swift|rb|cs|cpp|c|h|hpp|json|toml|yaml|yml|md|sql|sh|html|css|scss|lock|env|txt|xml|csv)\b",
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+        // A constant pattern: never fall back to matching nothing, which would send paths and
+        // emails to the server unscrubbed.
+        .expect("a constant regex compiles")
     })
 }
 

@@ -162,7 +162,7 @@ fn masking_codes_from_the_verification_reply_reach_the_rejection_reason() {
             parsed.facts.notes.as_deref(),
             Some("Invoice check needs revision")
         );
-        let mut receipt = parsed.receipt.unwrap();
+        let mut receipt = parsed.receipt;
         receipt.tests_passed = Some(true);
         assert_eq!(
             debug::verify_rejection(&debug::State::initial(60), &receipt),

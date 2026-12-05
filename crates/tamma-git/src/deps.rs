@@ -442,17 +442,9 @@ fn read_contained_file(root: &Path, rel: &str, max_bytes: u64) -> Option<Vec<u8>
     Some(buf)
 }
 
-/// Validates that `rel` is a safe relative path (no `..`, root, prefix, or `.git`) and that
-/// every ancestor component under `canonical_root` is a real non-symlink directory staying strictly
-/// inside `canonical_root`.
-///
-/// When `create_missing_parents` is true, creates missing ancestor directories one component at a
-/// time (never following symlinks). When false, returns `Ok(None)` if any ancestor does not exist.
-fn resolve_contained_path_no_follow(
-    canonical_root: &Path,
-    rel: &str,
-    create_missing_parents: bool,
-) -> std::io::Result<Option<PathBuf>> {
+/// Splits `rel` into its normal components, rejecting an empty or absolute path, any `..`, root,
+/// prefix or `.` component, and any `.git` component (case-insensitive).
+fn safe_relative_parts(rel: &str) -> std::io::Result<Vec<&std::ffi::OsStr>> {
     let rel_path = Path::new(rel);
     if rel.is_empty() || rel_path.is_absolute() {
         return Err(std::io::Error::new(
@@ -487,46 +479,54 @@ fn resolve_contained_path_no_follow(
             "empty dependency entry path",
         ));
     }
+    Ok(parts)
+}
 
+/// Fails unless `cur` is a real non-symlink directory whose canonical path is `cur` itself and
+/// lies inside `canonical_root`.
+fn ensure_contained_dir(
+    canonical_root: &Path,
+    cur: &Path,
+    meta: &std::fs::Metadata,
+    kind_msg: &'static str,
+    escape_msg: &'static str,
+) -> std::io::Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            kind_msg,
+        ));
+    }
+    let real = tamma_core::paths::canonicalize(cur)?;
+    if real != cur || !real.starts_with(canonical_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            escape_msg,
+        ));
+    }
+    Ok(())
+}
+
+/// Looks up `rel` under `canonical_root` without following symlinks. Rejects unsafe paths (see
+/// [`safe_relative_parts`]) and any ancestor that is a symlink, a non-directory or escapes
+/// `canonical_root`. Returns `Ok(None)` at the first ancestor that does not exist.
+fn resolve_contained_path_no_follow(
+    canonical_root: &Path,
+    rel: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let parts = safe_relative_parts(rel)?;
     let mut cur = canonical_root.to_path_buf();
     for ancestor in &parts[..parts.len() - 1] {
         cur.push(ancestor);
         match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "dependency ancestor is a symlink or non-directory",
-                    ));
-                }
-                let real = tamma_core::paths::canonicalize(&cur)?;
-                if real != cur || !real.starts_with(canonical_root) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "dependency ancestor escapes root",
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !create_missing_parents {
-                    return Ok(None);
-                }
-                std::fs::create_dir(&cur)?;
-                let meta = std::fs::symlink_metadata(&cur)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "created dependency ancestor is not a directory",
-                    ));
-                }
-                let real = tamma_core::paths::canonicalize(&cur)?;
-                if real != cur || !real.starts_with(canonical_root) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "created dependency ancestor escapes root",
-                    ));
-                }
-            }
+            Ok(meta) => ensure_contained_dir(
+                canonical_root,
+                &cur,
+                &meta,
+                "dependency ancestor is a symlink or non-directory",
+                "dependency ancestor escapes root",
+            )?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
     }
@@ -534,9 +534,46 @@ fn resolve_contained_path_no_follow(
     Ok(Some(cur))
 }
 
+/// Resolves `rel` under `canonical_root` with the checks of [`resolve_contained_path_no_follow`],
+/// creating each missing ancestor directory one component at a time (never following symlinks)
+/// and re-checking it after creation. Every ancestor exists when this returns `Ok`.
+fn create_contained_path_no_follow(canonical_root: &Path, rel: &str) -> std::io::Result<PathBuf> {
+    let parts = safe_relative_parts(rel)?;
+    let mut cur = canonical_root.to_path_buf();
+    for ancestor in &parts[..parts.len() - 1] {
+        cur.push(ancestor);
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                ensure_contained_dir(
+                    canonical_root,
+                    &cur,
+                    &meta,
+                    "dependency ancestor is a symlink or non-directory",
+                    "dependency ancestor escapes root",
+                )?;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+                std::fs::symlink_metadata(&cur)?
+            }
+            Err(e) => return Err(e),
+        };
+        ensure_contained_dir(
+            canonical_root,
+            &cur,
+            &meta,
+            "created dependency ancestor is not a directory",
+            "created dependency ancestor escapes root",
+        )?;
+    }
+    cur.push(parts[parts.len() - 1]);
+    Ok(cur)
+}
+
 fn contained_regular_file(root: &Path, rel: &str) -> Option<PathBuf> {
     let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
-    let candidate = resolve_contained_path_no_follow(&canonical_root, rel, false).ok()??;
+    let candidate = resolve_contained_path_no_follow(&canonical_root, rel).ok()??;
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
@@ -547,7 +584,7 @@ fn contained_regular_file(root: &Path, rel: &str) -> Option<PathBuf> {
 
 fn contained_dir(root: &Path, rel: &str) -> Option<PathBuf> {
     let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
-    let candidate = resolve_contained_path_no_follow(&canonical_root, rel, false).ok()??;
+    let candidate = resolve_contained_path_no_follow(&canonical_root, rel).ok()??;
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return None;
@@ -1275,8 +1312,7 @@ pub fn verify_install_matches_lockfile(
     };
     // Reject any escaping symlinks inside the source dependency entries before cloning or linking.
     for rel in dep_entries {
-        let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel, false)
-        else {
+        let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel) else {
             return false;
         };
         if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
@@ -1309,7 +1345,7 @@ pub(super) fn canonical_project_path(root: &Path) -> PathBuf {
 fn lockfile_newer_than_marker(root: &Path, lockfile_rel: &str, marker_rel: &str) -> bool {
     let (Some(lock_path), Some(marker_path)) = (
         contained_regular_file(root, lockfile_rel),
-        resolve_contained_path_no_follow(&canonical_project_path(root), marker_rel, false)
+        resolve_contained_path_no_follow(&canonical_project_path(root), marker_rel)
             .ok()
             .flatten(),
     ) else {
@@ -3227,7 +3263,7 @@ pub fn remove_worktree_dep_entry(worktree_path: &Path, rel: &str) -> std::io::Re
 
 #[cfg(not(unix))]
 fn remove_worktree_dep_entry_non_unix(canonical_wt: &Path, rel: &str) -> std::io::Result<()> {
-    let Some(target) = resolve_contained_path_no_follow(canonical_wt, rel, false)? else {
+    let Some(target) = resolve_contained_path_no_follow(canonical_wt, rel)? else {
         return Ok(());
     };
     let meta = match std::fs::symlink_metadata(&target) {
@@ -3319,18 +3355,15 @@ pub fn execute_share(
     let mut to_provision: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for rel in &plan.dep_entries {
         // Validate destination ancestors strictly inside `canonical_wt` without following symlinks.
-        let dst = resolve_contained_path_no_follow(&canonical_wt, rel, true)?.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid destination")
-        })?;
+        let dst = create_contained_path_no_follow(&canonical_wt, rel)?;
         // Never overwrite a file or folder already present in the worktree (e.g. git-tracked).
         if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
         // Validate source ancestors strictly inside `canonical_project` without following symlinks.
-        let src =
-            resolve_contained_path_no_follow(&canonical_project, rel, false)?.ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "missing dependency source")
-            })?;
+        let src = resolve_contained_path_no_follow(&canonical_project, rel)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing dependency source")
+        })?;
         let src_meta = std::fs::symlink_metadata(&src)?;
         if src_meta.file_type().is_symlink() {
             return Err(std::io::Error::new(
@@ -4470,8 +4503,7 @@ fn hash_contained_dir_tree(
     canonical_root: &Path,
     dir_rel: &str,
 ) -> Option<()> {
-    let Some(dir_path) = resolve_contained_path_no_follow(canonical_root, dir_rel, false).ok()?
-    else {
+    let Some(dir_path) = resolve_contained_path_no_follow(canonical_root, dir_rel).ok()? else {
         hasher.update(b"ABSENT\0");
         return Some(());
     };
@@ -4676,9 +4708,10 @@ pub fn plan_install(
     let argv = if needs_scripts {
         det.ecosystem.scripts_install_argv()?
     } else {
-        det.ecosystem
-            .locked_install_argv()
-            .or_else(|| det.ecosystem.scripts_install_argv())?
+        // Every ecosystem that can get here has a locked command: Cargo, Go and unknown
+        // ecosystems returned above, and Poetry and Bundler always set `needs_scripts`. Never fall
+        // back to the scripts command here, since this plan is labelled `deps.install.locked`.
+        det.ecosystem.locked_install_argv()?
     };
     let mode_after_install = if needs_scripts {
         DepsMode::InstalledScripts

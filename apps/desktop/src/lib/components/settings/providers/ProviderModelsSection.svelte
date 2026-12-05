@@ -227,6 +227,8 @@
         {@const group = modelGroupOf(model, favoriteSet, hiddenSet)}
         {@const isFav = group === "favorite"}
         {@const isHid = group === "hidden"}
+        <!-- A favorite stays in the Favorites group even when hidden, so the switch reads the saved list itself. -->
+        {@const shown = !hiddenSet.has(model.slug)}
         {@const prev = displayModels[displayModels.indexOf(model) - 1]}
         {@const next = displayModels[displayModels.indexOf(model) + 1]}
         {@const canUp = !isFiltering && !isHid && prev !== undefined && modelGroupOf(prev, favoriteSet, hiddenSet) === group}
@@ -294,12 +296,12 @@
             <button data-testid="provider-model-visible-{model.slug}"
               type="button"
               role="switch"
-              aria-checked={!isHid}
+              aria-checked={shown}
               aria-label="Show {model.name} in model picker"
-              class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {!isHid ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
-              onclick={() => handleSetHidden(model.slug, !isHid)}
+              class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors {shown ? 'bg-accent' : 'bg-raised ring-1 ring-border'}"
+              onclick={() => handleSetHidden(model.slug, shown)}
             >
-              <span class="block size-3 rounded-full bg-white shadow transition-transform {!isHid ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
+              <span class="block size-3 rounded-full bg-white shadow transition-transform {shown ? 'translate-x-3.5' : 'translate-x-0.5'}"></span>
             </button>
           {/if}
         </div>

@@ -59,7 +59,7 @@ pub fn store_request(e: &WorkflowEvent) -> std::result::Result<tamma_store::Appe
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL).expect("the static store principal is valid"),
         command_id: CommandId::from_uuid(e.key).map_err(|err| err.to_string())?,
         digest,
     });
