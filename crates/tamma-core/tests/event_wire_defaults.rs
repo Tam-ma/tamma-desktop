@@ -31,3 +31,21 @@ fn cursor_errors_explain_the_wire_format_and_large_cursors_round_trip_exactly() 
         );
     }
 }
+
+#[test]
+fn a_decimal_cursor_that_overflows_u64_reports_the_original_value() {
+    let raw = "18446744073709551616";
+    assert!(
+        matches!(raw.parse::<Seq>(), Err(tamma_core::CoreError::InvalidSeq(text)) if text == raw)
+    );
+}
+
+#[test]
+fn history_arrays_preserve_order_and_sanitize_each_nested_item() {
+    use tamma_core::redact::{scrub_history_json, REDACTED};
+    let history = json!([{"token":"fixture"}, ["note", 1, false], null]);
+    assert_eq!(
+        scrub_history_json(history, 64),
+        json!([{"token":REDACTED},["note",1,false],null])
+    );
+}
