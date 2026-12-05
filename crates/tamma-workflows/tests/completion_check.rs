@@ -1565,6 +1565,24 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     let calls_after_first = h.runner.calls().len();
     assert_eq!(calls_after_first, 4);
 
+    // Legacy persisted runs can be completed with a non-final completion report and
+    // have no open not-done card. Exercise re-verification and caching for those runs.
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let restore_legacy_status = || {
+        db.execute("UPDATE bookmarks SET closed_at = opened_at WHERE workflow_id = ?1 AND closed_at IS NULL", [&wf_id]).unwrap();
+        db.execute(
+            "UPDATE tasks SET state = 'cancelled' WHERE workflow_id = ?1 AND state = 'pending'",
+            [&wf_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE workflows SET status = 'completed', escalation = NULL WHERE workflow_id = ?1",
+            [&wf_id],
+        )
+        .unwrap();
+    };
+    restore_legacy_status();
+
     // Resume without force_retest on the same commit -> hits cache, 0 extra runner calls.
     let s2 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
@@ -1577,6 +1595,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     );
 
     // Resume with force_retest: true -> busts cache and re-runs the command.
+    restore_legacy_status();
     let s3 = wf
         .workflow_resume(
             json!({"workflow_id": wf_id, "force_retest": true}),
@@ -1594,6 +1613,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     // `force_retest: true`.
     h.runner.outcomes(&[true]);
     h.clock.advance(301_000);
+    restore_legacy_status();
     let s4 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
         .unwrap();
@@ -2045,6 +2065,7 @@ impl DecisionEngine for EscalateNitP5 {
 struct AnsweringImplementer {
     inner: Arc<tamma_workflows::ports::ScriptedImplementer>,
     answer: Option<&'static str>,
+    completion_repair_only: bool,
 }
 
 impl tamma_workflows::ports::Implementer for AnsweringImplementer {
@@ -2053,7 +2074,16 @@ impl tamma_workflows::ports::Implementer for AnsweringImplementer {
         req: &tamma_workflows::ports::ImplementRequest,
     ) -> Result<tamma_workflows::ports::ImplementReport, PortError> {
         let mut report = self.inner.implement(req)?;
-        if req.phase == ImplementPhase::Fix {
+        if req.phase == ImplementPhase::Fix
+            && (!self.completion_repair_only
+                || req.diagnosis.as_ref().is_some_and(|review| {
+                    review["issues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|issue| issue["review_id"].is_string())
+                }))
+        {
             if let Some(answer) = self.answer {
                 report.summary = format!("{}\n{answer}", report.summary);
             }
@@ -2066,6 +2096,13 @@ impl tamma_workflows::ports::Implementer for AnsweringImplementer {
 /// for a fix round, and the stored review still says `approve` / `nit`. The nit is not
 /// accepted: it needs the fix's answer.
 fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
+    escalated_nit_fixture(answer, false).2
+}
+
+fn escalated_nit_fixture(
+    answer: Option<&'static str>,
+    completion_repair_only: bool,
+) -> (Harness, Workflows, Value) {
     let (h, repo) = Harness::new().with_git();
     let mut cfg = h.config();
     cfg.ports.forge = Arc::new(LocalMergeForge(h.workspace.clone().unwrap()));
@@ -2074,6 +2111,7 @@ fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
     cfg.ports.implementer = Arc::new(AnsweringImplementer {
         inner: h.implementer.clone(),
         answer,
+        completion_repair_only,
     });
     let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
@@ -2111,7 +2149,7 @@ fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
     let fixes = st["outputs"]["implement"]["fixes"].as_array().unwrap();
     assert_eq!(fixes.len(), 1, "P5 sent the approved review back: {st}");
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
-    st
+    (h, wf, st)
 }
 
 #[test]
@@ -2129,4 +2167,220 @@ fn an_escalated_nit_answered_by_the_fix_reaches_all_done() {
     let check = &st["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
     assert_eq!(failed_check_ids(check), Vec::<String>::new(), "{check}");
+}
+
+#[test]
+fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_gate() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge(h.workspace.clone().unwrap()));
+    cfg.ports.chat = CompletionChat::all_done();
+    cfg.ports.implementer = Arc::new(AnsweringImplementer {
+        inner: h.implementer.clone(),
+        answer: Some("R9 - Kept equal results in their original order."),
+        completion_repair_only: false,
+    });
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
+    wf.governance_dial_set(
+        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
+        "local:test",
+    ).unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
+    h.implementer
+        .on(ImplementPhase::Fix, &[("sort.txt", "stable\n")]);
+    h.runner.outcomes(&[false, true]);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    let issue = json!({"id":"R9", "severity":"major", "category":"correctness",
+        "description":"Keep equal results in their original order.", "proposedAction":"Use stable sorting."});
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![issue, review_issue("note", "nit")],
+        },
+    );
+    let first = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
+    let id = first["workflow_id"].as_str().unwrap();
+    let fixes = h.implementer.calls();
+    let fix = fixes
+        .iter()
+        .find(|call| call.phase == ImplementPhase::Fix)
+        .expect("the failing review goes back to implementation before a person is asked");
+    assert_eq!(
+        fix.diagnosis.as_ref().unwrap()["issues"][0]["description"],
+        "Keep equal results in their original order."
+    );
+    let task = common::pending_task(&wf, id);
+    if !task.is_null() {
+        assert_eq!(task["subject"]["verdict"], "approve", "{task}");
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let done = common::status(&wf, id);
+    assert_eq!(done["completion_check"]["verdict"], "all_done", "{done}");
+    assert_eq!(
+        done["outputs"]["implement"]["fixes"][0]["addressedComments"][0]["issueId"],
+        "R9"
+    );
+}
+
+#[test]
+fn completion_cards_reenter_the_engine_for_every_failed_gate_and_resume_action() {
+    let mut failures = Vec::new();
+    for gate in [
+        "end_state",
+        "tasks",
+        "review",
+        "tests_on_base",
+        "tests_on_head",
+        "landed",
+        "nothing_waiting",
+        "ask_completed",
+        "visual_verify",
+        "tests_kept",
+        "test_count",
+        "acceptance",
+        "run_command",
+        "decision_gate",
+        "base_current",
+        "premerge",
+        "branch_pushed",
+    ] {
+        for (action, feedback) in [
+            ("request_revision", None),
+            ("request_revision", Some("Keep the examples.")),
+            ("resume", None),
+        ] {
+            let h = Harness::new();
+            let wf = open_with_local_forge(
+                &h,
+                None,
+                Some(Arc::new(CompletionChat {
+                    landing_goal: "document".into(),
+                    missing_item: Some("Include examples".into()),
+                    fail_task_index: None,
+                })),
+            );
+            wf.governance_dial_set(json!({"value": 100}), "local:test")
+                .unwrap();
+            let started = wf.workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "shop", "input": {"original_request": "Plan pagination and include examples."}}),
+                "local:test",
+            ).unwrap();
+            let id = started["workflow_id"].as_str().unwrap();
+            let task = common::pending_task(&wf, id);
+            assert_eq!(task["subject"]["kind"], "not_done", "{started}");
+            let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+                .unwrap();
+            // Inject each gate as the reported failure. Real lifecycle turns and completion
+            // verification run after either response path.
+            db.execute(
+                "UPDATE bookmarks SET request = json_set(request, '$.failed_checks', json(?2))
+                 WHERE bookmark_id = ?1",
+                rusqlite::params![
+                    task["bookmark_id"].as_str().unwrap(),
+                    json!([gate]).to_string()
+                ],
+            )
+            .unwrap();
+            let before = h.agent.calls().len();
+            if action == "resume" {
+                wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+                    .unwrap();
+            } else {
+                common::respond(&wf, &task, action, json!({"feedback": feedback}));
+            }
+            let after = common::status(&wf, id);
+            if h.agent.calls().len() <= before
+                || after["completion_check"]["audit_id"].is_null()
+                || after["completion_check"]["audit_id"] == started["completion_check"]["audit_id"]
+            {
+                failures.push(format!(
+                    "{gate} via {action} with {feedback:?}: {}",
+                    after["status"]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn review_card_replies_reach_the_next_review_and_survive_a_second_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(
+        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
+        "local:test",
+    ).unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
+    h.runner.outcomes(&[false, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let first = "Check the order for duplicate keys.";
+    let second = "Also check how empty values are ordered.";
+    for reply in [first, second] {
+        let task = common::pending_task(&wf, id);
+        assert_eq!(task["kind"], "acceptance", "{task}");
+        common::respond(&wf, &task, "request_revision", json!({"feedback": reply}));
+    }
+    let latest = h
+        .agent
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| c.action == "review-diff")
+        .unwrap();
+    let prompt = latest.render_prompt();
+    assert!(
+        prompt.contains(first) && prompt.contains(second),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn landed_review_failure_resumes_with_the_original_unanswered_comment() {
+    for action in ["check_again", "resume", "address_review"] {
+        let (h, wf, stalled) =
+            escalated_nit_fixture(Some("n-1 - Tidied the helper as suggested."), true);
+        let id = stalled["workflow_id"].as_str().unwrap();
+        assert_eq!(
+            stalled["escalation"]["failed_checks"],
+            json!(["review"]),
+            "{stalled}"
+        );
+        match action {
+            "check_again" => {
+                let task = common::pending_task(&wf, id);
+                common::respond(&wf, &task, "request_revision", json!({}));
+            }
+            "address_review" => {
+                let result = wf.orc_project_chat_from(
+                    json!({"text": stalled["completion_check"]["next_step"]["label"], "project_id": "shop"}),
+                    "local:test", None, true).unwrap();
+                assert_eq!(result["workflow_id"], id, "{result}");
+            }
+            _ => {
+                wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+                    .unwrap();
+            }
+        }
+        let after = common::status(&wf, id);
+        let calls = h.implementer.calls();
+        let repair = calls.last().unwrap().diagnosis.as_ref().unwrap();
+        assert!(
+            repair["issues"].as_array().unwrap().iter().any(|issue| {
+                issue["id"] == "n-1" && issue["description"] == "Optional polish."
+            }),
+            "{repair}"
+        );
+        assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
+    }
 }

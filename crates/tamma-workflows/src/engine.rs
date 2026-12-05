@@ -925,71 +925,105 @@ pub(crate) fn start_completion_remediation(
     feedback: Option<&str>,
     now: &str,
 ) -> Result<bool> {
+    use crate::done_gates::{DoneGate, RepairRoute};
     let request = &bookmark.request;
-    let gap = |id: &str| {
-        request["failed_checks"]
-            .as_array()
-            .is_some_and(|checks| checks.iter().any(|check| check == id))
-    };
-    if wf.stage_index < wf.graph.len() || !(gap("ask_completed") || gap("tasks")) {
-        return Ok(false);
-    }
-    let Some((index, stage)) = wf
-        .graph
-        .iter()
-        .enumerate()
-        .find(|(_, stage)| matches!(stage, StageDef::Implement { .. }))
-    else {
-        return Ok(false);
-    };
-    let Some(merge) = wf.outputs.get("merge").filter(|merge| {
-        (merge["mode"] == "local" && (merge["merged"] == true || merge["ready_to_merge"] == true))
-            || (merge["mode"] == "github" && merge["merged"] == true)
-    }) else {
-        return Ok(false);
-    };
-    let Some(implement) = wf.outputs.get(stage.id()) else {
-        return Ok(false);
-    };
-    let (Some(revision), Some(base_branch), Some(base)) = (
-        request["revision"].as_str().filter(|s| is_full_hex_oid(s)),
-        implement["base_branch"].as_str(),
-        crate::completion::comparison_base(wf, implement),
-    ) else {
-        return Ok(false);
-    };
+    let gates: Vec<_> = crate::done_gates::failed_gates(request).collect();
     let Some(check) = wf.outputs.get("completion_check") else {
         return Ok(false);
     };
-    let mut issues: Vec<Value> = check["missing_items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(i, item)| {
-            json!({
-                "id": format!("completion-item-{}", i + 1),
-                "severity": "blocking",
-                "description": item,
-            })
+    if gates.is_empty() {
+        return Ok(false);
+    }
+    let evidence = wf.outputs.get("done_evidence").cloned().unwrap_or_default();
+    let issues_for = |gate: DoneGate| {
+        let (_, instruction) = gate.repair();
+        let reason = check["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["id"] == gate.id())
+            .and_then(|c| c["reason"].as_str())
+            .unwrap_or_default();
+        json!({
+            "id": gate.id(), "severity": "blocking",
+            "description": if reason.is_empty() { instruction } else { reason },
+            "proposedAction": instruction,
         })
+    };
+    let mut issues: Vec<Value> = check["missing_items"]
+        .as_array().into_iter().flatten().enumerate()
+        .map(|(i, item)| json!({
+            "id": format!("completion-item-{}", i + 1), "severity": "blocking", "description": item,
+        }))
         .collect();
-    for id in ["ask_completed", "tasks"] {
-        if gap(id) && (id == "tasks" || issues.is_empty()) {
-            if let Some(reason) = check["checks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find_map(|c| (c["id"] == id).then(|| c["reason"].as_str()).flatten())
-            {
-                issues.push(json!({"id": id, "severity": "blocking", "description": reason}));
-            }
+    for gate in &gates {
+        if *gate != DoneGate::AskCompleted || issues.is_empty() {
+            issues.push(issues_for(*gate));
         }
     }
+    if gates
+        .iter()
+        .any(|gate| gate.repair().0 == RepairRoute::AddressReview)
+    {
+        let history = crate::review_history::read(tx, wf)?;
+        let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
+        for (round, comment) in crate::completion::unanswered_review_issues(reviews) {
+            let mut issue = comment.clone();
+            issue["review_id"] = round["document_id"].clone();
+            issue["original_issue_id"] = comment["id"].clone();
+            if issues.iter().any(|i| i["id"] == comment["id"]) {
+                issue["id"] = json!(format!("review-comment-{}", issues.len()));
+            }
+            issues.push(issue);
+        }
+    }
+    let implement = wf
+        .graph
+        .iter()
+        .enumerate()
+        .find(|(_, stage)| matches!(stage, StageDef::Implement { .. }));
+    let deliverable = definition(&wf.definition_id).and_then(|def| def.deliverable_stage);
+    let target = implement
+        .or_else(|| {
+            wf.graph
+                .iter()
+                .enumerate()
+                .find(|(_, stage)| deliverable.as_deref() == Some(stage.id()))
+        })
+        .or_else(|| {
+            wf.graph.iter().enumerate().rev().find(|(_, stage)| {
+                matches!(stage, StageDef::Lifecycle { .. } | StageDef::Cloud { .. })
+            })
+        })
+        .or_else(|| wf.graph.iter().enumerate().next_back());
+    let skipped = gates
+        .iter()
+        .all(|gate| gate.repair().0 == RepairRoute::FinishStages)
+        .then(|| {
+            wf.graph.iter().enumerate().find(|(_, stage)| {
+                !matches!(
+                    stage,
+                    StageDef::Implement { .. } | StageDef::VisualVerify { .. }
+                ) && wf
+                    .outputs
+                    .get(stage.id())
+                    .is_some_and(|o| o.get("skipped").is_some() && o["mode"] != "local")
+            })
+        })
+        .flatten();
+    let Some((index, stage)) = skipped.or(target) else {
+        return Ok(false);
+    };
     let mut review = json!({
         "verdict": "request_changes",
-        "summary": "The landed result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
+        "summary": "The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
         "issues": issues,
+        "evidence": {
+            "excerpts": evidence["excerpts"],
+            "criteria": evidence["criteria"],
+            "run_commands": evidence["run_commands"],
+            "visual_findings": wf.outputs.get("visual_verify").map(|v| &v["findings"]),
+        },
     });
     let steering = feedback
         .map(|note| crate::done_gates::remediation_feedback(request, note))
@@ -1000,7 +1034,12 @@ pub(crate) fn start_completion_remediation(
     }
     let previous = wf.outputs.get("completion_remediation");
     let generation = wf.generation + 1;
-    let review_round = implement["review_round"].as_u64().unwrap_or(0) + 1;
+    let implementation = wf
+        .outputs
+        .get(stage.id())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let review_round = implementation["review_round"].as_u64().unwrap_or(0) + 1;
     let mut outputs = wf.outputs.clone();
     let mut accepted = wf.accepted.clone();
     let mut settlements = previous
@@ -1024,33 +1063,57 @@ pub(crate) fn start_completion_remediation(
     ] {
         outputs.remove(key);
     }
-    outputs.insert(
-        stage.id().into(),
-        json!({
-            "review_round": review_round,
-            "review_budget_from": review_round,
-            "pending_review_id": format!("completion-repair-{generation}"),
-            "pending_review": review,
-            "fixes": implement["fixes"],
-            "fix_authors": implementation_authors(implement).into_iter()
-                .map(|(id, model)| json!({"provider_instance_id": id, "model": model}))
-                .collect::<Vec<_>>(),
-            "devrun_authors": implement["devrun_authors"],
-        }),
-    );
-    outputs.insert(
-        "completion_remediation".into(),
-        json!({
-            "source_generation": source_generation(wf),
-            "revision": revision,
-            "integration_branch": base_branch,
-            "comparison_base": base,
-            "previous_worktree_id": implement["worktree_id"],
-            "previous_head": implement["head"],
-            "mode": merge["mode"],
-            "settled_reviews": settlements,
-        }),
-    );
+    let mut remediation = json!({
+        "source_generation": source_generation(wf),
+        "settled_reviews": settlements,
+        "target": stage.id(),
+    });
+    if matches!(stage, StageDef::Implement { .. }) {
+        let merge = wf.outputs.get("merge").cloned().unwrap_or_default();
+        let revision = [&request["revision"], &merge["merge_sha"], &merge["head"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|sha| is_full_hex_oid(sha));
+        let landed = merge["merged"] == true
+            || (merge["ready_to_merge"] == true
+                && request["revision"].as_str().is_some_and(is_full_hex_oid));
+        let mut state = if landed {
+            json!({})
+        } else {
+            implementation.clone()
+        };
+        if landed {
+            remediation["revision"] = json!(revision);
+            remediation["integration_branch"] = implementation["base_branch"].clone();
+            remediation["comparison_base"] =
+                json!(crate::completion::comparison_base(wf, &implementation));
+            remediation["previous_worktree_id"] = implementation["worktree_id"].clone();
+            remediation["previous_head"] = implementation["head"].clone();
+            remediation["mode"] = merge["mode"].clone();
+        } else if let Some(base) = previous.and_then(|r| r.get("comparison_base")) {
+            remediation["comparison_base"] = base.clone();
+        }
+        state["review_round"] = json!(review_round);
+        state["review_budget_from"] = json!(review_round);
+        state["pending_review_id"] = json!(format!("completion-repair-{generation}"));
+        state["pending_review"] = review;
+        state["fixes"] = implementation["fixes"].clone();
+        state["fix_authors"] = json!(implementation_authors(&implementation)
+            .into_iter()
+            .map(|(id, model)| json!({"provider_instance_id": id, "model": model}))
+            .collect::<Vec<_>>());
+        state["devrun_authors"] = implementation["devrun_authors"].clone();
+        if let Some(state) = state.as_object_mut() {
+            state.remove("diff_settle");
+        }
+        outputs.insert(stage.id().into(), state);
+    } else {
+        remediation["repair"] = review;
+        if matches!(stage, StageDef::Cloud { .. }) {
+            outputs.retain(|key, _| !key.starts_with("cloud_"));
+        }
+    }
+    outputs.insert("completion_remediation".into(), remediation);
     let changed = tx.execute(
         "UPDATE workflows SET outputs=?2, accepted=?3, stage_index=?4, generation=?5
          WHERE workflow_id=?1 AND status='running' AND generation=?6",
@@ -1638,6 +1701,8 @@ struct WorkflowRef {
     command_id: Option<String>,
     #[serde(default)]
     force_retest: bool,
+    #[serde(default)]
+    feedback: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2258,10 +2323,10 @@ impl Workflows {
                 )?;
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
-            // A run held as not done checks again ("Check again", "Re-run tests").
-            if crate::done_gates::release(tx, &wf, principal, p.force_retest, &now)? {
+            if crate::done_gates::release(tx, &wf, principal, p.feedback.as_deref(), p.force_retest, &now)? {
                 crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
-                return wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}));
+                let resumed = load_workflow(tx, &wf.workflow_id)?;
+                return wf_event(tx, "WORKFLOW.RUN.RESUMED", &resumed, "running", json!({"resumed_by": principal}));
             }
             match wf.status.as_str() {
                 "waiting"
@@ -5185,6 +5250,22 @@ impl Workflows {
             extra.insert(i, line);
         }
         extra.extend(asked.answers);
+        if let Some(repair) = wf
+            .outputs
+            .get("completion_remediation")
+            .filter(|r| {
+                wf.graph
+                    .get(wf.stage_index)
+                    .is_some_and(|s| r["target"] == s.id())
+            })
+            .and_then(|r| r.get("repair"))
+        {
+            let text =
+                crate::inputs::fenced("tamma-completion-findings", &repair.to_string(), 32 * 1024);
+            extra.push(format!(
+                "Address these findings from the previous delivery:\n{text}"
+            ));
+        }
         if let Some(context) = Self::supplied_context(wf) {
             manifest.push((
                 crate::inputs::InputKind::SuppliedContext,
@@ -5252,6 +5333,12 @@ impl Workflows {
             manifest.push((InputKind::Request, "request".to_owned()));
         }
         let mut answers = Vec::new();
+        if let Some(text) =
+            self.read(|c| crate::lifecycle::stage_person_decisions(c, &wf.workflow_id))?
+        {
+            answers.push(text);
+            manifest.push((InputKind::Answers, "answers:prior-stage-decisions".into()));
+        }
         if let Some(c) =
             self.stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
         {
@@ -5473,6 +5560,9 @@ impl Workflows {
             .read(|c| crate::open_points::settled(c, &wf.workflow_id))?
             .is_empty();
         if clarified
+            || self
+                .read(|c| crate::lifecycle::stage_person_decisions(c, &wf.workflow_id))?
+                .is_some()
             || settled
             || approved
                 .as_ref()
@@ -6798,18 +6888,19 @@ impl Workflows {
                 )?;
                 let addressed =
                     crate::review_history::addressed_comments(&feedback, &fix["summary"]);
-                state["previous_review"] = feedback;
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
                 let review_fix_entry = json!({
                     "review_id": state["pending_review_id"],
                     "addressedComments": addressed,
+                    "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
                     "passed": fix["passed"],
                     "provider_instance_id": fix["provider_instance_id"],
                     "model": fix["model"],
                     "verification": fix,
                 });
+                state["previous_review"] = feedback;
                 record_fix_entry(&mut state, &fix, review_fix_entry);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
@@ -7224,6 +7315,7 @@ impl Workflows {
                         "review_id": review_id,
                         "devrun_id": run_id,
                         "addressedComments": addressed,
+                        "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
                         "passed": true,
                         "provider_instance_id": author.map(|(id, _)| id),
                         "model": author.map(|(_, model)| model),
@@ -7536,11 +7628,10 @@ impl Workflows {
             }),
             Some(Err(reason)) => Some(crate::completion::Premerge {
                 revision: head.to_owned(),
-                checks: vec![crate::completion::Check {
-                    id: "base_current".into(),
-                    ok: false,
-                    reason: Some(reason),
-                }],
+                checks: vec![crate::completion::Check::new(
+                    crate::done_gates::DoneGate::BaseCurrent,
+                    Err(reason),
+                )],
                 local: json!({}),
                 wire: json!({}),
             }),

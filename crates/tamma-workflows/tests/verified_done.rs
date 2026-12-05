@@ -563,7 +563,7 @@ fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
 }
 
 #[test]
-fn checking_a_failed_test_count_again_reruns_the_cached_suite() {
+fn checking_a_failed_test_count_again_attempts_a_repair_and_reruns_the_suite() {
     let (h, repo) = Harness::new().with_git();
     let wf = open(&h);
     wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -587,7 +587,17 @@ fn checking_a_failed_test_count_again_reruns_the_cached_suite() {
     let calls_before = h.runner.calls().len();
     let again = answer(&wf, &id, "request_revision", "");
     not_done(&h, &wf, &again, &["test_count"]);
-    assert_eq!(h.runner.calls().len(), calls_before + 1);
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h.implementer.calls().iter().any(|call| {
+        call.phase == ImplementPhase::Fix
+            && call.diagnosis.as_ref().is_some_and(|review| {
+                review["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue["id"] == "test_count")
+            })
+    }));
 }
 
 // --- 2. Every acceptance criterion has evidence. ------------------------------------------
@@ -890,7 +900,12 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
     assert_eq!(not_done_task(&wf, &id_of(&s))["task_id"], task["task_id"]);
     let after = answer(&wf, &id_of(&s), "request_revision", "");
     all_done(&after);
-    assert_eq!(h.runner.calls().len(), calls_before + 1);
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h
+        .implementer
+        .calls()
+        .iter()
+        .any(|call| call.phase == ImplementPhase::Fix));
     // The question it answered is gone.
     let open: Vec<Value> = wf.task_inbox(json!({"workflow_id": id_of(&s)})).unwrap()["tasks"]
         .as_array()

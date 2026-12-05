@@ -942,16 +942,16 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // The points the person has not settled stay open (unless they chose to skip the
     // questions): the writer's own list, and every open point it was given.
     let mut open = strings(&body["openPoints"]);
-    open.extend(deferred);
     // Unanswered points (the rounds ran out, or no answer came) stay open; low points and the
     // points of a person who skipped the questions take concrete decisions, and stay open
     // only when none was written.
     let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
-    if (inp.assumed && !skipped) || assumptions.is_empty() {
-        for seed in &inp.seeds {
-            if !open.iter().any(|o| o.trim() == seed.trim()) {
-                open.push(seed.clone());
-            }
+    if open.is_empty() && ((inp.assumed && !skipped) || assumptions.is_empty()) {
+        open.clone_from(&inp.seeds);
+    }
+    for point in deferred {
+        if !open.contains(&point) {
+            open.push(point);
         }
     }
     if let Some(e) = &inp.earlier {
@@ -962,7 +962,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         let same_request = inp.request.trim() == e.request.trim();
         // Only carry forward earlier open points when this is an identical retry forced to
         // write on assumptions with no new request text or answers that could have settled them.
-        if inp.assumed && !skipped && !has_answers && same_request {
+        if open.is_empty() && inp.assumed && !skipped && !has_answers && same_request {
             for p in &e.open_points {
                 if !open.iter().any(|o| o.trim() == p.trim()) {
                     open.push(p.clone());
@@ -1286,5 +1286,31 @@ mod tests {
         ] {
             assert!(!defers(concrete), "{concrete}");
         }
+    }
+}
+
+#[cfg(test)]
+mod open_point_regression {
+    use super::*;
+
+    #[test]
+    fn rewritten_open_points_replace_seed_wording() {
+        let inputs = StageInputs {
+            seeds: (1..=7).map(|n| format!("Seed question {n}?")).collect(),
+            assumed: true,
+            ..Default::default()
+        };
+        let questions: Vec<String> = (1..=7)
+            .map(|n| format!("Please clarify point {n}."))
+            .collect();
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "summary": "Sort items",
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": questions,
+            }),
+        );
+        assert_eq!(open_points(&output.document.unwrap()), questions);
     }
 }

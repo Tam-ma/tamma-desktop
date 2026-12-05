@@ -41,11 +41,72 @@ pub(crate) fn settled(conn: &Connection, workflow_id: &str) -> Result<Vec<Settle
         .unwrap_or_default())
 }
 
+/// Pairs a decision's answers with the questions from the card. Free-form replies
+/// answer the card as a whole. The structured option can answer a subset.
+pub(crate) fn question_answers(request: &Value, response: &Value) -> Vec<(String, String)> {
+    let feedback = (response["decision"] == "request_revision")
+        .then(|| response["feedback"].as_str())
+        .flatten()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    request["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let point = q["question"].as_str()?;
+            let answer = response["answers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|a| a["questionId"] == q["questionId"])
+                .and_then(|a| a["answer"].as_str())
+                .or(feedback)?
+                .trim();
+            (!answer.is_empty()).then(|| (point.to_owned(), answer.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn record_answers(
+    conn: &Connection,
+    workflow_id: &str,
+    request: &Value,
+    response: &Value,
+) -> Result<()> {
+    let answers = question_answers(request, response);
+    if answers.is_empty() {
+        return Ok(());
+    }
+    let mut recorded = settled(conn, workflow_id)?;
+    for (point, answer) in answers {
+        recorded.retain(|s| !same_point(&s.point, &point));
+        recorded.push(Settled { point, answer });
+    }
+    crate::inputs::keep(conn, SCOPE, workflow_id, &serde_json::to_value(recorded)?)
+}
+
+fn same_point(a: &str, b: &str) -> bool {
+    let text = |s: &str| {
+        s.trim()
+            .trim_end_matches(['?', '.'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    text(a) == text(b)
+}
+
+pub(crate) fn is_settled(point: &str, settled: &[Settled]) -> bool {
+    settled.iter().any(|s| same_point(&s.point, point))
+}
+
 /// The open points of `document` the person has not answered.
 pub(crate) fn unanswered(document: &str, settled: &[Settled]) -> Vec<String> {
     crate::requirements::stages::open_points(document)
         .into_iter()
-        .filter(|p| !settled.iter().any(|s| &s.point == p))
+        .filter(|p| !is_settled(p, settled))
         .collect()
 }
 
@@ -117,7 +178,9 @@ impl Workflows {
             }
             let subject = approved.input_id();
             let revision = doc_revision(&approved.document);
-            let mut settled = settled(tx, &wf.workflow_id)?;
+            if approved.unanswered_points.is_empty() {
+                return Ok(None);
+            }
             let mut attempt = 0;
             loop {
                 let gate = Gate {
@@ -144,34 +207,17 @@ impl Workflows {
                                 reason: "The person stopped the work at the open points in the requirements.".into(),
                             }));
                         }
-                        if response["decision"] == "accept" && may_answer(by) {
-                            let questions = bm.request["questions"].as_array();
-                            for a in response["answers"].as_array().into_iter().flatten() {
-                                let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
-                                let point = questions
-                                    .into_iter()
-                                    .flatten()
-                                    .find(|q| q["questionId"] == a["questionId"])
-                                    .and_then(|q| q["question"].as_str());
-                                if let (Some(point), false) = (point, answer.is_empty()) {
-                                    settled.retain(|s| s.point != point);
-                                    settled.push(Settled {
-                                        point: point.to_owned(),
-                                        answer: answer.to_owned(),
-                                    });
-                                }
-                            }
-                            crate::inputs::keep(
-                                tx,
-                                SCOPE,
-                                &wf.workflow_id,
-                                &serde_json::to_value(&settled)?,
-                            )?;
+                        if matches!(response["decision"].as_str(), Some("accept" | "request_revision"))
+                            && may_answer(by)
+                        {
+                            record_answers(tx, &wf.workflow_id, &bm.request, &response)?;
                         }
                         attempt += 1;
                     }
                     None => {
-                        let open = unanswered(&approved.document, &settled);
+                        let approved = crate::requirements::driver::approved_requirements(tx, wf)?
+                            .ok_or_else(|| WorkflowError::internal("approved requirements disappeared"))?;
+                        let open = approved.unanswered_points;
                         if open.is_empty() {
                             return Ok(None);
                         }
@@ -217,5 +263,35 @@ impl Workflows {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_and_free_form_answers_settle_the_questions_on_the_card() {
+        let request = json!({"questions": [
+            {"questionId": "first", "question": "Include archived invoices?"},
+            {"questionId": "second", "question": "Which time zone?"}
+        ]});
+        let doc = "\n## Open points\n- Include archived invoices?\n- Which time zone?\n";
+        let settled = |response: Value| {
+            question_answers(&request, &response)
+                .into_iter()
+                .map(|(point, answer)| Settled { point, answer })
+                .collect::<Vec<_>>()
+        };
+        let partial = settled(json!({"decision": "accept", "answers": [
+            {"questionId": "second", "answer": "UTC."}
+        ]}));
+        assert_eq!(unanswered(doc, &partial), ["Include archived invoices?"]);
+        let full =
+            settled(json!({"decision": "request_revision", "feedback": "Active only, using UTC."}));
+        assert!(unanswered(doc, &full).is_empty());
+        assert!(answers_text(&full)
+            .unwrap()
+            .contains("Active only, using UTC."));
     }
 }

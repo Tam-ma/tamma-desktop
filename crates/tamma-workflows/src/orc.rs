@@ -837,6 +837,12 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
+fn submitted_message_text(text: &str) -> String {
+    let text = tamma_core::redact::strip_control_and_bidi(text);
+    let text = tamma_core::redact::redact_contacts(&text);
+    tamma_core::redact::sanitize(&text, MAX_TEXT_CHARS)
+}
+
 /// Where the Orchestrator's shell runs. Without it, the model cd'd into the person's folder from
 /// the prompt, and every read-only command there asked for approval.
 pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
@@ -2033,10 +2039,11 @@ impl Workflows {
             }
         });
         let now = self.now();
-        let (orc_id, message_id, replay) = self.tx(|tx| {
+        let person = person_verified && crate::done_gates::by_person(principal);
+        let (orc_id, message_id, replay, repair) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Some(previous)));
+                    return Ok((String::new(), String::new(), Some(previous), None));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -2070,33 +2077,71 @@ impl Workflows {
                 params![project, id, text, now],
             )?;
             // A message to a thread with an open requirements run is an answer (or is held until
-            // the person says): its text stays out of events, the thread shows it from the run.
+            // the person says). The submitted event is also the chat's visible message.
             let requirements_run = crate::requirements::driver::open_thread_run(
                 tx,
                 &project,
                 &crate::requirements::driver::project_thread(&project),
             )?
             .map(|r| r.run_id);
-            let submitted = match &requirements_run {
-                Some(run_id) => json!({"projectId": project, "author": "user", "messageId": id,
-                    "commandId": p.command_id, "requirementsRunId": run_id}),
-                None => json!({"projectId": project, "text": text, "author": "user", "messageId": id,
-                    "commandId": p.command_id}),
-            };
+            let mut submitted = json!({
+                "projectId": project, "text": submitted_message_text(&text),
+                "author": "user", "messageId": id, "commandId": p.command_id,
+            });
+            if let Some(run_id) = &requirements_run {
+                submitted["requirementsRunId"] = json!(run_id);
+            }
             ev("ORC.MESSAGE.SUBMITTED", submitted)
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
             .emit(tx)?;
-            Ok((orc_id, id, None))
+            let repair = if person && requirements_run.is_none() && text.starts_with("Address ") {
+                let mut query = tx.prepare(
+                    "SELECT workflow_id FROM workflows WHERE project_id = ?1 AND status = 'escalated'
+                     AND json_extract(escalation, '$.code') = 'not_done'
+                     AND json_extract(outputs, '$.completion_check.next_step.action') = 'address_review'
+                     AND json_extract(outputs, '$.completion_check.next_step.label') = ?2 LIMIT 2",
+                )?;
+                let matches = query.query_map(params![project, text], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if let [workflow_id] = matches.as_slice() {
+                    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+                    if crate::done_gates::release(tx, &wf, principal, None, false, &now)? {
+                        crate::intake::follow_resumed_run(tx, workflow_id, &now)?;
+                        let resumed = crate::engine::load_workflow(tx, workflow_id)?;
+                        crate::engine::emit_resumed_event(tx, &resumed, principal)?;
+                        let response = json!({
+                            "message_id": id, "reply": "The workflow resumed to address the review findings.",
+                            "workflow_id": workflow_id, "orc": orc_row(tx, &project)?, "replayed": false,
+                        });
+                        tx.execute("UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1", [&id])?;
+                        if let Some(cid) = &p.command_id {
+                            let (digest, _) = receipt_lookup(tx, "orc.chat", cid, &normalized)?;
+                            receipt_store(tx, "orc.chat", cid, &digest, &response)?;
+                        }
+                        Some((workflow_id.clone(), response))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((orc_id, id, None, repair))
         })?;
         if let Some(mut previous) = replay {
             strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
+        if let Some((workflow_id, response)) = repair {
+            self.drive(&workflow_id)?;
+            return Ok(response);
+        }
         // A thread that waits on its requirements questions takes the message as the answer,
         // or asks whether it is a new request: never a second flow, never a dropped answer.
-        let person = person_verified && parse_principal(principal).is_none();
         if let Some(routed) = self.requirements_chat(
             &project,
             &orc_id,
@@ -2877,5 +2922,18 @@ mod action_key_tests {
     fn the_strictest_decision_wins() {
         assert!(strictness(&Decision::Denied) > strictness(&Decision::Human));
         assert!(strictness(&Decision::Human) > strictness(&Decision::Automated));
+    }
+}
+
+#[cfg(test)]
+mod submitted_message_regression {
+    use super::*;
+
+    #[test]
+    fn submitted_message_keeps_words_and_scrubs_contact_details() {
+        let message = submitted_message_text("Use UTC for dates. Email sam@example.com.");
+        assert!(message.contains("Use UTC for dates."));
+        assert!(!message.contains("sam@example.com"));
+        assert!(submitted_message_text(&"é".repeat(MAX_TEXT_CHARS)).len() <= MAX_TEXT_CHARS);
     }
 }

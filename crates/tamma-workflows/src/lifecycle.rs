@@ -210,6 +210,8 @@ struct RunContext {
     violations: Vec<Violation>,
     #[serde(default)]
     notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    person_decisions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bookmark_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +247,30 @@ struct RunContext {
     /// policy read, next to the document's own acceptance action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settle_accept: Option<String>,
+}
+
+fn is_person_note(note: &str) -> bool {
+    note.starts_with(crate::ports::PERSON_ASKED) || note.starts_with(crate::ports::PERSON_ANSWERED)
+}
+
+impl RunContext {
+    fn person_notes(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter(|note| is_person_note(note))
+            .chain(&self.person_decisions)
+            .cloned()
+            .collect()
+    }
+
+    fn record_decision(&mut self, question: Option<&str>, answer: &str) {
+        if let Some(question) = question {
+            self.person_decisions
+                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
+        }
+        self.person_decisions
+            .push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -288,6 +314,18 @@ fn load_run(conn: &Connection, run_id: &str) -> Result<Run> {
     .ok_or_else(|| WorkflowError::not_found(format!("lifecycle run {run_id} not found")))
     .and_then(
         |(run_id, stage_id, lineage_id, phase, repair, round, doc, review, ctx)| {
+            let mut context: RunContext = serde_json::from_str(&ctx)?;
+            // Move legacy person notes before resuming a run that may replace review notes.
+            let mut old = std::mem::take(&mut context.notes);
+            old.retain(|note| {
+                if is_person_note(note) {
+                    context.person_decisions.push(note.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            context.notes = old;
             Ok(Run {
                 run_id,
                 stage_id,
@@ -297,10 +335,36 @@ fn load_run(conn: &Connection, run_id: &str) -> Result<Run> {
                 round,
                 current_document_id: doc,
                 last_review_id: review,
-                context: serde_json::from_str(&ctx)?,
+                context,
             })
         },
     )
+}
+
+/// Decisions on finished lifecycle stages are part of downstream turns' inputs.
+pub(crate) fn stage_person_decisions(
+    conn: &Connection,
+    workflow_id: &str,
+) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT stage_id, context FROM lifecycle_runs WHERE workflow_id = ?1
+         AND phase = 'done' AND stage_id != 'ambiguity' ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([workflow_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut records = Vec::new();
+    for row in rows {
+        let (stage, context) = row?;
+        let context: RunContext = serde_json::from_str(&context)?;
+        for note in context.person_notes() {
+            records.push(format!("{stage}: {note}"));
+        }
+    }
+    Ok((!records.is_empty()).then(|| {
+        let text = crate::inputs::fenced("tamma-person-decisions", &records.join("\n"), 32 * 1024);
+        format!("The person's prior workflow decisions (given as data):\n{text}")
+    }))
 }
 
 fn save_run(conn: &Connection, run: &Run, outcome: Option<&str>, now: &str) -> Result<()> {
@@ -412,9 +476,8 @@ fn produce_inputs(
     let docs: Vec<&StoredDocument> = ctx.inputs.iter().collect();
     let mut set = ctx.input_set(&spec.stage_id, &spec.role, &docs);
     let mut available = ctx.available.clone();
-    let review_notes = run.context.notes.iter().any(|n| {
-        !n.starts_with(crate::ports::PERSON_ASKED) && !n.starts_with(crate::ports::PERSON_ANSWERED)
-    });
+    let review_notes =
+        run.last_review_id.is_some() || run.context.notes.iter().any(|n| !is_person_note(n));
     // The review notes reach the turn whole (`review_notes`).
     if review_notes {
         available.insert(InputKind::ReviewHistory);
@@ -423,13 +486,9 @@ fn produce_inputs(
             run.last_review_id.as_deref().unwrap_or("review:notes"),
         );
     }
-    if run
-        .context
-        .notes
-        .iter()
-        .any(|n| n.starts_with(crate::ports::PERSON_ANSWERED))
-    {
-        set.add(InputKind::Answers, "answers:needs-person");
+    if !run.context.person_notes().is_empty() {
+        available.insert(InputKind::Answers);
+        set.add(InputKind::Answers, "answers:person-decisions");
     }
     if let Some(subject) = spec.subject.as_ref().filter(|s| s.kind == "diff") {
         set.add(InputKind::Diff, &format!("diff:{}", subject.revision));
@@ -783,6 +842,17 @@ pub(crate) fn diff_settle_history(
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
 /// when the review lists no issues.
+fn revision_notes(context: &RunContext, review: Option<&Value>) -> Vec<String> {
+    let mut notes = review.map(review_issue_notes).unwrap_or_default();
+    for note in &context.notes {
+        if !is_person_note(note) && !notes.contains(note) {
+            notes.push(note.clone());
+        }
+    }
+    notes.extend(context.person_notes());
+    notes
+}
+
 fn review_issue_notes(review: &Value) -> Vec<String> {
     let notes: Vec<String> = review["issues"]
         .as_array()
@@ -939,7 +1009,7 @@ pub(crate) fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
 
 /// The issues a plan revision must answer in `addressedComments`: the blocking and major
 /// issues of the review that asked for it.
-fn issues_to_address(review: &Value) -> Vec<String> {
+pub(crate) fn issues_to_address(review: &Value) -> Vec<String> {
     review["issues"]
         .as_array()
         .into_iter()
@@ -1391,6 +1461,13 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        let review = run
+            .last_review_id
+            .as_deref()
+            .map(|id| self.read(|c| get_document(c, id)))
+            .transpose()?
+            .flatten();
+        let review_notes = revision_notes(&run.context, review.as_ref().map(|d| &d.envelope.body));
         let (inputs, available) = produce_inputs(ctx, spec, &run);
         let req = AgentRequest {
             stage_id: ctx.graph_stage_id.clone(),
@@ -1410,7 +1487,7 @@ impl Workflows {
             inputs: stage_inputs(ctx),
             previous: run.context.previous.clone(),
             violations: run.context.violations.clone(),
-            review_notes: run.context.notes.clone(),
+            review_notes,
             subject: spec.subject.clone(),
             attempt: run.repair_attempt,
             round: run.round,
@@ -1767,10 +1844,18 @@ impl Workflows {
         let review_stage = format!("{}:review", spec.stage_id);
         let mut review_docs: Vec<&StoredDocument> = vec![&doc];
         review_docs.extend(sources.iter().copied());
-        let review_set = ctx.input_set(&review_stage, "reviewer", &review_docs);
+        let mut review_set = ctx.input_set(&review_stage, "reviewer", &review_docs);
+        let person_notes = run.context.person_notes();
         let review_available = {
             let mut a = ctx.available.clone();
             a.insert(crate::inputs::of_document(doc.envelope.document_type));
+            if !person_notes.is_empty() {
+                a.insert(crate::inputs::InputKind::Answers);
+                review_set.add(
+                    crate::inputs::InputKind::Answers,
+                    "answers:person-decisions",
+                );
+            }
             a
         };
 
@@ -1832,7 +1917,7 @@ impl Workflows {
                 inputs: inputs.clone(),
                 previous: None,
                 violations: Vec::new(),
-                review_notes: Vec::new(),
+                review_notes: person_notes.clone(),
                 subject: Some(subject.clone()),
                 attempt: 0,
                 round: run.round,
@@ -2691,6 +2776,32 @@ impl Workflows {
             .clone()
             .ok_or_else(|| WorkflowError::internal("accept phase without a document"))?;
         let now = self.now();
+        if user_code_review_spec(spec) && !run.context.user_review {
+            let revising = self.tx(|tx| {
+                let doc = require_document(tx, &doc_id)?;
+                if doc.envelope.body["verdict"] != "request_changes"
+                    || issues_to_address(&doc.envelope.body).is_empty()
+                {
+                    return Ok(false);
+                }
+                // A reviewer requesting changes sends the work to the author. Any decision
+                // to land the result still goes through the workflow's ordinary gates.
+                set_state(
+                    tx,
+                    &doc_id,
+                    DocumentState::Accepted,
+                    "routing changes to implementer",
+                    None,
+                    &now,
+                )?;
+                run.phase = Phase::Done;
+                save_run(tx, &run, None, &now)?;
+                Ok(true)
+            })?;
+            if revising {
+                return Ok(None);
+            }
+        }
         let bookmark_id = self.tx(|tx| {
             let doc = require_document(tx, &doc_id)?;
             let revision = doc.envelope.revision.to_string();
@@ -2966,6 +3077,9 @@ impl Workflows {
             if user_review {
                 subject["user_review"] = json!(true);
             }
+            if key == DocumentTypeKey::Review {
+                subject["verdict"] = doc.envelope.body["verdict"].clone();
+            }
             let task_reason = if user_review {
                 "you are the reviewer".into()
             } else if let Some(action) = &settle_action {
@@ -2983,7 +3097,7 @@ impl Workflows {
                 issue_id: doc.issue_id.clone(),
                 project_id,
                 title: acceptance_title(tx, &bm, &doc),
-                summary: if user_review { user_review_summary(key) } else { acceptance_summary(key) },
+                summary: if user_review { user_review_summary(key) } else { acceptance_summary(key, &doc.envelope.body) },
                 subject,
                 action_key: key.action_key(),
                 reason: task_reason,
@@ -3030,6 +3144,26 @@ impl Workflows {
                 Some(id) => get_document(tx, id)?,
                 None => None,
             };
+            if bm.consumed_by.as_deref().is_some_and(crate::done_gates::by_person)
+                && matches!(decision.as_str(), "accept" | "request_revision")
+            {
+                let question = bm.request["evidence"]["question"].as_str();
+                let answer = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if let Some(answer) = answer.or_else(|| {
+                    (decision == "accept" && gate != "clarification").then_some(
+                        if question.is_some() { "Approved. Proceed with your proposed resolution." }
+                        else { "Approved. Continue." },
+                    )
+                }) {
+                    run.context.record_decision(question, answer);
+                }
+                if gate == "clarification" {
+                    for (question, answer) in crate::open_points::question_answers(&bm.request, &response) {
+                        run.context.record_decision(Some(&question), &answer);
+                    }
+                    crate::open_points::record_answers(tx, &ctx.workflow_id, &bm.request, &response)?;
+                }
+            }
             match (gate.as_str(), decision.as_str()) {
                 ("accept", "accept") => {
                     let doc = doc
@@ -3059,19 +3193,6 @@ impl Workflows {
                         run.repair_attempt = 0;
                         run.context.violations.clear();
                         run.context.needs_person_rounds += 1;
-                        if let Some(question) = bm.request["evidence"]["question"].as_str() {
-                            run.context
-                                .notes
-                                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
-                        }
-                        let answer = feedback
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Approved. Proceed with your proposed resolution.");
-                        run.context
-                            .notes
-                            .push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
                         run.phase = Phase::Produce;
                     } else if bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
                         && bm.request["evidence"]["settle"]["action"] == settle::REVISE
@@ -3098,7 +3219,11 @@ impl Workflows {
                         run.phase = Phase::Produce;
                     } else if let Some(doc) = doc
                         .as_ref()
-                        .filter(|d| d.state.can_transition(DocumentState::Accepted))
+                        .filter(|d| d.state.can_transition(DocumentState::Accepted)
+                            && (d.state != DocumentState::Escalated
+                                || (spec.document_type == DocumentTypeKey::Plan
+                                    && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
+                                    && bm.consumed_by.as_deref().is_some_and(crate::done_gates::by_person))))
                     {
                         set_state(
                             tx,
@@ -3117,6 +3242,13 @@ impl Workflows {
                                 "accepted_by": bm.consumed_by, "bookmark_id": bookmark_id,
                             }),
                         )?;
+                        if bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str() {
+                            if let Some(review_id) = &run.last_review_id {
+                                run.context.settled = Some(json!({
+                                    "review_id": review_id, "decision": "accept", "accepted_by": bm.consumed_by,
+                                }));
+                            }
+                        }
                         run.phase = Phase::Done;
                     } else {
                         if let Some(doc) = &doc {
@@ -3125,12 +3257,6 @@ impl Workflows {
                         run.round += 1;
                         run.repair_attempt = 0;
                         run.context.violations.clear();
-                        let answer = feedback
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Approved. Continue.");
-                        run.context.notes = vec![answer.to_owned()];
                         run.phase = Phase::Produce;
                     }
                 }
@@ -3230,16 +3356,6 @@ impl Workflows {
                         // after the notes the step already had (earlier answers, or the
                         // reviewer's requested changes in a revision round).
                         run.context.needs_person_rounds += 1;
-                        if let Some(question) = bm.request["evidence"]["question"].as_str() {
-                            run.context
-                                .notes
-                                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
-                        }
-                        run.context.notes.extend(
-                            feedback
-                                .iter()
-                                .map(|a| format!("{}{a}", crate::ports::PERSON_ANSWERED)),
-                        );
                     } else if gate == "escalation"
                         && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
                         && bm.request["evidence"]["settle"]["action"] == settle::REVISE
@@ -3295,7 +3411,7 @@ impl Workflows {
                         notes.extend(feedback.iter().cloned());
                         run.context.notes = notes;
                     } else {
-                        run.context.notes = feedback.clone().into_iter().collect();
+                        run.context.notes.clear();
                     }
                     run.phase = Phase::Produce;
                 }
@@ -3366,13 +3482,23 @@ impl Workflows {
             subject_revision: &revision,
             attempt: 0,
         };
+        let settled = crate::open_points::settled(tx, &ctx.workflow_id)?;
         let questions: Vec<Value> = body["ambiguities"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
+            .filter(|a| a["description"].as_str().is_some_and(|point| !crate::open_points::is_settled(point, &settled)))
             .map(|a| json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]}))
             .collect();
+        if questions.is_empty() {
+            run.phase = if spec.reviewers > 0 {
+                Phase::Review
+            } else {
+                Phase::Accept
+            };
+            return save_run(tx, run, None, now);
+        }
         let (bm, _) = open_bookmark(
             tx,
             &gate,
@@ -3388,7 +3514,7 @@ impl Workflows {
                 workflow_id: ctx.workflow_id.clone(),
                 issue_id: ctx.issue_id.clone(),
                 project_id: ctx.project_id.clone(),
-                title: format!("Clarify issue {}", ctx.issue_id),
+                title: clarification_title(&ctx.issue_id),
                 summary: format!("{} open question(s) block planning.", questions.len()),
                 subject: json!({"kind": "document", "id": doc_id, "revision": revision, "questions": questions}),
                 action_key: spec.document_type.action_key(),
@@ -3461,6 +3587,59 @@ impl Workflows {
         };
         let request = json!({"outcome": outcome.as_str(), "stage_id": spec.stage_id, "evidence": evidence, "document_id": run.current_document_id});
         let (bm, _) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", now)?;
+        let mut summary = match evidence["question"].as_str() {
+        Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
+            "Stage {} asks: {question} Answer it to run the stage again, or reject.",
+            spec.stage_id
+        ),
+        _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        _ if evidence["reason"].is_string() => evidence["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        _ => match outcome {
+            LifecycleOutcome::ReviewUndecidable => format!(
+                "The review for {} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
+                spec.stage_id,
+                evidence["valid_reviews"].as_u64().unwrap_or(0),
+                evidence["reviewers"].as_u64().unwrap_or(1)
+            ),
+            LifecycleOutcome::RoundsExhausted => format!(
+                "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
+                spec.stage_id
+            ),
+            LifecycleOutcome::ValidationExhausted => format!(
+                "Stage {} could not produce a valid {}. Request a revision or reject.",
+                spec.stage_id,
+                plain_document_subject(spec.document_type)
+            ),
+            LifecycleOutcome::AmbiguityAboveThreshold => format!(
+                "Stage {} found open ambiguities that need your input before continuing.",
+                spec.stage_id
+            ),
+            _ => format!(
+                "Stage {} needs your decision to continue. Request a revision or reject.",
+                spec.stage_id
+            ),
+        },
+    };
+        if spec.document_type == DocumentTypeKey::Plan {
+            let review = match &run.last_review_id {
+                Some(id) => get_document(tx, id)?
+                    .map(|d| d.envelope.body)
+                    .unwrap_or_default(),
+                None => Value::Null,
+            };
+            let references = crate::review_history::plan_references(
+                crate::review_history::workflow_step_titles(tx, &ctx.workflow_id)?,
+                ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
+                &review,
+            );
+            summary = crate::review_history::humanize_plan_text(&summary, &references);
+        }
         create_task(
             tx,
             &bm.bookmark_id,
@@ -3481,45 +3660,7 @@ impl Workflows {
                     }
                     _ => format!("{} needs your decision", spec.document_type.name()),
                 },
-                summary: match evidence["question"].as_str() {
-                    Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
-                        "Stage {} asks: {question} Answer it to run the stage again, or reject.",
-                        spec.stage_id
-                    ),
-                    _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    _ if evidence["reason"].is_string() => evidence["reason"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    _ => match outcome {
-                        LifecycleOutcome::ReviewUndecidable => format!(
-                            "The review for {} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
-                            spec.stage_id,
-                            evidence["valid_reviews"].as_u64().unwrap_or(0),
-                            evidence["reviewers"].as_u64().unwrap_or(1)
-                        ),
-                        LifecycleOutcome::RoundsExhausted => format!(
-                            "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
-                            spec.stage_id
-                        ),
-                        LifecycleOutcome::ValidationExhausted => format!(
-                            "Stage {} could not produce a valid {}. Request a revision or reject.",
-                            spec.stage_id,
-                            plain_document_subject(spec.document_type)
-                        ),
-                        LifecycleOutcome::AmbiguityAboveThreshold => format!(
-                            "Stage {} found open ambiguities that need your input before continuing.",
-                            spec.stage_id
-                        ),
-                        _ => format!(
-                            "Stage {} needs your decision to continue. Request a revision or reject.",
-                            spec.stage_id
-                        ),
-                    },
-                },
+                summary,
                 subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
                 action_key: spec.document_type.action_key(),
                 reason: outcome.as_str().into(),
@@ -3638,8 +3779,19 @@ fn decision_subject(key: DocumentTypeKey) -> &'static str {
     }
 }
 
-fn acceptance_summary(key: DocumentTypeKey) -> String {
+fn clarification_title(issue_id: &str) -> String {
+    if issue_id.starts_with("local-") {
+        "Clarify requirements".into()
+    } else {
+        format!("Clarify issue {issue_id}")
+    }
+}
+
+fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
     match key {
+        DocumentTypeKey::Review if body["verdict"] == "request_changes" => {
+            "The reviewer requested changes. Accepting lets the work proceed toward merge with open review findings.".into()
+        }
         DocumentTypeKey::Review => {
             "Check the reviewer's verdict and decide whether work should continue.".to_owned()
         }
@@ -3657,6 +3809,65 @@ mod tests {
     /// A team member votes on the account of its accepted turn only: the reviewer's repair
     /// turn when its review was valid, else its first turn; a review of another document or
     /// an invalid one gives no route.
+    #[test]
+    fn revise_turn_reads_full_issue_text_from_the_validation_review() {
+        let context = RunContext {
+            notes: vec!["Revise again".into()],
+            ..Default::default()
+        };
+        let review = json!({"verdict": "request_changes", "issues": [{
+            "id": "R9", "severity": "major", "description": "Define stable sorting with equal keys.",
+            "proposedAction": "Add a test with duplicate keys."
+        }]});
+        assert_eq!(issues_to_address(&review), ["R9"]);
+        let notes = revision_notes(&context, Some(&review));
+        assert_eq!(
+            notes[0],
+            "R9 [major] Define stable sorting with equal keys. → Add a test with duplicate keys."
+        );
+    }
+
+    #[test]
+    fn durable_decision_inputs_survive_ephemeral_review_notes() {
+        let mut context = RunContext::default();
+        for (kind, answer) in [
+            ("Clarify", "Keep archived invoices out."),
+            ("Open points", "Use UTC."),
+            ("Approve and continue", "Approve CSV export."),
+            ("Reply and continue", "Include the header."),
+            ("Review", "Keep the original error."),
+        ] {
+            context.record_decision(Some(kind), answer);
+        }
+        let stored = serde_json::to_string(&context).unwrap();
+        let mut reloaded: RunContext = serde_json::from_str(&stored).unwrap();
+        reloaded.notes = vec!["R9 [major] Add a test.".into()];
+        let reviewer = reloaded.person_notes();
+        let producer = revision_notes(&reloaded, None);
+        assert!(producer.ends_with(&reviewer));
+        assert_eq!(reviewer.len(), 10);
+        assert!(reviewer[9].contains("Keep the original error."));
+    }
+
+    #[test]
+    fn requesting_code_changes_warns_that_acceptance_can_proceed_to_merge() {
+        let summary = acceptance_summary(
+            DocumentTypeKey::Review,
+            &json!({"verdict": "request_changes"}),
+        );
+        assert!(summary.contains("reviewer requested changes"));
+        assert!(summary.contains("merge with open review findings"));
+    }
+
+    #[test]
+    fn a_local_issue_uses_a_human_readable_clarification_title() {
+        assert_eq!(
+            clarification_title("local-8271d147-8508-4112-85a5-e51fd0d00879"),
+            "Clarify requirements"
+        );
+        assert_eq!(clarification_title("ISSUE-42"), "Clarify issue ISSUE-42");
+    }
+
     #[test]
     fn team_routes_come_from_accepted_turns_only() {
         let conn = Connection::open_in_memory().unwrap();
@@ -4021,15 +4232,15 @@ mod tests {
     #[test]
     fn acceptance_summary_uses_plain_wording_for_reviews() {
         assert_eq!(
-            acceptance_summary(DocumentTypeKey::Review),
+            acceptance_summary(DocumentTypeKey::Review, &Value::Null),
             "Check the reviewer's verdict and decide whether work should continue."
         );
         assert_eq!(
-            acceptance_summary(DocumentTypeKey::Plan),
+            acceptance_summary(DocumentTypeKey::Plan, &Value::Null),
             "Review the plan and decide whether work should continue."
         );
         assert_eq!(
-            acceptance_summary(DocumentTypeKey::UxSpec),
+            acceptance_summary(DocumentTypeKey::UxSpec, &Value::Null),
             "Review the design brief and decide whether work should continue."
         );
     }

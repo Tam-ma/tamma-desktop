@@ -329,6 +329,7 @@ pub(crate) struct ApprovedRequirements {
     /// The questions asked while the requirements were gathered and the person's answers
     /// (empty when none were asked).
     pub answers: String,
+    pub unanswered_points: Vec<String>,
 }
 
 impl ApprovedRequirements {
@@ -373,8 +374,12 @@ impl ApprovedRequirements {
 
     /// The rule for the document's open points (empty when it leaves none open).
     pub(crate) fn open_points_rule(&self) -> &'static str {
-        if super::stages::open_points(&self.document).is_empty() {
-            ""
+        if self.unanswered_points.is_empty() {
+            if super::stages::open_points(&self.document).is_empty() {
+                ""
+            } else {
+                " The person already answered the points listed as open in this document. Follow those answers."
+            }
         } else {
             " The document leaves points open. Only the person settles an open point: never decide one. Follow the person's answers to them exactly; if a point has no answer from the person, stop and ask instead of choosing. A reviewer treats a plan or change that settles an open point any other way as a blocking issue."
         }
@@ -446,19 +451,39 @@ pub(crate) fn approved_requirements(
         )
     };
     let run_id = gate["run_id"].as_str().ok_or_else(missing)?;
-    let document = store::data(conn, run_id)
-        .ok()
-        .and_then(|d| d.document)
-        .ok_or_else(missing)?;
+    let data = store::data(conn, run_id).map_err(|_| missing())?;
+    let document = data.document.ok_or_else(missing)?;
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
-    let answers = store::data(conn, run_id)
-        .map(|d| super::stages::qa_text(&d.questions, &d.answers))
-        .unwrap_or_default();
+    let answers = super::stages::qa_text(&data.questions, &data.answers);
+    let mut settled = crate::open_points::settled(conn, &wf.workflow_id)?;
+    for round in &data.answers {
+        for question in data.questions.iter().filter(|q| {
+            q.id.starts_with(&format!("r{}q", round.round))
+                || round.answers.iter().any(|a| a.question_id == q.id)
+        }) {
+            let answer = round
+                .answers
+                .iter()
+                .find(|a| a.question_id == question.id)
+                .map(|a| a.answer.as_str())
+                .or(round.note.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            if let Some(answer) = answer {
+                settled.push(crate::open_points::Settled {
+                    point: question.text.clone(),
+                    answer: answer.to_owned(),
+                });
+            }
+        }
+    }
+    let unanswered_points = crate::open_points::unanswered(&document, &settled);
     Ok(Some(ApprovedRequirements {
         run_id: run_id.to_owned(),
         document,
         approved_by,
         answers,
+        unanswered_points,
     }))
 }
 

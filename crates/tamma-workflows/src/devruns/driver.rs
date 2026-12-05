@@ -1158,10 +1158,11 @@ impl Workflows {
         work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         run_id: &str,
+        kind: Kind,
         edits: bool,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = match work {
-            Some(wf) if edits => self.implement_policy(wf)?,
+            Some(wf) if kind == Kind::Coding || edits => self.implement_policy(wf)?,
             Some(wf) => self.approval_policy(wf)?,
             None => {
                 let read_roots = self
@@ -1540,7 +1541,7 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), &root, &row.run_id, edits)?;
+        let approval_policy = self.devrun_policy(work.as_ref(), &root, &row.run_id, kind, edits)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");
@@ -2767,6 +2768,80 @@ mod tests {
             ],
             questions: vec![],
             expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn non_editing_devrun_turns_inherit_confirmed_project_checks() {
+        use crate::engine::load_workflow;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                temp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let git = |args: &[&str]| {
+            workspace
+                .git()
+                .cmd(&repo)
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        git(&["add", "package.json"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "initial",
+        ]);
+        let mut config = crate::WorkflowsConfig::new(
+            temp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.workspace = Some(workspace.clone());
+        let service = Workflows::open(config, Arc::new(|_| Ok(()))).unwrap();
+        let started = service
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "wait": false,
+            "repo_path": repo}),
+                "local:test",
+            )
+            .unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let mut row = service.read(|c| load_workflow(c, id)).unwrap();
+        row.params["confirmed_commands"] = json!([["npm", "test"]]);
+        let checkout = workspace
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: id.to_owned(),
+                base_ref: "main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        for edits in [false, true] {
+            let policy = service
+                .devrun_policy(Some(&row), &checkout.worktree_path, id, Kind::Coding, edits)
+                .unwrap();
+            assert!(policy.project_checks.is_some());
+            assert!(policy.declared_checks);
+            assert_eq!(policy.worktree_edits, edits);
+            assert!(!policy.sandbox_verified);
         }
     }
 

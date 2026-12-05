@@ -1934,3 +1934,134 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
         "both flows' plan stages and the diff review stage are reviewed"
     );
 }
+
+#[test]
+fn one_person_approval_settles_a_rounds_exhausted_plan() {
+    let h = Harness::new();
+    let wf = h.open();
+    for n in 0..3 {
+        h.agent.push(
+            K::Review,
+            review(
+                "request_changes",
+                vec![issue(
+                    &format!("R{n}"),
+                    "blocking",
+                    "Specify the reset window.",
+                )],
+            ),
+        );
+    }
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted");
+    // The approved document must settle directly. If any producer is called, fail
+    // at its journal boundary so the regression does not get stuck retrying.
+    h.faults.arm("lifecycle.produce.after_commit", 1);
+    respond(&wf, &task, "accept", json!({}));
+    assert_eq!(calls_of(&h, K::Review).len(), 3);
+    let after = status(&wf, id);
+    assert!(after["accepted"]["plan"].is_string(), "{after}");
+}
+
+#[test]
+fn person_approval_and_issue_text_survive_a_plan_review_round() {
+    let h = Harness::new();
+    let wf = h.open();
+    let question = "May the limiter use a fixed UTC window?";
+    let answer = "Use a sliding window measured from the oldest request.";
+    let issue_text = "Specify how the sliding window expires requests.";
+    h.agent.push_body(K::Plan, json!({"needsPerson": question}));
+    h.agent.push(
+        K::Review,
+        review("request_changes", vec![issue("R9", "major", issue_text)]),
+    );
+    let started = start_from_chat(&wf);
+    let task = pending_task(&wf, started["workflow_id"].as_str().unwrap());
+    respond(&wf, &task, "accept", json!({"feedback": answer}));
+    let producers = calls_of(&h, K::Plan);
+    assert!(producers[1].render_prompt().contains(answer));
+    let revision = producers[2].render_prompt();
+    assert!(revision.contains(answer), "{revision}");
+    assert!(
+        revision.contains(issue_text) && revision.contains("R9"),
+        "{revision}"
+    );
+    let reviewers = calls_of(&h, K::Review);
+    assert!(reviewers.len() >= 2);
+    for reviewer in reviewers {
+        assert!(reviewer.render_prompt().contains(answer));
+    }
+}
+
+#[test]
+fn a_repeated_clarification_uses_the_persons_existing_reply() {
+    let h = Harness::new();
+    let wf = h.open();
+    let ambiguity = json!({"score":0.8, "threshold":0.5, "recommendation":"clarify",
+        "ambiguities":[{"id":"a1","kind":"requirement","impact":"high",
+            "description":"Is the limit per account or per key?"}]});
+    h.agent.push_body(K::AmbiguityAssessment, ambiguity.clone());
+    h.agent.push_body(K::AmbiguityAssessment, ambiguity);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id":"adl.plan", "issue_id":"local-8271d147-8508-4112-85a5-e51fd0d00879",
+                "project_id":"proj", "input":{"original_request":REQUEST}
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    let card = pending_task(&wf, id);
+    let reply = "Apply the limit once per account.";
+    respond(&wf, &card, "request_revision", json!({"feedback":reply}));
+    assert_ne!(pending_task(&wf, id)["kind"], "clarification");
+    assert_eq!(card["title"], "Clarify requirements");
+    for kind in [K::Plan, K::Review] {
+        assert!(calls_of(&h, kind)[0].render_prompt().contains(reply));
+    }
+}
+
+#[test]
+fn plan_revision_recovers_required_review_text_when_ephemeral_notes_were_lost() {
+    let h = Harness::new();
+    let wf = h.open();
+    let text = "Describe how duplicate keys preserve their original ordering.";
+    h.agent.push(
+        K::Review,
+        review("request_changes", vec![issue("R9", "major", text)]),
+    );
+    h.agent.push_body(K::Plan, plan_with("Draft plan", &[]));
+    h.agent.push_body(
+        K::Plan,
+        json!({"needsPerson": "Should the existing sort stay stable?"}),
+    );
+    let started = start_from_chat(&wf);
+    let id = started["workflow_id"].as_str().unwrap();
+    let card = pending_task(&wf, id);
+    assert_eq!(card["reason"], "NeedsPerson", "{card}");
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE lifecycle_runs SET context = json_set(context, '$.notes', json('[]'))
+         WHERE workflow_id = ?1 AND stage_id = 'plan'",
+        [id],
+    )
+    .unwrap();
+    // Interrupt after the producer turn so the test measures exactly the first prompt.
+    h.faults.arm("lifecycle.produce.after_commit", 1);
+    let _ = wf.task_respond(
+        json!({
+            "task_id": card["task_id"], "expected_revision": card["revision"],
+            "command_id": "restore-review-notes", "response": "request_revision",
+            "feedback": "Yes, retain stable ordering."
+        }),
+        "local:test",
+    );
+    let revision = calls_of(&h, K::Plan).pop().unwrap().render_prompt();
+    assert!(
+        revision.contains("R9 [major]") && revision.contains(text),
+        "{revision}"
+    );
+}
