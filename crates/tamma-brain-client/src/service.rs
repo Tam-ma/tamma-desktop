@@ -1837,3 +1837,7 @@ fn is_id(s: &str) -> bool {
 pub fn default_brain_url() -> &'static str {
     DEFAULT_BRAIN_URL
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/service_fallbacks.rs"]
+mod fallback_tests;
