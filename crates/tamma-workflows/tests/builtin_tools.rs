@@ -112,6 +112,7 @@ fn args_for(tool: &str) -> Value {
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
         "providers.limits" => json!({}),
+        "provider.switch" => json!({"target_kind": "self", "next_fallback": true}),
         other => panic!("{other}"),
     }
 }
@@ -140,7 +141,7 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     let asking = || {
         BUILTIN_TOOLS
             .iter()
-            .filter(|t| t.name != "providers.limits")
+            .filter(|t| !matches!(t.name, "providers.limits" | "provider.switch"))
     };
     for t in asking() {
         // Agents may not take on, file or look for issues at all (see below); Tamma may,
@@ -235,7 +236,7 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
         match t.name {
             "watch.cancel" => assert!(out.unwrap_err().contains("not found")),
             // Even at the maximum level an agent cannot take on, file or look for an issue.
-            "issue.work" | "issue.create" | "issue.find" => {
+            "issue.work" | "issue.create" | "issue.find" | "provider.switch" => {
                 assert_eq!(out.unwrap()["status"], "denied", "{}", t.name)
             }
             _ => assert_eq!(out.unwrap()["status"], "completed", "{}", t.name),
@@ -1411,4 +1412,176 @@ fn providers_limits_runs_at_the_default_level_and_returns_metadata_only() {
         .builtin_tool_preview("proj-a", "providers.limits")
         .unwrap();
     assert_eq!(format!("{:?}", outcome.outcome), "Proceed");
+}
+
+#[test]
+fn provider_switch_uses_the_admitted_accounts_governance_level_and_resumes_its_stage() {
+    use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
+
+    let h = Harness::new();
+    let mut cfg = h.config();
+    let mut providers = HubConfig::new(h.base.join("providers"));
+    providers.factory = tamma_providers::drivers::ScriptedFactory::new();
+    providers.clock = Arc::new(tamma_providers::clock::ManualClock::new(1_800_000_000_000));
+    providers.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(providers, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
+    );
+    for id in ["ranked", "outside"] {
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": id, "driver": "claude", "account_home": "isolated", "models": ["m"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    for role in ["orchestrator", "researcher"] {
+        hub.set_chain(serde_json::from_value(json!({"chain": {
+            "id": role, "scope": {"role": role}, "entries": [{"instance_id": "ranked", "model": "m"}],
+        }})).unwrap()).unwrap();
+    }
+    cfg.ports.hub = Some(hub.clone());
+    let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    h.seed_finished_tutorial();
+    let caller = tamma("proj-a");
+    let call = |args| wf.builtin_tool_call(&caller, "provider.switch", args);
+
+    let args = json!({"target_kind": "self", "next_fallback": true});
+    dial(&wf, 39);
+    assert_eq!(call(args.clone()).unwrap()["status"], "needs_you");
+    dial(&wf, 40);
+    let inside = call(args).unwrap();
+    assert_eq!(inside["status"], "completed");
+    assert_eq!(inside["action_id"], "tool:provider.switch");
+    h.chat
+        .push(serde_json::from_value(json!({"text": "We agreed to keep the API."})).unwrap());
+    wf.orc_chat(
+        json!({"text": "Report current progress.", "project_id": "proj-a"}),
+        "local:test",
+    )
+    .unwrap();
+    let outside = json!({
+        "target_kind": "self", "account_id": "outside", "allow_outside_fallback": true,
+        "include_chat_history": true,
+    });
+    assert!(call(outside.clone())
+        .unwrap_err()
+        .message
+        .contains("`ranked`"));
+
+    hub.update(serde_json::from_value(json!({"instance_id": "ranked", "enabled": false})).unwrap())
+        .unwrap();
+    dial(&wf, 64);
+    let below = call(outside.clone()).unwrap();
+    assert_eq!(below["status"], "needs_you");
+    assert_eq!(below["action_id"], "tool:provider.switch.outside_fallback");
+    dial(&wf, 65);
+    assert_eq!(
+        call(outside).unwrap()["result"]["workflow_id"],
+        "orc-proj-a"
+    );
+
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "orc-proj-a", "project_id": "proj-a",
+            "role": "orchestrator", "input": "Continue",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lineage = hub.lineage("orc-proj-a").unwrap();
+    let conversation = lineage.handoffs[0]
+        .supplied_context
+        .as_ref()
+        .unwrap()
+        .conversation
+        .as_deref()
+        .unwrap();
+    assert!(
+        conversation.contains("Report current progress.") && conversation.contains("keep the API."),
+        "{conversation}"
+    );
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan", "project_id": "proj-a", "wait": false,
+                "brief": "Research the proposal", "context": {"summary": "Research state"},
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let findings = tamma_workflows::documents::DocumentTypeKey::Findings;
+    let doc = wf
+        .document_register(json!({
+            "document_type": "findings", "workflow_id": id,
+            "body": tamma_workflows::documents::examples::valid_example(findings)
+        }))
+        .unwrap();
+    let doc_id = doc["document"]["envelope"]["documentId"].as_str().unwrap();
+    conn.execute(
+        "UPDATE workflows SET accepted = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![id, json!({"prior_research":doc_id}).to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE workflows SET status = 'waiting', escalation = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![
+            id,
+            json!({"limits":{"generation":1,"stage_id":"research","accounts":[{"id":"ranked"}]}})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    assert!(wf.builtin_tool_call(&tamma("proj-b"), "provider.switch", json!({
+        "target_kind":"workflow", "workflow_id":id, "account_id":"outside", "allow_outside_fallback":true,
+    })).is_err());
+    let switched = call(json!({
+        "target_kind":"workflow", "workflow_id":id, "stage_id":"research",
+        "account_id":"outside", "allow_outside_fallback":true, "include_workflow_documents":true,
+    }))
+    .unwrap();
+    assert_eq!(switched["status"], "completed", "{switched}");
+    assert_eq!(common::status(&wf, id)["status"], "running");
+    let mut turn: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        "workflow_id":id, "project_id":"proj-a", "role":"researcher", "input":"Research the proposal",
+    })).unwrap();
+    turn.stage_id = Some("research".into());
+    assert_eq!(
+        hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "outside"
+    );
+    let lineage = hub.lineage(id).unwrap();
+    let supplied = lineage.handoffs[0].supplied_context.as_ref().unwrap();
+    assert!(supplied
+        .work_state
+        .as_deref()
+        .unwrap()
+        .contains("waiting at stage research"));
+    assert_eq!(supplied.documents[0].id.as_deref(), Some(doc_id));
+    assert!(!supplied.findings.is_empty());
+
+    let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "tool:provider.switch.outside_fallback".into(),
+            min_autonomy: None,
+            enabled: Some(false),
+        });
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        call(json!({
+            "target_kind": "self", "account_id": "outside", "allow_outside_fallback": true
+        }))
+        .unwrap()["status"],
+        "denied"
+    );
 }

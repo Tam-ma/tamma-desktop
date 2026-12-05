@@ -359,6 +359,7 @@ fn handoff() -> ContextHandoff {
         through_ordinal: 1,
         checkpoint_id: None,
         summary: "earlier: renamed the module".into(),
+        supplied_context: None,
         generator: "local".into(),
         status: HandoffStatus::Pending,
         created_at_ms: 1,

@@ -1682,3 +1682,63 @@ fn merge_back_never_commits_a_secret_and_names_no_file() {
     let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
     assert_eq!(m["replayed"], false);
 }
+
+#[test]
+fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
+    use tamma_workflows::tools::ThreadSwitchSource;
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let child = ok(&t, "thread.delegate", json!({
+        "parent_thread_id": parent, "role": "implementer", "task": "Draft a change",
+        "one_shot": false, "context": {"summary": "Keep the interface.", "work_state": "api_key=canary"}
+    }))["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert!(ThreadSwitchSource::role(&t, "another-project", &child).is_err());
+    let role = ThreadSwitchSource::role(&t, "payments", &child).unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("claude-work").requests();
+    assert!(requests
+        .last()
+        .unwrap()
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    assert!(!requests.last().unwrap().input.contains("canary"));
+
+    ThreadSwitchSource::switch(
+        &t,
+        tamma_providers::hub::SwitchRouteSpec {
+            workflow_id: child.clone(),
+            project_id: "payments".into(),
+            role,
+            stage_id: None,
+            target_instance_id: Some("codex-work".into()),
+            target_model: None,
+            next_fallback: false,
+            allow_outside_fallback: false,
+            authorized_kind: Some(tamma_providers::hub::SwitchKind::InFallback),
+            context: Some(tamma_providers::handoff::SuppliedContext {
+                findings: vec!["One changed line.".into()],
+                ..Default::default()
+            }),
+        },
+    )
+    .unwrap();
+    ok(
+        &t,
+        "thread.send",
+        json!({
+            "thread_id": child, "text": "Review the changes",
+            "context": {"summary": "The tests passed."}
+        }),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let requests = fx.factory.account("codex-work").requests();
+    let last = requests.last().unwrap();
+    assert!(last.input.contains("The tests passed."));
+    assert!(last
+        .input
+        .contains("<tamma-supplied-context untrusted=\"true\">"));
+    let handoff = last.handoff.as_ref().unwrap().framed_prompt(&last.input);
+    assert!(handoff.contains("One changed line."));
+    assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
+}

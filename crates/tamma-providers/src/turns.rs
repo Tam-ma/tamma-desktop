@@ -149,6 +149,7 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            stage_id: None,
             review_author_models: Vec::new(),
             start_at: None,
             required_session: None,

@@ -67,6 +67,7 @@ fn rig() -> Rig {
 
 fn dev_turn() -> DevTurn {
     DevTurn {
+        work_stage: None,
         op_id: "op-1".into(),
         workflow_id: "wf-1".into(),
         project_id: "proj".into(),

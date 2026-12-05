@@ -1510,13 +1510,24 @@ id       = "account.switch"
 level    = 40
 about    = "Move a thread to another account of the same vendor, or to a vendor already approved for this project."
 examples = ["switch to the second Claude account"]
-match    = ["rpc(thread.switch_provider)", "automation(provider.failover)"]
+match    = ["rpc(thread.switch_provider)", "automation(provider.failover)", "tool(provider.switch)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "low", flags = ["mutating"] }
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-aliases  = ["platform-task:provider.account.switch"]
+aliases  = ["platform-task:provider.account.switch", "tool:provider.switch"]
 note     = "Decision 14. v1 `account.switch.vendor` (60) is merged here. The first use of a new vendor in a project is `vendor.first_use`."
+
+[[action]]
+id       = "account.switch.outside_fallback"
+level    = 65
+about    = "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted."
+aliases  = ["tool:provider.switch.outside_fallback"]
+match    = ["tool(provider.switch.outside_fallback)"]
+traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "medium", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 
 [[action]]
 id       = "agent.implement.infra"

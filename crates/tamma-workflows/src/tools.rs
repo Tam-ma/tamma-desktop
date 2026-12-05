@@ -19,6 +19,10 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tamma_providers::{
+    handoff::{ContextDocument, SuppliedContext},
+    hub::{SwitchKind, SwitchRouteSpec},
+};
 
 use crate::decision::{
     action_entry_from_catalog, emit_decision_audit, AbstractContext, ActionRef, AuditEvent,
@@ -47,6 +51,48 @@ pub struct BuiltinTool {
     /// Plain-English step label (`Read the issue`).
     pub step: &'static str,
     pub description: &'static str,
+}
+
+pub(crate) const PROVIDER_SWITCH: &str = "provider.switch";
+pub(crate) const SWITCH_IN_FALLBACK: &str = "tool:provider.switch";
+pub(crate) const SWITCH_OUTSIDE_FALLBACK: &str = "tool:provider.switch.outside_fallback";
+pub(crate) const SWITCH_DESCRIPTION: &str = "Switch the next safe turn to an eligible account. Args: target_kind (workflow, thread, self), workflow_id, thread_id, optional stage_id, account_id (or next_fallback: true), optional model, allow_outside_fallback, reason, context (summary, conversation, documents [{id?, title, content}], findings, work_state), include_chat_history, include_workflow_documents. An outside account requires all ranked fallbacks to be unavailable.";
+
+pub trait ThreadSwitchSource: Send + Sync {
+    /// Resolve only a live sub-agent in the caller's project.
+    fn role(&self, project: &str, thread: &str) -> Result<String>;
+    fn switch(&self, spec: SwitchRouteSpec) -> Result<Value>;
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchTarget {
+    Workflow,
+    Thread,
+    #[serde(rename = "self")]
+    SelfChat,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderSwitchArgs {
+    target_kind: SwitchTarget,
+    workflow_id: Option<String>,
+    stage_id: Option<String>,
+    thread_id: Option<String>,
+    account_id: Option<String>,
+    model: Option<String>,
+    context: Option<SuppliedContext>,
+    #[serde(rename = "reason")]
+    _reason: Option<String>,
+    #[serde(default)]
+    next_fallback: bool,
+    #[serde(default)]
+    allow_outside_fallback: bool,
+    #[serde(default)]
+    include_chat_history: bool,
+    #[serde(default)]
+    include_workflow_documents: bool,
 }
 
 /// The closed toolset.
@@ -106,6 +152,13 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         read_only: true,
         step: "List watchers",
         description: "List this project's watchers and wake-ups.",
+    },
+    BuiltinTool {
+        name: PROVIDER_SWITCH,
+        action_id: SWITCH_IN_FALLBACK,
+        read_only: false,
+        step: "Switch the provider account",
+        description: SWITCH_DESCRIPTION,
     },
     BuiltinTool {
         name: "providers.limits",
@@ -357,6 +410,7 @@ enum Planned {
     List,
     Cancel(String),
     Limits,
+    Switch(Box<ProviderSwitchArgs>),
 }
 
 impl Planned {
@@ -369,6 +423,7 @@ impl Planned {
             Planned::IssueCreate(new, _) => new.parent.as_ref().map(IssueRef::display),
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
+            Planned::Switch(args) => args.thread_id.clone().or_else(|| args.workflow_id.clone()),
             Planned::List | Planned::Limits | Planned::IssueFind(_) => None,
         }
     }
@@ -662,6 +717,7 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
             let _: NoArgs = parse(args)?;
             Planned::List
         }
+        PROVIDER_SWITCH => Planned::Switch(Box::new(parse(args)?)),
         "providers.limits" => {
             let _: NoArgs = parse(args)?;
             Planned::Limits
@@ -675,6 +731,186 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
 }
 
 impl Workflows {
+    fn own_switch_workflow(&self, project: &str, id: &str) -> Result<crate::engine::WorkflowRow> {
+        let row = self.read(|conn| crate::engine::load_workflow(conn, id))?;
+        if row.project_id != project {
+            return Err(WorkflowError::invalid(
+                "Choose a workflow in the active project.",
+            ));
+        }
+        Ok(row)
+    }
+
+    fn switch_spec(&self, project: &str, args: &ProviderSwitchArgs) -> Result<SwitchRouteSpec> {
+        let hub = self
+            .cfg
+            .ports
+            .hub
+            .as_ref()
+            .ok_or_else(|| WorkflowError::invalid("No provider hub is available."))?;
+        if (args.stage_id.is_some() && !matches!(args.target_kind, SwitchTarget::Workflow))
+            || (args.thread_id.is_some() && !matches!(args.target_kind, SwitchTarget::Thread))
+        {
+            return Err(WorkflowError::invalid(
+                "The target ids do not match target_kind.",
+            ));
+        }
+        let (workflow_id, stage_id, role) = match args.target_kind {
+            SwitchTarget::SelfChat => (
+                crate::ports::chat_route(project),
+                None,
+                "orchestrator".into(),
+            ),
+            SwitchTarget::Thread => {
+                let id = args
+                    .thread_id
+                    .as_deref()
+                    .ok_or_else(|| WorkflowError::invalid("Choose a thread_id."))?;
+                let role = self.thread_switch_source()?.role(project, id)?;
+                (id.to_owned(), None, role)
+            }
+            SwitchTarget::Workflow => {
+                use crate::engine::StageDef;
+                let id = args
+                    .workflow_id
+                    .as_deref()
+                    .ok_or_else(|| WorkflowError::invalid("Choose a workflow_id."))?;
+                let wf = self.own_switch_workflow(project, id)?;
+                if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
+                    return Err(WorkflowError::conflict(
+                        "This workflow has no active stage to switch.",
+                    ));
+                }
+                let stage = wf.graph.get(wf.stage_index).ok_or_else(|| {
+                    WorkflowError::invalid("This workflow has no active stage to switch.")
+                })?;
+                if args.stage_id.as_deref().is_some_and(|id| id != stage.id()) {
+                    return Err(WorkflowError::conflict(
+                        "That stage is no longer the active stage.",
+                    ));
+                }
+                let initial_role = match stage {
+                    StageDef::Lifecycle { spec, review_of } => {
+                        if review_of.is_some() {
+                            "reviewer"
+                        } else {
+                            &spec.role
+                        }
+                    }
+                    StageDef::Implement { .. } => "implementer",
+                    StageDef::VisualVerify { role, .. } => role,
+                    _ => {
+                        return Err(WorkflowError::invalid(
+                            "This stage has no local stage agent to switch.",
+                        ))
+                    }
+                };
+                let role = hub
+                    .route_role(id, project, stage.id())
+                    .unwrap_or_else(|| initial_role.to_owned());
+                (id.to_owned(), Some(stage.id().to_owned()), role)
+            }
+        };
+        Ok(SwitchRouteSpec {
+            workflow_id,
+            project_id: project.to_owned(),
+            role,
+            stage_id,
+            target_instance_id: args.account_id.clone(),
+            target_model: args.model.clone(),
+            next_fallback: args.next_fallback,
+            allow_outside_fallback: args.allow_outside_fallback,
+            authorized_kind: None,
+            context: None,
+        })
+    }
+
+    fn switch_context(
+        &self,
+        project: &str,
+        args: ProviderSwitchArgs,
+    ) -> Result<Option<SuppliedContext>> {
+        if !args.include_chat_history && !args.include_workflow_documents {
+            return Ok(args.context.map(SuppliedContext::sanitize_and_bound));
+        }
+        let mut context = args.context.unwrap_or_default().sanitize_and_bound();
+        if args.include_chat_history {
+            let history = self.read(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT direction, body FROM (SELECT seq, direction, body FROM orc_messages
+                       WHERE project_id = ?1 AND channel = 'chat' AND kind IN ('user', 'orc', 'reply')
+                       ORDER BY seq DESC LIMIT 8) ORDER BY seq",
+                )?;
+                let rows = query
+                    .query_map([project], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })?;
+            let mut excerpt = context.conversation.take().unwrap_or_default();
+            for (direction, body) in history {
+                let body = serde_json::from_str::<Value>(&body).unwrap_or_default();
+                if let Some(text) = body["text"].as_str() {
+                    let snippet = SuppliedContext {
+                        summary: Some(text.to_owned()),
+                        ..Default::default()
+                    }
+                    .sanitize_and_bound()
+                    .summary
+                    .unwrap_or_default();
+                    let speaker = if direction == "inbound" {
+                        "User"
+                    } else {
+                        "Tamma"
+                    };
+                    excerpt.push_str(&format!("\n{speaker}: {snippet}"));
+                }
+            }
+            context.conversation = Some(excerpt);
+        }
+        if args.include_workflow_documents {
+            let id = args.workflow_id.as_deref().ok_or_else(|| {
+                WorkflowError::invalid("Choose a workflow_id to include its documents.")
+            })?;
+            let wf = self.own_switch_workflow(project, id)?;
+            let stage = wf
+                .graph
+                .get(wf.stage_index)
+                .map(crate::engine::StageDef::id)
+                .unwrap_or("complete");
+            let state = format!(
+                "Workflow {} is {} at stage {}.",
+                wf.workflow_id, wf.status, stage
+            );
+            context.work_state = Some(match context.work_state {
+                Some(previous) => format!("{state}\n{previous}"),
+                None => state,
+            });
+            self.read(|conn| {
+                for (stage, id) in wf.accepted.iter().take(SuppliedContext::MAX_DOCUMENTS) {
+                    let document = crate::docs::require_document(conn, id)?;
+                    if document.envelope.workflow_id != wf.workflow_id {
+                        continue;
+                    }
+                    let content = serde_json::to_string(&document.envelope.body)?;
+                    if document.envelope.document_type
+                        == crate::documents::DocumentTypeKey::Findings
+                    {
+                        context.findings.push(content.clone());
+                    }
+                    context.documents.push(ContextDocument {
+                        id: Some(id.clone()),
+                        title: stage.clone(),
+                        content,
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Some(context.sanitize_and_bound()))
+    }
+
     /// Builds the governed request for `tool` in `project_id` (abstract view only for remote
     /// deciders; the subject stays in [`LocalContext`]).
     fn tool_request(
@@ -753,6 +989,34 @@ impl Workflows {
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
         let planned = plan(tool, args, self.now_ms())?;
+        if matches!(planned, Planned::Switch(_)) && matches!(caller, ToolCaller::Agent { .. }) {
+            return Ok(
+                json!({"tool": tool.name, "status": "denied", "reason": "Ask Tamma in the project chat to switch accounts."}),
+            );
+        }
+        let mut governed_tool = *tool;
+        let switch = if let Planned::Switch(args) = &planned {
+            let mut spec = self.switch_spec(&project_id, args)?;
+            let hub = self
+                .cfg
+                .ports
+                .hub
+                .as_ref()
+                .ok_or_else(|| WorkflowError::invalid("No provider hub is available."))?;
+            let preview = hub.preview_switch(&spec).map_err(switch_error)?;
+            governed_tool.action_id = match preview.kind {
+                SwitchKind::InFallback => SWITCH_IN_FALLBACK,
+                SwitchKind::OutsideFallback => SWITCH_OUTSIDE_FALLBACK,
+            };
+            spec.next_fallback = false;
+            spec.target_instance_id = Some(preview.selection.instance_id);
+            spec.target_model = Some(preview.selection.model);
+            spec.authorized_kind = Some(preview.kind);
+            Some(spec)
+        } else {
+            None
+        };
+        let tool = &governed_tool;
         // Issues anyone can file must not start work on their own unless the person set
         // that up themselves: only a person at Tamma Desktop creates a start-work watcher.
         if planned.starts_work() && !matches!(caller, ToolCaller::Person { .. }) {
@@ -863,7 +1127,30 @@ impl Workflows {
             }
             _ => {}
         }
-        let result = self.run_builtin(caller, tool, planned, claim)?;
+        let result = if let (Planned::Switch(args), Some(mut spec)) = (&planned, switch) {
+            spec.context = self.switch_context(&project_id, (**args).clone())?;
+            let result = match args.target_kind {
+                SwitchTarget::Thread => self.thread_switch_source()?.switch(spec)?,
+                SwitchTarget::Workflow | SwitchTarget::SelfChat => {
+                    let hub =
+                        self.cfg.ports.hub.as_ref().ok_or_else(|| {
+                            WorkflowError::invalid("No provider hub is available.")
+                        })?;
+                    let result = hub.switch_route(spec).map_err(switch_error)?;
+                    if matches!(args.target_kind, SwitchTarget::Workflow) {
+                        self.resume_limits_wait_for_stage(
+                            result["workflow_id"].as_str().unwrap_or_default(),
+                            result["stage_id"].as_str().unwrap_or_default(),
+                        )?;
+                    }
+                    result
+                }
+            };
+            self.tool_event(caller, tool, json!({"switchKind": result["switch_kind"]}))?;
+            result
+        } else {
+            self.run_builtin(caller, tool, planned, claim)?
+        };
         Ok(with(base, json!({"status": "completed", "result": result})))
     }
 
@@ -1041,6 +1328,7 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"watchId": id}))?;
                 Ok(out)
             }
+            Planned::Switch(_) => Err(WorkflowError::internal("Provider switch was not planned.")),
             Planned::Limits => {
                 let out = self.limits_source().limits(project_id);
                 let accounts = out["accounts"].as_array().map_or(0, Vec::len);
@@ -1062,6 +1350,10 @@ impl Workflows {
             .emit(tx)
         })
     }
+}
+
+fn switch_error(error: tamma_providers::HubError) -> WorkflowError {
+    WorkflowError::new(error.code, error.message)
 }
 
 /// Where `providers.limits` reads account limits (the daemon wires the provider hub).
@@ -1088,7 +1380,11 @@ impl LimitsSource for NoLimits {
 
 /// The set of action ids the toolset uses (one per tool).
 pub fn builtin_action_ids() -> BTreeSet<&'static str> {
-    BUILTIN_TOOLS.iter().map(|t| t.action_id).collect()
+    BUILTIN_TOOLS
+        .iter()
+        .map(|t| t.action_id)
+        .chain([SWITCH_OUTSIDE_FALLBACK])
+        .collect()
 }
 
 #[cfg(test)]
@@ -1097,7 +1393,7 @@ mod tests {
 
     #[test]
     fn every_tool_has_one_catalogued_v2_action() {
-        assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len());
+        assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len() + 1);
         for t in BUILTIN_TOOLS {
             let d = shipped_catalog().get(t.action_id).expect("catalogued");
             assert!(

@@ -480,6 +480,10 @@ impl Agent for HubAgent {
             "long_task": true,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.stage_id = req
+            .sub_thread_id
+            .strip_prefix(&format!("{}:", req.workflow_id))
+            .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned());
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
@@ -598,6 +602,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "long_task": true,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.stage_id.clone_from(&turn.work_stage);
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -1836,10 +1841,14 @@ impl HubChat {
     }
 }
 
+pub(crate) fn chat_route(project_id: &str) -> String {
+    format!("orc-{project_id}")
+}
+
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
-            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| format!("orc-{}", req.project_id)),
+            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
             "project_id": req.project_id,
             "role": "orchestrator",

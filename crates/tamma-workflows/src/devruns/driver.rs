@@ -1545,6 +1545,11 @@ impl Workflows {
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
+            work_stage: row
+                .work_stage
+                .as_deref()
+                .and_then(|s| s.split('/').next())
+                .map(str::to_owned),
             project_id: row.project_id.clone(),
             cwd: Some(root.clone()),
             kind,
