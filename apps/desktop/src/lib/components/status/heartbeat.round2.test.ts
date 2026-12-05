@@ -47,8 +47,8 @@ it("displays measured native latency, diagnoses slow replies and clears the read
     workflows: ["Build", "Review"],
   };
   await tick();
-  expect(screen.getByTestId("policy-toast")).toHaveTextContent("Build, Review");
-  await fireEvent.click(screen.getByTestId("policy-toast-dismiss"));
+  // The policy toast now lives in App's in-flow toast stack (v0141-toasts-and-composer.test.ts),
+  // so the status bar must not render its own copy.
   expect(screen.queryByTestId("policy-toast")).toBeNull();
   await fireEvent.click(screen.getByTestId("failover-indicator"));
   expect(ui.usageTab).toBe("limits");

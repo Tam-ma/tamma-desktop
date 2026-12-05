@@ -150,7 +150,7 @@ it("keeps a malformed deletion separate from the following correctly identified 
   ]);
 });
 
-// BUG: the root directory has no basename, so the approval path formatter returns the absolute input.
-it.fails("omits the absolute root from the project's relative-path field", () => {
+// Regression guard (fixed on main): previously the root directory has no basename, so the approval path formatter returns the absolute input.
+it("omits the absolute root from the project's relative-path field", () => {
   expect(relativizeProjectPath("/")).not.toMatch(/^\//);
 });

@@ -72,8 +72,8 @@ it("passes the trimmed settings question to project chat and retains its reply o
   expect(screen.queryByText("Use separate roles.")).toBeNull();
 });
 
-// BUG: Reset on the Approvals page resets autonomy while leaving changed review gates in place.
-it.fails("restores the breaking-change gate when Reset is pressed on the Approvals page", async () => {
+// Regression guard (fixed on main): previously Reset on the Approvals page resets autonomy while leaving changed review gates in place.
+it("restores the breaking-change gate when Reset is pressed on the Approvals page", async () => {
   Object.assign(daemon.state, initialDaemonState());
   daemon.connection.phase = "idle";
   const original = presetConfig("balanced-75");

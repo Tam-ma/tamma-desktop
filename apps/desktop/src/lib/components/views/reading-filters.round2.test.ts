@@ -72,8 +72,8 @@ it("wakes a snoozed decision at the next clock update and opens the Decisions in
   }
 });
 
-// BUG: the empty pending filter's "Show all decisions" action closes the Reading Room.
-it.fails("opens the All filter and shows the decided card from the empty Pending filter", async () => {
+// Regression guard (fixed on main): previously the empty pending filter's "Show all decisions" action closes the Reading Room.
+it("opens the All filter and shows the decided card from the empty Pending filter", async () => {
   Object.assign(daemon.state, initialDaemonState());
   daemon.approvals = [];
   daemon.connection.phase = "idle";
@@ -85,8 +85,8 @@ it.fails("opens the All filter and shows the decided card from the empty Pending
   expect(screen.getByTestId("decision-settled")).toBeVisible();
 });
 
-// BUG: the empty pending filter counts running projects in its snoozed-or-archived message.
-it.fails("reports one hidden pending decision when a card is archived and no projects are running", () => {
+// Regression guard (fixed on main): previously the empty pending filter counts running projects in its snoozed-or-archived message.
+it("reports one hidden pending decision when a card is archived and no projects are running", () => {
   Object.assign(daemon.state, initialDaemonState());
   daemon.approvals = [];
   daemon.connection.phase = "idle";

@@ -216,8 +216,8 @@ it.each([
   ["vendor/local-build", "local-build"],
 ])("formats model name %s", (raw, expected) => expect(formatModelName(raw)).toBe(expected));
 
-// BUG: the applied P4 sentence always reports asking for approval, even for an actual refusal.
-it.fails("reports the refusal when both the P4 judgment and actual action refuse a tool call", () => {
+// Regression guard (fixed on main): previously the applied P4 sentence always reports asking for approval, even for an actual refusal.
+it("reports the refusal when both the P4 judgment and actual action refuse a tool call", () => {
   const record = evaluation({ pointId: "P4", chosenAction: "refuse", outcome: { actualAction: "refuse" } });
   expect(explainDecision(record).sentence).toMatch(/refused|blocked/i);
 });

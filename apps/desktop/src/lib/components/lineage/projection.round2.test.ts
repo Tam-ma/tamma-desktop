@@ -117,8 +117,8 @@ it("makes clipboard failure visible and leaves the selected document in place", 
   expect(screen.getByTestId("lineage-node-head")).toBeVisible();
 });
 
-// BUG: changing issue clears a missing selection, but keeps the previous issue's document detail.
-it.fails("clears the old issue's detail when the selected document disappears on refresh", async () => {
+// Regression guard (fixed on main): previously changing issue clears a missing selection, but keeps the previous issue's document detail.
+it("clears the old issue's detail when the selected document disappears on refresh", async () => {
   const request = vi
     .spyOn(daemon, "request")
     .mockResolvedValueOnce({ documents: [head] })

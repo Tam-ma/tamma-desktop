@@ -62,8 +62,8 @@ it("opens the oldest pending decision, then updates all three badges when it set
   expect(room.getByTestId("reading-empty")).toBeVisible();
 });
 
-// BUG: the Decisions pane lists pending cards from other projects but leaves them out of its badge.
-it.fails("counts both visible pending cards in the Decisions tab when another project has a decision", () => {
+// Regression guard (fixed on main): previously the Decisions pane lists pending cards from other projects but leaves them out of its badge.
+it("counts both visible pending cards in the Decisions tab when another project has a decision", () => {
   daemon.state.decisions = [decision("local", 5), { ...decision("elsewhere", 7), projectId: "other" }];
   render(StatusBar);
   render(RightPane);

@@ -33,8 +33,8 @@ it.each([true, false])(
   },
 );
 
-// BUG: a slow response for the previous pull request overwrites the newly selected one.
-it.fails("keeps the displayed title and review head bound to the currently selected pull request", async () => {
+// Regression guard (fixed on main): previously a slow response for the previous pull request overwrites the newly selected one.
+it("keeps the displayed title and review head bound to the currently selected pull request", async () => {
   let finish!: (value: unknown) => void;
   const stale = new Promise((resolve) => {
     finish = resolve;
