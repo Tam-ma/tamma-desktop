@@ -247,36 +247,10 @@ fn a_key_that_cannot_be_kept_is_a_typed_error() {
 }
 
 #[test]
-fn a_key_juice_answers_for_is_kept_even_when_the_answer_is_an_error() {
-    // The check call reaching Juice and getting a non-auth answer proves the key.
-    #[derive(Debug)]
-    struct Busy(FakeJuice);
-    impl HttpTransport for Busy {
-        fn send(
-            &self,
-            req: &HttpRequest,
-        ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
-            if req.json_body()["method"] == "tools/call" {
-                return Ok(crate::http::HttpResponse::json(
-                    429,
-                    &json!({"error": {"code": "TOO_MANY_REQUESTS"}}),
-                ));
-            }
-            self.0.send(req)
-        }
-    }
-    let fake = FakeJuice::new();
-    fake.add_api_key(KEY);
-    let vault = Arc::new(MemoryVault::new());
-    let juice = Juice::new(Arc::new(Busy(fake)), Some(vault.clone()));
-    assert!(juice.set_api_key(KEY).unwrap().connected);
-    assert!(stored(&vault).is_some());
-}
-
-#[test]
 fn a_key_juice_did_not_confirm_is_not_saved() {
-    // The key check got no answer that proves the key: a timeout, a lost reply, or a reply
-    // that says nothing about the account.
+    // The key check got no answer that proves the key: a timeout, a lost reply, or any error.
+    // Out of credits and too many jobs are among them, with or without a Juice code, since a
+    // bare 402 or 429 can come from a gateway before the key is looked up.
     #[derive(Debug)]
     struct Answers(FakeJuice, Result<crate::http::HttpResponse, &'static str>);
     impl HttpTransport for Answers {
@@ -304,6 +278,16 @@ fn a_key_juice_did_not_confirm_is_not_saved() {
         ("lost reply", Err("timed out waiting for the reply")),
         ("not found", json(404, "NOT_FOUND")),
         ("bad request", json(400, "INVALID_REQUEST")),
+        ("out of credits", json(402, "INSUFFICIENT_FUNDS")),
+        (
+            "bare 402",
+            Ok(crate::http::HttpResponse::new(402, "payment required")),
+        ),
+        ("too many jobs", json(429, "TOO_MANY_REQUESTS")),
+        (
+            "bare 429",
+            Ok(crate::http::HttpResponse::new(429, "slow down")),
+        ),
     ] {
         let fake = FakeJuice::new();
         fake.add_api_key(KEY);

@@ -369,14 +369,15 @@ impl Juice {
             )
         });
         match checked.map_err(|e| e.failure) {
-            // Juice answered for this key's account: the key is good.
-            Ok(_) | Err(JuiceFailure::OutOfCredits | JuiceFailure::TooManyJobs) => {}
+            // Juice answered the account read for this key: the key is good.
+            Ok(_) => {}
             Err(JuiceFailure::NotSignedIn | JuiceFailure::AccessDisabled) => {
                 return Err(SignInError::KeyRefused)
             }
             Err(JuiceFailure::Unavailable) => return Err(SignInError::Unreachable),
-            // A timeout, a lost reply, or an answer that says nothing about the account does
-            // not prove the key, so nothing is saved.
+            // A timeout, a lost reply, or any other error does not prove the key, so nothing is
+            // saved. That includes out of credits and too many jobs: a bare 402 or 429 maps to
+            // them too, and a gateway or rate limiter can send one before the key is looked up.
             Err(_) => return Err(SignInError::KeyUnchecked),
         }
         self.supersede(Phase::Idle);
