@@ -701,12 +701,14 @@ fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
     );
 
     // 2. Legacy pre-upgrade uncertain row (no base in target and NULL metadata) must also refuse
-    // to bind even an open PR into another base (`fix -> release`).
+    // to bind a unique PR on its own head branch (`fix2 -> release`) even when it is the sole PR
+    // matching `fix2`.
+    fx.fake.gh_set_branch("team/app", "fix2", &head);
     fx.call(
         "forge.pr.create",
         json!({
             "repo": "team/app",
-            "head": "fix",
+            "head": "fix2",
             "base": "release",
             "title": "Release PR",
             "command_id": "release-create",
@@ -720,7 +722,7 @@ fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
                  payload_digest, governance, state, lease_until, attempts, detail, created_at, updated_at, metadata)
              VALUES
                 ('forge.pr.create', 'uncertain-legacy-nobase', 'local:test', 'forge.pr.create', 'gh', 1,
-                 'pr:gh:team/app:fix', 'digest-2', '{}', 'uncertain', 0, 1, 'lost',
+                 'pr:gh:team/app:fix2', 'digest-2', '{}', 'uncertain', 0, 1, 'lost',
                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
             [],
         )
