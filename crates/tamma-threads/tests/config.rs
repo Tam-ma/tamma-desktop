@@ -1141,3 +1141,90 @@ fn an_unrepresentable_local_edit_preserves_the_active_file_and_generation() {
     assert_eq!(after["generation"], before["generation"]);
     assert_eq!(after["value"]["revision"], 3);
 }
+
+#[test]
+#[ignore = "BUG: a successful local config edit can write an unsigned integer the TOML reader rejects"]
+fn every_applied_project_revision_is_readable_after_the_service_reopens() {
+    let fx = Fx::new();
+    let service = fx.threads();
+    let edit = |revision: u64| {
+        json!({
+            "repo_path":fx.repo_str(), "scope":"local", "path":"project.revision", "value":revision
+        })
+    };
+    let read = || {
+        let reopened = fx.threads();
+        ok(
+            &reopened,
+            "config.resolve",
+            json!({"repo_path":fx.repo_str(),"section":"project"}),
+        )
+    };
+    let original = i64::MAX as u64;
+    ok(&service, "config.set_local", edit(original));
+    let before = read();
+    assert_eq!(before["value"]["revision"].as_u64(), Some(original));
+
+    match service.call("config.set_local", "test", edit(u64::MAX)) {
+        Ok(applied) => {
+            assert_eq!(applied["applied"], true);
+            assert_eq!(read()["value"]["revision"].as_u64(), Some(u64::MAX));
+        }
+        Err(_) => {
+            let unchanged = read();
+            assert_eq!(unchanged["generation"], before["generation"]);
+            assert_eq!(unchanged["value"], before["value"]);
+        }
+    }
+}
+
+#[test]
+fn a_project_folder_stays_registered_when_git_is_unavailable() {
+    use std::{path::PathBuf, process::Command, sync::Arc};
+    use tamma_threads::{Threads, ThreadsConfig};
+
+    const CASE: &str = "TAMMA_THREADS_TEST_WITHOUT_GIT";
+    if let Some(path) = std::env::var_os(CASE) {
+        let dir = PathBuf::from(path);
+        let folder = dir.join("notes");
+        let t = Threads::open(
+            ThreadsConfig::new(dir.join("state/threads")),
+            Arc::new(|_| Ok(())),
+        )
+        .unwrap();
+        let project = ok(&t, "project.add", json!({"path":folder}));
+        let id = project["project_id"].as_str().unwrap();
+        let params = json!({"project_id":id});
+        assert_eq!(
+            err_code(&t, "project.git_init", params.clone()),
+            "GIT.NOT_FOUND"
+        );
+        assert_eq!(ok(&t, "project.git_status", params)["git"], false);
+        assert!(t
+            .project_folders()
+            .unwrap()
+            .iter()
+            .any(|(project, _, _)| project == id));
+        assert!(!folder.join(".git").exists());
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("tamma-project")
+        .tempdir()
+        .unwrap();
+    std::fs::create_dir(dir.path().join("notes")).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_project_folder_stays_registered_when_git_is_unavailable",
+        ])
+        .env(CASE, dir.path())
+        .env("PATH", dir.path().join("empty-bin"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}

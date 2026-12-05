@@ -207,7 +207,7 @@ fn an_agent_token_identifies_its_thread_and_project_only() {
 #[test]
 fn an_agents_checkout_carries_its_hook_baseline() {
     let h = Harness::new("human");
-    let (_, token, join) = h.agent();
+    let (id, token, join) = h.agent();
     let checkout = h.t.agent_checkout(&token).unwrap().unwrap();
     // Its own worktree, made from the person's repository.
     assert_ne!(
@@ -221,6 +221,17 @@ fn an_agents_checkout_carries_its_hook_baseline() {
     let baseline = checkout.hook_baseline.expect("recorded at creation");
     assert!(baseline["base"].is_string(), "{baseline}");
     assert!(baseline["hooks_dir"].is_string(), "{baseline}");
+    // Older thread databases may not have recorded a hook baseline for this checkout.
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "DELETE FROM thread_hook_baselines WHERE thread_id=?1",
+        [&id],
+    )
+    .unwrap();
+    let restored = h.t.agent_checkout(&token).unwrap().unwrap();
+    assert_eq!(restored.path, checkout.path);
+    assert_eq!(restored.original, checkout.original);
+    assert!(restored.hook_baseline.is_none());
     assert!(h.t.agent_checkout("tamma_agent_not-a-real-token").is_err());
     h.end(join);
 }

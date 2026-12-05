@@ -41,3 +41,49 @@ fn a_missing_subagent_surfaces_its_thread_error_to_the_workflow() {
     assert_eq!(error.code, ErrorCode::NotFound);
     assert_eq!(error.message, "thread `missing-thread` does not exist");
 }
+
+#[test]
+fn the_thread_profile_reaches_the_provider_without_overriding_an_explicit_profile() {
+    use serde_json::json;
+    use std::sync::Arc;
+    use tamma_providers::clock::SystemClock;
+
+    for (arguments, expected) in [
+        (vec!["serve"], vec!["serve", "--tools", "agent"]),
+        (
+            vec!["serve", "--tools=read_only"],
+            vec!["serve", "--tools=read_only"],
+        ),
+        (
+            vec!["serve", "--tools", "read_only"],
+            vec!["serve", "--tools", "read_only"],
+        ),
+    ] {
+        let servers = serde_json::from_value(json!([
+            {"name":"other", "command":"fixture"},
+            {"name":"tamma", "command":"fixture", "args":arguments}
+        ]))
+        .unwrap();
+        let fx = common::Fx::with_servers(Arc::new(SystemClock), servers);
+        let t = fx.threads();
+        let created = common::ok(
+            &t,
+            "thread.create",
+            json!({"project_id":"sample","role":"planner","title":"Plan"}),
+        );
+        let id = &created["thread_id"];
+        common::ok(
+            &t,
+            "thread.queue",
+            json!({"thread_id":id,"text":"Summarize the plan"}),
+        );
+        common::ok(&t, "thread.drive", json!({"thread_id":id}));
+        let requests = fx.factory.account("claude-work").requests();
+        let servers = &requests.last().unwrap().mcp_servers;
+        let server = servers.iter().find(|s| s.name == "tamma").unwrap();
+        assert_eq!(server.args, expected);
+        let config = &server.env["TAMMA_AGENT_CONFIG"];
+        assert!(!std::path::Path::new(config).exists());
+        assert!(!server.env.contains_key("TAMMA_AGENT_TOKEN"));
+    }
+}

@@ -1521,6 +1521,21 @@ fn the_project_threads_children_never_share_its_orch_worktree() {
     assert_eq!(project["workspace_mode"], "orch", "{project}");
     assert_eq!(project["workspace_state"], "ready", "{project}");
     let orch = project["worktree_path"].as_str().unwrap().to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id":project["thread_id"],"text":"Summarize the plan"}),
+    );
+    ok(
+        &t,
+        "thread.drive",
+        json!({"thread_id":project["thread_id"]}),
+    );
+    let requests = fx.factory.account("claude-work").requests();
+    let request = requests.last().unwrap();
+    assert_eq!(request.workflow_id, project["thread_id"].as_str().unwrap());
+    assert!(request.input.contains("Summarize the plan"));
+    assert_eq!(state(&t, project["thread_id"].as_str().unwrap()), "idle");
     // Even an explicit `shared` child gets its own checkout, stacked on the orch worktree.
     let d = ok(
         &t,

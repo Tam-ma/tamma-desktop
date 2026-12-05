@@ -407,3 +407,46 @@ fn recovery_reattaches_the_registered_child_checkout_and_reuses_its_identity() {
     }
     assert_eq!(reopened.recover().unwrap()["reconciled_checkouts"], 0);
 }
+
+#[test]
+fn a_saved_thread_with_a_missing_checkout_retries_the_same_message_once_repaired() {
+    let fx = Fx::new();
+    let service = fx.threads();
+    let created = ok(
+        &service,
+        "thread.create",
+        json!({
+            "project_id":"sample","role":"planner","title":"Plan","repo_path":fx.repo_str(),"workspace_mode":"worktree"
+        }),
+    );
+    let id = created["thread_id"].as_str().unwrap();
+    let checkout = created["worktree_path"].as_str().unwrap();
+    let queued = ok(
+        &service,
+        "thread.queue",
+        json!({"thread_id":id,"text":"Write the timeline"}),
+    );
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET worktree_path=NULL WHERE thread_id=?1",
+        [id],
+    )
+    .unwrap();
+    let error = service.drive(id).unwrap_err();
+    assert_eq!(error.message, "Missing delegated worktree");
+    let detail = get(&service, id);
+    assert_eq!(detail["attempts"].as_array().unwrap().len(), 0);
+    assert_eq!(detail["messages"][0]["message_id"], queued["message_id"]);
+    assert_eq!(detail["messages"][0]["state"], "queued");
+    db.execute(
+        "UPDATE threads SET worktree_path=?1 WHERE thread_id=?2",
+        [checkout, id],
+    )
+    .unwrap();
+    let reopened = fx.threads();
+    reopened.drive(id).unwrap();
+    let after = get(&reopened, id);
+    assert_eq!(after["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(after["attempts"][0]["state"], "completed");
+    assert_eq!(after["messages"][0]["message_id"], queued["message_id"]);
+}

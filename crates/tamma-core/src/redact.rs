@@ -1259,3 +1259,15 @@ mod tests {
         assert!(safe_val.contains(LOCAL_PATH_REDACTED));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn an_uncompilable_optional_hint_matches_no_nonempty_log_line() {
+    let hint = compile("[");
+    assert!(hint.find("ordinary status update").is_none());
+    let valid = compile("status");
+    assert_eq!(
+        valid.find("ordinary status update").map(|m| m.range()),
+        Some(9..15)
+    );
+}

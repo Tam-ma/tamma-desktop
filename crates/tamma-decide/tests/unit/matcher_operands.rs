@@ -1002,3 +1002,103 @@ fn a_run_without_a_project_folder_classifies_files_relative_to_the_run() {
     let readme = resolve_logical_path_for_ctx("README.md", Some(&run), &ctx);
     assert_eq!(infer_path_scope(&readme, &ctx), Some("run"));
 }
+
+#[test]
+fn project_tools_find_the_same_home_configuration_when_only_userprofile_is_set() {
+    use super::super::local_hosts::{curlrc_paths, wgetrc_paths};
+    use std::{path::PathBuf, process::Command};
+
+    const CASE: &str = "TAMMA_TEST_MATCHER_HOME_CONFIG";
+    if let Some(root) = std::env::var_os(CASE) {
+        let home = PathBuf::from(root);
+        let curl = curlrc_paths(Some(&home), None);
+        assert_eq!(curl.first(), Some(&home.join("curl/.curlrc")));
+        let wget = wgetrc_paths(Some(&home), None, &[]);
+        assert_eq!(wget.last(), Some(&home.join("wget/options")));
+        let ctx = super::MatchContext::default();
+        let env = [("GIT_CONFIG_NOSYSTEM".to_owned(), "true".to_owned())];
+        let rules = super::load_global_git_url_rules(&env, &ctx);
+        assert!(!rules.failed_closed);
+        assert_eq!(
+            rules.instead_of,
+            [("team:".into(), "https://example.invalid/team/".into())]
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let git = home.join("settings/git");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[url \"https://example.invalid/team/\"]\ninsteadOf = team:\n",
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "matrix::matcher::matcher_operands::project_tools_find_the_same_home_configuration_when_only_userprofile_is_set"])
+        .env(CASE,&home)
+        .env_remove("HOME")
+        .env("USERPROFILE",&home)
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("CURL_HOME",home.join("curl"))
+        .env("WGETRC",home.join("wget/options"))
+        .env("XDG_CONFIG_HOME",home.join("settings"))
+        .output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}
+
+#[test]
+fn folder_searches_pick_up_directories_created_after_the_first_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let ctx = super::MatchContext::for_run(&base);
+    let docs = base.join("docs");
+    let notes = docs.join("notes");
+    let git = base.join(".git");
+    for missing in [&docs, &notes, &git] {
+        assert!(ctx.cached_canonicalize(missing).is_none());
+    }
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::create_dir(&git).unwrap();
+    let overview = docs.join("overview.md");
+    std::fs::write(&overview, b"Overview").unwrap();
+    let file = notes.join("intro.md");
+    std::fs::write(&file, b"Notes").unwrap();
+    let resolved = super::resolve_logical_path_for_ctx("docs/**/*.md", Some(&base), &ctx);
+    let matches: std::collections::BTreeSet<_> = super::expand_on_disk_glob(resolved, &ctx)
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(matches, [overview, file].into_iter().collect());
+    let repo = super::resolve_git_repo_for_dir(&docs, &ctx).unwrap();
+    assert_eq!(repo.git_dir, git);
+    assert!(!super::git_index_may_hold_secrets(&docs, &ctx));
+    assert!(
+        super::scan_search_dir_for_protection(crate::matrix::shipped_matrix(), &ctx, &docs)
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_folder_alias_and_its_physical_path_place_an_ordinary_document_in_the_same_tree() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let project = base.join("project");
+    let docs = project.join("docs");
+    let alias = base.join("active");
+    std::fs::create_dir_all(&docs).unwrap();
+    symlink(&project, &alias).unwrap();
+    let file = docs.join("intro.md");
+    std::fs::write(&file, b"Notes").unwrap();
+    let ctx = super::MatchContext::for_run(&alias);
+    assert!(!super::escapes_root_via_symlink(&file, &file, &alias, &ctx));
+    assert!(!super::path_climbs_above_root(
+        &docs, "intro.md", &alias, &ctx
+    ));
+}
