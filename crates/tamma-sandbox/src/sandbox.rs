@@ -103,6 +103,7 @@ impl Sandbox {
                     state_root: state_root.clone(),
                 },
             )
+            .for_self_test(sandbox.probe.clone())
             .build()
             .map_err(|_| Unavailable::PolicyInvalid)?;
             let dirs = vec![

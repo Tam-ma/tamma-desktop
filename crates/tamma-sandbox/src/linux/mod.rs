@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -148,7 +149,13 @@ impl Backend for LinuxBwrap {
             return Err(Unavailable::UnsupportedOs);
         }
         match self.level {
-            Level::Full => trusted_bwrap(&self.bwrap).map(|_| ()),
+            Level::Full => {
+                let bwrap = trusted_bwrap(&self.bwrap)?;
+                if user_namespaces_disabled_by_sysctl(&bwrap) {
+                    return Err(Unavailable::ToolMissing);
+                }
+                Ok(())
+            }
             Level::Reduced if landlock_supported() => Ok(()),
             Level::Reduced => Err(Unavailable::ToolMissing),
         }
@@ -160,8 +167,6 @@ impl Backend for LinuxBwrap {
         if !policy.network().allowed_ports().is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        let plan = Plan::new(policy)?;
-        let probe_path = probe.program().to_path_buf();
         // A link where a write-denied path should be would make bwrap mount whatever it
         // points to (a credential over its mask, or `~/.ssh`): refuse it.
         for d in policy.deny_write() {
@@ -169,9 +174,14 @@ impl Backend for LinuxBwrap {
                 return Err(Unavailable::PolicyNotExpressible);
             }
         }
-        if self.level == Level::Reduced
-            && (!plan.masks.is_empty() || !policy.deny_write().is_empty())
-        {
+        // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`);
+        // refuse before `Plan::new` scans every read root (`/usr`, `/opt`, toolchains) for masks.
+        if self.level == Level::Reduced && !policy.deny_write().is_empty() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        let plan = Plan::new(policy)?;
+        let probe_path = probe.program().to_path_buf();
+        if self.level == Level::Reduced && !plan.masks.is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let config = plan.confine_config(self.level, policy, &probe_path);
@@ -282,15 +292,40 @@ impl Plan {
             .into_iter()
             .filter(|d| real(d) && inside_root(d) && free(d))
             .collect();
-        for rule in policy.deny_read() {
-            if let Deny::Name(name) = rule {
-                for root in &roots {
-                    if VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)) {
-                        continue;
-                    }
-                    let found = scan_names(root, name).ok_or(Unavailable::PolicyNotExpressible)?;
-                    masks.extend(found.iter().filter(|p| free(p)).cloned());
-                }
+        let name_rules: Vec<&str> = policy
+            .deny_read()
+            .iter()
+            .filter_map(|rule| match rule {
+                Deny::Name(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let scannable_roots: Vec<&Path> = roots
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|root| !VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)))
+            .collect();
+        for name in name_rules {
+            let results: Vec<Option<Arc<Vec<PathBuf>>>> = if scannable_roots.len() > 1 {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = scannable_roots
+                        .iter()
+                        .map(|&root| scope.spawn(move || scan_names(root, name)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().ok().flatten())
+                        .collect()
+                })
+            } else {
+                scannable_roots
+                    .iter()
+                    .map(|&root| scan_names(root, name))
+                    .collect()
+            };
+            for found in results {
+                let found = found.ok_or(Unavailable::PolicyNotExpressible)?;
+                masks.extend(found.iter().filter(|p| free(p)).cloned());
             }
         }
         masks.sort();
@@ -469,35 +504,125 @@ fn scan_names(root: &Path, prefix: &str) -> Option<Arc<Vec<PathBuf>>> {
 }
 
 fn walk_names(root: &Path, prefix: &[u8]) -> Option<Vec<PathBuf>> {
+    walk_names_with_limit(root, prefix, SCAN_LIMIT)
+}
+
+/// Walks `root` for entries whose name starts with `prefix`, enforcing `limit` across all visited
+/// entries. Fans out top-level subdirectories across up to 4 scoped threads on large roots so cold
+/// filesystem scans stay fast.
+fn walk_names_with_limit(root: &Path, prefix: &[u8], limit: usize) -> Option<Vec<PathBuf>> {
+    const MAX_WORKERS: usize = 4;
+    let seen = AtomicUsize::new(0);
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+    let mut subdirs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
         for e in entries.flatten() {
-            seen += 1;
-            if seen > SCAN_LIMIT {
+            if seen.fetch_add(1, Ordering::Relaxed) >= limit {
                 return None;
             }
             // The entry's own type: links are not followed.
             let Ok(kind) = e.file_type() else {
                 continue;
             };
-            let path = e.path();
             if e.file_name().as_encoded_bytes().starts_with(prefix) {
                 if !kind.is_symlink() {
-                    out.push(path);
+                    out.push(e.path());
                 }
                 continue;
             }
             if kind.is_dir() {
-                stack.push(path);
+                subdirs.push(e.path());
             }
         }
     }
+    if subdirs.len() < MAX_WORKERS {
+        walk_stack(subdirs, prefix, &seen, limit, &mut out)?;
+        return Some(out);
+    }
+    let work = Mutex::new(subdirs);
+    let results: Vec<Option<Vec<PathBuf>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local_out = Vec::new();
+                    loop {
+                        if seen.load(Ordering::Relaxed) > limit {
+                            return None;
+                        }
+                        let next = work.lock().ok()?.pop();
+                        let Some(dir) = next else {
+                            break;
+                        };
+                        walk_stack(vec![dir], prefix, &seen, limit, &mut local_out)?;
+                    }
+                    Some(local_out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    for partial in results {
+        out.extend(partial?);
+    }
     Some(out)
+}
+
+fn walk_stack(
+    mut stack: Vec<PathBuf>,
+    prefix: &[u8],
+    seen: &AtomicUsize,
+    limit: usize,
+    out: &mut Vec<PathBuf>,
+) -> Option<()> {
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if seen.fetch_add(1, Ordering::Relaxed) >= limit {
+                return None;
+            }
+            // The entry's own type: links are not followed.
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            if e.file_name().as_encoded_bytes().starts_with(prefix) {
+                if !kind.is_symlink() {
+                    out.push(e.path());
+                }
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    Some(())
+}
+
+/// Fast, zero-spawn sysctl check for kernels where `bwrap` cannot create a user namespace.
+///
+/// `user.max_user_namespaces == 0` blocks every caller (including root).
+/// `kernel.unprivileged_userns_clone == 0` only blocks unprivileged callers, so a setuid `bwrap`
+/// (e.g. `bubblewrap-suid` on `linux-hardened`) or root-owned daemon still works.
+fn user_namespaces_disabled_by_sysctl(bwrap: &Path) -> bool {
+    let is_zero = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|s| s.trim() == "0")
+    };
+    if is_zero("/proc/sys/user/max_user_namespaces") {
+        return true;
+    }
+    if is_zero("/proc/sys/kernel/unprivileged_userns_clone") {
+        let is_setuid = std::fs::metadata(bwrap).is_ok_and(|m| m.mode() & 0o4000 != 0);
+        let is_root = nix::unistd::geteuid().as_raw() == 0;
+        return !is_setuid && !is_root;
+    }
+    false
 }
 
 /// bwrap must be a root-owned regular file at its fixed system path, not writable by group
@@ -555,5 +680,33 @@ mod tests {
         if std::fs::metadata(&fake).is_ok_and(|m| m.uid() != 0) {
             assert_eq!(trusted_bwrap(&fake), Err(Unavailable::ToolMissing));
         }
+    }
+
+    #[test]
+    fn parallel_name_scan_matches_rules_and_enforces_exact_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        // 6 top-level subdirs exercises the parallel worker path (>= 4 subdirs).
+        let mut expected = Vec::new();
+        for i in 0..6 {
+            let sub = root.join(format!("sub-{i}"));
+            std::fs::create_dir_all(sub.join("nested")).expect("mkdir");
+            let env_file = sub.join("nested/.env.local");
+            std::fs::write(&env_file, "secret").expect("write");
+            expected.push(env_file);
+            std::fs::write(sub.join("plain.txt"), "ok").expect("write");
+            std::os::unix::fs::symlink(sub.join("plain.txt"), sub.join(".env.link"))
+                .expect("symlink");
+        }
+        expected.sort();
+        let mut found = walk_names(&root, b".env").expect("scan");
+        found.sort();
+        assert_eq!(found, expected);
+
+        // Exact entry count: 6 subdirs + 6 * (nested + plain.txt + .env.link + .env.local) = 30.
+        let mut at_limit = walk_names_with_limit(&root, b".env", 30).expect("at exact limit");
+        at_limit.sort();
+        assert_eq!(at_limit, expected);
+        assert_eq!(walk_names_with_limit(&root, b".env", 29), None);
     }
 }
