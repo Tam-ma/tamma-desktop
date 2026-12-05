@@ -546,3 +546,29 @@ fn on_spawn_hook_fires_before_report_and_error_kills_spawned_group() {
         .is_ok_and(|s| s.success());
     assert!(!alive, "on_spawn error must kill spawned process {pid}");
 }
+
+#[test]
+fn a_verified_child_reads_explicit_input_and_can_be_stopped() {
+    use std::io::{BufRead, Write};
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    // Keep the input open so cat waits after echoing the line.
+    let mut cmd = sb
+        .command(&p, Path::new("/bin/cat"), std::iter::empty::<&str>())
+        .unwrap();
+    cmd.inherit_process_group(true).stdin(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .child()
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"input\n")
+        .unwrap();
+    let mut line = String::new();
+    child.stdout().read_line(&mut line).unwrap();
+    assert_eq!(line, "input\n");
+    child.kill();
+    assert!(!child.wait_with_output().unwrap().status.success());
+}

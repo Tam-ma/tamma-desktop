@@ -1349,3 +1349,6 @@ mod tests {
         assert_eq!(conversation_calls(&path).unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod response_identity_tests;

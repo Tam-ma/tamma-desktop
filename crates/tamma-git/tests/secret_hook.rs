@@ -515,3 +515,18 @@ fn the_check_works_before_the_first_commit() {
     stage_unreadable(&repo, "server.pem");
     assert!(staged_secret_names(Path::new("git"), &repo).unwrap() == ["server.pem"]);
 }
+
+#[test]
+fn installed_hook_is_recognized_again_from_the_bundled_cli() {
+    let fx = Fx::new();
+    #[cfg(unix)]
+    set_mode(&fx.cli, 0o755);
+    let cli = secret_hook::BundledCli::beside(&fx.cli).unwrap();
+    let common = fx.repo.join(".git");
+    assert!(!cli.is_pure_hook(&common, &[]));
+    let record = installed(fx.install(None));
+    assert!(cli.is_pure_hook(&common, &[]));
+    assert_eq!(cli.into_path(), fx.cli);
+    remove(&record).unwrap();
+    assert!(!fx.hook().exists());
+}

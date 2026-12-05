@@ -943,6 +943,10 @@ mod tests {
     /// The same rules on every platform: checked here for both.
     #[test]
     fn browser_is_a_plain_path_or_nothing() {
+        assert_eq!(
+            BrowserHelper::this_program().unwrap().program,
+            std::env::current_exe().unwrap()
+        );
         assert!(browser_path_ok("/opt/tamma/tammad", false));
         assert!(browser_path_ok(
             "/Applications/Tamma.app/Contents/MacOS/tammad",
@@ -987,6 +991,16 @@ mod tests {
 
     /// Which path `BROWSER` gets: the program's own, else its short form, else a copy, and the
     /// copy is made only when needed.
+    #[test]
+    fn injected_short_path_is_used_for_its_matching_program() {
+        let name = std::path::Path::new("fixture program");
+        set_short_path_lookup(|p| {
+            (p == std::path::Path::new("fixture program")).then(|| PathBuf::from("fixture-short"))
+        });
+        assert_eq!(short_path(name).as_deref(), Some("fixture-short"));
+        assert!(short_path(std::path::Path::new("fixture-other")).is_none());
+    }
+
     #[test]
     fn the_browser_path_is_picked_in_order() {
         let never = || -> Option<String> { panic!("no copy is needed") };

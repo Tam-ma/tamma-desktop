@@ -1280,3 +1280,6 @@ fn original_checkout_rejects_post_registration_symlink_and_directory_swap() {
         "swapping original checkout for a new directory at the same path must fail closed"
     );
 }
+
+#[path = "workspace/recovery.rs"]
+mod recovery;
