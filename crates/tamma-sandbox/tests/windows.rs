@@ -332,3 +332,34 @@ fn program_files_toolchains_run_confined() {
         );
     }
 }
+
+#[test]
+fn scratch_working_directory_and_caller_environment_reach_the_windows_command() {
+    let f = fixture();
+    let Some(sb) = sandbox(&f) else { return };
+    let p = policy(&f);
+    let _revoke = Revoke(&p);
+    let mut cmd = sb
+        .command(
+            &p,
+            &system32().join("cmd.exe"),
+            ["/d", "/c", "echo %AUDIT_VALUE%>result"],
+        )
+        .unwrap();
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+        .env("AUDIT_VALUE", "from caller")
+        .current_dir(&f.scratch);
+    assert!(cmd
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        std::fs::read_to_string(f.scratch.join("result"))
+            .unwrap()
+            .trim(),
+        "from caller"
+    );
+}

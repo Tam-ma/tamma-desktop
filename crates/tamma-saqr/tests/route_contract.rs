@@ -148,3 +148,16 @@ fn default_service_clock_issues_current_invites_and_unknown_methods_return_not_f
         ErrorKind::Internal
     );
 }
+
+#[test]
+fn invalid_configuration_batch_preserves_previous_routes() {
+    use serde_json::json;
+    use tamma_saqr::{null_sink, ErrorKind, Saqr, SaqrConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
+    let before = routes();
+    let err=host.call("remote.route.select",json!({"configure":[{"kind":"relay","address":"fixture.invalid"},{"kind":"lan","address":""}]})).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Invalid);
+    assert_eq!(routes(), before);
+}

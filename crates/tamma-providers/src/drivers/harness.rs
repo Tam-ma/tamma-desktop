@@ -365,6 +365,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         return Err(claude_limit_notice_error(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
+    // Preserve Claude's session total for the hub to turn into a per-turn cost.
     let cost = v
         .get("total_cost_usd")
         .and_then(Value::as_f64)
@@ -375,6 +376,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         native_thread_id: v
             .get("session_id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned),
         usage: claude_usage(&usage),
         reported_cost_micros: cost,
@@ -641,12 +643,16 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        if self.spec.parser == TurnParser::None {
-            return Err(ProviderError::unsupported(format!(
-                "structured turns for `{}` are not available in this build",
-                ctx.instance.driver
-            )));
-        }
+        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result,
+            TurnParser::CodexJsonl => parse_codex_events,
+            TurnParser::None => {
+                return Err(ProviderError::unsupported(format!(
+                    "structured turns for `{}` are not available in this build",
+                    ctx.instance.driver
+                )));
+            }
+        };
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
@@ -669,11 +675,7 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result(&captured.stdout),
-            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout),
-            TurnParser::None => unreachable_unsupported(),
-        };
+        let parsed = parse(&captured.stdout);
         match parsed {
             Err(e)
                 if !captured.success
@@ -687,10 +689,6 @@ impl ProviderDriver for HarnessDriver {
             other => other,
         }
     }
-}
-
-fn unreachable_unsupported() -> Result<TurnOutcome, ProviderError> {
-    Err(ProviderError::unsupported("no turn parser"))
 }
 
 /// Default factory: official harness adapters for every known driver.
@@ -759,6 +757,17 @@ mod tests {
                 .unwrap_err()
                 .outcome_uncertain
         );
+    }
+
+    #[test]
+    fn claude_result_ignores_an_empty_session_id() {
+        let result = claude_result_after(
+            &serde_json::json!({"session_id": "", "total_cost_usd": 0.8, "result": "done"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.native_thread_id, None);
+        assert_eq!(result.reported_cost_micros, Some(800_000));
     }
 
     #[test]

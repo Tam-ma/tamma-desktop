@@ -52,3 +52,28 @@ fn backend_arguments_reach_the_probe_and_leave_command_arguments_intact() {
     assert_eq!(parsed.backend_args, ["first", "second"]);
     assert_eq!(parsed.mode, fixture.mode);
 }
+
+#[test]
+fn filesystem_and_execution_checks_report_ordinary_os_results() {
+    let tmp = tempfile::tempdir().expect("probe fixture");
+    let path = tmp.path().join("file");
+    assert!(!can_read(&path));
+    assert!(can_create(&path));
+    assert!(!path.exists());
+    std::fs::write(&path, b"keep").expect("canary");
+    assert!(can_read(&path));
+    assert!(!can_create(&path));
+    assert_eq!(std::fs::read(&path).expect("existing canary"), b"keep");
+    // An absent executable makes start return on both Unix and Windows.
+    assert_eq!(
+        start(tmp.path().join("missing").as_os_str(), &[]),
+        EXIT_EXEC_FAILED
+    );
+}
+
+#[test]
+fn connection_check_recognizes_its_own_local_sentinel() {
+    let sentinel =
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("local sentinel");
+    assert!(can_connect(sentinel.local_addr().expect("port").port()));
+}

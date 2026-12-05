@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -174,6 +175,46 @@ jobs:
           pnpm test
           pnpm schemas:check
 
+  coverage:
+    name: Test coverage (macOS)
+    needs: changes
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - run: cargo install cargo-llvm-cov --version 0.9.3 --locked
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @tamma/desktop build
+      - name: Run Vitest with V8 coverage
+        run: pnpm coverage
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+      - name: Measure the workspace and Tauri host
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/coverage-rust.sh
+        env:
+          TMPDIR: /tmp
+      - name: Write coverage tables
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/coverage-summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lcov-macos
+          path: |
+            target/coverage/*.lcov
+            target/coverage/typescript/lcov.info
+          if-no-files-found: error
+
   rust-workspace:
     name: Rust Build, Clippy & Tests
     needs: changes
@@ -225,8 +266,8 @@ jobs:
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
       # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
       # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
       # unprivileged user namespaces allowed, where the full level must pass too.
@@ -371,8 +412,8 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       # The desktop host against a real tammad process, not one started inside the test.
       - name: Smoke test against a real tammad
         run: |
@@ -428,8 +469,8 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       # The desktop host against a real tammad process, not one started inside the test.
       - name: Smoke test against a real tammad
         run: |

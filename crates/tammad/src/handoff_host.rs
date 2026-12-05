@@ -117,14 +117,17 @@ impl ProjectHost for ThreadsHost {
     ) -> tamma_workflows::Result<HostThread> {
         let mut raw = json!({"project_id": project_id, "title": title, "task": task,
                              "kind": "interactive"});
-        if let Workspace::Worktree { base_ref } = workspace {
-            let folder = self
-                .threads
-                .project_path(project_id)
-                .map_err(err)?
-                .ok_or_else(|| WorkflowError::invalid("That project has no folder."))?;
-            raw["workspace_mode"] = json!("worktree");
-            raw["base_ref"] = json!(base_or_head(Path::new(&folder), base_ref));
+        match workspace {
+            Workspace::Root => raw["workspace_mode"] = json!("shared"),
+            Workspace::Worktree { base_ref } => {
+                let folder = self
+                    .threads
+                    .project_path(project_id)
+                    .map_err(err)?
+                    .ok_or_else(|| WorkflowError::invalid("That project has no folder."))?;
+                raw["workspace_mode"] = json!("worktree");
+                raw["base_ref"] = json!(base_or_head(Path::new(&folder), base_ref));
+            }
         }
         let v = self
             .threads
@@ -195,4 +198,37 @@ mod tests {
         assert_eq!(folder_name("  ../x  "), "x");
         assert_eq!(folder_name("///"), "project");
     }
+
+    #[test]
+    fn root_handoff_creates_a_shared_thread_in_a_git_project() {
+        let dir = tempfile::Builder::new()
+            .prefix("handoff")
+            .tempdir()
+            .expect("create handoff fixture");
+        let root = tamma_core::StateRoot::open(&dir.path().join("state")).expect("open state root");
+        let config = tamma_threads::ThreadsConfig::for_state_root(&root);
+        let host = ThreadsHost {
+            threads: Arc::new(
+                Threads::open(config, tamma_threads::null_sink()).expect("open threads"),
+            ),
+        };
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).expect("create project folder");
+        let project = host.register(&folder).expect("register project");
+        assert!(host.init_git(&project.id, &folder).expect("initialize Git"));
+
+        let thread = host
+            .create_thread(&project.id, "Review", "Check totals", &Workspace::Root)
+            .expect("create a root handoff thread");
+        let row = host
+            .threads
+            .thread_view(&thread.thread_id)
+            .expect("read thread")
+            .expect("thread exists");
+        assert_eq!(row["workspace_mode"], "shared");
+    }
 }
+
+#[cfg(test)]
+#[path = "handoff_host/tests/project_lifecycle.rs"]
+mod project_lifecycle;

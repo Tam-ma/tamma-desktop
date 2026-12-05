@@ -181,7 +181,7 @@ export class ScrollbackRing {
   append(chunk: string): void {
     const text = this.consumeEscapes(chunk).replace(/\r\n/g, "\n");
     const parts = (this.partial + text).split("\n");
-    this.partial = collapseCarriageReturns(parts.pop() ?? "");
+    this.partial = collapseCarriageReturns(parts.pop()!);
     for (const raw of parts) {
       // A bare \r rewrites the line (progress bars): keep the last frame.
       const line = raw.includes("\r") ? (raw.split("\r").filter(Boolean).at(-1) ?? "") : raw;

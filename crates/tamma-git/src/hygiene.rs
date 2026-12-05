@@ -1591,8 +1591,8 @@ mod transport_tests {
     }
 
     #[test]
-    fn local_upload_pack_carries_its_own_config_overrides() {
-        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+    fn local_upload_pack_carries_its_own_config_overrides() -> super::Result<()> {
+        let git = Git::system()?;
         let cmd = local_pack(&git, Path::new("empty hooks"), "upload-pack");
         for arg in [
             "--no-replace-objects",
@@ -1606,6 +1606,7 @@ mod transport_tests {
             assert!(cmd.contains(arg), "{arg}");
         }
         assert!(cmd.ends_with(" upload-pack"));
+        Ok(())
     }
 
     #[test]
@@ -1623,19 +1624,8 @@ mod transport_tests {
             .unwrap();
         std::fs::write(repo.join(".gitignore"), "logs/\n").unwrap();
 
-        let proposal = propose(
-            &git,
-            repo,
-            &[Finding {
-                path: "logs/old.log".into(),
-                category: Category::Local,
-                tracked: true,
-            }],
-        )
-        .unwrap();
-        assert_eq!(proposal.untrack, ["logs/old.log"]);
-        assert_eq!(proposal.rules, Vec::<String>::new());
-
+        // `logs/old.log` alone is covered by the integration test
+        // `ignoring_a_directory_does_not_propose_ignoring_logs_throughout_the_repository`.
         // An unignored sibling still proposes the rule while the ignored path does not.
         std::fs::write(repo.join("other.log"), "tracked").unwrap();
         git.cmd(repo)

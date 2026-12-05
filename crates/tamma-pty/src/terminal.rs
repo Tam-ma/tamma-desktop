@@ -206,15 +206,23 @@ impl Terminal {
     /// failure after the child started, the child's tree is terminated and reaped before the
     /// error is returned, so no orphan survives.
     pub(crate) fn spawn(spec: SpawnSpec, ctx: SpawnContext) -> Result<Arc<Terminal>> {
+        Self::spawn_with(spec, ctx, |size| {
+            portable_pty::native_pty_system().openpty(size)
+        })
+    }
+
+    fn spawn_with<E: std::fmt::Display>(
+        spec: SpawnSpec,
+        ctx: SpawnContext,
+        open: impl FnOnce(portable_pty::PtySize) -> std::result::Result<portable_pty::PtyPair, E>,
+    ) -> Result<Arc<Terminal>> {
         let size = spec.size.validate()?;
         let program = spec
             .argv
             .first()
             .cloned()
             .ok_or_else(|| PtyError::Invalid("argv must not be empty".into()))?;
-        let pair = portable_pty::native_pty_system()
-            .openpty(size.pty())
-            .map_err(|e| PtyError::Spawn(format!("openpty: {e}")))?;
+        let pair = open(size.pty()).map_err(|e| PtyError::Spawn(format!("openpty: {e}")))?;
         let mut cmd = portable_pty::CommandBuilder::from_argv(
             spec.argv.iter().map(std::ffi::OsString::from).collect(),
         );
@@ -726,68 +734,5 @@ fn short(id: &str) -> &str {
 }
 
 #[cfg(all(test, unix))]
-#[allow(clippy::unwrap_used)]
-mod resize_tests {
-    use super::*;
-    use crate::{PtySupervisor, SpawnRequest, SupervisorConfig};
-
-    #[test]
-    fn failed_driver_resize_preserves_reported_size_and_successful_resize_updates_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let sup = PtySupervisor::new(
-            SupervisorConfig::default(),
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        );
-        let terminal = sup
-            .spawn(
-                dir.path().into(),
-                SpawnRequest {
-                    argv: Some(vec!["/bin/cat".into()]),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let grant = terminal
-            .acquire_lease(1, "fixture", Duration::from_secs(30), false)
-            .unwrap();
-        let initial = TermSize::default();
-        assert_eq!(sup.list()[0].size, initial);
-
-        let rejected = TermSize { rows: 31, cols: 89 };
-        let err = terminal
-            .resize_with(1, grant.fence, 1, rejected, |_, _| {
-                Err("fixture driver resize failure")
-            })
-            .unwrap_err();
-        assert!(matches!(err, PtyError::Io(e) if e.to_string() == "fixture driver resize failure"));
-        assert_eq!(terminal.info().size, initial);
-        assert_eq!(sup.list()[0].size, initial);
-
-        // A subsequent successful resize updates both the kernel PTY and the reported size.
-        let accepted = TermSize {
-            rows: 40,
-            cols: 120,
-        };
-        terminal.resize(1, grant.fence, 2, accepted).unwrap();
-        assert_eq!(terminal.info().size, accepted);
-        assert_eq!(sup.list()[0].size, accepted);
-
-        // Losing the master handle before resize fails without overwriting the published size.
-        let _master = terminal.master.lock().unwrap().take().unwrap();
-        let err = terminal
-            .resize(
-                1,
-                grant.fence,
-                3,
-                TermSize {
-                    rows: 50,
-                    cols: 130,
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(err, PtyError::Exited(id) if id == terminal.id()));
-        assert_eq!(terminal.info().size, accepted);
-
-        sup.shutdown();
-    }
-}
+#[path = "terminal_recovery.rs"]
+mod recovery_tests;

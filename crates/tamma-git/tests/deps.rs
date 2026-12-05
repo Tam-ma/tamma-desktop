@@ -705,6 +705,21 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         .file_type()
         .is_symlink());
 
+    // Checkpoints keep ordinary untracked files but omit the provisioner's link.
+    let notes = linked.worktree_path.join("notes.txt");
+    std::fs::write(&notes, "retain").unwrap();
+    let snapshot = ws_link.snapshot(&linked.worktree_path).unwrap();
+    let names = ws_link
+        .git()
+        .cmd(&linked.worktree_path)
+        .args(["ls-tree", "--name-only", &snapshot.tree])
+        .run()
+        .unwrap()
+        .text();
+    assert!(names.lines().any(|name| name == "notes.txt"));
+    assert!(!names.lines().any(|name| name == "node_modules"));
+    std::fs::remove_file(notes).unwrap();
+
     // Removing the linked worktree leaves the original checkout's node_modules intact!
     ws_link
         .remove(&linked.worktree_id, &tamma_git::RemoveOptions::default())
@@ -2930,3 +2945,6 @@ fn yarn_plugin_and_release_hashing_fails_closed_on_symlinks() {
         None
     );
 }
+
+#[path = "deps/share_errors.rs"]
+mod share_errors;

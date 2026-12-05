@@ -352,20 +352,16 @@ function parseValue(raw: string): TomlValue | undefined {
   }
   if (v.startsWith("[") && v.endsWith("]")) {
     const items: string[] = [];
-    let i = 1;
-    const body = v.slice(0, -1);
-    while (i < body.length) {
-      const ch = body[i];
-      if (ch === undefined) break;
-      if (/[\s,]/.test(ch)) {
-        i++;
-        continue;
-      }
-      if (ch !== '"') return undefined;
-      const s = parseString(body, i);
+    let rest = v.slice(1, -1).trimStart();
+    while (rest) {
+      if (!rest.startsWith('"')) return undefined;
+      const s = parseString(rest, 0);
       if (!s) return undefined;
       items.push(s.value);
-      i = s.end;
+      rest = rest.slice(s.end).trimStart();
+      if (!rest) break;
+      if (!rest.startsWith(",")) return undefined;
+      rest = rest.slice(1).trimStart();
     }
     return items;
   }
@@ -442,8 +438,8 @@ export function parseToml(text: string): TomlParse {
   return { data, lines, errors };
 }
 
-function tbl(v: TomlValue | TomlTable | undefined): TomlTable | undefined {
-  return typeof v === "object" && v !== null && !Array.isArray(v) ? v : undefined;
+function isTable(v: unknown): v is TomlTable {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Power Mode → config. Unknown keys and type errors are reported with lines. */
@@ -454,7 +450,7 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
   const base = cloneConfig(DEFAULT_CONFIG);
   const d = parsed.data;
 
-  const want = <T extends TomlValue>(
+  const want = <T extends TomlValue | TomlTable>(
     path: string,
     v: TomlValue | TomlTable | undefined,
     check: (x: unknown) => x is T,
@@ -487,19 +483,19 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
   const autonomy = want("autonomy", d["autonomy"], isNum, "an integer");
   if (autonomy !== undefined) base.autonomy = autonomy;
 
-  const sw = tbl(d["switching"]);
+  const sw = want("switching", d["switching"], isTable, "a table");
   if (sw) {
     base.switching.autoWithinTier = want("switching.auto_within_tier", sw["auto_within_tier"], isBool, "true or false") ?? base.switching.autoWithinTier;
     base.switching.autoReturnOnRecovery =
       want("switching.auto_return_on_recovery", sw["auto_return_on_recovery"], isBool, "true or false") ?? base.switching.autoReturnOnRecovery;
     base.switching.failoverAtPct = want("switching.failover_at_pct", sw["failover_at_pct"], isNum, "an integer") ?? base.switching.failoverAtPct;
   }
-  const rv = tbl(d["review"]);
+  const rv = want("review", d["review"], isTable, "a table");
   if (rv) {
     base.review.humanOnBreaking = want("review.human_on_breaking", rv["human_on_breaking"], isBool, "true or false") ?? base.review.humanOnBreaking;
     base.review.minApprovals = want("review.min_approvals", rv["min_approvals"], isNum, "an integer") ?? base.review.minApprovals;
   }
-  const tasks = tbl(d["tasks"]);
+  const tasks = want("tasks", d["tasks"], isTable, "a table");
   if (tasks) {
     for (const k of Object.keys(tasks)) {
       if (!(TASK_KINDS as readonly string[]).includes(k)) {
@@ -510,11 +506,11 @@ export function fromToml(text: string): { config: StudioConfig | null; issues: C
       if (list) base.tasks[k as TaskKind] = list;
     }
   }
-  const roles = tbl(d["roles"]);
+  const roles = want("roles", d["roles"], isTable, "a table");
   if (roles) {
     for (const r of Object.keys(roles)) {
-      const t = tbl(roles[r]);
-      if (!(ROLES as readonly string[]).includes(r) || !t) {
+      const t = roles[r];
+      if (!(ROLES as readonly string[]).includes(r) || !isTable(t)) {
         issues.push({ path: `roles.${r}`, line: at(`roles.${r}`) ?? 1, message: `unknown role ${r}` });
         continue;
       }

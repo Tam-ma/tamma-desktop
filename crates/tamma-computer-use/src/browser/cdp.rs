@@ -50,6 +50,21 @@ pub struct CdpClient {
 }
 
 impl CdpClient {
+    #[cfg(all(test, unix))]
+    pub(super) fn from_test_socket(
+        socket: std::os::unix::net::UnixStream,
+    ) -> std::io::Result<Self> {
+        let reader = TcpStream::from(std::os::fd::OwnedFd::from(socket));
+        Ok(Self {
+            writer: reader.try_clone()?,
+            reader,
+            next_id: 1,
+            events: VecDeque::new(),
+            read_buf: Vec::new(),
+            assembled: Vec::new(),
+        })
+    }
+
     /// Connects to a local loopback `ws://127.0.0.1:<port><path>` CDP endpoint.
     pub fn connect(ws_url: &str, timeout: Duration) -> Result<Self> {
         let (host, port, path) = parse_loopback_ws_url(ws_url)?;

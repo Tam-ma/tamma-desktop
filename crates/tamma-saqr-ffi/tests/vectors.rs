@@ -130,6 +130,10 @@ fn sealed_vector_opens_and_rejects_tampering() {
     )
     .unwrap();
     assert_eq!(opened.plaintext, s(&v, &["sealed", "plaintext"]).as_bytes());
+    let diagnostic = format!("{opened:?}");
+    assert!(diagnostic.contains("epoch: 7"));
+    assert!(!diagnostic.contains("plaintext"));
+    assert!(!diagnostic.contains(&format!("{:?}", opened.plaintext)));
     assert_eq!(opened.epoch, 7);
     assert_eq!(
         opened.expires_at_ms,
