@@ -137,6 +137,16 @@ impl Workflows {
             set.add(InputKind::Requirements, &a.input_id());
             section(&mut out, "", &a.text());
         }
+        // The executor can carry a snapshot from cloud start. Read the current local row
+        // so context added by workflow.resume reaches the next step.
+        let supplied = self.read(|conn| {
+            crate::engine::load_workflow(conn, &wf.workflow_id)
+                .map(|row| Self::supplied_context(&row))
+        })?;
+        if let Some(context) = supplied {
+            set.add(InputKind::SuppliedContext, "supplied-context");
+            section(&mut out, "", &context);
+        }
         let wants = |k: InputKind| inputs::needs(DEFINITION, step.role).contains(&k);
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
         let plan = kept.iter().rev().find(|s| is_plan(s));

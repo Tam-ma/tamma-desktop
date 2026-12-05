@@ -733,3 +733,127 @@ fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
     assert_eq!(turn("Next request")["status"], "suspended");
     assert_eq!(r.turns("outside"), 1);
 }
+
+fn route_switch(route: &str, role: &str, target: &str) -> tamma_providers::hub::SwitchRouteSpec {
+    tamma_providers::hub::SwitchRouteSpec {
+        workflow_id: route.into(),
+        project_id: "shop".into(),
+        role: role.into(),
+        stage_id: Some("work".into()),
+        target_instance_id: Some(target.into()),
+        target_model: None,
+        next_fallback: false,
+        allow_outside_fallback: false,
+        authorized_kind: None,
+        context: None,
+    }
+}
+
+fn routed_turn(id: &str, role: &str) -> tamma_providers::hub::TurnSpec {
+    let mut turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": id, "project_id": "shop", "role": role, "input": "Continue work"
+    }));
+    turn.stage_id = Some("work".into());
+    turn
+}
+
+#[test]
+fn a_skipped_outside_switch_cannot_apply_after_the_ranking_exhausts_again() {
+    let r = Rig::new();
+    r.hub.register(spec(json!({
+        "instance_id": "outside", "driver": "claude", "models": ["m"], "account_home": "isolated"
+    }))).unwrap();
+    let enabled = |id, enabled| {
+        r.hub
+            .update(spec(json!({"instance_id": id, "enabled": enabled})))
+            .unwrap();
+    };
+    enabled("a", false);
+    enabled("b", false);
+    let mut switch = route_switch("new", "coder", "outside");
+    switch.allow_outside_fallback = true;
+    r.hub.switch_route(switch).unwrap();
+    enabled("a", true);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    enabled("a", false);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["status"],
+        "suspended"
+    );
+    assert_eq!(r.turns("outside"), 0);
+}
+
+#[test]
+fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection() {
+    let r = Rig::new();
+    r.hub
+        .switch_route(route_switch("new", "coder", "a"))
+        .unwrap();
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    assert_eq!(
+        r.hub.route_role("new", "shop", "work").as_deref(),
+        Some("coder")
+    );
+    let mut next = route_switch("new", "coder", "a");
+    next.target_instance_id = None;
+    next.next_fallback = true;
+    assert_eq!(
+        r.hub.preview_switch(&next).unwrap().selection.instance_id,
+        "b"
+    );
+}
+
+#[test]
+fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [
+                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    let switch = route_switch("review", "reviewer", "a");
+    r.hub.switch_route(switch.clone()).unwrap();
+    let mut turn = routed_turn("review", "reviewer");
+    turn.review_authors.push("a".into());
+    turn.review_author_models.push("m".into());
+    assert_eq!(
+        r.hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "b"
+    );
+    assert!(r
+        .hub
+        .preview_switch(&switch)
+        .unwrap_err()
+        .message
+        .contains("more independent"));
+    assert_eq!(r.turns("a"), 0);
+}
+
+#[test]
+fn omitting_the_model_prefers_an_eligible_entry_for_the_account() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "a", "model": "blocked-model", "deny_roles": ["coder"]},
+                {"instance_id": "a", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    assert_eq!(
+        r.hub
+            .preview_switch(&route_switch("new", "coder", "a"))
+            .unwrap()
+            .selection
+            .model,
+        "m"
+    );
+}

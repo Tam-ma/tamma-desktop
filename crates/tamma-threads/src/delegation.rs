@@ -113,6 +113,23 @@ struct SwitchParams {
     context: Option<SuppliedContext>,
 }
 
+impl SwitchParams {
+    fn route_spec(self, row: ThreadRow, role: String) -> SwitchRouteSpec {
+        SwitchRouteSpec {
+            workflow_id: row.thread_id,
+            project_id: row.project_id,
+            role,
+            stage_id: None,
+            target_instance_id: Some(self.instance_id),
+            target_model: self.model,
+            next_fallback: false,
+            allow_outside_fallback: self.allow_outside_fallback,
+            authorized_kind: None,
+            context: self.context,
+        }
+    }
+}
+
 /// A child to create (shared by delegate and panel).
 struct ChildSpec {
     id: String,
@@ -1027,18 +1044,7 @@ impl Threads {
         let p: SwitchParams = parse(raw)?;
         let row = self.read(|c| load_thread(c, &p.thread_id))?;
         let role = self.switch_role(&row)?;
-        self.apply_provider_switch(SwitchRouteSpec {
-            workflow_id: row.thread_id,
-            project_id: row.project_id,
-            role,
-            stage_id: None,
-            target_instance_id: Some(p.instance_id),
-            target_model: p.model,
-            next_fallback: false,
-            allow_outside_fallback: p.allow_outside_fallback,
-            authorized_kind: None,
-            context: p.context,
-        })
+        self.apply_provider_switch(p.route_spec(row, role))
     }
 
     fn switch_role(&self, row: &ThreadRow) -> Result<String> {

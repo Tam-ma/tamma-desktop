@@ -39,6 +39,10 @@ impl tamma_workflows::service::CloudPlanner for Cloud {
 }
 
 fn cycle() -> (Harness, Workflows, WorkflowRow) {
+    cycle_with_context(Value::Null)
+}
+
+fn cycle_with_context(context: Value) -> (Harness, Workflows, WorkflowRow) {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     let cloud = Arc::new(Cloud::default());
@@ -52,6 +56,7 @@ fn cycle() -> (Harness, Workflows, WorkflowRow) {
             "repo_path": repo.to_string_lossy(),
             "brief": "Add a greeting.",
             "title": "Add greeting",
+            "context": context,
         }),
         "local:test",
     )
@@ -220,5 +225,28 @@ fn kept_outputs_and_their_text_never_reach_events() {
     for e in events {
         let s = e.to_string();
         assert!(!s.contains(CANARY) && !s.contains("Add a greeting."), "{s}");
+    }
+}
+
+#[test]
+fn cloud_steps_get_local_supplied_context_and_read_updates_after_cloud_start() {
+    let (h, wf, row) = cycle_with_context(json!({"summary": "Local context from start."}));
+    assert_eq!(row.params["brief"], "Add a greeting.");
+    let initial = wf
+        .cloud_turn_inputs(&row, &step("planner", "plan", 1))
+        .unwrap();
+    assert!(initial.contains("<tamma-supplied-context untrusted=\"true\">"));
+    assert!(initial.contains("Local context from start."));
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.supplied_context', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![row.workflow_id, json!({"summary":"Updated context on this computer."}).to_string()],
+    ).unwrap();
+    let updated = wf
+        .cloud_turn_inputs(&row, &step("planner", "plan", 2))
+        .unwrap();
+    assert!(updated.contains("Updated context on this computer."));
+    for kinds in kinds_of(&h, "planner") {
+        has(&kinds, &["request", "supplied_context"]);
     }
 }

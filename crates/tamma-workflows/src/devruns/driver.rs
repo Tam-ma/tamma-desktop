@@ -250,6 +250,7 @@ const MAX_DIFF: usize = 48 * 1024;
 /// turn counts as a failed attempt, so a turn that keeps being stopped cannot loop forever.
 pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
+const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
@@ -814,6 +815,16 @@ impl Workflows {
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
+                return Ok(row.status);
+            }
+            if row.phase == phase::STEP
+                && row.pending_receipt.is_none()
+                && row.last_error.is_some()
+                && self.read(|c| {
+                    Ok(store::data(c, run_id)?.facts.last_error_code.as_deref()
+                        == Some(RECONCILE_TURN))
+                })?
+            {
                 return Ok(row.status);
             }
             // The daemon is stopping: no call, turn or test run starts; the step stays for
@@ -1577,6 +1588,13 @@ impl Workflows {
         let mut stopped = false;
         let reply = match reply {
             Ok(reply) => reply,
+            Err(e) if e.outcome_unknown => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    RECONCILE_TURN,
+                    "The agent may have changed the workspace. Inspect its state before starting new work.",
+                ));
+            }
             // The daemon is stopping: nothing is counted or recorded, and no new turn starts
             // here; the step runs after the restart.
             Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
@@ -1595,7 +1613,7 @@ impl Workflows {
                 ));
             }
             // No account now: the step waits and runs again on the next drive.
-            Err(e) if e.retryable => {
+            Err(e) if !e.outcome_unknown && e.retryable => {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "DEVRUN.AGENT.UNAVAILABLE",

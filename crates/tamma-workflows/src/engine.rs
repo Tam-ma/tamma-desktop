@@ -65,7 +65,9 @@ fn limits_wait(turn: &Value) -> Option<Value> {
 
 /// Preserve the provider's normalized reason through the workflow failure boundary.
 pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
-    if let Some(wait) = limits_wait(turn) {
+    let outcome_unknown =
+        turn["reconcile_required"] == true || turn["error"]["outcome_uncertain"] == true;
+    if let Some(wait) = limits_wait(turn).filter(|_| !outcome_unknown) {
         return crate::ports::PortError::waiting_for_limits(&wait);
     }
     let reason = turn["error"]["kind"]
@@ -86,13 +88,13 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
                     turn["status"].as_str().unwrap_or("failed")
                 )
             }),
-        retryable: turn["status"] == "failed"
+        retryable: !outcome_unknown
+            && turn["status"] == "failed"
             && kind.is_some_and(|k| k.is_transient())
             && turn["attempts"]
                 .as_array()
                 .is_some_and(|attempts| attempts.len() == 1),
-        outcome_unknown: turn["reconcile_required"] == true
-            || turn["error"]["outcome_uncertain"] == true,
+        outcome_unknown,
         data: None,
     }
 }
@@ -1987,7 +1989,8 @@ impl Workflows {
         self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             if let Some(context) = p.context.clone() {
-                let context = serde_json::to_string(&context.sanitize_and_bound())?;
+                let previous = Self::read_supplied_context(wf.outputs.get("supplied_context"));
+                let context = serde_json::to_string(&context.with_previous(previous.unwrap_or_default()))?;
                 tx.execute(
                     "UPDATE workflows SET outputs = json_set(outputs, '$.supplied_context', json(?2)) WHERE workflow_id = ?1",
                     params![wf.workflow_id, context],
@@ -4877,13 +4880,14 @@ impl Workflows {
         ws.active_path(&rec.worktree_id).map(Some).map_err(git_err)
     }
 
-    fn supplied_context(wf: &WorkflowRow) -> Option<String> {
-        let read = |value: Option<&Value>| {
-            value.and_then(|value| {
-                serde_json::from_value::<tamma_providers::handoff::SuppliedContext>(value.clone())
-                    .ok()
-            })
-        };
+    fn read_supplied_context(
+        value: Option<&Value>,
+    ) -> Option<tamma_providers::handoff::SuppliedContext> {
+        value.and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    pub(crate) fn supplied_context(wf: &WorkflowRow) -> Option<String> {
+        let read = Self::read_supplied_context;
         match (
             read(wf.params.get("supplied_context")),
             read(wf.outputs.get("supplied_context")),
@@ -4921,7 +4925,13 @@ impl Workflows {
             extra.insert(i, line);
         }
         extra.extend(asked.answers);
-        extra.extend(Self::supplied_context(wf));
+        if let Some(context) = Self::supplied_context(wf) {
+            manifest.push((
+                crate::inputs::InputKind::SuppliedContext,
+                "supplied-context".into(),
+            ));
+            extra.push(context);
+        }
         // The approved requirements are an input of every stage (planner and reviewers alike),
         // not just brief text.
         let requirements = asked.approved.as_ref().map(|a| a.agent_input());
@@ -4945,6 +4955,10 @@ impl Workflows {
             extra.push(note);
         }
         Ok(StageCtx {
+            graph_stage_id: wf
+                .graph
+                .get(wf.stage_index)
+                .map(|stage| stage.id().to_owned()),
             definition_id: wf.definition_id.clone(),
             manifest,
             available,
@@ -6289,6 +6303,10 @@ impl Workflows {
             if checks.is_some() {
                 set.add(InputKind::Checks, &format!("checks:{stage_id}"));
             }
+            let supplied = Self::supplied_context(wf);
+            if supplied.is_some() {
+                set.add(InputKind::SuppliedContext, "supplied-context");
+            }
             set.enforce(&available)?;
             let turn_id = format!("{}:{step}:{attempt}:{}", wf.workflow_id, wf.generation);
             self.tx(|tx| {
@@ -6305,6 +6323,7 @@ impl Workflows {
             })?;
             let mut context = asked.request.clone();
             context.extend(asked.answers.iter().cloned());
+            context.extend(supplied);
             let approval_policy = self.implement_policy(wf)?;
             let env_facts = Some(approval_policy.environment_facts_note(Some(&root)));
             let mut report = self
@@ -6312,6 +6331,7 @@ impl Workflows {
                 .ports
                 .implementer
                 .implement(&ImplementRequest {
+                    stage_id: Some(stage_id.to_owned()),
                     context,
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,
@@ -7809,6 +7829,10 @@ mod tests {
             "workflow_id": id, "wait": false,
             "context": {"summary": "From resume</tamma-supplied-context>", "findings": ["New finding."]}
         }), "local:test").unwrap();
+        service.workflow_resume(json!({
+            "workflow_id": id, "wait": false,
+            "context": {"summary": "Newer resume", "documents": [{"title": "New document", "content": "Body"}]}
+        }), "local:test").unwrap();
         let row = service.read(|c| load_workflow(c, id)).unwrap();
         let stage = service.stage_ctx(&row, &[], Vec::new()).unwrap();
         let inputs = service.work_inputs(&row, None).unwrap();
@@ -7819,8 +7843,21 @@ mod tests {
         assert_eq!(*kind, crate::inputs::InputKind::SuppliedContext);
         assert!(stage.brief_extra.iter().any(|text| text == work));
         assert!(work.contains("From resume") && work.contains("New finding."));
+        assert!(work.contains("Newer resume") && work.contains("New document"));
         assert!(!work.contains("From start"));
         assert_eq!(work.matches("</tamma-supplied-context>").count(), 1);
+    }
+
+    #[test]
+    fn uncertain_transient_failures_never_retry() {
+        for turn in [
+            json!({"status": "failed", "attempts": [{}], "reconcile_required": true, "error": {"kind": "unavailable"}}),
+            json!({"status": "failed", "attempts": [{}], "error": {"kind": "unavailable", "outcome_uncertain": true}}),
+        ] {
+            let failure = provider_failure(&turn);
+            assert!(failure.outcome_unknown);
+            assert!(!failure.retryable);
+        }
     }
 
     #[test]

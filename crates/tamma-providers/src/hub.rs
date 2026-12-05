@@ -1132,6 +1132,7 @@ fn preview_route_switch(
     state: &HubState,
     spec: &SwitchRouteSpec,
     now: i64,
+    turn: Option<(&TurnSpec, &RoutingRequest)>,
 ) -> Result<SwitchPreview, HubError> {
     if spec.workflow_id.is_empty()
         || spec.workflow_id.len() > 128
@@ -1155,6 +1156,65 @@ fn preview_route_switch(
     };
     let mut chain = switch_chain(state, &request)?;
     let candidates = switch_candidates(state, &chain, &request, &spec.workflow_id, now);
+    // The configured ranking determines the action class. Reviewer ordering can add other
+    // models to that ranking for dispatch, so include those when comparing independence.
+    let review = turn
+        .map(|(spec, _)| {
+            (
+                spec.review_authors.as_slice(),
+                spec.review_author_models.as_slice(),
+            )
+        })
+        .or_else(|| {
+            route
+                .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
+                .map(|r| {
+                    (
+                        r.review_authors.as_slice(),
+                        r.review_author_models.as_slice(),
+                    )
+                })
+        })
+        .filter(|(accounts, _)| !accounts.is_empty());
+    let authors =
+        review.map(|(ids, models)| crate::roles::Authors::resolve(&state.registry, ids, models));
+    let independence = |id: &str, model: &str| {
+        let authors = authors.as_ref()?;
+        let account = state.registry.get(id)?;
+        let author_account = authors
+            .known
+            .iter()
+            .any(|a| a.account.instance_id.as_str().eq_ignore_ascii_case(id));
+        Some((
+            crate::roles::class_of(account, model, &authors.known),
+            author_account,
+        ))
+    };
+    let best_reviewer = if let Some((ids, models)) = review {
+        let review_request = turn.map_or(&request, |(_, request)| request);
+        let review_chain = state.resolve_turn_chain(review_request, None, ids, models, false)?;
+        switch_candidates(state, &review_chain, review_request, &spec.workflow_id, now)
+            .iter()
+            .filter(|d| d.hard_eligible())
+            .filter_map(|d| independence(&d.instance_id, &d.model))
+            .min()
+    } else {
+        None
+    };
+    let independent = |d: &CandidateDecision| {
+        best_reviewer.is_none_or(|best| {
+            independence(&d.instance_id, &d.model).is_some_and(|rank| rank <= best)
+        })
+    };
+    let enforce_independence = |d: &CandidateDecision| {
+        if independent(d) {
+            Ok(())
+        } else {
+            Err(HubError::conflict(
+                "A more independent reviewer is available. Choose that account or model.",
+            ))
+        }
+    };
     let eligible = |d: &&CandidateDecision| d.hard_eligible();
     let in_fallback = |d: &CandidateDecision| SwitchPreview {
         selection: sel_of(d),
@@ -1162,11 +1222,12 @@ fn preview_route_switch(
     };
     let Some(target) = &spec.target_instance_id else {
         let current = route
-            .filter(|r| r.request.role == request.role)
+            .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
             .and_then(|r| r.current.as_ref());
         return candidates
             .iter()
             .filter(eligible)
+            .filter(|d| independent(d))
             .find(|d| {
                 current.is_none_or(|c| {
                     !c.instance_id.eq_ignore_ascii_case(&d.instance_id) || c.model != d.model
@@ -1185,17 +1246,21 @@ fn preview_route_switch(
             model
         }
     });
-    if let Some(entry) = candidates.iter().find(|d| {
+    let mut matching = candidates.iter().filter(|d| {
         d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
-    }) {
-        return if entry.hard_eligible() {
-            Ok(in_fallback(entry))
-        } else {
-            Err(
-                HubError::conflict(format!("Switch target `{target}` cannot run now."))
-                    .with_data(json!({"exclusions": entry.exclusions})),
-            )
-        };
+    });
+    if let Some(first) = matching.next() {
+        let mut entries = std::iter::once(first).chain(matching);
+        if let Some(entry) = entries.clone().filter(eligible).find(|d| independent(d)) {
+            return Ok(in_fallback(entry));
+        }
+        if let Some(entry) = entries.find(eligible) {
+            enforce_independence(entry)?;
+        }
+        return Err(
+            HubError::conflict(format!("Switch target `{target}` cannot run now."))
+                .with_data(json!({"exclusions": first.exclusions})),
+        );
     }
     if !spec.allow_outside_fallback {
         return Err(HubError::conflict(format!(
@@ -1262,6 +1327,7 @@ fn preview_route_switch(
         ))
         .with_data(json!({"exclusions": target.exclusions})));
     }
+    enforce_independence(target)?;
     Ok(SwitchPreview {
         selection: sel_of(target),
         kind: SwitchKind::OutsideFallback,
@@ -5757,7 +5823,7 @@ impl ProviderHub {
     /// Read-only admission preview for the governing caller.
     pub fn preview_switch(&self, spec: &SwitchRouteSpec) -> Result<SwitchPreview, HubError> {
         self.recheck_stale();
-        preview_route_switch(&self.lock().state, spec, self.now())
+        preview_route_switch(&self.lock().state, spec, self.now(), None)
     }
 
     /// Set the route's next safe turn. Persist the switch and its context atomically; a live
@@ -5765,7 +5831,7 @@ impl ProviderHub {
     pub fn switch_route(&self, spec: SwitchRouteSpec) -> Result<Value, HubError> {
         let now = self.now();
         let mut inner = self.lock();
-        let preview = preview_route_switch(&inner.state, &spec, now)?;
+        let preview = preview_route_switch(&inner.state, &spec, now, None)?;
         if spec
             .authorized_kind
             .is_some_and(|kind| kind != preview.kind)
@@ -5994,11 +6060,9 @@ impl ProviderHub {
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         // No ranking is saved for this kind of work: never pick an account on the person's
         // behalf. The caller asks (Settings → Agents → Roles).
-        if !spec.strict_pin {
-            if let Some(e) = self.ranking_error(&req) {
-                return Err(e);
-            }
-        }
+        let ranking_error = (!spec.strict_pin)
+            .then(|| self.ranking_error(&req))
+            .flatten();
         // Try again's check runs on the pinned account alone, whatever the rankings say.
         let fallback = match (&spec.model, spec.strict_pin) {
             (Some(pin), true) => Some(ProviderChain {
@@ -6010,7 +6074,8 @@ impl ProviderHub {
                 .map_err(|e| HubError::internal(format!("try again chain: {e}")))?],
                 policy: Default::default(),
             }),
-            _ => self.default_chain(&req),
+            _ if ranking_error.is_none() => self.default_chain(&req),
+            _ => None,
         };
         // A pinned turn names a live account and a model that account discovered; an empty
         // model is the account's own default. The pin holds for the first admission only: once
@@ -6044,20 +6109,34 @@ impl ProviderHub {
             .state
             .pending_switches
             .get(&spec.workflow_id)
-            .filter(|p| p.matches_turn(&spec, &req))
+            .filter(|p| {
+                p.matches_turn(&spec, &req)
+                    || (spec.project_id.as_ref() == Some(&p.project_id)
+                        && p.stage_id.is_some()
+                        && spec.stage_id.is_some()
+                        && p.stage_id != spec.stage_id)
+            })
             .cloned();
-        let unenforcing =
-            self.restriction_gate(&spec, &req, fallback.as_ref(), pending.as_ref())?;
+        let restriction = self.restriction_gate(
+            &spec,
+            &req,
+            fallback.as_ref(),
+            pending.as_ref().filter(|p| p.matches_turn(&spec, &req)),
+        );
         let offer = self.offers_switch(&spec);
         let strict = spec.strict_pin && spec.model.is_some();
         // A fast decision's model sizing never swaps a reviewer back onto the author's model,
         // nor a pinned turn off the model it was pinned to.
-        let hint =
-            if is_review(&spec) || spec.strict_pin || spec.model.is_some() || pending.is_some() {
-                None
-            } else {
-                self.model_hint(&spec.workflow_id, &req, &task, false)
-            };
+        let hint = if ranking_error.is_some()
+            || is_review(&spec)
+            || spec.strict_pin
+            || spec.model.is_some()
+            || pending.is_some()
+        {
+            None
+        } else {
+            self.model_hint(&spec.workflow_id, &req, &task, false)
+        };
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
@@ -6088,6 +6167,33 @@ impl ProviderHub {
                         spec.workflow_id
                     )));
                 }
+                // A pending pick authorizes one matching boundary. Persist its removal
+                // even if admission fails or ordinary routing runs on a different account.
+                let taken = if attempts.is_empty()
+                    && pending.as_ref().is_some_and(|p| {
+                        inner
+                            .state
+                            .pending_switches
+                            .get(&spec.workflow_id)
+                            .is_some_and(|stored| stored.id == p.id)
+                    }) {
+                    inner.state.pending_switches.remove(&spec.workflow_id)
+                } else {
+                    None
+                };
+                if let Some(taken) = &taken {
+                    if let Err(error) = self.save(inner) {
+                        inner
+                            .state
+                            .pending_switches
+                            .insert(spec.workflow_id.clone(), taken.clone());
+                        return Err(error);
+                    }
+                }
+                if let Some(error) = ranking_error {
+                    return Err(error);
+                }
+                let unenforcing = restriction.as_ref().map_err(Clone::clone)?;
                 macro_rules! episode_input {
                     ($pin:expr) => {
                         EpisodeInput {
@@ -6110,13 +6216,8 @@ impl ProviderHub {
                         }
                     };
                 }
-                let pending_here = pending.as_ref().filter(|pending| {
-                    attempts.is_empty()
-                        && inner
-                            .state
-                            .pending_switches
-                            .get(&spec.workflow_id)
-                            .is_some_and(|stored| stored.id == pending.id)
+                let pending_here = taken.as_ref().filter(|pending| {
+                    pending.matches_turn(&spec, &req)
                         && preview_route_switch(
                             &inner.state,
                             &SwitchRouteSpec {
@@ -6132,21 +6233,22 @@ impl ProviderHub {
                                 context: None,
                             },
                             now,
+                            Some((&spec, &req)),
                         )
                         .is_ok_and(|p| p.kind == pending.kind)
                 });
                 let switched_pin = pending_here
                     .map(|p| (p.selection.instance_id.as_str(), p.selection.model.as_str()));
-                let mut e = match inner.state.episode(
+                let (mut e, dispatched_switch) = match inner.state.episode(
                     now,
                     &episode_input!(switched_pin
                         .or_else(|| pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str())))),
                 ) {
-                    Ok(e) => e,
+                    Ok(e) => (e, switched_pin.is_some()),
                     // The pinned account cannot run now (out of quota, signed out, over
                     // budget): this turn follows the configured order instead of failing.
                     Err(_) if switched_pin.is_some() => {
-                        inner.state.episode(now, &episode_input!(None))?
+                        (inner.state.episode(now, &episode_input!(None))?, false)
                     }
                     Err(err) if pin.is_some() && !spec.strict_pin => {
                         pin_fallback = Some(json!({
@@ -6155,7 +6257,7 @@ impl ProviderHub {
                             "reason": pin_exclusion(&err),
                         }));
                         pin = None;
-                        inner.state.episode(now, &episode_input!(None))?
+                        (inner.state.episode(now, &episode_input!(None))?, false)
                     }
                     Err(err) => return Err(err),
                 };
@@ -6165,8 +6267,10 @@ impl ProviderHub {
                         h.report_change(self.decisions.as_ref());
                     }
                 }
-                if let Some(route) = inner.state.routes.get_mut(&spec.workflow_id) {
-                    route.stage_id.clone_from(&spec.stage_id);
+                if !dispatched_switch && pin.is_none() {
+                    if let Some(route) = inner.state.routes.get_mut(&spec.workflow_id) {
+                        route.stage_id.clone_from(&spec.stage_id);
+                    }
                 }
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
@@ -6348,9 +6452,10 @@ impl ProviderHub {
                     now,
                 );
                 let applied_switch = pending_here.filter(|pending| {
-                    selection
-                        .instance_id
-                        .eq_ignore_ascii_case(&pending.selection.instance_id)
+                    dispatched_switch
+                        && selection
+                            .instance_id
+                            .eq_ignore_ascii_case(&pending.selection.instance_id)
                         && selection.model == pending.selection.model
                 });
                 if let Some(pending) = applied_switch {
@@ -6419,31 +6524,34 @@ impl ProviderHub {
                         "attempts": attempts,
                     }));
                 }
-                let mut route_before = None;
-                if let Some(route) = inner
-                    .state
-                    .routes
-                    .get_mut(&spec.workflow_id)
-                    .filter(|_| applied_switch.is_some())
-                {
-                    route_before = Some(route.clone());
-                    route.suspended = None;
-                    route.current = Some(selection.clone());
-                    route.one_turn = true;
-                    route.picked = false;
-                    route.via_failover = false;
-                }
-                let consumed = applied_switch
-                    .and_then(|_| inner.state.pending_switches.remove(&spec.workflow_id));
+                let route_before = applied_switch.map(|_| {
+                    inner.state.routes.insert(
+                        spec.workflow_id.clone(),
+                        WorkflowRoute {
+                            review_authors: spec.review_authors.clone(),
+                            review_author_models: spec.review_author_models.clone(),
+                            one_turn: true,
+                            picked: false,
+                            workflow_id: spec.workflow_id.clone(),
+                            request: req.clone(),
+                            task: task.clone(),
+                            project_id: spec.project_id.clone(),
+                            chain_id: e.chain_id.clone(),
+                            chain_revision: e.chain_revision,
+                            current: Some(selection.clone()),
+                            via_failover: false,
+                            manual_model: true,
+                            suspended: None,
+                            stage_id: spec.stage_id.clone(),
+                        },
+                    )
+                });
                 if let Err(error) = self.save(inner) {
-                    if let Some(consumed) = consumed {
-                        inner
-                            .state
-                            .pending_switches
-                            .insert(spec.workflow_id.clone(), consumed);
-                    }
-                    if let Some(route) = route_before {
-                        inner.state.routes.insert(spec.workflow_id.clone(), route);
+                    if let Some(previous) = route_before {
+                        inner.state.routes.remove(&spec.workflow_id);
+                        if let Some(route) = previous {
+                            inner.state.routes.insert(spec.workflow_id.clone(), route);
+                        }
                     }
                     let _ = inner.attempts.finish(&fence);
                     inner.state.cost.release(&fence.attempt_id);

@@ -2810,3 +2810,28 @@ fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() 
         ],
     );
 }
+
+#[test]
+fn an_uncertain_tool_turn_stays_parked_across_drives_and_restart() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+    wf.devrun_drive(&id).unwrap();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+}
