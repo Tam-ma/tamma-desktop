@@ -658,6 +658,16 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
     assert!(!mcp_path.exists(), "removed with the session");
 
     let mut no_resume = TurnRequest::new("wf", "a", "m", "x");
+    let driver = ClaudeDriver::new().with_limits(SessionLimits::default());
+    let sink = Arc::new(CollectingSink::new());
+    let failure = driver
+        .fork_session(&ctx, &no_resume, &TurnExecutionContext::new(sink.clone()))
+        .unwrap_err();
+    assert!(failure.message.contains("native session"));
+    assert!(matches!(
+        sink.events().last(),
+        Some(TurnEvent::TurnFailed(_))
+    ));
     no_resume.fork_session = true;
     assert!(ClaudeDriver::new().prepare(&ctx, &no_resume).is_err());
     assert!(ClaudeDriver::new()

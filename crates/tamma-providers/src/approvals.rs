@@ -7797,7 +7797,7 @@ mod review_pr320_round4 {
         assert!(!no_checkout.has_checkout);
         assert!(no_checkout.automated_labels().is_empty());
         assert!(no_checkout.entry("test.run").is_none());
-        let note = no_checkout.render();
+        let note = high_dial.environment_facts_note(None);
         assert!(note.contains("no checkout"), "{note}");
         assert!(note.contains("Runs automatically: none."), "{note}");
         let read_req = req("Read", json!({ "file_path": repo.root.join("src/a.rs") }));

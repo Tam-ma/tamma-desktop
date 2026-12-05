@@ -621,6 +621,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = dir.path();
         let baseline = LogBaseline::before_launch(g.to_path_buf());
+        assert_eq!(baseline.folder(), g);
         assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Unknown);
         // Another process's log never counts, even one that says the right thing.
         write_log(g, 42420, FILE_LINE);

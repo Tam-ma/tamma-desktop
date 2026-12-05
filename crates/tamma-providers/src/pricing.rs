@@ -431,6 +431,7 @@ mod tests {
         .unwrap();
         let p = Pricing::load(dir.path()).unwrap();
         let r = p.resolve("claude-sonnet-4-5").unwrap();
+        assert_eq!(p.overrides()[0].model, "claude-sonnet-4-5");
         assert_eq!(r.source, PriceSource::Override);
         assert_eq!(r.prices.input, Some(1.0));
         std::fs::write(
