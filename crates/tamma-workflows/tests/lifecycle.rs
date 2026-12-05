@@ -125,16 +125,27 @@ fn typed_escalations_and_human_recovery() {
     for _ in 0..3 {
         h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
     }
-    // Invalid producer output keeps repairing past the old 3-attempt cap until valid.
+    // The initial output and both repair turns are invalid.
     let s = start(&wf, "adl.triage");
-    common::assert_ended(&common::status(&wf, s["workflow_id"].as_str().unwrap()));
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "ValidationExhausted", "{task}");
+    assert!(task["subject"]["evidence"]["violations"].is_array());
     let triage_calls: Vec<_> = h
         .agent
         .calls()
         .into_iter()
         .filter(|c| c.document_type == K::TriageDecision)
         .collect();
-    assert_eq!(triage_calls.len(), 4);
+    assert_eq!(triage_calls.len(), 3);
+    assert_eq!(h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED").len(), 2);
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Try again."}),
+    );
+    common::assert_ended(&status(&wf, id));
 
     // Ambiguity above threshold with concrete ambiguities routes through clarification so the
     // person sees the exact questions (and explicit person rejection still ends the workflow).

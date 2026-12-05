@@ -395,6 +395,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target,
+                metadata: None,
             },
             || {
                 let (after, comment_id) = self.with_api(&account, None, |api| {
