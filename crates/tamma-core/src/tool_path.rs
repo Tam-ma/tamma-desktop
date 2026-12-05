@@ -1000,13 +1000,19 @@ struct FolderFacts {
     writable_by_others: bool,
 }
 
+type FolderFactsCache =
+    std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (std::time::Instant, FolderFacts)>>>;
+
 /// [`FolderFacts`] for `dir`, read again when older than [`FOLDER_FACTS_AGE`].
 fn folder_facts(dir: &Path) -> FolderFacts {
+    static CACHE: FolderFactsCache = std::sync::Mutex::new(None);
+    folder_facts_in(dir, &CACHE)
+}
+
+fn folder_facts_in(dir: &Path, cache: &FolderFactsCache) -> FolderFacts {
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use std::time::Instant;
-    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, FolderFacts)>>> = Mutex::new(None);
-    if let Some((at, facts)) = CACHE
+    if let Some((at, facts)) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -1026,7 +1032,7 @@ fn folder_facts(dir: &Path) -> FolderFacts {
     if facts.real.is_none() {
         return facts;
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() >= 4096 {
         cache.retain(|_, (at, _)| at.elapsed() < FOLDER_FACTS_AGE);
@@ -2072,9 +2078,14 @@ mod tests {
         // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
         write_exec(
             &shell,
-            "#!/bin/sh\necho 'profile says hi'\nPATH=/home/dev/.local/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+            "#!/bin/sh\necho 'profile says hi'\nPATH=\"$FIXTURE_TOOLS\":/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
         );
-        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(5));
+        let got = login_shell_path(
+            &shell,
+            tmp.path(),
+            &[("FIXTURE_TOOLS", "/home/dev/.local/bin".into())],
+            Duration::from_secs(5),
+        );
         assert_eq!(
             got,
             LoginShell::Found("/home/dev/.local/bin:/usr/bin".into())
@@ -3139,6 +3150,19 @@ mod manager_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_node_folder_containing_the_path_separator_leaves_the_callers_path_intact() {
+        let tmp = neutral_tempdir();
+        let folder = dir(&tmp.path().canonicalize().unwrap().join("node:tools"));
+        file(&folder.join("node"));
+        let inherited = "/usr/bin:/bin";
+        assert_eq!(
+            with_own_node_first(inherited, &folder.join("tool"), &[]),
+            inherited
+        );
+    }
+
     /// The app (or the daemon) was started before fnm or nvm-windows was installed: their
     /// folders are read from the registry, never from this process alone.
     #[test]
@@ -3391,3 +3415,7 @@ mod windows_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tool_cache_recovery.rs"]
+mod tool_cache_recovery;

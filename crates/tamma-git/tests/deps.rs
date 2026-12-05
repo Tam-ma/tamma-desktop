@@ -521,7 +521,11 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
                 ("yarn.lock", "__metadata:\n  version: 8\n"),
             ],
             ".yarn/install-state.gz",
-            b"\x1f\x8b\x08\x00fake-gzip-header".as_slice(),
+            // A complete gzip stream containing a fixture payload.
+            &[
+                31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 203, 172, 40, 41, 45, 74, 5, 0, 238, 64,
+                229, 5, 7, 0, 0, 0,
+            ][..],
             Ecosystem::YarnBerry,
         ),
         (
@@ -700,6 +704,21 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         .unwrap()
         .file_type()
         .is_symlink());
+
+    // Checkpoints keep ordinary untracked files but omit the provisioner's link.
+    let notes = linked.worktree_path.join("notes.txt");
+    std::fs::write(&notes, "retain").unwrap();
+    let snapshot = ws_link.snapshot(&linked.worktree_path).unwrap();
+    let names = ws_link
+        .git()
+        .cmd(&linked.worktree_path)
+        .args(["ls-tree", "--name-only", &snapshot.tree])
+        .run()
+        .unwrap()
+        .text();
+    assert!(names.lines().any(|name| name == "notes.txt"));
+    assert!(!names.lines().any(|name| name == "node_modules"));
+    std::fs::remove_file(notes).unwrap();
 
     // Removing the linked worktree leaves the original checkout's node_modules intact!
     ws_link
@@ -2926,3 +2945,6 @@ fn yarn_plugin_and_release_hashing_fails_closed_on_symlinks() {
         None
     );
 }
+
+#[path = "deps/share_errors.rs"]
+mod share_errors;

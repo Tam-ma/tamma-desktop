@@ -916,6 +916,24 @@ const SNAPSHOT_JS: &str = r##"(() => {
   return nodes;
 })()"##;
 
+fn attach_new_target(cdp: &mut CdpClient) -> Result<(String, String)> {
+    let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
+    let target_id = created["targetId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
+        .to_owned();
+    let attached = cdp.send(
+        None,
+        "Target.attachToTarget",
+        json!({"targetId": target_id, "flatten": true}),
+    )?;
+    let session_id = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
+        .to_owned();
+    Ok((target_id, session_id))
+}
+
 impl BrowserBackend for HeadlessChromiumBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::HeadlessChromium
@@ -979,20 +997,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
         // `process` is a Drop guard: any `?` below terminates the whole Chromium process group.
         let (process, mut cdp) = spawn_and_wait_cdp(bin, &profile.dir, viewport)?;
 
-        let created = cdp.send(None, "Target.createTarget", json!({"url": "about:blank"}))?;
-        let target_id = created["targetId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.createTarget missing targetId"))?
-            .to_owned();
-        let attached = cdp.send(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target_id, "flatten": true}),
-        )?;
-        let session_id = attached["sessionId"]
-            .as_str()
-            .ok_or_else(|| CuError::internal("CDP Target.attachToTarget missing sessionId"))?
-            .to_owned();
+        let (target_id, session_id) = attach_new_target(&mut cdp)?;
         cdp.send(Some(&session_id), "Page.enable", json!({}))?;
         cdp.send(Some(&session_id), "Runtime.enable", json!({}))?;
         cdp.send(Some(&session_id), "Log.enable", json!({}))?;
@@ -1122,8 +1127,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn click(&self, tab: &str, node: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
+        let node_json = Value::from(node).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -1156,10 +1160,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn type_text(&self, tab: &str, node: &str, text: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let text_json =
-            serde_json::to_string(text).map_err(|_| CuError::invalid("invalid input text"))?;
+        let node_json = Value::from(node).to_string();
+        let text_json = Value::from(text).to_string();
         // Step 1: focus & select existing text so CDP Input.insertText replaces it natively
         // (working transparently with React/Vue/Svelte controlled inputs and native inputs).
         let prep_script = format!(
@@ -1278,10 +1280,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let value_json =
-            serde_json::to_string(value).map_err(|_| CuError::invalid("invalid select value"))?;
+        let node_json = Value::from(node).to_string();
+        let value_json = Value::from(value).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');

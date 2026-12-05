@@ -105,3 +105,113 @@ fn simulator_capabilities_match_default_device_operations() {
     assert!(frames.is_empty() && signals.is_empty());
     assert_eq!(sim.link_latency_ms(), None);
 }
+
+#[derive(Debug)]
+struct OfflineAdapter;
+
+impl tamma_computer_use::device::DeviceBackend for OfflineAdapter {
+    fn name(&self) -> String {
+        "fixture".into()
+    }
+    fn host_id(&self) -> String {
+        "local".into()
+    }
+    fn capabilities(&self) -> tamma_computer_use::device::DeviceCapabilities {
+        tamma_computer_use::device::DeviceCapabilities {
+            backend: "fixture".into(),
+            host_id: "local".into(),
+            available: false,
+            reason: None,
+            frames: false,
+            snapshot: false,
+            input: false,
+            deep_link: false,
+            screenshot: false,
+            recording: false,
+        }
+    }
+    fn list(
+        &self,
+    ) -> tamma_computer_use::Result<Vec<tamma_computer_use::device::DeviceDescriptor>> {
+        Ok(vec![])
+    }
+    fn open(
+        &self,
+        _: &str,
+    ) -> tamma_computer_use::Result<tamma_computer_use::device::backend::OpenedDevice> {
+        Err(tamma_computer_use::CuError::unavailable("offline"))
+    }
+}
+
+impl BrowserBackend for OfflineAdapter {
+    fn kind(&self) -> BackendKind {
+        BackendKind::ExtensionTab
+    }
+    fn capabilities(&self) -> tamma_computer_use::browser::BackendCapabilities {
+        let mut caps = UnattachedBackend::new(self.kind()).capabilities();
+        caps.reason = None;
+        caps
+    }
+    fn open_tab(
+        &self,
+        _: tamma_computer_use::browser::backend::TabTarget<'_>,
+    ) -> tamma_computer_use::Result<String> {
+        Err(tamma_computer_use::CuError::unavailable("offline"))
+    }
+    fn close_tab(&self, _: &str) {}
+    fn document(
+        &self,
+        _: &str,
+    ) -> tamma_computer_use::Result<tamma_computer_use::browser::backend::DocumentInfo> {
+        Err(tamma_computer_use::CuError::unavailable("offline"))
+    }
+}
+
+#[test]
+fn offline_adapter_without_a_reason_reports_the_broker_default() {
+    use std::sync::Arc;
+    use tamma_computer_use::{
+        device::DeviceBackend, memory_sink, Backends, CallContext, NativeRuntime, RuntimeConfig,
+    };
+    let adapter = Arc::new(OfflineAdapter);
+    assert!(
+        DeviceBackend::deep_link(adapter.as_ref(), "d", "fixture://local")
+            .unwrap_err()
+            .message
+            .contains("deep_link")
+    );
+    assert!(DeviceBackend::screenshot(adapter.as_ref(), "d")
+        .unwrap_err()
+        .message
+        .contains("screenshot"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = RuntimeConfig::new(dir.path().into());
+    cfg.backends = Backends {
+        browser: vec![adapter.clone()],
+        devices: vec![adapter],
+        ..Backends::platform_default()
+    };
+    let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+    assert_eq!(
+        rt.devices
+            .open("t", "fixture", "local", "d", None)
+            .unwrap_err()
+            .message,
+        "backend unavailable"
+    );
+    for (method, args) in [
+        (
+            "browser.session.open",
+            json!({"thread_id":"t","backend":"extension_tab"}),
+        ),
+        (
+            "browser.external.grant",
+            json!({"thread_id":"t","backend":"extension_tab","tab_id":"T1","origin":"https://example.invalid","approved_by_human":true}),
+        ),
+    ] {
+        let err = rt
+            .dispatch(method, &args, &CallContext::human(""))
+            .unwrap_err();
+        assert_eq!(err.message, "extension_tab is unavailable");
+    }
+}

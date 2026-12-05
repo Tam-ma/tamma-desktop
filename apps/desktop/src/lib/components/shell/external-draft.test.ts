@@ -24,8 +24,7 @@ it.each(["Ignore", "Put it in the message box"])("handles %s without starting a 
   expect(daemon.state.workflowRuns).toEqual({});
 });
 
-// BUG: the message box uses the live default project, but staging a link requires an explicitly selected project.
-it.fails("stages an accepted link in the active projectless chat", async () => {
+it("stages an accepted link in the active projectless chat", async () => {
   daemon.state.activeProjectId = null;
   daemon.state.live = { state: "connected", daemon: null, reason: null };
   daemon.connection.phase = "connected";

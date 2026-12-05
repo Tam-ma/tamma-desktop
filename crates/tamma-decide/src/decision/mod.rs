@@ -1443,3 +1443,7 @@ where
         (self.0)(event);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/audit_sink.rs"]
+mod audit_sink;

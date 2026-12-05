@@ -328,3 +328,7 @@ mod tests {
         assert_eq!(d.lookup("dev"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/interrupted_digests.rs"]
+mod interrupted_digests;

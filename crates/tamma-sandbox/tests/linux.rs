@@ -814,3 +814,29 @@ fn backend_level_matches_the_public_backend_kind() {
         assert_eq!(b.kind(), expected);
     }
 }
+
+#[test]
+fn scratch_working_directory_and_caller_environment_reach_the_linux_command() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let mut cmd = sb
+        .command(
+            &fx.policy(),
+            Path::new("/bin/sh"),
+            ["-c", "printf '%s' \"$AUDIT_VALUE\" > result"],
+        )
+        .unwrap();
+    cmd.current_dir(&fx.scratch)
+        .env("AUDIT_VALUE", "from caller");
+    assert!(cmd
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        std::fs::read(fx.scratch.join("result")).unwrap(),
+        b"from caller"
+    );
+}

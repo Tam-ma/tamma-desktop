@@ -79,6 +79,12 @@ fn kotlin_files(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+fn rewrite_kotlin_file(path: &Path) -> Result<(), String> {
+    let source = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let fixed = fix_kotlin(&source)?;
+    fs::write(path, fixed).map_err(|error| error.to_string())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     uniffi::uniffi_bindgen_main();
@@ -92,11 +98,7 @@ fn main() -> ExitCode {
     let mut files = Vec::new();
     kotlin_files(Path::new(&out_dir), &mut files);
     for file in files {
-        let fixed = fs::read_to_string(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|src| fix_kotlin(&src))
-            .and_then(|fixed| fs::write(&file, fixed).map_err(|e| e.to_string()));
-        if let Err(e) = fixed {
+        if let Err(e) = rewrite_kotlin_file(&file) {
             eprintln!("{}: {e}", file.display());
             return ExitCode::FAILURE;
         }
@@ -109,7 +111,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn sample() -> String {
+    pub(super) fn sample() -> String {
         format!(
             "interface I {{\n    {close}\n}}\n{err}class C {{ override {close} }}\n",
             close = KOTLIN_FIXUPS[1].1,
@@ -144,5 +146,34 @@ mod tests {
             Some("kotlin")
         );
         assert_eq!(arg_value(&args, "--out-dir", "-o").as_deref(), Some("/x"));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    #[test]
+    fn unreadable_and_unwritable_kotlin_outputs_report_the_io_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KOTLIN_FILE);
+        let error = fs::read_to_string(&path).unwrap_err();
+        assert_eq!(rewrite_kotlin_file(&path).unwrap_err(), error.to_string());
+        let src = tests::sample();
+        fs::write(&path, &src).unwrap();
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        // Privileged Unix processes can write a read-only file.
+        if let Err(error) = fs::OpenOptions::new().write(true).open(&path) {
+            assert_eq!(rewrite_kotlin_file(&path).unwrap_err(), error.to_string());
+            assert_eq!(fs::read_to_string(&path).unwrap(), src);
+        }
+        fs::set_permissions(&path, writable).unwrap();
+        rewrite_kotlin_file(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            fix_kotlin(&src).unwrap()
+        );
     }
 }

@@ -563,3 +563,28 @@ fn command_shape_redacts_secrets_paths_cwd_and_nonconforming_options() {
         assert!(!ser.contains("alice") && !ser.contains("secret"));
     }
 }
+
+#[test]
+fn malformed_documentation_examples_report_the_specific_form_and_example() {
+    for positive in [true, false] {
+        let mut spec = everyday_fixture_spec();
+        let total = spec.forms.len();
+        let form = &mut spec.forms[0];
+        let id = form.id.clone();
+        let examples = if positive {
+            &mut form.examples.matches
+        } else {
+            &mut form.examples.not_match
+        };
+        examples.push("ls 'notes".into());
+        let map =
+            CommandMap::from_spec(spec, shipped_matrix()).expect("valid map with one bad example");
+        assert_eq!(map.form_count(), total - 1);
+        let [dropped] = map.dropped_forms() else {
+            panic!("expected one diagnostic")
+        };
+        assert_eq!(dropped.index, 0);
+        assert_eq!(dropped.form_id.as_deref(), Some(id.as_str()));
+        assert_eq!(dropped.reason, "example `ls 'notes` does not parse");
+    }
+}

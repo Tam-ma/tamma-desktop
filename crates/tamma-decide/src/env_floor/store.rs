@@ -90,7 +90,7 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
         .ok_or_else(|| "the labels file has no folder".to_owned())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{LABELS_FILE}.{}.tmp", uuid::Uuid::now_v7()));
-    let write_and_rename = || -> std::io::Result<()> {
+    let write_and_rename = || -> Result<(), String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -98,17 +98,24 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
+        // The helper owns the file and closes it before the rename.
+        write_temporary_labels(opts.open(&tmp), &bytes)?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
     };
     if let Err(e) = write_and_rename() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+        return Err(e);
     }
     Ok(clean)
+}
+
+fn write_temporary_labels(
+    opened: std::io::Result<std::fs::File>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut file = opened.map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 fn read_small(path: &Path) -> Option<String> {
@@ -239,3 +246,7 @@ pub fn kube_current_context() -> Option<String> {
         .filter_map(|p| read_small(p))
         .find_map(|t| kube_from(&t).1)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/temporary_labels.rs"]
+mod temporary_labels;

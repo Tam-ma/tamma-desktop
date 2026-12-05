@@ -638,26 +638,35 @@ fn labels_round_trip_and_bad_files_mean_prod() {
 }
 
 #[test]
-fn failed_label_replacement_removes_temporary_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(LABELS_FILE);
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("keep"), b"blocker").unwrap();
+fn long_database_options_resolve_the_same_named_read_target_as_separate_arguments() {
+    for command in [
+        "mysql --host=sample.test --port=3306 --execute='show tables'",
+        "mysql --host sample.test --port 3306 --execute 'show tables'",
+        "psql --host=sample.test --port=5432 --command='select 1'",
+        "psql --host sample.test --port 5432 --command 'select 1'",
+    ] {
+        assert_eq!(
+            hits(command),
+            one(A::DbRead, TargetKind::Db, Some("sample.test")),
+            "{command}"
+        );
+    }
+}
 
-    let labels = EnvLabels {
-        targets: vec![EnvLabel {
-            kind: TargetKind::Kube,
-            name: "prod-eu".into(),
-            environment: E::Prod,
-            read_only_role: false,
-            redacting: false,
-        }],
-    };
-    assert!(save_labels(&path, &labels).is_err());
-
-    let entries: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(entries, vec![std::ffi::OsString::from(LABELS_FILE)]);
+#[test]
+fn conditional_floor_cells_publish_both_outcomes_and_the_controlling_fact() {
+    for (action, condition, preferred, fallback) in [
+        (A::ObserveRead, Redacting, Auto, Human),
+        (A::Shell, ReadOnlyRole, Human, Never),
+        (A::DbRead, ReadOnlyRole, Auto, Human),
+        (A::DbWrite, DeployFlow, Human, Never),
+    ] {
+        let cell = when(condition, preferred, fallback);
+        assert_eq!(cell.when, Some((condition, preferred)));
+        assert_eq!(cell.otherwise, floor(action, E::Prod, none()));
+        assert_eq!(FLOOR[action.index()][E::Prod.index()], cell);
+        let local = plain(floor(action, E::Local, none()));
+        assert_eq!(local.when, None);
+        assert_eq!(local.otherwise, Auto);
+    }
 }

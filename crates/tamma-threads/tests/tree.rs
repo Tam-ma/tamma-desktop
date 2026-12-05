@@ -79,7 +79,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
     fx.factory.account("claude-work").next_turn(outcome(
-        r#"Done. {"documents": [{"type": "plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
+        r#"Done. {"documents": [{"type": "plan", "document_id":"ledger-plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
     ));
     ok(&t, "thread.drive", json!({"thread_id": child}));
     assert_eq!(state(&t, &child), "completed");
@@ -101,6 +101,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(m["replayed"], false);
     assert_eq!(m["documents"].as_array().unwrap().len(), 1);
     assert_eq!(m["documents"][0]["type"], "plan");
+    assert_eq!(m["documents"][0]["ref"], "ledger-plan");
     assert!(m["diff"]["files"]
         .as_array()
         .unwrap()
@@ -1520,6 +1521,21 @@ fn the_project_threads_children_never_share_its_orch_worktree() {
     assert_eq!(project["workspace_mode"], "orch", "{project}");
     assert_eq!(project["workspace_state"], "ready", "{project}");
     let orch = project["worktree_path"].as_str().unwrap().to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id":project["thread_id"],"text":"Summarize the plan"}),
+    );
+    ok(
+        &t,
+        "thread.drive",
+        json!({"thread_id":project["thread_id"]}),
+    );
+    let requests = fx.factory.account("claude-work").requests();
+    let request = requests.last().unwrap();
+    assert_eq!(request.workflow_id, project["thread_id"].as_str().unwrap());
+    assert!(request.input.contains("Summarize the plan"));
+    assert_eq!(state(&t, project["thread_id"].as_str().unwrap()), "idle");
     // Even an explicit `shared` child gets its own checkout, stacked on the orch worktree.
     let d = ok(
         &t,
@@ -1749,3 +1765,6 @@ fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
     assert!(handoff.contains("One changed line."));
     assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
 }
+
+#[path = "unit/panel_receipts.rs"]
+mod panel_receipts;

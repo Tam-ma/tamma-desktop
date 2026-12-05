@@ -195,12 +195,11 @@
           {/if}
         </div>
       {/if}
-
-      {#if error}
-        <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
-          {error}
-        </p>
-      {/if}
+    {/if}
+    {#if error}
+      <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+        {error}
+      </p>
     {/if}
   </div>
 
