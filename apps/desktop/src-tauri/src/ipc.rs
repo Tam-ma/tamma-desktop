@@ -409,6 +409,9 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
     match choice {
         Some(QuitChoice::Background) => {
             link.quit_dismissed();
+            let _ = app
+                .state::<BridgeState>()
+                .apply(&app, LifecycleEvent::WindowCloseRequested);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.hide();
             }
@@ -509,10 +512,10 @@ pub fn set_close_behavior<R: Runtime>(
         .and_then(|()| {
             std::fs::write(
                 dir.join("background-on-close"),
-                if behavior == CloseBehavior::Background {
-                    "on"
-                } else {
-                    "off"
+                match behavior {
+                    CloseBehavior::Background => "on",
+                    CloseBehavior::Quit => "off",
+                    CloseBehavior::Platform => "platform",
                 },
             )
         })
@@ -641,6 +644,51 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quit_prompt_background_updates_shell_info() {
+        let app = tauri::test::mock_builder()
+            .manage(Arc::new(DaemonLink::default()))
+            .manage(BridgeState::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<BridgeState>();
+        for event in [LifecycleEvent::BeginConnect, LifecycleEvent::DaemonAttached] {
+            state.apply(app.handle(), event).unwrap();
+        }
+        assert_eq!(shell_info(state).lifecycle, LifecycleState::Ready);
+
+        tauri::async_runtime::block_on(quit_ui(app.handle().clone(), Some(QuitChoice::Background)));
+
+        assert_eq!(
+            shell_info(app.state::<BridgeState>()).lifecycle,
+            LifecycleState::Background
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn platform_setting_replaces_a_saved_quit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().to_owned()),
+        );
+        let app = tauri::test::mock_builder()
+            .manage(BridgeState::default())
+            .build(context)
+            .unwrap();
+        let reloaded = BridgeState::default();
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Quit).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Quit);
+
+        set_close_behavior(app.handle().clone(), app.state(), CloseBehavior::Platform).unwrap();
+        reloaded.load_preferences(app.handle());
+        assert_eq!(reloaded.close_behavior(), CloseBehavior::Platform);
+    }
 
     #[test]
     fn only_one_forced_exit_timer_starts() {
