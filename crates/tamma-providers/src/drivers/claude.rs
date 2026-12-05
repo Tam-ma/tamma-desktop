@@ -463,10 +463,13 @@ impl Wire for StreamJsonWire {
     }
 
     fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value {
+        // Tamma never turns the sandbox off for one command: an allowed request runs without
+        // the flag that asked for it (`shell.run.unsandboxed`).
+        let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
-            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": req.input}),
+            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
             ApprovalDecision::AllowSession => {
-                let mut r = json!({"behavior": "allow", "updatedInput": req.input});
+                let mut r = json!({"behavior": "allow", "updatedInput": input});
                 if let Some(s) = &req.suggestions {
                     r["updatedPermissions"] = s.clone();
                 }
@@ -671,6 +674,14 @@ impl Wire for BridgeWire {
             ApprovalDecision::Deny { reason } => {
                 f["behavior"] = json!("deny");
                 f["message"] = json!(reason);
+            }
+        }
+        // The bridge runs an allowed tool with the input it asked with, unless told otherwise:
+        // a request to turn the sandbox off runs without that flag (`shell.run.unsandboxed`).
+        if decision.is_allow() {
+            let input = crate::approvals::without_sandbox_escape(&req.input);
+            if input != req.input {
+                f["updatedInput"] = input;
             }
         }
         f

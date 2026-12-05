@@ -661,6 +661,7 @@ fn safe_action_label(action_id: Option<&str>) -> String {
         "fs.write.agent_permissions" => "Edit agent permission files".into(),
         "shell.run" => "Run a command".into(),
         "shell.run.elevated" => "Run an administrator command".into(),
+        "shell.run.unsandboxed" => "Run a command without the sandbox".into(),
         "shell.run.sandboxed" => "Run a sandboxed command".into(),
         "test.run" => "Run tests".into(),
         "git.read" => "Check repository state".into(),
