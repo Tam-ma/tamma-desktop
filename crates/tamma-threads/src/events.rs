@@ -61,7 +61,7 @@ pub fn store_request(e: &ThreadEvent) -> std::result::Result<tamma_store::Append
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL).expect("static STORE_PRINCIPAL is valid"),
         command_id: CommandId::from_uuid(e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -188,7 +188,8 @@ pub fn pending(conn: &Connection, limit: usize) -> Result<Vec<(i64, ThreadEvent)
         out.push((
             id,
             ThreadEvent {
-                key: Uuid::parse_str(&key).unwrap_or_else(|_| Uuid::now_v7()),
+                key: Uuid::parse_str(&key)
+                    .unwrap_or_else(|_| derived_uuid(&["event_outbox", &id.to_string(), &key])),
                 event_type: ty,
                 payload: serde_json::from_str(&payload)?,
                 tags: serde_json::from_str(&tags)?,

@@ -159,7 +159,6 @@ fn label_save_failures_preserve_existing_files_and_directories() {
 }
 
 #[test]
-#[ignore = "BUG: an unsuccessful environment-label rename leaves a temporary copy of the labels"]
 fn a_failed_label_replacement_removes_its_temporary_file() {
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join(LABELS_FILE);

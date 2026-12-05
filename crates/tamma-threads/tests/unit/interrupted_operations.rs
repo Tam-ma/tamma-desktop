@@ -171,7 +171,6 @@ fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
 }
 
 #[test]
-#[ignore = "BUG: rereading a pending outbox row with a malformed stored UUID generates a different store command ID"]
 fn retrying_one_outbox_row_preserves_its_delivery_identity_even_if_the_stored_key_is_malformed() {
     let dir = tempfile::tempdir().unwrap();
     let conn = crate::db::open(&dir.path().join("threads.db")).unwrap();
