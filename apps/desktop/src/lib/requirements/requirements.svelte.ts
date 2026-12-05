@@ -177,6 +177,9 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
   };
 }
 
+/** Where a held chat message goes. */
+export type HeldRoute = "answer" | "new_request" | "dismiss";
+
 export type RespondChoice = "answer" | "proceed" | "escalate" | "approve" | "change";
 
 class RequirementsStore {
@@ -296,17 +299,31 @@ class RequirementsStore {
     }
   }
 
-  /** Says where a held chat message goes: the open questions, or a new request. */
-  async route(runId: string, messageId: string, route: "answer" | "new_request"): Promise<boolean> {
+  /**
+   * Says where a held chat message goes: the open questions, a new request, or nowhere
+   * (dismissed). Once tammad took it the message is resolved there, so its card goes at once.
+   */
+  async route(runId: string, messageId: string, route: HeldRoute): Promise<boolean> {
     try {
       await this.call({ op: "requirements_route", run_id: runId, message_id: messageId, route });
       this.error = null;
+      this.dropHeld(runId, messageId);
       await this.refresh();
       return true;
     } catch (e) {
       this.error = toTransportError(e).message;
       return false;
     }
+  }
+
+  /** Forgets a held message tammad resolved, in the list and in the loaded detail. */
+  private dropHeld(runId: string, messageId: string): void {
+    const detail = this.details[runId];
+    if (detail && detail.heldMessages.some((m) => m.messageId === messageId)) {
+      const heldMessages = detail.heldMessages.filter((m) => m.messageId !== messageId);
+      this.details = { ...this.details, [runId]: { ...detail, heldMessages, heldCount: heldMessages.length } };
+    }
+    this.runs = this.runs.map((r) => (r.runId === runId ? { ...r, heldCount: Math.max(0, r.heldCount - 1) } : r));
   }
 
   /** Ends the run and its work, cleanly. */

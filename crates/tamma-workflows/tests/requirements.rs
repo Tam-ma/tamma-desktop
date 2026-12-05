@@ -1213,20 +1213,84 @@ fn a_message_while_the_run_works_is_held_and_never_lost() {
     assert_eq!(h.chat.calls().len(), calls, "no Tamma turn, no second flow");
     let held = get(&wf, &run)["held_messages"].clone();
     let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
-    // Routing it as an answer while nothing waits fails and keeps it held.
+    // Routing it as an answer while nothing waits records it with the answers and resolves
+    // it: no card is left behind for a choice the person already made.
     let route = json!({"run_id": run, "message_id": message_id, "route": "answer"});
-    assert!(wf.requirements_route(route.clone(), "local:test").is_err());
-    assert_eq!(get(&wf, &run)["held_messages"].as_array().unwrap().len(), 1);
-    // Once the run waits again (the document, here), the held message is applied as a change.
+    let routed = wf.requirements_route(route.clone(), "local:test").unwrap();
+    assert_eq!(routed["route"], "answer", "{routed}");
+    let r = get(&wf, &run);
+    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(r["held_count"], 0, "{r}");
+    assert_eq!(events(&h, "REQUIREMENTS.ROUTE.RESOLVED").len(), 1);
+    // The run's next steps read it as the person's reply.
     brain.offline.store(false, Ordering::SeqCst);
     wf.requirements_resume(json!({})).unwrap();
     assert_eq!(get(&wf, &run)["stage"], "approve");
-    wf.requirements_route(route, "local:test").unwrap();
-    let r = get(&wf, &run);
-    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
     assert!(model
         .last_prompt("incorporate")
         .contains("Also keep the old CSV export."));
+    // Routing it again finds nothing held.
+    assert!(wf.requirements_route(route, "local:test").is_err());
+}
+
+#[test]
+fn a_held_message_can_be_dismissed_and_an_ended_run_then_leaves_the_list() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins");
+    wf.orc_project_chat_from(
+        json!({"text": "Also keep the old CSV export.", "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    let held = get(&wf, &run)["held_messages"].clone();
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+    // The run ends while the message is still held: it stays listed for the person.
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    let listed = |wf: &Workflows| {
+        wf.requirements_list(json!({"open_only": true})).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["run_id"] == run.as_str())
+    };
+    assert!(listed(&wf), "listed while a message is held");
+    // An agent never dismisses the person's message.
+    let dismiss = json!({"run_id": run, "message_id": message_id, "route": "dismiss"});
+    assert!(wf
+        .requirements_route(dismiss.clone(), "agent:local")
+        .is_err());
+    // The person dismisses it: resolved, and the ended run leaves the list.
+    let calls = h.chat.calls().len();
+    let r = wf
+        .requirements_route(dismiss.clone(), "local:test")
+        .unwrap();
+    assert_eq!(r["route"], "dismiss", "{r}");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+    assert!(get(&wf, &run)["held_messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!listed(&wf), "gone once the message was dismissed");
+    let resolved = events(&h, "REQUIREMENTS.ROUTE.RESOLVED");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].payload["route"], "dismiss");
+    assert_eq!(resolved[0].payload["messageId"], message_id.as_str());
+    assert!(
+        !resolved[0].payload.to_string().contains("CSV"),
+        "the message's text stays out of events"
+    );
+    // A second dismiss finds nothing held.
+    assert!(wf.requirements_route(dismiss, "local:test").is_err());
 }
 
 #[test]

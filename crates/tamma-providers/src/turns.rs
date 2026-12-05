@@ -232,6 +232,13 @@ pub struct BufferedEvent {
 /// Pushes one event of a turn live (e.g. a JSON-RPC notification). Must not block.
 pub type TurnNotifier = Arc<dyn Fn(&str, &BufferedEvent) + Send + Sync>;
 
+/// Told the workflow id of a turn that raised or resolved a tool approval (ids only; what was
+/// asked stays with the turn). See [`ActiveTurnRegistry::set_approvals_listener`].
+pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The registry's approvals listener, shared with each live turn.
+type ApprovalsListenerSlot = Arc<Mutex<Option<ApprovalsListener>>>;
+
 #[derive(Debug, Clone, Serialize)]
 struct PendingApproval {
     request: ApprovalRequest,
@@ -350,6 +357,7 @@ struct LiveTurn {
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
+    approvals_listener: ApprovalsListenerSlot,
 }
 
 fn now_ms() -> i64 {
@@ -847,6 +855,16 @@ impl LiveTurn {
         if let Some(n) = notify {
             n(&self.turn_id, &buffered);
         }
+        if matches!(kind, "approval_requested" | "approval_resolved") {
+            let listener = self
+                .approvals_listener
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(l) = listener {
+                l(&self.workflow_id);
+            }
+        }
     }
 }
 
@@ -1097,6 +1115,7 @@ pub struct ActiveTurnRegistry {
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
+    approvals_listener: ApprovalsListenerSlot,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -1116,7 +1135,18 @@ impl ActiveTurnRegistry {
             store,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
+            approvals_listener: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Installs who is told each time a turn raises a tool approval or one is resolved
+    /// (answered, timed out, or ended with the turn), with the turn's workflow id. The last
+    /// call wins; it applies to turns already running too. Called with no lock held.
+    pub fn set_approvals_listener(&self, listener: ApprovalsListener) {
+        *self
+            .approvals_listener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(listener);
     }
 
     /// Whether the daemon is stopping ([`Self::cancel_all`] ran): turns that end now were
@@ -1435,6 +1465,7 @@ impl ActiveTurnRegistry {
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
+            approvals_listener: self.approvals_listener.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),

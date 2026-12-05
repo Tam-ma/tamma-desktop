@@ -1947,10 +1947,10 @@ impl Workflows {
             raw["run_id"].as_str().unwrap_or_default(),
             raw["message_id"].as_str().unwrap_or_default(),
         )?;
-        let new_request = raw["route"] == "new_request";
+        let route = raw["route"].as_str().unwrap_or_default().to_owned();
         let (row, message_id, text) = self.requirements_route_held(raw, principal)?;
-        if !new_request {
-            return Ok(json!({"route": "answer", "run_id": row.run_id}));
+        if route != "new_request" {
+            return Ok(json!({"route": route, "run_id": row.run_id}));
         }
         let project = row.project_id.clone();
         let orc_id = self.tx(|tx| ensure_orc(tx, &project, &self.now()))?;
@@ -1972,7 +1972,7 @@ impl Workflows {
             allow_cloud: true,
             wake: WakeRules::default(),
         })?;
-        self.requirements_drop_held(&row.run_id, &message_id)?;
+        self.requirements_drop_held(&row.run_id, &message_id, "new_request")?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
     }
 
