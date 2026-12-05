@@ -296,13 +296,16 @@ pub enum BridgeEvent {
         code: Option<&'static str>,
     },
     /// Committed DCB events in seq order. `reset` replaces the UI's live
-    /// projection (first hydration page, or after a daemon snapshot).
+    /// projection (first hydration page, or after a daemon snapshot); `replay`
+    /// is true on every page of a historical replay so page 2+ also suppresses
+    /// transient toasts.
     #[serde(rename = "tammad.events", rename_all = "camelCase")]
     Events {
         events: Vec<Value>,
         #[serde(serialize_with = "daemon_client::ser_seq")]
         high_water: u64,
         reset: bool,
+        replay: bool,
     },
 }
 
@@ -1969,8 +1972,23 @@ fn disconnected_event(e: &ClientError) -> BridgeEvent {
     }
 }
 
+fn hydrate_page_event(
+    events: Vec<Value>,
+    high_water: u64,
+    reset: bool,
+    first: bool,
+) -> BridgeEvent {
+    BridgeEvent::Events {
+        events,
+        high_water,
+        reset: reset && first,
+        replay: reset,
+    }
+}
+
 /// Page `(from, head]` through `events.replay`, emitting one UI batch per page.
-/// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset`.
+/// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset` on
+/// page 1 and `replay = true` on every page.
 /// Returns the cursor (last seq seen).
 async fn hydrate<R: Runtime>(
     app: &AppHandle<R>,
@@ -1997,14 +2015,7 @@ async fn hydrate<R: Runtime>(
         let advanced = page.next_after_seq > cursor;
         cursor = cursor.max(page.next_after_seq);
         if first || !page.events.is_empty() {
-            emit_bridge(
-                app,
-                &BridgeEvent::Events {
-                    events: page.events,
-                    high_water: cursor,
-                    reset: reset && first,
-                },
-            );
+            emit_bridge(app, &hydrate_page_event(page.events, cursor, reset, first));
         }
         first = false;
         if !page.has_more || !advanced {
@@ -2099,6 +2110,7 @@ async fn apply_sync<R: Runtime>(
                         events,
                         high_water,
                         reset: false,
+                        replay: false,
                     },
                 );
             }
@@ -2276,11 +2288,13 @@ mod tests {
             events: vec![json!({"seq": 1})],
             high_water: 1,
             reset: true,
+            replay: true,
         })
         .unwrap();
         assert_eq!(v["kind"], "tammad.events");
         assert_eq!(v["highWater"], "1");
         assert_eq!(v["reset"], true);
+        assert_eq!(v["replay"], true);
         let v = serde_json::to_value(BridgeEvent::Connection {
             state: ConnectionState::Draining,
             daemon: None,
@@ -2291,6 +2305,27 @@ mod tests {
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
         let v = serde_json::to_value(disconnected_event(&ClientError::Closed)).unwrap();
         assert_eq!(v["code"], "START.CONNECTION_LOST");
+    }
+
+    #[test]
+    fn hydrate_page_event_marks_all_full_replay_pages_as_replay() {
+        let page1 =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 1})], 1, true, true))
+                .unwrap();
+        assert_eq!(page1["reset"], true);
+        assert_eq!(page1["replay"], true);
+
+        let page2 =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 2})], 2, true, false))
+                .unwrap();
+        assert_eq!(page2["reset"], false);
+        assert_eq!(page2["replay"], true);
+
+        let incremental =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 3})], 3, false, true))
+                .unwrap();
+        assert_eq!(incremental["reset"], false);
+        assert_eq!(incremental["replay"], false);
     }
 
     /// A fake `tammad` that is refused its data folder and exits before writing anything.

@@ -79,7 +79,14 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_lawh::EventSink {
         };
         match store.append(req) {
             Ok(_) => Ok(()),
-            Err(err) if err.is_client_facing() => {
+            Err(err)
+                if matches!(
+                    err.code(),
+                    ErrorCode::InvalidParams
+                        | ErrorCode::CommandIdReuse
+                        | ErrorCode::UnsupportedSchema
+                ) =>
+            {
                 tracing::warn!(error = %err, event_type = %e.event_type, "store rejected a lawh event");
                 Ok(())
             }
@@ -174,5 +181,30 @@ pub(crate) async fn dispatch(
     match tokio::task::spawn_blocking(task).await {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "lawh task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_store_does_not_acknowledge_a_lawh_answer() {
+        let dir = tempfile::tempdir().expect("create Lawh fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let sink = store_sink(store.clone());
+        store.shutdown();
+
+        let answer = LawhEvent {
+            key: tamma_core::CommandId::generate().to_string(),
+            event_type: "READING_ROOM.ANSWER.RECORDED".into(),
+            payload: json!({"decisionId": "review", "optionId": "accept"}),
+            tags: vec![],
+            tenant_id: "example".into(),
+            project_id: None,
+            project_seq: None,
+        };
+        assert!(sink(&answer).is_err());
     }
 }
