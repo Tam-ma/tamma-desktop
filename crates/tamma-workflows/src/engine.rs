@@ -5022,7 +5022,7 @@ impl Workflows {
         let mut out = Vec::new();
         if let Some(context) = Self::supplied_context(wf) {
             out.push((
-                InputKind::StageResult,
+                InputKind::SuppliedContext,
                 "supplied-context".to_owned(),
                 "Supplied reference".to_owned(),
                 context,
@@ -7812,11 +7812,11 @@ mod tests {
         let row = service.read(|c| load_workflow(c, id)).unwrap();
         let stage = service.stage_ctx(&row, &[], Vec::new()).unwrap();
         let inputs = service.work_inputs(&row, None).unwrap();
-        let work = &inputs
+        let (kind, _, _, work) = inputs
             .iter()
             .find(|(_, id, _, _)| id == "supplied-context")
-            .unwrap()
-            .3;
+            .unwrap();
+        assert_eq!(*kind, crate::inputs::InputKind::SuppliedContext);
         assert!(stage.brief_extra.iter().any(|text| text == work));
         assert!(work.contains("From resume") && work.contains("New finding."));
         assert!(!work.contains("From start"));
