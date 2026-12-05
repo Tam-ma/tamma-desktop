@@ -256,3 +256,16 @@ fn scan_results_distinguish_independent_vendor_formats_in_one_input() {
         ["anthropic.api_key", "openai.api_key"]
     );
 }
+
+#[test]
+fn a_native_web_search_uses_the_catalog_search_rule() {
+    let result = classify_call(
+        shipped_matrix(),
+        &MatchContext::default(),
+        &ToolCall::WebSearch,
+    );
+    assert_eq!(result.matched_by, MatchedBy::Rule);
+    assert_eq!(result.action_id, "web.search");
+    assert_eq!(result.level, 15);
+    assert!(result.traits.contains(&ActionTrait::ReadOnly));
+}

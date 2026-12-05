@@ -287,3 +287,108 @@ fn restored_projects_expose_the_saved_repository_and_default_damaged_thread_opti
     );
     assert_eq!(reopened.project_repository("unregistered").unwrap(), None);
 }
+
+#[test]
+fn incomplete_checkouts_and_terminal_parents_leave_no_merge_receipt() {
+    let fx = Fx::new();
+    let service = fx.threads();
+    let parent = root(&fx, &service, false);
+    let child = ok(
+        &service,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent, "role": "planner", "task": "Draft an estimate"
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute("UPDATE threads SET workspace_mode='worktree', work_state='completed', worktree_id=NULL WHERE thread_id=?1", [&child]).unwrap();
+    let mut cfg = fx.config();
+    cfg.workspace = None;
+    let detached = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let check = |t: &tamma_threads::Threads, message: &str| {
+        let err = t
+            .call("thread.merge_back", "test", json!({"thread_id": child}))
+            .unwrap_err();
+        assert_eq!(err.message, message);
+        let transfers: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM thread_transfers WHERE source_thread_id=?1",
+                [&child],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(transfers, 0);
+        assert_eq!(super::state(t, &child), "completed");
+    };
+    check(&detached, "Workspace unavailable");
+    check(&service, "Missing child checkout");
+    db.execute(
+        "UPDATE threads SET worktree_id='restored-checkout' WHERE thread_id=?1",
+        [&child],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE threads SET worktree_path=NULL, repo_path=NULL WHERE thread_id=?1",
+        [&parent],
+    )
+    .unwrap();
+    check(&service, "Missing parent checkout");
+    db.execute(
+        "UPDATE threads SET work_state='completed' WHERE thread_id=?1",
+        [&parent],
+    )
+    .unwrap();
+    check(
+        &service,
+        "the parent thread no longer accepts merged context",
+    );
+}
+
+#[test]
+fn adding_a_missing_folder_names_the_input_and_creates_no_project() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let before = t.project_folders().unwrap();
+    let err = t
+        .call(
+            "project.add",
+            "test",
+            json!({"path":fx.repo.join("missing")}),
+        )
+        .unwrap_err();
+    assert_eq!(err.message, "path does not exist");
+    assert_eq!(t.project_folders().unwrap(), before);
+}
+
+#[test]
+fn recovery_reattaches_the_registered_child_checkout_and_reuses_its_identity() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title":"Plan", "project_id":"payments", "repo_path":fx.repo_str(), "workspace_mode":"shared"}),
+    );
+    let delegated = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id":parent["thread_id"], "task":"Draft a plan", "role":"implementer", "isolation":"worktree"}),
+    );
+    let before = &delegated["thread"];
+    let child = before["thread_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute("UPDATE threads SET workspace_state='pending', worktree_id=NULL, worktree_path=NULL, repo_path=NULL WHERE thread_id=?1", [child]).unwrap();
+    let reopened = fx.threads();
+    let recovered = reopened.recover().unwrap();
+    assert_eq!(recovered["reconciled_checkouts"], 1);
+    let after = get(&reopened, child);
+    assert_eq!(after["thread"]["workspace_state"], "ready");
+    for key in ["worktree_id", "worktree_path", "branch"] {
+        assert!(before[key].is_string(), "{key}");
+        assert_eq!(after["thread"][key], before[key], "{key}");
+    }
+    assert_eq!(reopened.recover().unwrap()["reconciled_checkouts"], 0);
+}

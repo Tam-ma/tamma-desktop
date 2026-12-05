@@ -146,3 +146,16 @@ fn a_seal_write_failure_preserves_the_marker_for_retry() {
     assert!(destination.is_file());
     assert!(!home.join(MARKER_FILE).exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unattended_folder_with_a_non_utf8_name_never_publishes_a_partial_marker() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use tamma_core::unattended::{check, init, Refusal};
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join(OsStr::from_bytes(b"kit-\xff"));
+    std::fs::create_dir(&folder).unwrap();
+    assert!(matches!(init(Some(&folder)), Err(Refusal::Io(_))));
+    assert_eq!(folder.read_dir().unwrap().count(), 0);
+    assert_eq!(check(&folder), Err(Refusal::NotMarked));
+}

@@ -187,3 +187,28 @@ fn retrying_one_outbox_row_preserves_its_delivery_identity_even_if_the_stored_ke
         "redelivery must reuse the store receipt"
     );
 }
+
+#[test]
+fn a_wait_after_an_interrupted_database_operation_still_reports_the_settled_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let thread = threads
+        .call(
+            "thread.create",
+            "test",
+            json!({"project_id":"sample", "title":"Draft", "role":"planner"}),
+        )
+        .unwrap();
+    interrupt(&threads.conn);
+    let reply = threads
+        .call(
+            "thread.wait",
+            "test",
+            json!({"thread_id":thread["thread_id"], "timeout_ms":1000}),
+        )
+        .unwrap();
+    assert_eq!(reply["timed_out"], false);
+    assert_eq!(reply["work_state"], "idle");
+    assert!(reply["last_attempt"].is_null());
+}

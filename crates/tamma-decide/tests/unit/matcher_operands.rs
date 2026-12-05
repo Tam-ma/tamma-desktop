@@ -890,3 +890,95 @@ fn recursive_project_globs_return_files_at_each_depth_and_preserve_unmatched_nam
         assert_eq!(found, expected, "{pattern}");
     }
 }
+
+#[test]
+fn echoed_notes_keep_their_literal_words_and_grouping_strips_only_shell_tokens() {
+    let matrix = crate::matrix::shipped_matrix();
+    for (command, expected) in [
+        ("echo -ne notes ready", Some("notes ready")),
+        ("echo -E -n", None),
+        ("echo -name notes", Some("-name notes")),
+    ] {
+        assert_eq!(
+            super::extract_literal_pipe_payload(matrix, command).as_deref(),
+            expected,
+            "{command}"
+        );
+    }
+    for (command, inner) in [
+        ("! printf notes", "printf notes"),
+        ("!notes", "!notes"),
+        ("{ printf notes }", "printf notes"),
+        ("{notes,plans}", "{notes,plans}"),
+    ] {
+        assert_eq!(super::strip_shell_group_tokens(command), inner, "{command}");
+    }
+}
+
+#[test]
+fn remote_listing_and_url_queries_preserve_git_refs() {
+    for (cmd, preserves) in [
+        ("git remote", true),
+        ("git remote -v", true),
+        ("git remote get-url origin", true),
+        ("git remote rename origin upstream", false),
+    ] {
+        let words: Vec<_> = cmd.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            crate::matrix::git_write::keeps_refs(&words),
+            preserves,
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn http_protocol_defaults_are_case_insensitive_and_keep_the_target_port() {
+    for (option, classifiable) in [
+        ("--proto-default HTTP", true),
+        ("--proto-default=hTtPs", true),
+        ("--proto-default=ftp", false),
+    ] {
+        let argv: Vec<_> = ["curl", "-q"]
+            .into_iter()
+            .chain(option.split_whitespace())
+            .chain(["https://example.org/notes"])
+            .map(str::to_owned)
+            .collect();
+        let result = crate::matrix::local_hosts::analyze_curl(&argv, &[]);
+        assert_eq!(!result.unclassifiable, classifiable, "{option}");
+        assert_eq!(result.urls.len(), 1);
+        assert_eq!(result.urls[0].host, "example.org");
+        assert_eq!(result.urls[0].port, Some(443));
+    }
+}
+
+#[test]
+fn stripping_a_windows_source_folder_preserves_the_relative_filename() {
+    use crate::matrix::plat_path::win_strip_raw_prefix;
+    for supplied in [r"C:\.\Plans\chapter.md", "c:/./Plans/chapter.md"] {
+        assert_eq!(
+            win_strip_raw_prefix(supplied, r"C:\plans"),
+            Some("chapter.md")
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_windows_folder_placement_reports_the_existing_directory_and_missing_child() {
+    use crate::matrix::plat_path::{is_windows_path, part_is, place};
+    use std::ffi::OsStr;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    assert!(is_windows_path(&root));
+    assert!(part_is(OsStr::new("Plans"), "plans"));
+    assert!(!part_is(OsStr::new("Planning"), "plans"));
+    std::fs::create_dir(root.join("PLAN~1")).unwrap();
+    for name in ["PLAN~1", "NOTES~2"] {
+        let (path, stream) = place(name, Some(&root)).unwrap();
+        assert!(is_windows_path(&path));
+        assert!(!stream);
+        assert!(part_is(path.file_name().unwrap(), name));
+    }
+}

@@ -299,3 +299,44 @@ fn a_missing_engine_reason_is_reported_as_unavailable() {
         ReasoningError::Unavailable("unavailable".into())
     );
 }
+
+#[test]
+fn a_batch_without_a_choice_answer_uses_its_action_or_defers_to_rules() {
+    use std::sync::Arc;
+    use tamma_decide::{
+        decision::*, test_support::ScriptedEngine, ChatIntentState, DecisionEngine, DecisionState,
+        RulesEngine,
+    };
+    let planned = PlannedAction::from_entry(
+        "Read",
+        DecisionKind::ToolApproval,
+        ActionEntry::known("fs.read", "Read", 1),
+    );
+    for action in ["allow_once", "deny", "baseline", ""] {
+        let mut batch = RulesEngine.evaluate(
+            &DecisionPoint::new(tamma_decide::DECISION_MODULE_POINT_ID),
+            &DecisionState::ChatIntent(ChatIntentState::of("hello")),
+        );
+        batch.engine = "jev".into();
+        batch.fallback_reason = None;
+        batch.chosen_action = action.to_owned();
+        batch.answers.clear();
+        let engine = Arc::new(ScriptedEngine::new([batch]));
+        let actual = JevDecider::acting(engine.clone()).choose(
+            &planned.request,
+            75,
+            &ChoiceId::allow_once(),
+        );
+        match (action, actual) {
+            ("allow_once" | "deny", DeciderOutcome::Choose { choice, .. }) => {
+                assert_eq!(choice.as_str(), action)
+            }
+            ("baseline" | "", DeciderOutcome::Defer { reason }) => assert_eq!(
+                reason,
+                DecisionReason::fast_decisions_fallback("invalid_response")
+            ),
+            (_, other) => panic!("unexpected decision for {action}: {other:?}"),
+        }
+        engine.assert_exhausted();
+    }
+}

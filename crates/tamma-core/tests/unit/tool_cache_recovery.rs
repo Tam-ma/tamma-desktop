@@ -56,3 +56,40 @@ fn an_interrupted_path_refresh_still_publishes_and_reuses_the_resolved_path() {
     assert!(!reused.fresh);
     assert_eq!(reused.path.joined().as_deref(), Some(published.as_str()));
 }
+
+#[test]
+fn quick_refresh_publishes_a_new_install_folder_after_a_reader_interrupts_the_cache() {
+    let tmp = neutral_tempdir();
+    let root = crate::paths::canonicalize(tmp.path()).unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    std::fs::create_dir(&first).unwrap();
+    let cache = ToolPathCache::new(Resolver {
+        inherited: std::env::join_paths([&first, &second])
+            .unwrap()
+            .into_string()
+            .ok(),
+        home: None,
+        shell: None,
+        npm_prefix: None,
+        excluded: vec![],
+        shell_env: vec![],
+        timeout: Duration::ZERO,
+        registry: None,
+        windows: None,
+        manager_vars: vec![],
+    });
+    let initial = cache.refresh(CACHE_AGE);
+    assert!(initial.path.entries.contains(&first));
+    assert!(!initial.path.entries.contains(&second));
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _guard = cache.current.write().unwrap();
+        panic!("interrupted while publishing the path");
+    }))
+    .is_err());
+    std::fs::create_dir(&second).unwrap();
+    assert!(cache.quick_refresh());
+    let published = split(&cache.current().unwrap());
+    assert!(published.contains(&first) && published.contains(&second));
+    assert!(!cache.quick_refresh());
+}

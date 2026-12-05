@@ -561,3 +561,14 @@ fn invalid_verification_key_reports_the_configured_key_id() {
     let error = verify_signed_envelope(&envelope, &policy).expect_err("invalid configured key");
     assert!(matches!(error, EnvelopeError::InvalidPublicKey {key_id} if key_id == id));
 }
+
+#[test]
+fn a_command_map_with_a_non_list_forms_field_reports_the_json_type_error() {
+    let error =
+        CommandMap::from_json_for_tests(br#"{"schema_version":1,"forms":false}"#, shipped_matrix())
+            .unwrap_err();
+    let CommandMapError::MalformedPayload(reason) = error else {
+        panic!("expected a malformed payload, got {error}")
+    };
+    assert!(reason.contains("sequence"), "{reason}");
+}
