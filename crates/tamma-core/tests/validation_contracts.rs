@@ -34,7 +34,6 @@ fn boundary_validates_each_selector_at_the_wire_limits() {
 }
 
 #[test]
-#[ignore = "BUG: validating too many unique tags erases them and lets a retry succeed"]
 fn invalid_event_remains_invalid_when_validation_is_retried() {
     let mut event = NewEvent::new(
         EventType::parse("THREAD.START.COMPLETED").unwrap(),
