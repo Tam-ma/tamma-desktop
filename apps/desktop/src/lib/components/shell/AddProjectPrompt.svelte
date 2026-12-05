@@ -25,10 +25,8 @@
   const uid = $props.id();
   // svelte-ignore state_referenced_locally
   let option = $state<AddProjectOption>(initial);
-  // The computer every step runs on. The selector shows only when there is more than one.
-  // svelte-ignore state_referenced_locally
-  let targetId = $state(initialTarget);
-  const target = $derived(addProjectTargets.get(targetId));
+  // The computer every step runs on.
+  const target = $derived(addProjectTargets.get(initialTarget));
   /** Settings and Connectors open on this computer, so their links show only for it. */
   const local = $derived(target.id === THIS_COMPUTER);
   /** Set once the prompt is gone: late answers then change nothing. */
@@ -272,14 +270,6 @@
     if (await clone(repoCloneUrl(host.host, repo))) repo = "";
   }
 
-  function chooseTarget(next: string) {
-    if (busy) return;
-    targetId = next;
-    error = "";
-    missingTool = null;
-    clearPreview();
-  }
-
   function choose(next: AddProjectOption) {
     if (busy) return;
     option = next;
@@ -294,16 +284,6 @@
 </script>
 
 <div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option} data-target={target.id}>
-  {#if addProjectTargets.list.length > 1}
-    <label class="flex items-center gap-2 text-xs text-muted">
-      {i18n.t("project.target.label")}
-      <select class="field !h-8 text-xs" value={target.id} disabled={busy} onchange={(e) => chooseTarget(e.currentTarget.value)} data-testid="add-project-target">
-        {#each addProjectTargets.list as t (t.id)}
-          <option value={t.id}>{t.label()}</option>
-        {/each}
-      </select>
-    </label>
-  {/if}
   <div class="flex flex-wrap justify-center gap-1" role="group" aria-label={i18n.t("project.options.label")}>
     {#each ADD_PROJECT_OPTIONS as o (o)}
       <button type="button" class="chip {option === o ? 'border-accent text-accent' : ''}" aria-pressed={option === o}

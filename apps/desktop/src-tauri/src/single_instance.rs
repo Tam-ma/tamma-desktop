@@ -850,6 +850,13 @@ mod tests {
             assert!(matches!(second, Claim::Forwarded));
             assert_eq!(rx.recv().await.unwrap(), ("mine", payload(link)));
 
+            let second_bench = payload("second bench");
+            assert!(matches!(
+                claim_off_thread(&bench, second_bench.clone(), FORWARD_DEADLINE).await,
+                Claim::Forwarded
+            ));
+            assert_eq!(rx.recv().await.unwrap(), ("bench", second_bench));
+
             // Several launches at once all arrive.
             let launches: Vec<_> = (0..6)
                 .map(|i| {

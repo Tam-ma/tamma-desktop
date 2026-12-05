@@ -42,7 +42,7 @@ it("keeps a pin when preferred and leaves an obsolete history operation unapplie
   expect(store.flagsOf("card")).toMatchObject({ pinned: true, snoozedUntil: null });
   store.perform("unpin", "card", "Card");
   expect(store.revert(pin.record.id).ok).toBe(false);
-  expect(store.historyFor("card")[0]?.undoneBy).toBeNull();
+  expect(store.history.filter((r) => r.targetId === "card")[0]?.undoneBy).toBeNull();
   expect(store.revert("unknown").ok).toBe(false);
   const settle = store.perform("settle", "card", "Card");
   if (!settle.ok) throw new Error("expected settled card");

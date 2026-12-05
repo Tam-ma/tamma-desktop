@@ -13,15 +13,12 @@
 -->
 <script lang="ts">
   import { copyText } from "../../shell/handoff";
-  import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import { linkButtonKey, safeCode } from "../../brain/account-state";
-  import { accountUrl, denialMessageKey, isReconnectingReason, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
+  import { accountUrl, denialMessageKey, isReconnectingReason, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { isCompletionAllDone } from "../../workflows/completion";
   import BrainWaitCard from "../canvas/BrainWaitCard.svelte";
-  import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
   import LegalLinks from "../legal/LegalLinks.svelte";
   import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -48,9 +45,8 @@
   const verificationPage = $derived(login?.verificationUri);
   const manageLink = $derived(st ? accountUrl(st.authUrl) : null);
 
-  async function copyVerificationPage(): Promise<void> {
-    if (!verificationPage) return;
-    const copied = await copyText(verificationPage);
+  async function copyVerificationPage(page: string): Promise<void> {
+    const copied = await copyText(page);
     ui.notice = copied
       ? { level: "info", message: i18n.t("approval.copied") }
       : { level: "error", message: i18n.t("lineage.exportFailed") };
@@ -145,7 +141,7 @@
           {#if verificationPage}
             <div class="flex flex-wrap items-center gap-2">
               <p class="min-w-0 select-text break-words text-xs text-muted">{i18n.t("tammaAi.signIn.fallback", { page: verificationPage })}</p>
-              <button type="button" class="btn btn-sm" onclick={copyVerificationPage} data-testid="tamma-ai-copy-address">{i18n.t("tammaAi.signIn.copyAddress")}</button>
+              <button type="button" class="btn btn-sm" onclick={() => copyVerificationPage(verificationPage)} data-testid="tamma-ai-copy-address">{i18n.t("tammaAi.signIn.copyAddress")}</button>
             </div>
           {:else}
             <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.code")}</p>
@@ -223,91 +219,6 @@
         {#each tammaAi.waits as wait (wait.runId + "/" + wait.waitId)}
           <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
         {/each}
-      </div>
-    {/if}
-
-    {#if account.signedIn && tammaAi.lastRun}
-      {@const run = tammaAi.lastRun}
-      {@const completion =
-        daemon.state.completions[run.runId] ??
-        daemon.state.completions[`brain-${run.runId}`] ??
-        daemon.state.completions[run.workflowId] ??
-        null}
-      {@const runBlocked =
-        run.status === "failed" ||
-        run.status === "cancelled" ||
-        run.status === "halted" ||
-        run.status === "retired" ||
-        run.status === "escalated" ||
-        run.status === "running" ||
-        run.status === "waiting" ||
-        run.status === "waiting_for_limits" ||
-        run.status === "rejected" ||
-        run.status === "awaiting_children" ||
-        run.status === "awaiting_human"}
-      {@const allDone = !runBlocked && isCompletionAllDone(completion)}
-      {@const completionNotFinished = !runBlocked && completion?.verdict === "not_finished"}
-      {@const completionReadyToMerge = !runBlocked && completion?.verdict === "ready_to_merge"}
-      <!-- The server saying "completed" is not done: until Tamma's own check is recorded it is
-           shown as not checked yet, never as completed. -->
-      {@const unchecked = !completion && (run.status === "completed" || run.status === "done")}
-      {@const failedChecks = (completion?.checks ?? []).filter((c) => !c.ok).map((c) => c.id)}
-      <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="font-semibold">{i18n.t("tammaAi.run.statusHeading")}</span>
-          <span
-            class="chip"
-            data-testid="tamma-ai-run-state"
-            data-status={allDone
-              ? "done"
-              : completionNotFinished
-                ? "not_done"
-                : completionReadyToMerge
-                  ? "ready_to_merge"
-                  : unchecked
-                    ? "unchecked"
-                    : run.status}
-          >
-            {allDone
-              ? i18n.t("tammaAi.run.status.done")
-              : completionNotFinished
-                ? failedChecks.length > 0
-                  ? i18n.t("tammaAi.run.status.notDoneChecks", { checks: failedChecks.join(", ") })
-                  : i18n.t("tammaAi.run.status.not_done")
-                : completionReadyToMerge
-                  ? i18n.t("completion.readyToMerge")
-                  : unchecked
-                    ? i18n.t("tammaAi.run.status.unchecked")
-                    : i18n.t(runStatusKey(run.status))}
-          </span>
-        </div>
-        {#if completion && (!runBlocked || completion.verdict === "not_finished")}
-          <RunCompletionCard {completion} compact />
-        {/if}
-        <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
-          <dt class="text-muted">{i18n.t("tammaAi.run.runId")}</dt>
-          <dd class="truncate font-mono" dir="ltr" data-testid="tamma-ai-run-id">{run.runId}</dd>
-          <dt class="text-muted">{i18n.t("tammaAi.run.workflowId")}</dt>
-          <dd class="truncate font-mono" dir="ltr">{run.workflowId}</dd>
-          {#if run.stageId}
-            <dt class="text-muted">{i18n.t("tammaAi.run.stage")}</dt>
-            <dd class="font-mono" dir="ltr">{run.stageId}</dd>
-          {/if}
-          {#if run.children.length > 0}
-            <dt class="text-muted">{i18n.t("tammaAi.run.children")}</dt>
-            <dd class="font-mono tabular-nums">{run.children.length}</dd>
-          {/if}
-        </dl>
-        <div class="flex flex-wrap gap-2">
-          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.refreshRun(run.runId)} data-testid="tamma-ai-run-refresh">
-            {i18n.t("tammaAi.run.refresh")}
-          </button>
-          {#if !isTerminalRunStatus(run.status)}
-            <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.cancelRun(run.runId)} data-testid="tamma-ai-run-cancel">
-              {i18n.t("tammaAi.run.cancel")}
-            </button>
-          {/if}
-        </div>
       </div>
     {/if}
   {:else}

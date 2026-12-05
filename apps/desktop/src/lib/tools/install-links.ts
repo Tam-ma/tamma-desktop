@@ -402,20 +402,11 @@ export function canonicalSystemToolId(raw: string | null | undefined): SystemToo
 
 /** Looks up the reviewed install spec and OS-specific entry for a non-provider tool. */
 export function systemToolInstallFor(
-  toolOrAlias: string | null | undefined,
+  id: SystemToolId,
   os: ToolOs,
-): { spec: SystemToolInstallSpec; entry: OsInstallEntry } | null {
-  const id = canonicalSystemToolId(toolOrAlias);
-  if (!id) return null;
+): { spec: SystemToolInstallSpec; entry: OsInstallEntry } {
   const spec = SYSTEM_TOOL_INSTALLS[id];
-  const entry = spec.byOs[os];
-  if (!entry.docsUrl.startsWith("https://")) return null;
-  return { spec, entry };
-}
-
-/** Returns only the official HTTPS install docs URL for a non-provider tool on `os`, or `null`. */
-export function systemToolDocsUrl(toolOrAlias: string | null | undefined, os: ToolOs): string | null {
-  return systemToolInstallFor(toolOrAlias, os)?.entry.docsUrl ?? null;
+  return { spec, entry: spec.byOs[os] };
 }
 
 const BACKTICK_NOT_FOUND = /`([^`\s]+)`\s+was not found/i;

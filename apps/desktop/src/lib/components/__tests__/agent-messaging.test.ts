@@ -6,7 +6,6 @@ import type { DaemonOp } from "../../ipc/daemon-ops";
 import type { ConnectionInfo, EventSink, Transport } from "../../ipc/transport";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
-  normalizeThreadMessage,
   type AgentMessageSentItem,
   type AgentWaitItem,
   type CommandArgs,
@@ -127,43 +126,6 @@ function projectFixture(id: string, name: string): Project {
     completed: false,
   };
 }
-
-describe("normalizeThreadMessage", () => {
-  it("normalizes snake_case daemon rows and defaults legacy rows to user / hop 0", () => {
-    const agentMsg = normalizeThreadMessage({
-      message_id: "m-1",
-      thread_id: "th-receiver",
-      body: "Please run clippy on crates/tamma-threads",
-      created_at: "2026-11-30T10:01:00Z",
-      sender_kind: "agent",
-      sender_thread_id: "th-sender",
-      sender_attempt_id: "att-9",
-      sender_thread_title: "Rust daemon worker",
-      hop: 2,
-    });
-    expect(agentMsg).toEqual({
-      id: "m-1",
-      threadId: "th-receiver",
-      text: "Please run clippy on crates/tamma-threads",
-      at: Date.parse("2026-11-30T10:01:00Z"),
-      senderKind: "agent",
-      senderThreadId: "th-sender",
-      senderAttemptId: "att-9",
-      senderThreadTitle: "Rust daemon worker",
-      hop: 2,
-    });
-
-    const legacy = normalizeThreadMessage({
-      id: "m-0",
-      thread_id: "th-receiver",
-      text: "User prompt",
-      at: 1000,
-    });
-    expect(legacy?.senderKind).toBe("user");
-    expect(legacy?.hop).toBe(0);
-    expect(legacy?.senderThreadId).toBeNull();
-  });
-});
 
 describe("AgentMessageBubble", () => {
   beforeEach(() => {

@@ -1451,6 +1451,18 @@ impl Workflows {
         self.tx(|tx| record_input(tx, workflow, input_id, text, &self.now()))
     }
 
+    /// Removes an input recorded by [`Self::record_turn_input`] whose answer never reached
+    /// the turn, so the completion step is not told about an approval that was not given.
+    pub fn retract_turn_input(&self, workflow: &str, input_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            tx.execute(
+                "DELETE FROM completion_inputs WHERE workflow_id=?1 AND input_id=?2",
+                params![workflow, input_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
     /// each command via `clean`. Reuses a cached passing result only when the revision,
     /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all

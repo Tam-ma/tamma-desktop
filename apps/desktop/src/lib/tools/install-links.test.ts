@@ -11,7 +11,6 @@ import {
   missingToolFromError,
   missingToolFromMessage,
   resolveToolOs,
-  systemToolDocsUrl,
   systemToolInstallFor,
   type ToolOs,
 } from "./install-links";
@@ -92,8 +91,8 @@ describe("compiled-in non-provider tool install table", () => {
     try {
       for (const spec of ALL_SYSTEM_TOOL_INSTALLS) {
         for (const os of OSES) {
-          expect(systemToolDocsUrl(spec.id, os)).toBe(spec.byOs[os].docsUrl);
-          expect(systemToolInstallFor(spec.binaryName, os)?.spec.id).toBe(spec.id);
+          expect(systemToolInstallFor(spec.id, os).entry.docsUrl).toBe(spec.byOs[os].docsUrl);
+          expect(canonicalSystemToolId(spec.binaryName)).toBe(spec.id);
         }
       }
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -132,7 +131,6 @@ describe("compiled-in non-provider tool install table", () => {
   it("ignores prototype keys in alias and error-message lookups without crashing", () => {
     for (const key of ["constructor", "toString", "valueOf", "__proto__", "hasOwnProperty"]) {
       expect(canonicalSystemToolId(key), key).toBeNull();
-      expect(systemToolInstallFor(key, "macos"), key).toBeNull();
       expect(missingToolFromMessage(`\`${key}\` was not found on the system path`), key).toBeNull();
       expect(missingToolFromError(new Error(`\`${key}\` was not found`)), key).toBeNull();
     }

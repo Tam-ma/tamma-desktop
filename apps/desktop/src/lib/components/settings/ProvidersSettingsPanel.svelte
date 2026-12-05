@@ -474,7 +474,6 @@
             detection={providerSettingsStore.detectionsByInstance[inst.instanceId]}
             selected={inst.instanceId === activeSelectedId}
             {daemonOffline}
-            modelPrefs={providerSettingsStore.prefsFor(inst.instanceId)}
             onSelect={() => (selectedId = inst.instanceId)}
             onToggleEnabled={(enabled) => updateInstance(inst, { enabled })}
           />

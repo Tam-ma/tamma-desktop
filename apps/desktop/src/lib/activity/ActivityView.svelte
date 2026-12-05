@@ -43,7 +43,6 @@
   const hasFilters = $derived(Boolean(runFilter || agentFilter || onlyTamma) || kindFilter !== "all");
   const time = (at: string) => new Date(at).toLocaleString();
   const icon = (item: ActivityItem): IconName => {
-    if (item.doneStamp) return "checkCircle";
     switch (item.category) {
       case "message": return "message";
       case "run": return "play";
@@ -147,11 +146,10 @@
     }
   }
 
-  function openRun(item: ActivityItem): void {
-    if (!item.runId) return;
-    const sub = daemon.state.subThreads.find((candidate) => candidate.projectId === item.projectId && candidate.workflowId === item.runId);
+  function openRun(item: ActivityItem, runId: string): void {
+    const sub = daemon.state.subThreads.find((candidate) => candidate.projectId === item.projectId && candidate.workflowId === runId);
     if (!sub) {
-      replayRun = item.runId;
+      replayRun = runId;
       return;
     }
     daemon.selectProject(item.projectId);
@@ -165,9 +163,7 @@
     ui.openCheckpoint(checkpointId);
   }
 
-  async function openPr(item: ActivityItem): Promise<void> {
-    const url = item.link?.url;
-    if (!url || !/^https:\/\//i.test(url)) return;
+  async function openPr(url: string): Promise<void> {
     try {
       await openExternal(url);
     } catch {
@@ -300,14 +296,16 @@
                       {/if}
                       <div class="mt-3 flex flex-wrap gap-2">
                         {#if item.runId}
-                          <button type="button" class="btn btn-sm" onclick={() => openRun(item)}><Icon name="play" size={12} />{i18n.t("activity.openRun")}</button>
-                          <button type="button" class="btn btn-sm" onclick={() => (replayRun = item.runId)}><Icon name="rotateCcw" size={12} />{i18n.t("activity.replay")}</button>
+                          {@const runId = item.runId}
+                          <button type="button" class="btn btn-sm" onclick={() => openRun(item, runId)}><Icon name="play" size={12} />{i18n.t("activity.openRun")}</button>
+                          <button type="button" class="btn btn-sm" onclick={() => (replayRun = runId)}><Icon name="rotateCcw" size={12} />{i18n.t("activity.replay")}</button>
                         {/if}
                         {#if item.link?.kind === "diff" && item.link.checkpointId}
                           <button type="button" class="btn btn-sm" onclick={() => openDiff(item.link!.checkpointId!)}><Icon name="fileDiff" size={12} />{i18n.t("activity.openDiff")}</button>
                         {/if}
                         {#if item.link?.kind === "pr" && item.link.url && /^https:\/\//i.test(item.link.url)}
-                          <button type="button" class="btn btn-sm" onclick={() => void openPr(item)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
+                          {@const prUrl = item.link.url}
+                          <button type="button" class="btn btn-sm" onclick={() => void openPr(prUrl)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
                         {/if}
                         {#if item.decision && daemon.state.decisions.some((decision) => decision.id === item.decision!.id)}
                           <button type="button" class="btn btn-sm" onclick={() => openDecision(item.decision!.id)}><Icon name="vote" size={12} />{i18n.t("activity.openDecision")}</button>

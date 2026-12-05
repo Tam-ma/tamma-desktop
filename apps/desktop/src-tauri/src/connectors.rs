@@ -342,7 +342,7 @@ fn read_gh_token_if_confirmed_in_env(
 #[tauri::command]
 pub async fn gh_cli_status(host: Option<String>) -> Result<GhCliStatus, CommandError> {
     let host = normalize_gh_host(host.as_deref())?;
-    tokio::task::spawn_blocking(move || check_gh_cli_sync(&host))
+    crate::ipc::spawn_blocking(move || check_gh_cli_sync(&host))
         .await
         .map_err(|_| {
             err(
@@ -370,7 +370,7 @@ pub async fn connector_connect_gh_cli(
     let host_clean = normalize_gh_host(host.as_deref())?;
     let host_for_read = host_clean.clone();
     let secret =
-        tokio::task::spawn_blocking(move || read_gh_token_if_confirmed(confirmed, &host_for_read))
+        crate::ipc::spawn_blocking(move || read_gh_token_if_confirmed(confirmed, &host_for_read))
             .await
             .map_err(|_| {
                 err(
@@ -519,4 +519,25 @@ github.com
         ];
         assert_eq!(resolve_gh_binary_in_env(&env, true), Some(gh_exe));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn github_helpers_inherit_the_sanitized_process_path_without_an_override() {
+    let name = "connectors::github_helpers_inherit_the_sanitized_process_path_without_an_override";
+    if crate::daemon_ops::daemon_op_cases::run_in_fixture(name) {
+        return;
+    }
+    let path = std::env::var("PATH").unwrap();
+    let binary = PathBuf::from(&path).join("gh");
+    let cmd = build_gh_command(&binary, &["auth", "status"], &[]);
+    let helpers = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(helpers, std::ffi::OsStr::new(&path));
+    assert_eq!(cmd.get_program(), binary);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["auth", "status"]);
 }

@@ -19,9 +19,8 @@ export type AddProjectNotice = {
 };
 
 /** Builds an install-docs notice action for a missing tool, opened only when the person clicks it. */
-export function missingToolNoticeAction(tool: SystemToolId): { label: string; run: () => void } | undefined {
+export function missingToolNoticeAction(tool: SystemToolId): { label: string; run: () => void } {
   const info = systemToolInstallFor(tool, resolveToolOs(daemon.connection.platform));
-  if (!info) return undefined;
   return {
     label: i18n.t("tool.install.docs", { tool: info.spec.label }),
     run: () => {
@@ -105,9 +104,4 @@ export function addPathResult(path: string): Promise<AddProjectResult> {
 /** `addProjectResult`, for callers that only show its notice. */
 export async function addProject(dropToken?: string): Promise<AddProjectNotice | undefined> {
   return (await addProjectResult(dropToken)).notice;
-}
-
-/** `addPathResult`, for callers that only show its notice. */
-export async function addProjectFromPath(path: string): Promise<AddProjectNotice | undefined> {
-  return (await addPathResult(path)).notice;
 }
