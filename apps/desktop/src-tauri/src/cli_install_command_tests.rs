@@ -218,3 +218,48 @@ fn appimage_install_refreshes_its_owned_copy_and_displays_the_path_hint() {
         file_fingerprint(&destination).unwrap()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_rejects_a_parentless_destination_before_staging_a_file() {
+    let result = publish_unix_install(Path::new("fixture"), Path::new("/"), false, None, false);
+    assert!(matches!(result,Err(UnixInstallError::ExistingForeign(p)) if p==Path::new("/")));
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_displays_the_exact_shell_hint_for_an_unlisted_install() {
+    let name="cli_install::command_tests::settings_displays_the_exact_shell_hint_for_an_unlisted_install";
+    if crate::daemon_ops::daemon_op_cases::run_beside_sidecar(name) {
+        return;
+    }
+    let source = std::env::current_exe().unwrap().with_file_name("tamma");
+    std::fs::write(&source, "bundled fixture").unwrap();
+    std::env::set_var("PATH", "");
+    let installed = cli_install(None, true).unwrap();
+    assert!(!installed.on_path);
+    assert_eq!(
+        installed.path_hint.as_deref(),
+        Some("export PATH=\"$HOME/.local/bin:$PATH\"")
+    );
+    assert_eq!(
+        std::fs::read_link(user_home().unwrap().join(".local/bin/tamma")).unwrap(),
+        source
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_cli_without_a_home_returns_the_install_location_error() {
+    let test =
+        "cli_install::command_tests::bundled_cli_without_a_home_returns_the_install_location_error";
+    if crate::daemon_ops::daemon_op_cases::run_beside_sidecar(test) {
+        return;
+    }
+    let bin = std::env::current_exe().unwrap().with_file_name("tamma");
+    std::fs::write(&bin, "fixture").unwrap();
+    std::env::remove_var("HOME");
+    let err = cli_install(None, true).unwrap_err();
+    assert_eq!(err.code, "CLI.INVALID_PATH");
+    assert!(err.message.contains("home directory"));
+}

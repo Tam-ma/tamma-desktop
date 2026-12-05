@@ -96,16 +96,23 @@ fn present<R: Runtime>(app: AppHandle<R>, id: String, body: String) {
     #[cfg(windows)]
     note.app_id(&app.config().identifier);
     if let Ok(handle) = note.show() {
-        let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-            if matches!(
-                response,
-                notify_rust::NotificationResponse::Default
-                    | notify_rust::NotificationResponse::Action(_)
-            ) {
-                ipc::show_main_window(&app);
-                ipc::emit(&app, &ShellEvent::Thread { id });
-            }
-        });
+        let _ = handle.wait_for_response(notification_response(app, id));
+    }
+}
+
+fn notification_response<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+) -> impl FnOnce(&notify_rust::NotificationResponse) {
+    move |response| {
+        if matches!(
+            response,
+            notify_rust::NotificationResponse::Default
+                | notify_rust::NotificationResponse::Action(_)
+        ) {
+            ipc::show_main_window(&app);
+            ipc::emit(&app, &ShellEvent::Thread { id });
+        }
     }
 }
 
@@ -152,6 +159,37 @@ mod tests {
         assert_eq!(
             notice(&event),
             Some(("t".into(), "An agent finished".into()))
+        );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn activating_a_notice_routes_its_thread_to_the_visible_window() {
+    use notify_rust::{CloseReason, NotificationResponse as Response};
+    use tauri::Listener;
+    let app = tauri::test::mock_app();
+    let _window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    assert!(!hidden(app.handle()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.listen(ipc::EVENT_CHANNEL, move |event| {
+        tx.send(serde_json::from_str::<Value>(event.payload()).unwrap())
+            .unwrap();
+    });
+    for response in [
+        Response::Reply("ok".into()),
+        Response::Closed(CloseReason::Dismissed),
+    ] {
+        notification_response(app.handle().clone(), "ignored".into())(&response);
+        assert!(rx.try_recv().is_err());
+    }
+    for response in [Response::Default, Response::Action("open".into())] {
+        notification_response(app.handle().clone(), "thread-17".into())(&response);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            serde_json::json!({"kind":"shell.thread","id":"thread-17"})
         );
     }
 }

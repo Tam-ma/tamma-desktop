@@ -372,7 +372,7 @@ pub async fn detect_system_tools(
         _ => CORE_SYSTEM_TOOLS.to_vec(),
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::ipc::spawn_blocking(move || {
         let env = live_env();
         let excluded = excluded_roots(&env);
         detect_system_tools_in_env(

@@ -800,14 +800,12 @@ pub async fn detect_provider(
     }
     let env: Vec<(String, String)> = crate::account_env::launch_env();
     let ts = now_ms();
-    tokio::task::spawn_blocking(move || {
-        detect_driver_in_env(canonical, binary.as_deref(), &env, ts)
-    })
-    .await
-    .map_err(|_| CommandError {
-        code: "PROVIDER.DETECT_FAILED".into(),
-        message: "provider detection task failed".into(),
-    })
+    crate::ipc::spawn_blocking(move || detect_driver_in_env(canonical, binary.as_deref(), &env, ts))
+        .await
+        .map_err(|_| CommandError {
+            code: "PROVIDER.DETECT_FAILED".into(),
+            message: "provider detection task failed".into(),
+        })
 }
 
 #[tauri::command]
@@ -826,7 +824,7 @@ pub async fn detect_providers(
     let mut handles = Vec::with_capacity(list.len());
     for drv in list {
         let env_clone = env.clone();
-        handles.push(tokio::task::spawn_blocking(move || {
+        handles.push(crate::ipc::spawn_blocking(move || {
             detect_driver_in_env(drv, None, &env_clone, ts)
         }));
     }
@@ -919,3 +917,18 @@ mod tests {
 #[cfg(test)]
 #[path = "provider_probe_tests.rs"]
 mod probe_tests;
+
+#[cfg(test)]
+#[test]
+fn driver_tools_resolve_home_from_either_platform_variable() {
+    let vars = |key: &str| vec![(key.to_owned(), "user".to_owned())];
+    for windows in [true, false] {
+        for key in ["HOME", "USERPROFILE"] {
+            assert_eq!(
+                home_from_env(&vars(key), windows),
+                Some(PathBuf::from("user"))
+            );
+        }
+        assert_eq!(home_from_env(&[], windows), None);
+    }
+}

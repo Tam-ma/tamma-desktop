@@ -379,6 +379,23 @@ fn gh_failures_report_status_without_binding_an_account() {
     let bin = PathBuf::from(std::env::var_os("PATH").unwrap());
     let gh = bin.join("gh");
     let (host, requests) = host_with_recording_transport();
+    std::fs::write(&gh, "#!/bin/sh\nprintf fixture").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let offline = Host::new(Default::default());
+    assert_eq!(
+        offline
+            .invoke("connector_connect_gh_cli", json!({"confirmed":true}))
+            .unwrap_err()["code"],
+        "DAEMON.NOT_CONNECTED"
+    );
+    std::fs::write(&gh, "#!/absent-test-interpreter\n").unwrap();
+    let unavailable = host.invoke("gh_cli_status", json!({})).unwrap();
+    assert_eq!(unavailable["available"], false);
+    assert_eq!(
+        host.invoke("connector_connect_gh_cli", json!({"confirmed":true}))
+            .unwrap_err()["code"],
+        "CONNECTOR.GH_CLI_UNAVAILABLE"
+    );
     for (body, code) in [
         (
             "echo 'Logged in to github.com as a' >&2; exit 1",
@@ -767,4 +784,172 @@ fn every_native_human_signal_reaches_the_daemon_with_its_attestation() {
         assert_eq!(request["method"], "computer_use.human_input");
         assert_eq!(request["params"], params);
     }
+}
+
+#[test]
+fn worker_failures_reach_the_webview_and_release_the_clone_request() {
+    let test="daemon_link::host_command_tests::bridge_contracts::worker_failures_reach_the_webview_and_release_the_clone_request";
+    if crate::daemon_ops::daemon_op_cases::run_in_fixture(test) {
+        return;
+    }
+    std::env::set_var("TAMMA_TEST_WORKER_FAILURE", "1");
+    let host = Host::new(Default::default());
+    for (command, args, code, message) in [
+        (
+            "gh_cli_status",
+            json!({}),
+            "CONNECTOR.GH_CLI_UNAVAILABLE",
+            "Could not check GitHub CLI status",
+        ),
+        (
+            "connector_connect_gh_cli",
+            json!({"confirmed":true}),
+            "CONNECTOR.GH_CLI_UNAVAILABLE",
+            "Could not read GitHub CLI sign-in",
+        ),
+        (
+            "detect_provider",
+            json!({"driver":"codex"}),
+            "PROVIDER.DETECT_FAILED",
+            "provider detection task failed",
+        ),
+        (
+            "detect_providers",
+            json!({"drivers":["claude"]}),
+            "PROVIDER.DETECT_FAILED",
+            "provider detection task failed",
+        ),
+        (
+            "detect_system_tools",
+            json!({"tools":["git"]}),
+            "SYSTEM_TOOL.DETECT_FAILED",
+            "Could not check tools",
+        ),
+        (
+            "project_create",
+            json!({"name":"worker-test"}),
+            "PROJECT.ROOT_UNAVAILABLE",
+            "Tamma couldn't make the project's folder",
+        ),
+        (
+            "project_clone",
+            json!({"url":"https://example.invalid/o/repo","requestId":"failed"}),
+            "GIT.CLONE_FAILED",
+            "git couldn't clone that repository",
+        ),
+    ] {
+        assert_eq!(
+            host.invoke(command, args).unwrap_err(),
+            json!({"code":code,"message":message}),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        host.invoke("project_clone_cancel", json!({"requestId":"failed"}))
+            .unwrap(),
+        false
+    );
+}
+
+#[tokio::test]
+async fn project_chooser_uses_the_saved_start_and_keeps_it_on_invalid_or_lost_replies() {
+    use tauri_plugin_dialog::FilePath;
+    let host = Host::new(Default::default());
+    let selected = host
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Selected");
+    std::fs::create_dir(&selected).unwrap();
+    let saved = project_create::pick_root_with(host.app.handle(), |_, tx| {
+        tx.send(Some(FilePath::Path(selected.clone()))).unwrap()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(saved.path, selected);
+    for invalid_path in [true, false] {
+        let result = project_create::pick_root_with(host.app.handle(), |start, tx| {
+            assert_eq!(start.as_deref(), Some(selected.as_path()));
+            if invalid_path {
+                tx.send(Some(FilePath::Url(
+                    "https://example.invalid/".parse().unwrap(),
+                )))
+                .unwrap();
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            result.code,
+            if invalid_path {
+                "DIALOG.PATH"
+            } else {
+                "DIALOG.CLOSED"
+            }
+        );
+        assert_eq!(
+            host.invoke("projects_root_get", json!({})).unwrap()["path"],
+            json!(selected)
+        );
+    }
+}
+
+#[test]
+fn navigation_plugin_reads_the_mock_webview_and_rejects_external_documents() {
+    use tauri::plugin::Plugin;
+    let host = Host::new(Default::default());
+    let mut guard = crate::shell::navigation_guard();
+    assert!(guard.on_navigation(
+        host.window.as_ref(),
+        &"tauri://localhost/index.html".parse().unwrap()
+    ));
+    assert!(!guard.on_navigation(
+        host.window.as_ref(),
+        &"https://example.invalid".parse().unwrap()
+    ));
+    crate::shell::on_window_event(
+        &host.window.as_ref().window(),
+        &tauri::WindowEvent::Destroyed,
+    );
+    assert!(host.app.get_webview_window("main").is_some());
+}
+
+#[test]
+fn missing_gh_and_git_report_where_to_repair_the_installation() {
+    let name = "daemon_link::host_command_tests::bridge_contracts::missing_gh_and_git_report_where_to_repair_the_installation";
+    if crate::daemon_ops::daemon_op_cases::run_in_fixture(name) {
+        return;
+    }
+    let bin = PathBuf::from(std::env::var_os("PATH").unwrap());
+    let mut other_dirs = providers::search_dirs(&crate::account_env::launch_env(), false);
+    other_dirs.retain(|dir| dir != &bin);
+    tamma_core::tool_path::set_excluded_roots(other_dirs);
+    let (host, requests) = host_with_recording_transport();
+    assert_eq!(
+        host.invoke("gh_cli_status", json!({})).unwrap(),
+        json!({"available":false,"loggedIn":false,"login":null,"host":"github.com","searched":[bin]})
+    );
+    let error = host
+        .invoke("connector_connect_gh_cli", json!({"confirmed":true}))
+        .unwrap_err();
+    assert_eq!(error["code"], "CONNECTOR.GH_CLI_UNAVAILABLE");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("could not be found"));
+    let error = host
+        .invoke(
+            "project_clone",
+            json!({"url":"https://example.invalid/o/repo","requestId":"missing"}),
+        )
+        .unwrap_err();
+    assert_eq!(error["code"], "GIT.NOT_FOUND");
+    assert_eq!(
+        host.invoke("project_clone_cancel", json!({"requestId":"missing"}))
+            .unwrap(),
+        false
+    );
+    assert!(requests.try_recv().is_err());
 }

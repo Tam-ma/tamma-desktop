@@ -112,3 +112,24 @@ fn path_fallbacks_expose_the_exact_python_browser_and_package_manager_to_setting
         assert_eq!(row.binary_path, Some(executable.display().to_string()));
     }
 }
+
+#[test]
+fn bare_windows_names_follow_pathext_and_skip_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["node.COM", "node.exe", "node", "node.txt"] {
+        std::fs::write(dir.path().join(name), b"fixture").unwrap();
+    }
+    let extensions = vec![".exe".into(), ".com".into()];
+    for (name, ok) in [
+        ("node.COM", true),
+        ("node.exe", true),
+        ("node", false),
+        ("node.txt", false),
+    ] {
+        assert_eq!(
+            is_executable_file(&dir.path().join(name), true, &extensions),
+            ok,
+            "{name}"
+        );
+    }
+}

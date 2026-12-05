@@ -738,3 +738,124 @@ async fn anonymous_handshake_caches_only_an_ack_with_a_valid_replay_cursor() {
     assert_eq!(client.ack().as_ref(), Some(&ack));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_live_transport_blocks_recovery_and_attach_waits_for_hello() {
+    let app = tauri::test::mock_app();
+    let events = listen(app.handle());
+    let link = Arc::new(DaemonLink::default());
+    let (wire, _peer) = tokio::io::duplex(1024);
+    link.inner.lock().await.client = Some(DaemonClient::over(wire).0);
+    let generation = link.recovery().generation;
+    let plan = link.plan_restart(
+        &mut *link.inner.lock().await,
+        generation,
+        std::time::Instant::now(),
+    );
+    assert!(matches!(plan, RestartPlan::Skip));
+    assert!(!link.restart_after_loss(app.handle(), generation).await);
+    let error = link.attach(app.handle().clone()).await.unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.message.as_str()),
+        ("DAEMON.NOT_CONNECTED", "Tamma is still connecting")
+    );
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn startup_and_restart_report_the_refused_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().join("state");
+    let bin = temp.path().join("refusing-service");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nprintf 'permission denied: %s\\n' \"$5\" >&2\nexit 13\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(root.clone()),
+            tammad: Some(bin),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let initial = link.ensure_connected(app.handle()).await;
+    assert_eq!(
+        initial.error_code,
+        Some(start_code::FOLDER_ACCESS),
+        "{initial:?}"
+    );
+    assert_eq!(initial.error_folder.as_deref(), root.to_str());
+    let restart = link.restart_owned(app.handle(), true).await.unwrap_err();
+    assert_eq!(restart.code, "DAEMON.RESTART_FAILED");
+    let after = link.current().await;
+    assert_eq!(after.error_code, initial.error_code);
+    assert_eq!(after.error_folder, initial.error_folder);
+}
+
+#[test]
+fn invalid_state_home_is_reported_before_dialing_or_restarting() {
+    let test =
+        "daemon_link::stream_tests::invalid_state_home_is_reported_before_dialing_or_restarting";
+    if crate::daemon_ops::daemon_op_cases::run_in_fixture(test) {
+        return;
+    }
+    std::env::set_var("TAMMA_HOME", "relative-state");
+    let link = Arc::new(DaemonLink::default());
+    let app = tauri::test::mock_app();
+    tauri::async_runtime::block_on(async {
+        let status = link.ensure_connected(app.handle()).await;
+        assert_eq!(status.error_code, Some(start_code::BAD_HOME));
+        let restart = link.restart_owned(app.handle(), true).await.unwrap_err();
+        assert_eq!(restart.code, "DAEMON.BAD_HOME");
+        assert!(!status.connected);
+    });
+}
+
+#[tokio::test]
+async fn a_recorded_legacy_service_is_retired_before_attempting_its_replacement() {
+    let daemon = daemon_client::tests::mock::spawn("legacy-retire").await;
+    // This fixture's status identifies an older daemon whose parent is gone. Its shutdown
+    // releases the connection and there is no state lock or real process to terminate.
+    std::fs::write(daemon.root.join("desktop-service"), "current").unwrap();
+    let link = Arc::new(DaemonLink {
+        seam: TestSeam {
+            root: Some(daemon.root.clone()),
+            tammad: Some(daemon.root.join("absent")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = tauri::test::mock_app();
+    let status = link.ensure_connected(app.handle()).await;
+    assert!(daemon
+        .shutdown_seen
+        .load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!status.connected);
+    assert_eq!(status.error_code, Some(start_code::LAUNCH_FAILED));
+    std::fs::remove_dir_all(daemon.root).unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_local_operation_returns_before_a_daemon_frame_is_sent() {
+    let (wire, mut peer) = tokio::io::duplex(1024);
+    let (client, _notes) = DaemonClient::over(wire);
+    let op = serde_json::from_value(json!({"op":"provider_detect"})).unwrap();
+    let error = crate::daemon_ops::execute_with_client(&client, &op)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "DAEMON_OP.INVALID");
+    assert!(error.message.contains("pass instance_id or driver"));
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0u8];
+    let mut read = std::pin::pin!(peer.read(&mut byte));
+    assert!(matches!(
+        std::future::Future::poll(read.as_mut(), &mut Context::from_waker(Waker::noop())),
+        Poll::Pending
+    ));
+}

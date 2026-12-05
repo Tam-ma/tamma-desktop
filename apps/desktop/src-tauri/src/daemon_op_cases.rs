@@ -385,3 +385,64 @@ pub(crate) fn run_beside_sidecar(test: &str) -> bool {
     );
     true
 }
+
+#[test]
+fn invalid_fixture_and_operation_have_actionable_diagnostics() {
+    let unknown = check_case("no_such_operation", "unused", "{}", None).unwrap_err();
+    assert!(unknown.contains("no_such_operation"));
+    let bad = check_case("provider_detect", "provider.detect", "{}", None).unwrap_err();
+    assert!(bad.contains("instance_id or driver"));
+}
+
+#[tokio::test]
+async fn dialog_results_distinguish_a_selection_cancel_invalid_url_and_lost_callback() {
+    use tauri_plugin_dialog::FilePath;
+    let directory = tempfile::tempdir().unwrap();
+    for path in [None, Some(directory.path().to_owned())] {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        send.send(path.clone().map(FilePath::Path)).unwrap();
+        assert_eq!(picked_path(receive).await.unwrap(), path);
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    send.send(Some(FilePath::Url(
+        "https://example.invalid/".parse().unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(picked_path(receive).await.unwrap_err().code, "DIALOG.PATH");
+    let (send, receive) = tokio::sync::oneshot::channel();
+    drop(send);
+    assert_eq!(
+        picked_path(receive).await.unwrap_err().code,
+        "DIALOG.CLOSED"
+    );
+}
+
+#[tokio::test]
+async fn main_thread_picker_delivers_paths_and_identifies_the_failed_stage() {
+    let selected = tempfile::tempdir().unwrap();
+    for path in [None, Some(selected.path().to_owned())] {
+        let returned = path.clone();
+        assert_eq!(
+            pick_on_main_thread(
+                |task| {
+                    task();
+                    Ok(())
+                },
+                move || returned
+            )
+            .await
+            .unwrap(),
+            path
+        );
+    }
+    let never_open = || panic!("the native panel must not open");
+    let closed = pick_on_main_thread(|_| Ok(()), never_open)
+        .await
+        .unwrap_err();
+    assert_eq!(closed.code, "DIALOG.CLOSED");
+    let refused = pick_on_main_thread(|_| Err(tauri::Error::UnknownPath), never_open)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "DIALOG.OPEN");
+    assert_eq!(refused.message, tauri::Error::UnknownPath.to_string());
+}

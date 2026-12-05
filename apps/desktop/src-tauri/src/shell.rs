@@ -29,7 +29,6 @@ pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 /// Actions exposed by the tray icon.
 fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<MenuItemKind<R>>> {
-    use MenuAction as A;
     let item = |a: MenuAction| -> tauri::Result<MenuItemKind<R>> {
         Ok(MenuItemKind::MenuItem(MenuItem::with_id(
             manager,
@@ -44,6 +43,14 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
             manager,
         )?))
     };
+    tray_items_with(item, sep)
+}
+
+fn tray_items_with<T, E>(
+    item: impl Fn(MenuAction) -> Result<T, E>,
+    sep: impl Fn() -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    use MenuAction as A;
     Ok(vec![
         item(A::Open)?,
         item(A::NewWorkflow)?,
@@ -56,6 +63,10 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
 
 fn as_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<R>> {
     items.iter().map(|i| i as &dyn IsMenuItem<R>).collect()
+}
+
+pub(crate) fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: tauri::menu::MenuEvent) {
+    on_menu(app, event.id().as_ref());
 }
 
 pub(crate) fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
@@ -200,7 +211,7 @@ pub(crate) fn setup_with_menus<R: Runtime>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     app.state::<BridgeState>().load_preferences(&handle);
-    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    app.on_menu_event(on_menu_event);
 
     // Attach to a running tammad in the background so the first paint never
     // waits on the socket; the UI's `daemon_status` joins this same attempt.
@@ -507,5 +518,44 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         assert_eq!(conf["app"]["withGlobalTauri"], false);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_menu_orders_named_actions_and_separates_quit() {
+    let items = tray_items_with(|action| Ok(Some(action.id())), || Ok::<_, ()>(None)).unwrap();
+    assert_eq!(
+        items,
+        [
+            Some("open"),
+            Some("new_workflow"),
+            Some("settings"),
+            Some("check_updates"),
+            None,
+            Some("quit_ui")
+        ]
+    );
+    assert_eq!(
+        tray_items_with(|action| Ok(Some(action.id())), || Err("separator")),
+        Err("separator")
+    );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn tray_uses_the_bundle_image_on_macos_and_the_small_icon_on_linux() {
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.set_default_window_icon(Some(tauri::image::Image::new_owned(
+        vec![1, 2, 3, 255],
+        1,
+        1,
+    )));
+    let app = tauri::test::mock_builder().build(context).unwrap();
+    let icon = tray_icon(&app).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(icon.rgba(), [1, 2, 3, 255]);
+    } else {
+        assert_eq!((icon.width(), icon.height()), (32, 32));
     }
 }

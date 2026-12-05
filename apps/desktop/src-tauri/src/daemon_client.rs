@@ -424,29 +424,33 @@ pub fn endpoint_is_trusted(root: &Path, endpoint: &Path) -> bool {
     }
 }
 
+fn published_endpoint(root: &Path, info: PidInfo) -> Result<Endpoint, ClientError> {
+    // The daemon canonicalizes its root; compare like with like.
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
+        (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or_else(|_| info.endpoint.clone()),
+        _ => info.endpoint.clone(),
+    };
+    if endpoint_is_trusted(&canon_root, &canon_endpoint) {
+        return Ok(Endpoint {
+            path: info.endpoint,
+            source: EndpointSource::PidFile,
+            pid: Some(info.pid),
+        });
+    }
+    Err(ClientError::Endpoint(
+        "daemon.pid advertises an endpoint outside the state root".into(),
+    ))
+}
+
 /// Resolve the daemon endpoint from `TAMMA_HOME` conventions.
 pub fn discover_endpoint(root: &Path) -> Result<Endpoint, ClientError> {
     let pid_path = root.join("daemon.pid");
     if let Ok(raw) = std::fs::read(&pid_path) {
         if let Ok(info) = serde_json::from_slice::<PidInfo>(&raw) {
-            // The daemon canonicalizes its root; compare like with like.
-            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            let canon_endpoint = match (info.endpoint.parent(), info.endpoint.file_name()) {
-                (Some(dir), Some(name)) if !cfg!(windows) => std::fs::canonicalize(dir)
-                    .map(|d| d.join(name))
-                    .unwrap_or_else(|_| info.endpoint.clone()),
-                _ => info.endpoint.clone(),
-            };
-            if endpoint_is_trusted(&canon_root, &canon_endpoint) {
-                return Ok(Endpoint {
-                    path: info.endpoint,
-                    source: EndpointSource::PidFile,
-                    pid: Some(info.pid),
-                });
-            }
-            return Err(ClientError::Endpoint(
-                "daemon.pid advertises an endpoint outside the state root".into(),
-            ));
+            return published_endpoint(root, info);
         }
     }
     if cfg!(windows) {
@@ -1013,6 +1017,76 @@ pub(crate) mod tests {
             Err(ClientError::Endpoint(_))
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_root_after_metadata_read_preserves_only_the_conventional_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gone");
+        let endpoint = root.join("daemon.sock");
+        let accepted = published_endpoint(
+            &root,
+            PidInfo {
+                pid: 17,
+                endpoint: endpoint.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            accepted,
+            Endpoint {
+                pid: Some(17),
+                source: EndpointSource::PidFile,
+                path: endpoint
+            }
+        );
+        let other = temp.path().join("other/daemon.sock");
+        assert!(matches!(
+            published_endpoint(
+                &root,
+                PidInfo {
+                    pid: 17,
+                    endpoint: other
+                }
+            ),
+            Err(ClientError::Endpoint(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discovery_uses_only_a_named_tamma_pipe_from_published_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            matches!(discover_endpoint(root), Err(ClientError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        for (name, trusted) in [
+            (r"\\.\pipe\tamma-test", true),
+            (r"\\.\pipe\tamma-", false),
+            (r"\\.\pipe\other", false),
+            (r"\\.\pipe\tamma-test\child", false),
+        ] {
+            std::fs::write(
+                root.join("daemon.pid"),
+                json!({"pid":17,"endpoint":name}).to_string(),
+            )
+            .unwrap();
+            let resolved = discover_endpoint(root);
+            if trusted {
+                assert_eq!(
+                    resolved.unwrap(),
+                    Endpoint {
+                        pid: Some(17),
+                        source: EndpointSource::PidFile,
+                        path: PathBuf::from(name)
+                    }
+                );
+            } else {
+                assert!(matches!(resolved, Err(ClientError::Endpoint(_))));
+            }
+        }
     }
 
     /// A short, unique directory (Unix socket paths are capped at ~104 bytes).

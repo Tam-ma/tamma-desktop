@@ -42,13 +42,25 @@ pub async fn check_update<R: Runtime>(
         .check()
         .await
         .map_err(|_| ())?;
+    Ok(stage_update(
+        &mut pending,
+        update,
+        tauri::utils::platform::bundle_type(),
+    ))
+}
+
+fn stage_update(
+    pending: &mut Option<(Update, Option<Vec<u8>>)>,
+    update: Option<Update>,
+    bundle: Option<BundleType>,
+) -> Option<Release> {
     let release = update.as_ref().map(|u| Release {
         version: u.version.clone(),
         notes: u.body.clone(),
-        manual: manual_download(tauri::utils::platform::bundle_type()),
+        manual: manual_download(bundle),
     });
     *pending = update.map(|u| (u, None));
-    Ok(release)
+    release
 }
 
 #[tauri::command]
@@ -61,12 +73,17 @@ pub async fn download_update(
     }
     let mut pending = state.0.lock().await;
     let (update, bytes) = pending.as_mut().ok_or(())?;
-    *bytes = Some(
-        update
-            .download(download_progress(progress), || {})
-            .await
-            .map_err(|_| ())?,
-    );
+    stage_download(
+        bytes,
+        update.download(download_progress(progress), || {}).await,
+    )
+}
+
+fn stage_download<E>(
+    bytes: &mut Option<Vec<u8>>,
+    downloaded: Result<Vec<u8>, E>,
+) -> Result<(), ()> {
+    *bytes = Some(downloaded.map_err(|_| ())?);
     Ok(())
 }
 
@@ -127,4 +144,61 @@ fn download_progress_sends_only_changes_to_the_webview() {
         rx.try_iter().collect::<Vec<_>>(),
         vec![Some(25), None, Some(100)]
     );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[tokio::test]
+async fn offline_release_metadata_controls_what_settings_can_download_and_install() {
+    use serde_json::json;
+    use tauri::Manager;
+    let dir = tempfile::tempdir().unwrap();
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().plugins.0.insert(
+        "updater".into(),
+        json!({"pubkey":"fixture","endpoints":["fixture://offline/update"],"dangerousInsecureTransportProtocol":true}),
+    );
+    let app = tauri::test::mock_builder()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(PendingUpdate::default())
+        .manage(Arc::new(DaemonLink::default()))
+        .build(context)
+        .unwrap();
+    let updater = app
+        .updater_builder()
+        .executable_path(dir.path().join("Tamma.app/Contents/MacOS/Tamma"))
+        .build()
+        .unwrap();
+    // The SDK initializes the TLS provider during a check. The unsupported scheme
+    // returns locally before a request can leave the process.
+    assert!(updater.check().await.is_err());
+    let metadata = json!({"version":"99.2.3","notes":"release notes","url":"fixture://offline/package","signature":"fixture"});
+    let update = updater.restore_update(metadata).unwrap().unwrap();
+    let state = app.state::<PendingUpdate>();
+    {
+        let mut pending = state.0.lock().await;
+        let release = stage_update(&mut pending, Some(update), Some(BundleType::Deb)).unwrap();
+        assert_eq!(
+            serde_json::to_value(release).unwrap(),
+            json!({"version":"99.2.3","notes":"release notes","manual":true})
+        );
+        assert!(pending.as_ref().unwrap().1.is_none());
+    }
+    let progress = Channel::new(|_| panic!("an unsupported URL cannot yield update bytes"));
+    assert!(download_update(app.state(), progress).await.is_err());
+    let mut pending = state.0.lock().await;
+    let (_, bytes) = pending.as_mut().unwrap();
+    assert!(bytes.is_none());
+    stage_download(bytes, Ok::<_, ()>(b"invalid package".to_vec())).unwrap();
+    assert!(stage_download(bytes, Err("download interrupted")).is_err());
+    drop(pending);
+    assert!(install_update(app.state(), app.state(), true)
+        .await
+        .is_err());
+    let mut pending = state.0.lock().await;
+    assert_eq!(
+        pending.as_ref().unwrap().1.as_deref(),
+        Some(b"invalid package".as_slice())
+    );
+    assert!(stage_update(&mut pending, None, None).is_none());
+    assert!(pending.is_none());
 }

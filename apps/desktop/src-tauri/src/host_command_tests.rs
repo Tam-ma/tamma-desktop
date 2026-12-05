@@ -315,7 +315,7 @@ fn menu_actions_reach_the_listener_and_update_requests_are_consumed_once() {
             // Quit may exit the test process. Its prompt is exercised against a busy service.
             A::QuitUi => continue,
         };
-        crate::shell::on_menu(host.app.handle(), id);
+        crate::shell::on_menu_event(host.app.handle(), tauri::menu::MenuEvent { id: id.into() });
         if action == A::Open {
             assert!(recv.try_recv().is_err());
         } else {
