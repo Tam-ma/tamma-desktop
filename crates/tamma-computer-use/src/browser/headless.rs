@@ -5,7 +5,7 @@
 //! browser processes are placed in their own process group and terminated as a whole group
 //! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -25,6 +25,7 @@ use crate::error::{CuError, Result};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NAV_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_CDP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_REQUEST_METHODS: usize = 1024;
 
 /// Environment variable to override the Chromium / Chrome binary path.
 pub const HEADLESS_BROWSER_ENV: &str = "TAMMA_HEADLESS_BROWSER";
@@ -310,24 +311,85 @@ impl Drop for ChromeProcessGuard {
     }
 }
 
-#[derive(Debug)]
-struct HeadlessTab {
-    process: ChromeProcessGuard,
-    cdp: CdpClient,
-    session_id: String,
-    target_id: String,
-    url: String,
-    document_seq: u64,
-    viewport: Viewport,
-    console: Vec<ConsoleEntry>,
-    network: Vec<NetworkEntry>,
-    in_flight: HashSet<String>,
+#[derive(Debug, Default)]
+struct RequestMethodTracker {
+    next_seq: u64,
+    methods: HashMap<String, (u64, String)>,
+    order: VecDeque<(u64, String)>,
 }
 
-impl HeadlessTab {
+impl RequestMethodTracker {
+    fn record(&mut self, request_id: &str, method: &str) {
+        let method = method.trim();
+        if method.is_empty() {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.methods
+            .insert(request_id.to_owned(), (seq, method.to_owned()));
+        self.order.push_back((seq, request_id.to_owned()));
+        while self.methods.len() > MAX_PENDING_REQUEST_METHODS {
+            let Some((oldest_seq, oldest_id)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .methods
+                .get(&oldest_id)
+                .is_some_and(|(current_seq, _)| *current_seq == oldest_seq)
+            {
+                self.methods.remove(&oldest_id);
+            }
+        }
+        self.compact_order_if_needed();
+    }
+
+    fn get(&self, request_id: &str) -> Option<&str> {
+        self.methods
+            .get(request_id)
+            .map(|(_, method)| method.as_str())
+    }
+
+    fn remove(&mut self, request_id: &str) -> Option<String> {
+        let removed = self.methods.remove(request_id).map(|(_, method)| method);
+        if self.methods.is_empty() {
+            self.order.clear();
+        } else {
+            self.compact_order_if_needed();
+        }
+        removed
+    }
+
+    fn clear(&mut self) {
+        self.methods.clear();
+        self.order.clear();
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > MAX_PENDING_REQUEST_METHODS * 2 {
+            self.order.retain(|(seq, id)| {
+                self.methods
+                    .get(id)
+                    .is_some_and(|(current_seq, _)| current_seq == seq)
+            });
+        }
+    }
+}
+
+struct TabSessionRef<'a> {
+    session_id: &'a str,
+    url: &'a mut String,
+    document_seq: &'a mut u64,
+    console: &'a mut Vec<ConsoleEntry>,
+    network: &'a mut Vec<NetworkEntry>,
+    in_flight: &'a mut HashSet<String>,
+    request_methods: &'a mut RequestMethodTracker,
+}
+
+impl TabSessionRef<'_> {
     fn ingest(&mut self, events: Vec<CdpEvent>) {
         for ev in events {
-            if ev.session_id.as_deref() != Some(self.session_id.as_str()) {
+            if ev.session_id.as_deref() != Some(self.session_id) {
                 continue;
             }
             match ev.method.as_str() {
@@ -402,15 +464,19 @@ impl HeadlessTab {
                 }
                 "Network.requestWillBeSent" => {
                     let rtype = ev.params["type"].as_str().unwrap_or_default();
-                    if !matches!(rtype, "WebSocket" | "EventSource") {
-                        if let Some(req_id) = ev.params["requestId"].as_str() {
+                    if let Some(req_id) = ev.params["requestId"].as_str() {
+                        if !matches!(rtype, "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
+                        }
+                        if let Some(method) = ev.params["request"]["method"].as_str() {
+                            self.request_methods.record(req_id, method);
                         }
                     }
                 }
                 "Network.loadingFinished" => {
                     if let Some(req_id) = ev.params["requestId"].as_str() {
                         self.in_flight.remove(req_id);
+                        self.request_methods.remove(req_id);
                     }
                 }
                 "Network.responseReceived" => {
@@ -421,9 +487,14 @@ impl HeadlessTab {
                         .as_str()
                         .unwrap_or("other")
                         .to_ascii_lowercase();
+                    let method = ev.params["requestId"]
+                        .as_str()
+                        .and_then(|req_id| self.request_methods.get(req_id))
+                        .unwrap_or("GET")
+                        .to_owned();
                     if !url.is_empty() {
                         self.network.push(NetworkEntry {
-                            method: "GET".to_owned(),
+                            method,
                             url,
                             status,
                             resource_type,
@@ -432,16 +503,20 @@ impl HeadlessTab {
                     }
                 }
                 "Network.loadingFailed" => {
-                    if let Some(req_id) = ev.params["requestId"].as_str() {
-                        self.in_flight.remove(req_id);
-                    }
+                    let method = ev.params["requestId"]
+                        .as_str()
+                        .and_then(|req_id| {
+                            self.in_flight.remove(req_id);
+                            self.request_methods.remove(req_id)
+                        })
+                        .unwrap_or_else(|| "GET".to_owned());
                     let err = ev.params["errorText"].as_str().unwrap_or("load failed");
                     let rtype = ev.params["type"]
                         .as_str()
                         .unwrap_or("other")
                         .to_ascii_lowercase();
                     self.network.push(NetworkEntry {
-                        method: "GET".to_owned(),
+                        method,
                         url: format!("failed:{err}"),
                         status: 0,
                         resource_type: rtype,
@@ -450,15 +525,45 @@ impl HeadlessTab {
                 }
                 "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                     if let Some(u) = ev.params["frame"]["url"].as_str() {
-                        if u != self.url {
-                            self.url = u.to_owned();
-                            self.document_seq += 1;
+                        if u != *self.url {
+                            *self.url = u.to_owned();
+                            *self.document_seq += 1;
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct HeadlessTab {
+    process: ChromeProcessGuard,
+    cdp: CdpClient,
+    session_id: String,
+    target_id: String,
+    url: String,
+    document_seq: u64,
+    viewport: Viewport,
+    console: Vec<ConsoleEntry>,
+    network: Vec<NetworkEntry>,
+    in_flight: HashSet<String>,
+    request_methods: RequestMethodTracker,
+}
+
+impl HeadlessTab {
+    fn ingest(&mut self, events: Vec<CdpEvent>) {
+        TabSessionRef {
+            session_id: &self.session_id,
+            url: &mut self.url,
+            document_seq: &mut self.document_seq,
+            console: &mut self.console,
+            network: &mut self.network,
+            in_flight: &mut self.in_flight,
+            request_methods: &mut self.request_methods,
+        }
+        .ingest(events);
     }
 
     fn drain_cdp(&mut self) {
@@ -909,6 +1014,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 console: Vec::new(),
                 network: Vec::new(),
                 in_flight: HashSet::new(),
+                request_methods: RequestMethodTracker::default(),
             },
         );
         Ok(tab_id)
@@ -936,6 +1042,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
+            t.request_methods.clear();
             let nav = t
                 .cdp
                 .send(Some(&t.session_id), "Page.navigate", json!({"url": url}))?;
@@ -1339,6 +1446,113 @@ mod tests {
         assert!(caps.headless);
         assert!(!caps.persistent_profiles);
         assert!(caps.reason.is_some());
+    }
+
+    #[test]
+    fn network_log_preserves_request_method_across_responses_redirects_and_failures() {
+        let mut url = "about:blank".to_owned();
+        let mut document_seq = 0;
+        let mut console = Vec::new();
+        let mut network = Vec::new();
+        let mut in_flight = HashSet::new();
+        let mut request_methods = RequestMethodTracker::default();
+
+        let event = |method: &str, params: Value| CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: method.to_owned(),
+            params,
+        };
+
+        TabSessionRef {
+            session_id: "session",
+            url: &mut url,
+            document_seq: &mut document_seq,
+            console: &mut console,
+            network: &mut network,
+            in_flight: &mut in_flight,
+            request_methods: &mut request_methods,
+        }
+        .ingest(vec![
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "form", "type": "Fetch", "request": {"method": "POST", "url": "https://fixture.invalid/form"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "form", "type": "Fetch", "response": {"url": "https://fixture.invalid/form", "status": 201}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "form"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "patch", "type": "XHR", "request": {"method": "PATCH", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "patch", "type": "XHR", "response": {"url": "https://fixture.invalid/item", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "patch"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "redir", "type": "Document", "request": {"method": "POST", "url": "https://fixture.invalid/submit"}}),
+            ),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "redir", "type": "Document", "request": {"method": "GET", "url": "https://fixture.invalid/done"}}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"requestId": "redir", "type": "Document", "response": {"url": "https://fixture.invalid/done", "status": 200}}),
+            ),
+            event("Network.loadingFinished", json!({"requestId": "redir"})),
+            event(
+                "Network.requestWillBeSent",
+                json!({"requestId": "del", "type": "Fetch", "request": {"method": "DELETE", "url": "https://fixture.invalid/item"}}),
+            ),
+            event(
+                "Network.loadingFailed",
+                json!({"requestId": "del", "type": "Fetch", "errorText": "net::ERR_FAILED"}),
+            ),
+            event(
+                "Network.responseReceived",
+                json!({"type": "Document", "response": {"url": "https://fixture.invalid/unknown", "status": 200}}),
+            ),
+        ]);
+
+        let summary: Vec<(&str, &str, u16)> = network
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("POST", "https://fixture.invalid/form", 201),
+                ("PATCH", "https://fixture.invalid/item", 200),
+                ("GET", "https://fixture.invalid/done", 200),
+                ("DELETE", "failed:net::ERR_FAILED", 0),
+                ("GET", "https://fixture.invalid/unknown", 200),
+            ]
+        );
+        assert!(in_flight.is_empty());
+        assert!(request_methods.methods.is_empty());
+        assert!(request_methods.order.is_empty());
+    }
+
+    #[test]
+    fn request_method_tracker_bounds_pending_entries_and_handles_reused_ids() {
+        let mut tracker = RequestMethodTracker::default();
+        tracker.record("reused", "POST");
+        assert_eq!(tracker.remove("reused").as_deref(), Some("POST"));
+        tracker.record("reused", "PUT");
+
+        let total = MAX_PENDING_REQUEST_METHODS + 128;
+        for i in 0..total {
+            tracker.record(&format!("req-{i}"), "DELETE");
+        }
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert!(tracker.order.len() <= MAX_PENDING_REQUEST_METHODS * 2);
+        assert_eq!(tracker.get("reused"), None);
+        assert_eq!(tracker.get("req-0"), None);
+        assert_eq!(tracker.get(&format!("req-{}", total - 1)), Some("DELETE"));
     }
 
     #[test]

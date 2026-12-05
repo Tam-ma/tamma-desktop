@@ -1211,6 +1211,7 @@ impl Saqr {
         let now = self.now();
         let conn = self.db()?;
         let mut mem = self.mem()?;
+        let mut staged = mem.routes.clone();
         for c in p
             .get("configure")
             .and_then(Value::as_array)
@@ -1222,7 +1223,7 @@ impl Saqr {
             if address.is_empty() || address.len() > 256 {
                 return Err(bad_params("`address` must be 1..256 characters"));
             }
-            mem.routes.configure(kind, address);
+            staged.configure(kind, address);
         }
         for r in p
             .get("reports")
@@ -1235,14 +1236,14 @@ impl Saqr {
                 .get("latencyMs")
                 .and_then(Value::as_u64)
                 .and_then(|l| u32::try_from(l).ok());
-            mem.routes
-                .report(kind, bool_param(r, "healthy"), latency, now)?;
+            staged.report(kind, bool_param(r, "healthy"), latency, now)?;
         }
         match p.get("pin") {
-            Some(Value::String(k)) => mem.routes.pin(Some(RouteKind::parse(k)?))?,
-            Some(Value::Null) => mem.routes.pin(None)?,
+            Some(Value::String(k)) => staged.pin(Some(RouteKind::parse(k)?))?,
+            Some(Value::Null) => staged.pin(None)?,
             _ => {}
         }
+        mem.routes = staged;
         let before = mem.routes.generation();
         let selection = mem.routes.select();
         let mut sessions_closed = 0;
@@ -2968,3 +2969,80 @@ fn restrict_dir(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn restrict_dir(_path: &std::path::Path) {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::null_sink;
+
+    #[test]
+    fn rejected_route_configure_batch_leaves_previous_routes_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
+
+        let initial = routes();
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "fixture.invalid"},
+                        {"kind": "lan", "address": ""}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), initial);
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [{"kind": "lan", "address": "192.168.1.5:7443"}],
+                "reports": [{"kind": "lan", "healthy": true, "latencyMs": 3}]
+            }),
+        )
+        .unwrap();
+        let established = routes();
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "wss://relay.invalid"},
+                        {"kind": "tunnel", "address": "x".repeat(257)}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "reports": [{"kind": "tunnel", "healthy": true}]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "pin": "tunnel"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(routes(), established);
+    }
+}
