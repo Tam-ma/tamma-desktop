@@ -799,3 +799,18 @@ fn start_picks_the_best_level_that_works() {
         }
     }
 }
+
+#[test]
+fn backend_level_matches_the_public_backend_kind() {
+    use tamma_sandbox::{
+        linux::{Level, LinuxBwrap},
+        Backend, BackendKind,
+    };
+    for b in [LinuxBwrap::full(), LinuxBwrap::reduced()] {
+        let expected = match b.level() {
+            Level::Full => BackendKind::LinuxBwrap,
+            Level::Reduced => BackendKind::LinuxLandlock,
+        };
+        assert_eq!(b.kind(), expected);
+    }
+}
