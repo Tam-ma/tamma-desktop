@@ -1350,6 +1350,26 @@ pub enum DaemonOp {
     DecisionKeyClear {},
     DecisionKeyCheck {},
     DecisionKeyVerify {},
+    // -- Juice design connector: the person's sign-in only. Design calls are made by the
+    // designer role through governed tools, never from the page. There is no key readback op.
+    ConnectorJuiceStatus {},
+    ConnectorJuiceSignInStart {},
+    ConnectorJuiceSignInCancel {},
+    ConnectorJuiceKeySet {
+        key: JuiceKeyInput,
+    },
+    ConnectorJuiceSignOut {},
+}
+
+/// Redacted wrapper for a Juice API key so Debug logs never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JuiceKeyInput(String);
+
+impl std::fmt::Debug for JuiceKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JuiceKey([REDACTED])")
+    }
 }
 
 /// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
@@ -4157,6 +4177,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
         DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
+        DaemonOp::ConnectorJuiceStatus {} => "connector.juice.status",
+        DaemonOp::ConnectorJuiceSignInStart {} => "connector.juice.sign_in.start",
+        DaemonOp::ConnectorJuiceSignInCancel {} => "connector.juice.sign_in.cancel",
+        DaemonOp::ConnectorJuiceKeySet { key } => {
+            let trimmed = key.0.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(bad("Juice key must be 1-512 printable characters"));
+            }
+            m.insert("key".into(), json!(trimmed));
+            "connector.juice.key.set"
+        }
+        DaemonOp::ConnectorJuiceSignOut {} => "connector.juice.sign_out",
     };
     Ok((method, Value::Object(m)))
 }
@@ -4247,6 +4279,7 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
     let raw = match op {
         DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
         DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
+        DaemonOp::ConnectorJuiceKeySet { key } => key.0.trim(),
         DaemonOp::ProviderAccountEnvSet {
             value,
             secret: true,
@@ -6434,6 +6467,57 @@ mod tests {
             },
         );
         assert!(!err.message.contains(code), "{}", err.message);
+    }
+
+    #[test]
+    fn juice_ops_map_validate_and_redact_the_key() {
+        let secret = "fixture-not-a-real-juice-key";
+        let set_op = op(json!({ "op": "connector_juice_key_set", "key": format!("  {secret}  ") }))
+            .expect("connector_juice_key_set must parse");
+        let debug_repr = format!("{set_op:?}");
+        assert!(!debug_repr.contains(secret), "{debug_repr}");
+        assert!(debug_repr.contains("JuiceKey([REDACTED])"));
+
+        let (method, params) = plan(&set_op).expect("valid key must plan");
+        assert_eq!(method, "connector.juice.key.set");
+        assert_eq!(params, json!({ "key": secret }));
+
+        for invalid in ["   ", "bad\nsecret_value_123", &"x".repeat(513)] {
+            let parsed = op(json!({ "op": "connector_juice_key_set", "key": invalid })).unwrap();
+            let err = plan(&parsed).expect_err("invalid Juice key must be rejected");
+            assert!(
+                !err.message.contains("secret_value_123") && !err.message.contains(invalid),
+                "validation error must never echo the key"
+            );
+        }
+
+        // A daemon error that repeats the key is scrubbed before it reaches the page.
+        let scrubbed = scrub_op_error(
+            &set_op,
+            CommandError {
+                code: "CONNECTOR.JUICE.SIGN_IN".into(),
+                message: format!("rejected {secret}"),
+            },
+        );
+        assert_eq!(scrubbed.message, "rejected [redacted]");
+
+        for (name, method) in [
+            ("connector_juice_status", "connector.juice.status"),
+            (
+                "connector_juice_sign_in_start",
+                "connector.juice.sign_in.start",
+            ),
+            (
+                "connector_juice_sign_in_cancel",
+                "connector.juice.sign_in.cancel",
+            ),
+            ("connector_juice_sign_out", "connector.juice.sign_out"),
+        ] {
+            let (out, params) = plan(&op(json!({ "op": name })).unwrap()).unwrap();
+            assert_eq!(out, method);
+            assert_eq!(params, json!({}));
+            assert!(op(json!({ "op": name, "key": "x" })).is_err(), "{name}");
+        }
     }
 
     #[test]

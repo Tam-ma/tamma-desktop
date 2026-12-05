@@ -5423,6 +5423,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "tamma-computer-use",
+ "tamma-connectors",
  "tamma-core",
  "tamma-decide",
  "tamma-git",
