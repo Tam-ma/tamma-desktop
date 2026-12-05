@@ -42,3 +42,24 @@ it("preserves confirmed remote settings and the last route if the follow-up stat
   expect(store.state.remoteSettings.relayEnabled).toBe(true);
   expect(store.state.remoteStatus).toBeNull();
 });
+
+it("opens a registered project and preserves its earlier result when its new repository check fails", async () => {
+  const transport = new StartTransport([{ ok: true }]);
+  const store = new DaemonStore();
+  await store.start(transport);
+  try {
+    store.state.projects = [{ id: "docs", name: "Docs", registered: true, scratch: false, completed: false, status: "idle",
+      currentTask: "", branch: null, pr: null, activeSubThreads: 0, pendingDecisions: 0 }];
+    const failed: string[] = [];
+    vi.spyOn(store, "call").mockImplementation(async op => {
+      if (op.op === "repo_hygiene_status") return { project_id: "docs", outcome: "fixed", state: "done", rules_added: 2 };
+      if (op.op === "repo_hygiene_run") { failed.push(op.project_id); throw new Error("Repository unavailable"); }
+      return {};
+    });
+    await store.loadRepoHygiene("docs");
+    store.selectProject("docs");
+    await vi.waitFor(() => expect(failed).toEqual(["docs"]));
+    expect(store.activeProject?.id).toBe("docs");
+    expect(store.state.repoHygiene["docs"]).toMatchObject({ outcome: "fixed", rulesAdded: 2 });
+  } finally { store.stop(); }
+});

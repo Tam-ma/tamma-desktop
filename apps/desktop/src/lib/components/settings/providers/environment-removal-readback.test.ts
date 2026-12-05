@@ -25,3 +25,15 @@ it("removes a plain value while retaining an unrelated masked credential on the 
   expect(screen.getByTestId("account-env-row-LOCAL_SIGN_IN")).toBeVisible();
   expect(saved.environment?.map(row => row.name)).toEqual(["LOCAL_SIGN_IN"]);
 });
+
+it("groups additional account variables separately from the driver's built-in fields", () => {
+  const instance = normalizeProviderInstance({ instance_id: "glm", driver: "acpRegistry:glm-acp-agent", environment: [
+    { name: "ACP_GLM_BASE_URL", value: "https://example.invalid", secret: false },
+    { name: "LOCAL_FLAGS", value: "brief", secret: false },
+  ] })!;
+  render(ProviderEnvironmentSection, { instance });
+  const extras = screen.getByTestId("account-env-list");
+  expect(extras).toHaveTextContent("Other");
+  expect(extras).toContainElement(screen.getByTestId("account-env-input-LOCAL_FLAGS"));
+  expect(extras).not.toContainElement(screen.getByTestId("account-env-input-ACP_GLM_BASE_URL"));
+});

@@ -229,3 +229,16 @@ it("rereads an isolated account after sign-out and shows a different app copy in
   expect(screen.getByTestId("provider-other-app-copy")).toBeVisible();
   expect(screen.getByText(/Catalog refresh pending/)).toBeVisible();
 });
+
+// BUG: hiding a favorite leaves its visibility switch on, so the next click cannot restore it.
+it.fails("reflects the saved visibility when hiding a favorite and lets the person show it again", async () => {
+  open();
+  await fireEvent.click(await screen.findByTestId("provider-tab-models"));
+  await fireEvent.click(screen.getByTestId("provider-model-favorite-small"));
+  const visibility = screen.getByTestId("provider-model-visible-small");
+  await fireEvent.click(visibility);
+  expect(providerSettingsStore.prefsFor("docs").hiddenModels).toContain("small");
+  const afterHiding = visibility.getAttribute("aria-checked");
+  await fireEvent.click(visibility);
+  expect({ afterHiding, hiddenAfterRestore: providerSettingsStore.prefsFor("docs").hiddenModels }).toEqual({ afterHiding: "false", hiddenAfterRestore: [] });
+});

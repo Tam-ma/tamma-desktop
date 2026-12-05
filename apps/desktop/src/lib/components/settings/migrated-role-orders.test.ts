@@ -27,3 +27,23 @@ it("offers manual role setup when the daemon requires a ranking but proposes no 
   await fireEvent.click(screen.getByTestId("roles-prompt-choose"));
   await expect(mayStart).resolves.toBe(false);
 });
+
+it("shows an unknown price for a suggested model missing from a known subscription account in both role surfaces", async () => {
+  const legacy = { instance_id: "docs", model: "archived" };
+  vi.spyOn(daemon, "call").mockImplementation(async op => {
+    if (op.op === "roles_get") return { needs_ranking: true, roles: [{ id: "chat", saved: false, entries: [] }], suggested: [legacy] };
+    if (op.op === "provider_account_list") return { accounts: [{ instance_id: "docs", driver: "codex",
+      account: "Docs", billing: "subscription", models: ["new"], model_prices: { new: { input: 1, output: 5 } } }] };
+    throw new Error("Unexpected read");
+  });
+  render(RolesPanel);
+  const suggestion = await screen.findByTestId("role-chat-suggestion");
+  expect(suggestion.querySelector("[title]")).toHaveAttribute("title", i18n.t("cost.unknown"));
+  render(RolesPrompt);
+  const starting = rolesPrompt.ensure("docs");
+  const prompt = await screen.findByTestId("roles-prompt-role-chat");
+  expect(prompt).toHaveTextContent("archived");
+  expect(prompt.querySelector("[title]")).toHaveAttribute("title", i18n.t("cost.unknown"));
+  await fireEvent.click(screen.getByTestId("roles-prompt-choose"));
+  await expect(starting).resolves.toBe(false);
+});
