@@ -65,8 +65,12 @@ pub const MAX_REASON_CHARS: usize = 500;
 pub const MAX_NOTES_CHARS: usize = 2_000;
 
 pub const CHOICE_RETRY: &str = "retry";
+/// Try again with the person's guidance (at a [`super::debug::REPEATING`] wait).
+pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_ABORT: &str = "abort";
 pub const NEEDS_DEBUG: &str = "needs_debug";
+/// Why an attempt failed when its turn was stopped before it finished.
+pub const TURN_STOPPED: &str = "turn_stopped";
 
 pub const STATUSES: &[&str] = &["done", "n/a", "failed"];
 pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "environment"];
@@ -274,6 +278,12 @@ pub struct State {
     pub reason_code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// The checklist items the latest receipt with gaps had no evidence for (closed ids).
+    #[serde(default)]
+    pub last_gaps: Vec<String>,
+    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    #[serde(default)]
+    pub steps_base: u32,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -283,6 +293,9 @@ pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
 const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
+/// Why an attempt failed when Tamma could not run the tests (so it cannot say they failed).
+pub const TESTS_NOT_RUN: &str = "tests_not_run";
+const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
 const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
 /// The verdict on a red receipt.
@@ -406,6 +419,8 @@ impl State {
             last_stage: None,
             reason_code: None,
             message: None,
+            last_gaps: Vec::new(),
+            steps_base: 0,
             now_ms: 0,
         }
     }
@@ -470,6 +485,19 @@ impl State {
     }
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let next = self.advance_inner(receipt, now_ms);
+        // The backstop: a run that keeps going without finishing asks the person, whatever
+        // mix of results kept it going.
+        if !next.is_terminal()
+            && next.pending.is_none()
+            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
+        {
+            return next.step_limit_wait();
+        }
+        next
+    }
+
+    fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -501,6 +529,11 @@ impl State {
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
+                    (Some(r), _) if r.turn_stopped => TURN_STOPPED,
+                    // The revision is the tests' own answer: Tamma saw them fail.
+                    (Some(r), Outcome::NeedsRevision) if r.tests_passed == Some(false) => {
+                        "tests_not_passing"
+                    }
                     (_, Outcome::NeedsRevision) => "needs_revision",
                     _ => "step_failed",
                 };
@@ -524,6 +557,7 @@ impl State {
         };
         let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
         if !gaps.is_empty() {
+            next.last_gaps.clone_from(&gaps);
             let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
             return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
         }
@@ -575,6 +609,16 @@ impl State {
                 }
             }
             GREEN => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        GREEN,
+                        GREEN,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(
                         GREEN,
@@ -630,6 +674,16 @@ impl State {
                 next.after_green()
             }
             REFACTOR => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        REFACTOR,
+                        REFACTOR,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(REFACTOR, REFACTOR, Some("Tests are not green after the refactor. Keep the behaviour and the tests green."), true, "tests_not_passing");
                 }
@@ -640,13 +694,23 @@ impl State {
                 next.go(VERIFY)
             }
             VERIFY => {
+                // Tamma could not run the tests: the attempt says so, never that they failed.
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        VERIFY,
+                        GREEN,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(
                         VERIFY,
                         GREEN,
                         Some(VERIFY_FAILED_NOTE),
                         true,
-                        "verify_failed",
+                        "tests_not_passing",
                     );
                 }
                 next.go(SELF_REVIEW)
@@ -690,6 +754,27 @@ impl State {
                 "unexpected_response",
                 "The run was not waiting for an answer.",
             );
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|w| w.reason_code == super::debug::REPEATING)
+        {
+            if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
+                next.steps_base = next.steps;
+                let key = Self::budget_key(&self.stage).to_owned();
+                next.attempts.insert(key.clone(), 0);
+                next.failures.remove(&key);
+                next.is_revision = true;
+                if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
+                    next.last_notes = Some(truncate(
+                        &format!("The person's guidance: {a}"),
+                        MAX_NOTES_CHARS,
+                    ));
+                }
+                return next;
+            }
+            return next.terminal(HALT, "stopped", "Stopped by the person.");
         }
         match choice.trim().to_ascii_lowercase().as_str() {
             CHOICE_RETRY => match answer.map(str::trim).filter(|a| !a.is_empty()) {
@@ -755,10 +840,13 @@ impl State {
         let key = Self::budget_key(from).to_owned();
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
-        self.failures
-            .entry(key.clone())
-            .or_default()
-            .push(code.to_owned());
+        // A verify or review failure spends green's budget: its code says which stage it was.
+        let recorded = if from == key {
+            code.to_owned()
+        } else {
+            format!("{from}:{code}")
+        };
+        self.failures.entry(key.clone()).or_default().push(recorded);
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
         }
@@ -769,6 +857,18 @@ impl State {
         if used >= self.max_retries_for(from) {
             if key == GREEN {
                 return self.debug_handoff();
+            }
+            // The same result at every attempt of the wave: another wave would get it again.
+            // A failed reply and a turn error are results (`step_failed`); only a turn stopped
+            // before it finished is not, and keeps going (bounded by `MAX_STEPS`).
+            let codes = self.failures.get(&key).cloned().unwrap_or_default();
+            if codes.len() >= super::debug::MAX_SAME_RESULTS as usize
+                && codes.iter().all(|c| *c == codes[0])
+                && !codes[0].ends_with(TURN_STOPPED)
+            {
+                self.stage = to.into();
+                self.is_revision = true;
+                return self.repeating_wait(from, &codes[0], used);
             }
             // Wave boundary: reset the per-stage attempt counter and keep working with a
             // reflection note instead of terminating unfinished work.
@@ -829,13 +929,136 @@ impl State {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
             kind: "escalation".into(),
             reason_code: NEEDS_DEBUG.into(),
-            question: format!("{prefix}The implementation failed {} times against its tests. Debug it and retry with the root cause, or stop?", self.max_green_attempts),
+            question: format!(
+                "{prefix}{} Debug it and retry with the root cause, or stop?",
+                self.green_failures_text()
+            ),
             options: vec![
                 WaitChoice::new(CHOICE_RETRY, "Retry with the root cause"),
                 WaitChoice::new(CHOICE_ABORT, "Stop the run"),
             ],
             questions: Vec::new(),
             expires_at_ms,
+        });
+        self
+    }
+
+    /// What happened at the attempts that spent green's budget, from their recorded codes: it
+    /// says the tests failed only for attempts whose tests Tamma ran and saw fail, and that it
+    /// could not run them when it could not. The test results themselves are added by the
+    /// driver from its own runs.
+    pub fn green_failures_text(&self) -> String {
+        let codes = self.failures.get(GREEN).cloned().unwrap_or_default();
+        if codes.is_empty() {
+            return format!(
+                "The change did not get through {} attempts.",
+                self.max_green_attempts
+            );
+        }
+        if codes
+            .iter()
+            .all(|c| c == "tests_not_passing" || c.ends_with(":tests_not_passing"))
+        {
+            return format!("The change failed its tests {} times.", codes.len());
+        }
+        let mut grouped: Vec<(String, usize)> = Vec::new();
+        for code in &codes {
+            let text = self.failure_text(code);
+            match grouped.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, n)) => *n += 1,
+                None => grouped.push((text, 1)),
+            }
+        }
+        let parts: Vec<String> = grouped
+            .into_iter()
+            .map(|(t, n)| {
+                if n == 1 {
+                    t
+                } else {
+                    format!("{t} ({n} times)")
+                }
+            })
+            .collect();
+        format!(
+            "The change did not get through {} attempts: {}.",
+            codes.len(),
+            parts.join("; ")
+        )
+    }
+
+    fn failure_text(&self, code: &str) -> String {
+        let (stage, code) = code.split_once(':').unwrap_or((GREEN, code));
+        let place = match stage {
+            VERIFY => "verification",
+            SELF_REVIEW => "the self-review",
+            RED_REVIEW => "the review of the test change",
+            REFACTOR => "the refactor",
+            RED => "the failing tests",
+            DESIGN => "the design notes",
+            _ => "the change",
+        };
+        match code {
+            TESTS_NOT_RUN => "Tamma could not run the tests".to_owned(),
+            "tests_not_passing" => format!("the tests failed at {place}"),
+            "evidence_missing" if !self.last_gaps.is_empty() => format!(
+                "{place} did not show evidence for {}",
+                self.last_gaps.join(", ")
+            ),
+            "evidence_missing" => format!("{place} did not show its evidence"),
+            "blocked" => format!("{place} reported it was blocked"),
+            "review_not_approved" => format!("{place} found more to fix"),
+            "red_change_rejected" => "the change to the failing tests was rejected".to_owned(),
+            "red_tests_edited" => "the failing tests were edited".to_owned(),
+            "red_hash_missing" => "the failing tests could not be checked".to_owned(),
+            "receipt_unreadable" => format!("the reply at {place} could not be read"),
+            "step_failed" => format!(
+                "{place} failed: the agent reported it failed, or its turn ended with an error"
+            ),
+            TURN_STOPPED => format!("the turn at {place} was stopped before it finished"),
+            _ => format!("{place} failed ({code})"),
+        }
+    }
+
+    /// Waits for the person after a wave of attempts at `from` that all got the same result.
+    fn repeating_wait(mut self, from: &str, code: &str, used: u32) -> State {
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        let what = self.failure_text(&if from == Self::budget_key(from) {
+            format!("{from}:{code}")
+        } else {
+            code.to_owned()
+        });
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: super::debug::REPEATING.into(),
+            question: format!("{}: the same result {used} times in a row ({what}). Tamma stopped instead of trying again the same way. Tell it what to change and it tries again, or stop.", stage_label(from, false)),
+            options: vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
+        self
+    }
+
+    /// Waits for the person after [`MAX_STEPS`] steps without finishing.
+    fn step_limit_wait(mut self) -> State {
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        let steps = self.steps.saturating_sub(self.steps_base);
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: super::debug::REPEATING.into(),
+            question: format!("{}: the run took {steps} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
+            options: vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: 0,
         });
         self
     }
@@ -1217,6 +1440,87 @@ mod tests {
         assert_eq!(accepted.stage, REFACTOR);
         assert_eq!(accepted.red_tests_sha256.as_deref(), Some(SHA2));
         assert!(accepted.red_tests_changed);
+    }
+
+    /// A stage that gets the same result at every attempt of a wave asks the person instead of
+    /// starting another wave: with what keeps happening, a retry with guidance, or a stop.
+    #[test]
+    fn a_wave_with_the_same_result_every_time_asks_the_person() {
+        let no_notes = || {
+            let mut r = ok(DESIGN, CodingReceipt::default());
+            r.documents.clear();
+            r
+        };
+        let mut s = State::initial(&[], 0);
+        for _ in 0..3 {
+            assert!(s.pending.is_none());
+            s = s.advance(Some(&no_notes()), 0);
+        }
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(super::super::debug::REPEATING)
+        );
+        assert!(w.question.contains("3 times in a row"), "{}", w.question);
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        // Retry with guidance: the stage runs again with the person's words and a fresh budget.
+        let retry = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Write the plan as a document."),
+            0,
+        );
+        assert!(retry.pending.is_none() && !retry.is_terminal());
+        assert_eq!(retry.stage, DESIGN);
+        assert!(retry.brief().contains("Write the plan as a document."));
+        let again = retry.advance(Some(&no_notes()), 0);
+        assert!(again.pending.is_none(), "the budget started over");
+        // Stop ends the run.
+        let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
+        assert!(stopped.is_terminal());
+        assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+    }
+
+    /// Mixed results keep the waves going (each wave reflects on what failed).
+    #[test]
+    fn a_wave_with_different_results_keeps_working() {
+        let mut s = State::initial(&[], 0);
+        let mut no_notes = ok(DESIGN, CodingReceipt::default());
+        no_notes.documents.clear();
+        s = s.advance(Some(&no_notes), 0);
+        s = s.advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
+        s = s.advance(Some(&no_notes), 0);
+        assert!(s.pending.is_none() && !s.is_terminal());
+        assert_eq!(s.stage, DESIGN);
+    }
+
+    #[test]
+    fn the_hand_off_says_what_failed_from_the_recorded_codes() {
+        let mut s = at_green();
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let mut not_run = green(true, SHA);
+        not_run.tests_passed = None;
+        s = s.advance(Some(&not_run), 0);
+        s = s.advance(Some(&green(false, SHA)), 0);
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait");
+        };
+        assert!(
+            w.question.contains("Tamma could not run the tests")
+                && w.question
+                    .contains("the tests failed at the change (2 times)"),
+            "{}",
+            w.question
+        );
+        assert!(!w.question.contains("failed its tests"), "{}", w.question);
+        // Only when every attempt saw the tests fail does it say so.
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert!(s.green_failures_text().contains("failed its tests 3 times"));
     }
 
     #[test]
