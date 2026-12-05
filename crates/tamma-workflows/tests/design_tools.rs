@@ -78,9 +78,22 @@ impl Fx {
             .unwrap()
     }
 
+    /// A design made with the person's confirmation: spending credits always asks a person,
+    /// so no designer call makes one on its own.
+    fn create(&self, args: Value) -> Value {
+        self.wf
+            .design_tool_call(
+                &person(true),
+                &DesignAccess::default(),
+                "juice.create_generation",
+                args,
+            )
+            .unwrap()
+    }
+
     /// A finished design's id.
     fn finished(&self, prompt: &str) -> String {
-        let made = self.call("juice.create_generation", json!({"prompt": prompt}));
+        let made = self.create(json!({"prompt": prompt}));
         assert_eq!(made["outcome"], "ok", "{made}");
         let id = made["result"]["id"].as_str().unwrap().to_owned();
         let done = self.call("juice.wait_for_generation", json!({"id": id}));
@@ -261,7 +274,9 @@ fn each_action_is_gated_at_its_level() {
                 .unwrap();
             assert_eq!(ran["outcome"], "ok", "{}: {ran}", tool.name);
             assert_eq!(f.fake.count(op.tool()), before + 1);
-            assert_eq!(f.fake.status(&id).as_deref(), Some("deleted"));
+            if tool.name == "juice.delete_generation" {
+                assert_eq!(f.fake.status(&id).as_deref(), Some("deleted"));
+            }
         }
         // Every decision was recorded against the tool's own action.
         let audits = f.h.events_of(DECISION_MADE_EVENT);
@@ -271,6 +286,24 @@ fn each_action_is_gated_at_its_level() {
             tool.name
         );
     }
+}
+
+#[test]
+fn a_designers_request_to_spend_credits_asks_a_person_at_the_default_dial() {
+    let f = fx();
+    let default = tamma_decide::matrix::shipped_matrix().dial.default;
+    for value in [default, 100] {
+        dial(&f.wf, value);
+        let held = f.call("juice.create_generation", json!({"prompt": "A pricing page"}));
+        assert_eq!(
+            (&held["status"], &held["outcome"]),
+            (&json!("needs_you"), &json!("approval_needed")),
+            "at {value}: {held}"
+        );
+        assert_eq!(held["action_id"], "design.generation.create");
+    }
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert_eq!(f.fake.credits(), 100, "no credits were spent");
 }
 
 #[test]
@@ -332,10 +365,7 @@ fn a_person_confirms_a_held_call_and_a_disabled_action_is_refused() {
 fn a_finished_design_lands_where_the_design_step_reads_it() {
     let f = fx();
     f.fake.set_checks_to_finish(2);
-    let made = f.call(
-        "juice.create_generation",
-        json!({"prompt": "A settings screen", "count": 1}),
-    );
+    let made = f.create(json!({"prompt": "A settings screen", "count": 1}));
     let id = made["result"]["id"].as_str().unwrap().to_owned();
 
     // Not done yet: a typed timeout, not a page.
@@ -406,7 +436,7 @@ fn a_finished_design_lands_where_the_design_step_reads_it() {
 fn every_failure_is_a_distinct_typed_answer() {
     for failure in JuiceFailure::ALL {
         let f = fx();
-        let create = |prompt: &str| f.call("juice.create_generation", json!({"prompt": prompt}));
+        let create = |prompt: &str| f.create(json!({"prompt": prompt}));
         let slow_id = |f: &Fx| {
             f.fake.set_checks_to_finish(5);
             create("Slow")["result"]["id"].as_str().unwrap().to_owned()
@@ -440,10 +470,9 @@ fn every_failure_is_a_distinct_typed_answer() {
                 f.call("juice.get_generation_download_url", json!({"id": id}))
             }
             // Juice refuses what the tool's own schema let through: an id it does not know.
-            JuiceFailure::InvalidRequest => f.call(
-                "juice.create_generation",
-                json!({"prompt": "A page", "reference_ids": ["gen_unknown"]}),
-            ),
+            JuiceFailure::InvalidRequest => {
+                f.create(json!({"prompt": "A page", "reference_ids": ["gen_unknown"]}))
+            }
             JuiceFailure::GenerationFailed => {
                 f.fake.fail_jobs_with(Some("GENERATION_FAILED"));
                 let id = create("A page")["result"]["id"]
@@ -488,7 +517,7 @@ fn every_failure_is_a_distinct_typed_answer() {
 fn the_person_gets_the_facts_they_need_with_a_failure() {
     let f = fx();
     f.fake.set_credits(0);
-    let broke = f.call("juice.create_generation", json!({"prompt": "A page"}));
+    let broke = f.create(json!({"prompt": "A page"}));
     assert_eq!(
         broke["detail"]["billing_url"],
         "https://tryjuice.ai/platform/dashboard/billing"
@@ -498,8 +527,8 @@ fn the_person_gets_the_facts_they_need_with_a_failure() {
         .set_credits(5)
         .set_max_active(1)
         .set_checks_to_finish(9);
-    f.call("juice.create_generation", json!({"prompt": "First"}));
-    let busy = f.call("juice.create_generation", json!({"prompt": "Second"}));
+    f.create(json!({"prompt": "First"}));
+    let busy = f.create(json!({"prompt": "Second"}));
     assert_eq!(busy["detail"]["max_active_jobs"], 1);
     f.juice.sign_out().unwrap();
     let out = f.call("juice.get_account", json!({}));
@@ -668,13 +697,13 @@ fn a_design_step_that_cannot_use_juice_stops_and_asks_instead_of_designing_witho
             role_allowed: true,
             workflow_id: Some(workflow_id.clone()),
         };
-        let (caller, _) = designer();
+        // Spending credits always asks, so the step's create is the one the person confirmed.
         // The agent ignores the stop and returns a brief anyway: it must not be accepted.
         f.h.agent.push_body(K::UxSpec, design_brief());
         dial(&f.wf, 100);
         let out =
             f.wf.design_tool_call(
-                &caller,
+                &person(true),
                 &step,
                 "juice.create_generation",
                 json!({"prompt": "A settings screen"}),
@@ -726,7 +755,13 @@ fn the_design_step_is_told_about_juice_and_given_the_saved_pages_once_the_person
     let (caller, _) = designer();
     let call = |tool: &str, args: Value| {
         dial(&f.wf, 100);
-        let out = f.wf.design_tool_call(&caller, &step, tool, args).unwrap();
+        // Spending credits always asks, so a create is one the person confirmed.
+        let who = if tool == "juice.create_generation" {
+            person(true)
+        } else {
+            caller.clone()
+        };
+        let out = f.wf.design_tool_call(&who, &step, tool, args).unwrap();
         dial(&f.wf, 99);
         out
     };

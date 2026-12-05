@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 55);
+        assert_eq!(always_ask_count, 56);
 
         let locked: Vec<&str> = m
             .actions

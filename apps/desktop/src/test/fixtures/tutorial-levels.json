@@ -1063,12 +1063,6 @@
       "locked": false
     },
     {
-      "about": "Ask the design service to make a design. Each one spends credits from the account.",
-      "id": "design.generation.create",
-      "level": 75,
-      "locked": false
-    },
-    {
       "about": "Drop or reset a local development database.",
       "id": "db.drop.local",
       "level": 75,
@@ -1881,6 +1875,12 @@
     {
       "about": "Delete for good a tracker item this run did not create.",
       "id": "tracker.item.delete",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Ask the design service to make a design. Each one spends credits from the account.",
+      "id": "design.generation.create",
       "level": 101,
       "locked": false
     },

@@ -28,11 +28,13 @@ Every Juice operation is one Tamma action with a level on the [autonomy dial](au
 | Read the account, models and designs; wait for a design; download a design's page; read a public link | `design.read` | 3 |
 | Stop a design that is still being made | `design.generation.cancel` | 40 |
 | Turn off a design's public link | `design.generation.unshare` | 60 |
-| Make a design (spends Juice credits) | `design.generation.create` | 75 |
 | Make a design readable by anyone who has the link | `design.generation.share` | 95 |
+| Make a design (spends Juice credits) | `design.generation.create` | always asks |
 | Delete a design from Juice for good | `design.generation.delete` | always asks |
 
-At the default dial of 75, the designer can make and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher. Deleting always asks.
+Making a design spends Juice credits, so Tamma always asks you first, at any dial. At the default dial of 75, the designer can read and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher. Deleting always asks.
+
+To make a design, the designer sends Juice the brief's prompt text and any image links it chose, so that text and those links leave this computer.
 
 ## Where designs go
 

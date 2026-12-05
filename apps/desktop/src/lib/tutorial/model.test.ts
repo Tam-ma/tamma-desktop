@@ -75,7 +75,7 @@ describe("automation tutorial model", () => {
 
   it("lists the always-ask actions with the six locked ones first, in plain words", () => {
     const all = alwaysAsk(matrix());
-    expect(all.length).toBe(55);
+    expect(all.length).toBe(56);
     expect(all.slice(0, 6).map((a) => a.id)).toEqual([
       "account.credentials.change",
       "fs.write.agent_permissions",

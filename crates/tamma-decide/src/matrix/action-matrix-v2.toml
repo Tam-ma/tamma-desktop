@@ -2961,21 +2961,6 @@ note     = "Engine judgement from known paid endpoints."
 # M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`;
 # until the runtime wires them, `dropdb`, `prisma migrate reset`, and `rails db:drop` fall back conservatively to 85.
 [[action]]
-id       = "design.generation.create"
-level    = 75
-about    = "Ask the design service to make a design. Each one spends credits from the account."
-examples = ["tamma_juice_create_generation", "design a pricing page with Juice"]
-match    = [
-            "mcp__tamma__tamma_juice_create_generation",
-            "mcp(design:create)",
-           ]
-traits   = { group = "authoring", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["mutating", "network"] }
-app      = "design"
-verb     = ["write"]
-where    = ["remote"]
-note     = "New with the Juice connector. Same level as `api.paid.call`: runs at the default automation level, asks below it. Proposed level, for the owner to confirm."
-
-[[action]]
 id       = "db.drop.local"
 level    = 75
 about    = "Drop or reset a local development database."
@@ -5016,6 +5001,21 @@ where    = ["remote"]
 aliases  = ["effect:tracker.work-item.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 note     = "Moved up from 95: the team's record, gone for good."
+
+[[action]]
+id       = "design.generation.create"
+level    = 101
+about    = "Ask the design service to make a design. Each one spends credits from the account."
+examples = ["tamma_juice_create_generation", "design a pricing page with Juice"]
+match    = [
+            "mcp__tamma__tamma_juice_create_generation",
+            "mcp(design:create)",
+           ]
+traits   = { group = "authoring", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["mutating", "network"] }
+app      = "design"
+verb     = ["write"]
+where    = ["remote"]
+note     = "New with the Juice connector. Always asks a person: each call spends credits, up to four designs at once, so no automation level lets an agent spend them unasked."
 
 [[action]]
 id       = "design.generation.delete"

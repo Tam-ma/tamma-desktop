@@ -695,14 +695,13 @@ mod tests {
         assert_eq!(level("design.read"), 3);
         assert_eq!(level("design.generation.cancel"), 40);
         assert_eq!(level("design.generation.unshare"), 60);
-        assert_eq!(level("design.generation.create"), 75);
+        assert_eq!(level("design.generation.create"), 101);
         assert_eq!(level("design.generation.share"), 95);
         assert_eq!(level("design.generation.delete"), 101);
-        // Reads are low; creating asks below the default level; sharing is higher than
-        // creating; deleting sits with the other destructive connector actions.
+        // Reads are low; creating spends credits, so it always asks a person, at any dial;
+        // deleting sits with the other destructive connector actions.
         assert_eq!(level("design.read"), level("tracker.read"));
-        assert_eq!(level("design.generation.create"), level("api.paid.call"));
-        assert!(level("design.generation.create") <= matrix.dial.default);
+        assert!(level("design.generation.create") > matrix.dial.max);
         assert_eq!(
             level("design.generation.share"),
             level("tracker.share.link")
