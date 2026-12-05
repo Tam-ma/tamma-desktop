@@ -293,6 +293,7 @@ export type DaemonOp =
       command_id?: string;
     }
   | { op: "devruns_cancel"; run_id: string }
+  | { op: "devruns_retry"; run_id: string; command_id?: string }
   | { op: "brain_run_respond"; run_id: string; wait_id: string; choice: string; answer?: string }
   // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
   // or login id goes out; replies carry the user code and verification link, never a device
@@ -327,7 +328,13 @@ export type DaemonOp =
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }
   | { op: "decision_key_check" }
-  | { op: "decision_key_verify" };
+  | { op: "decision_key_verify" }
+  // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
+  | { op: "connector_juice_status" }
+  | { op: "connector_juice_sign_in_start" }
+  | { op: "connector_juice_sign_in_cancel" }
+  | { op: "connector_juice_key_set"; key: string }
+  | { op: "connector_juice_sign_out" };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
