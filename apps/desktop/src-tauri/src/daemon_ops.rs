@@ -4526,7 +4526,14 @@ mod tests {
         );
         assert_eq!(params["note"], "NOTE-CANARY");
         assert_eq!(params["command_id"], "c-1");
-        for choice in ["proceed", "more_info", "no_repro", "escalate", "retry", "abort"] {
+        for choice in [
+            "proceed",
+            "more_info",
+            "no_repro",
+            "escalate",
+            "retry",
+            "abort",
+        ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
