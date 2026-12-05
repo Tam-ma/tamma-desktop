@@ -134,6 +134,13 @@ fn identity_wrapper_revocation_and_limits() {
     let receipt = ok(&h.t, "thread.send", p.clone());
     let items = ok(&h.t, "thread.messages", json!({"thread_id":b}));
     assert_eq!(items["messages"][0]["message_id"], receipt["message_id"]);
+    let history =
+        h.t.thread_history("p", Some(&a), Some(&b), false, None, 1)
+            .unwrap();
+    let newest = &history["messages"][0];
+    assert_eq!(newest["message_id"], receipt["message_id"]);
+    assert_eq!(newest["sender_thread_title"], "Sender");
+    assert_eq!(newest["body"], "peer request");
     let m = &items["messages"][0];
     assert_eq!(m["sender_thread_id"], a);
     assert_eq!(m["sender_kind"], "agent");

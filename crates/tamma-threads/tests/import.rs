@@ -145,6 +145,32 @@ fn signed_archive_imports_once_and_replays_identically() {
     );
 }
 
+#[test]
+fn an_export_with_an_undecodable_filename_reports_the_entry_and_commits_nothing() {
+    use std::io::Write;
+
+    let mut header = tar::Header::new_gnu();
+    header.set_path("manifest.json").unwrap();
+    header.as_mut_bytes()[0] = 0xff;
+    header.set_mode(0o600);
+    header.set_size(2);
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append(&header, &b"{}"[..]).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&archive.into_inner().unwrap()).unwrap();
+
+    let fx = Fx::new();
+    let service = fx.threads();
+    let path = write_archive(&fx, "bad-name.tar.gz", &gz.finish().unwrap());
+    let error = service
+        .call("import.legacy_v1", "test", json!({"archive_path":path}))
+        .unwrap_err();
+    assert_eq!(error.stable_code(), Some("IMPORT.ARCHIVE_UNSAFE"));
+    assert_eq!(error.message, "archive entry path is not valid UTF-8");
+    assert_eq!(&table_counts(&fx)[..5], &[0; 5]);
+}
+
 fn tampered(f: impl Fn(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
     let mut entries = sample("exp-2025-002").entries(&signing_key(), "legacy-exporter-test");
     f(&mut entries);

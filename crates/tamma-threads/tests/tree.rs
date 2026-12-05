@@ -79,7 +79,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
     fx.factory.account("claude-work").next_turn(outcome(
-        r#"Done. {"documents": [{"type": "plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
+        r#"Done. {"documents": [{"type": "plan", "document_id":"ledger-plan", "title": "Ledger plan", "body": {"points": 3}}]}"#,
     ));
     ok(&t, "thread.drive", json!({"thread_id": child}));
     assert_eq!(state(&t, &child), "completed");
@@ -101,6 +101,7 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     assert_eq!(m["replayed"], false);
     assert_eq!(m["documents"].as_array().unwrap().len(), 1);
     assert_eq!(m["documents"][0]["type"], "plan");
+    assert_eq!(m["documents"][0]["ref"], "ledger-plan");
     assert!(m["diff"]["files"]
         .as_array()
         .unwrap()

@@ -93,3 +93,40 @@ fn quick_refresh_publishes_a_new_install_folder_after_a_reader_interrupts_the_ca
     assert!(published.contains(&first) && published.contains(&second));
     assert!(!cache.quick_refresh());
 }
+
+#[test]
+fn an_interrupted_full_folder_cache_reloads_expired_entries_and_retains_recent_ones() {
+    use std::{collections::HashMap, sync::Mutex, time::Instant};
+    let dir = neutral_tempdir();
+    let fresh = dir.path().join("recent");
+    let now = Instant::now();
+    let expired = now - FOLDER_FACTS_AGE;
+    let stale = FolderFacts {
+        real: None,
+        writable_by_others: true,
+    };
+    let mut entries: HashMap<_, _> = (0..4095)
+        .map(|n| {
+            (
+                dir.path().join(format!("historical-{n}")),
+                (expired, stale.clone()),
+            )
+        })
+        .collect();
+    entries.insert(fresh.clone(), (now, stale));
+    let cache = Mutex::new(Some(entries));
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _guard = cache.lock().unwrap();
+        panic!("interrupted during cache update");
+    }))
+    .is_err());
+    let result = folder_facts_in(dir.path(), &cache);
+    assert_eq!(
+        result.real,
+        Some(std::fs::canonicalize(dir.path()).unwrap())
+    );
+    let cached = cache.into_inner().unwrap_err().into_inner().unwrap();
+    assert_eq!(cached.len(), 2);
+    assert!(cached.contains_key(&fresh));
+    assert_eq!(cached[dir.path()].1.real, result.real);
+}

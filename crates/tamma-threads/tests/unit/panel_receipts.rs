@@ -176,6 +176,21 @@ fn paged_predecessor_history_resumes_before_the_last_returned_message() {
     let next = history(Some(cursor));
     assert_eq!(next["messages"][0]["body"], "first update");
     assert!(next["messages"][0]["ordinal"].as_i64().unwrap() < cursor);
+    let origin = root(&fx, &t, false);
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id":origin,"text":"Original plan"}),
+    );
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET fork_of=?1 WHERE thread_id=?2",
+        rusqlite::params![origin, child["thread_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let fork_history = history(None);
+    assert_eq!(fork_history["thread"]["thread_id"], origin);
+    assert_eq!(fork_history["messages"][0]["body"], "Original plan");
 }
 
 #[test]

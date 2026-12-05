@@ -630,6 +630,15 @@ fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
         rules.instead_of,
         [("team:".into(), "https://example.invalid/team/".into())]
     );
+    for context in [
+        &ctx,
+        &super::MatchContext::default().with_home_dir(dir.path()),
+    ] {
+        assert_eq!(
+            super::evaluate_configured_remote_url_risk(&info, Some("origin"), false, &env, context),
+            super::RemoteUrlRisk::SafeNetwork
+        );
+    }
 }
 
 #[test]
@@ -981,4 +990,15 @@ fn native_windows_folder_placement_reports_the_existing_directory_and_missing_ch
         assert!(!stream);
         assert!(part_is(path.file_name().unwrap(), name));
     }
+}
+
+#[test]
+fn a_run_without_a_project_folder_classifies_files_relative_to_the_run() {
+    use super::{infer_path_scope, resolve_logical_path_for_ctx, MatchContext};
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let mut ctx = MatchContext::for_run(&run);
+    ctx.project_root = None;
+    let readme = resolve_logical_path_for_ctx("README.md", Some(&run), &ctx);
+    assert_eq!(infer_path_scope(&readme, &ctx), Some("run"));
 }

@@ -1110,3 +1110,34 @@ fn studio_validate_rejects_non_integer_thresholds_and_duplicate_task_models() {
     );
     assert_eq!(distinct["valid"], true, "{distinct}");
 }
+
+#[test]
+fn an_unrepresentable_local_edit_preserves_the_active_file_and_generation() {
+    let fx = Fx::new();
+    let threads = fx.threads();
+    let edit = |value| json!({"repo_path":fx.repo_str(),"scope":"local","path":"project.revision","value":value});
+    ok(&threads, "config.set_local", edit(json!(3)));
+    let query = || {
+        ok(
+            &threads,
+            "config.resolve",
+            json!({"repo_path":fx.repo_str(),"section":"project"}),
+        )
+    };
+    let before = query();
+    let path = fx.repo.join(".tamma/local.toml");
+    let file = std::fs::read(&path).unwrap();
+    let error = threads
+        .call("config.set_local", "test", edit(json!([null])))
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("local config cannot be written as TOML:"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), file);
+    let after = query();
+    assert_eq!(after["generation"], before["generation"]);
+    assert_eq!(after["value"]["revision"], 3);
+}
