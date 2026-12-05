@@ -867,6 +867,8 @@ export const en = {
   "approval.denyReasonLabel": "Why are you denying this? The agent reads this.",
   "approval.denySend": "Deny and send the reason",
   "approval.denyReasonCancel": "Cancel",
+  "approval.denyReasonRoom": "Room left: {left}",
+  "approval.denyReasonTooLong": "Too long by {over}. Shorten it to send.",
   "tammaAi.title": "Tamma AI",
   "tammaAi.body": "Who plans each job before the agents start. Either way, your own coding tools do all the work on this computer.",
   "tammaAi.mode": "Planning",

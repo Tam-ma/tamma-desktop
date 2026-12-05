@@ -29,6 +29,14 @@ const LONG_COMMAND = [
   "EOF",
 ].join("\n");
 
+/** jsdom has no layout: the box holds 600px of command and shows 192px while capped. */
+function commandOverflows(): void {
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(600);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+    return (this as HTMLElement).style.maxHeight ? 192 : 600;
+  });
+}
+
 const approvalFor = (command: string) =>
   normalizeTurnPage({
     turn_id: "t1",
@@ -81,16 +89,77 @@ describe("Deny with a reason (v0.1.40 gridcalc n=376)", () => {
     expect(sentOps(request)).toEqual([]);
   });
 
-  it.each(["en", "ar"] as const)("has the reason wording in %s", (locale) => {
-    i18n.setLocale(locale);
-    for (const key of ["approval.denyWithReason", "approval.denyReasonLabel", "approval.denySend", "approval.denyReasonCancel"] as const) {
-      expect(i18n.t(key)).not.toBe(key);
-    }
+  it("puts focus in the reason field, and back on its button when cancelled", async () => {
+    render(ApprovalCard, { props: { approval: approvalFor("ls"), now: 0 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") }));
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyReasonCancel") }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+  });
+
+  it("refuses a reason that is only spaces", async () => {
+    render(ApprovalCard, { props: { approval: approvalFor("ls"), now: 0 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    await userEvent.type(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") }), "   ");
+    expect(screen.getByRole("button", { name: i18n.t("approval.denySend") })).toBeDisabled();
+  });
+
+  it("sends the reason without its surrounding spaces", async () => {
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({});
+    render(ApprovalCard, { props: { approval: approvalFor("ls"), now: 0 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    await userEvent.type(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") }), "  not now  ");
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denySend") }));
+    await waitFor(() => expect(sentOps(request)).toHaveLength(1));
+    expect(sentOps(request)[0]).toMatchObject({ decision: "deny", reason: "not now" });
+  });
+
+  it("keeps the form and the typed reason when sending fails", async () => {
+    vi.spyOn(daemon, "request").mockRejectedValue(new Error("down"));
+    const onResolved = vi.fn();
+    render(ApprovalCard, { props: { approval: approvalFor("ls"), now: 0, onResolved } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    await userEvent.type(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") }), "wrong folder");
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denySend") }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("approval.failed"));
+    expect(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") })).toHaveValue("wrong folder");
+    expect(screen.getByRole("button", { name: i18n.t("approval.denySend") })).toBeEnabled();
+    expect(onResolved).not.toHaveBeenCalled();
+  });
+
+  it("cannot send a reason once the request has expired", async () => {
+    const approval = approvalFor("ls");
+    const { rerender } = render(ApprovalCard, { props: { approval, now: 0 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    await userEvent.type(screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") }), "too late");
+    await rerender({ approval, now: approval.expiresAt! });
+    expect(screen.getByRole("button", { name: i18n.t("approval.denySend") })).toBeDisabled();
+  });
+
+  it("sends a long Arabic reason in full, and says when one is too long instead of failing", async () => {
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({});
+    render(ApprovalCard, { props: { approval: approvalFor("ls"), now: 0 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denyWithReason") }));
+    const field = screen.getByRole("textbox", { name: i18n.t("approval.denyReasonLabel") });
+    // An Arabic letter is two UTF-8 bytes: 1,000 of them are exactly what the daemon accepts.
+    const full = "ل".repeat(1000);
+    await userEvent.click(field);
+    await userEvent.paste(`${full}ل`);
+    expect(field).toHaveValue(`${full}ل`);
+    expect(field).toHaveAccessibleDescription(i18n.t("approval.denyReasonTooLong", { over: 2 }));
+    expect(screen.getByRole("button", { name: i18n.t("approval.denySend") })).toBeDisabled();
+
+    await userEvent.keyboard("{Backspace}");
+    expect(field).toHaveAccessibleDescription(i18n.t("approval.denyReasonRoom", { left: 0 }));
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.denySend") }));
+    await waitFor(() => expect(sentOps(request)).toHaveLength(1));
+    expect(sentOps(request)[0]).toMatchObject({ decision: "deny", reason: full });
   });
 });
 
 describe("a long command can be read in full (v0.1.40 gridcalc n=397)", () => {
   it("names the command box and lets the keyboard reach it to scroll", () => {
+    commandOverflows();
     render(ApprovalCard, { props: { approval: approvalFor(LONG_COMMAND), now: 0 } });
     const box = screen.getByRole("region", { name: i18n.t("approval.commandLabel") });
     expect(box).toHaveAttribute("tabindex", "0");
@@ -98,18 +167,31 @@ describe("a long command can be read in full (v0.1.40 gridcalc n=397)", () => {
   });
 
   it("shows every line on request instead of a box capped at a few lines", async () => {
+    commandOverflows();
     render(ApprovalCard, { props: { approval: approvalFor(LONG_COMMAND), now: 0 } });
     const box = screen.getByTestId("approval-detail");
-    expect(box.className).toContain("max-h-48");
+    expect(box.style.maxHeight).not.toBe("");
     await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.showAllLines") }));
-    expect(screen.getByTestId("approval-detail").className).not.toContain("max-h-48");
+    expect(box.style.maxHeight).toBe("");
+    // Nothing is hidden any more, so the box is no longer a scroll stop.
+    expect(screen.queryByRole("region", { name: i18n.t("approval.commandLabel") })).toBeNull();
+    expect(box).not.toHaveAttribute("tabindex");
     await userEvent.click(screen.getByRole("button", { name: i18n.t("approval.showFewerLines") }));
-    expect(screen.getByTestId("approval-detail").className).toContain("max-h-48");
+    expect(box.style.maxHeight).not.toBe("");
+    expect(screen.getByRole("region", { name: i18n.t("approval.commandLabel") })).toBe(box);
   });
 
-  it("offers no extra button for a short command", () => {
+  it("offers every line for one long line that wraps past the cap", () => {
+    commandOverflows();
+    render(ApprovalCard, { props: { approval: approvalFor(`echo ${"x".repeat(3000)}`), now: 0 } });
+    expect(screen.getByRole("button", { name: i18n.t("approval.showAllLines") })).toBeInTheDocument();
+  });
+
+  it("offers no extra button or tab stop for a command that fits", () => {
     render(ApprovalCard, { props: { approval: approvalFor("npm test"), now: 0 } });
     expect(screen.queryByRole("button", { name: i18n.t("approval.showAllLines") })).toBeNull();
+    expect(screen.queryByRole("region", { name: i18n.t("approval.commandLabel") })).toBeNull();
+    expect(screen.getByTestId("approval-detail")).not.toHaveAttribute("tabindex");
   });
 });
 

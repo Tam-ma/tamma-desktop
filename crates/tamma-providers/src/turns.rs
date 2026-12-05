@@ -190,6 +190,10 @@ impl TurnStartSpec {
     }
 }
 
+/// The longest deny reason, in UTF-8 bytes, that reaches the agent. The desktop refuses a
+/// longer one before sending, so a reason it accepts is never cut short here.
+pub const DENY_REASON_MAX_BYTES: usize = 2_000;
+
 /// `allow_once` | `deny` (decision 15: "allow for this session" is removed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,7 +208,7 @@ impl ApprovalChoice {
             ApprovalChoice::AllowOnce => ApprovalDecision::AllowOnce,
             ApprovalChoice::Deny => ApprovalDecision::deny(
                 reason
-                    .map(|r| tamma_core::redact::sanitize(r, 512))
+                    .map(|r| tamma_core::redact::sanitize(r, DENY_REASON_MAX_BYTES))
                     .unwrap_or_else(|| "denied by the operator".into()),
             ),
         }
@@ -1860,6 +1864,22 @@ fn with_spend_state(hub: &ProviderHub, mut spec: TurnSpec) -> TurnSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_receives_the_whole_deny_reason_the_desktop_accepts() {
+        // An Arabic letter is two bytes, so 1,000 of them fill the whole budget.
+        let full = "ل".repeat(DENY_REASON_MAX_BYTES / 2);
+        assert_eq!(
+            ApprovalChoice::Deny.decision(Some(&full)),
+            ApprovalDecision::deny(full.clone())
+        );
+        let over = format!("{full}x");
+        let ApprovalDecision::Deny { reason } = ApprovalChoice::Deny.decision(Some(&over)) else {
+            panic!("deny stays a deny");
+        };
+        assert!(reason.len() <= DENY_REASON_MAX_BYTES);
+        assert_ne!(reason, over);
+    }
 
     #[test]
     fn immediate_answer_is_consumed_once_in_either_callback_order() {
