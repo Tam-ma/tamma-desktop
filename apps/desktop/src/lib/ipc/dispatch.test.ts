@@ -1,6 +1,10 @@
-import { expect, it } from "vitest";
+import { expect, expectTypeOf, it } from "vitest";
 import { selectTransport } from "./select";
-import { isShellCommand, DAEMON_COMMANDS, SHELL_COMMANDS } from "./types";
+import { isShellCommand, DAEMON_COMMANDS, SHELL_COMMANDS, type CommandName } from "./types";
+
+// A command added to CommandMap must be assigned to one of the two dispatch paths.
+type ClassifiedCommand = (typeof SHELL_COMMANDS)[number] | (typeof DAEMON_COMMANDS)[number];
+expectTypeOf<ClassifiedCommand>().toEqualTypeOf<CommandName>();
 
 it.each(SHELL_COMMANDS)("classifies %s for the shell", (name) => {
   expect(isShellCommand(name)).toBe(true);
