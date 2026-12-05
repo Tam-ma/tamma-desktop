@@ -236,6 +236,15 @@ impl DaemonConfig {
             // Detecting existing sign-ins only checks that a keychain item exists.
             Arc::new(tamma_providers::sign_ins::SystemKeychainItems)
         };
+        // The Juice sign-in lives in the OS credential store, never in a file.
+        connectors.juice_vault = Some(if test_harness {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        } else {
+            Arc::new(crate::juice_keychain::JuiceKeychain::for_state_root(
+                state_root.path(),
+            ))
+        });
         let decision_vault = test_harness.then(|| {
             Arc::new(tamma_connectors::vault::MemoryVault::new())
                 as Arc<dyn tamma_connectors::vault::SecretVault>
@@ -1354,6 +1363,8 @@ async fn open_connectors(
         let svc = tamma_connectors::Connectors::open(cfg, sink)?;
         if let Some(wf) = &workflows {
             svc.set_document_source(crate::ipc::connector_document_source(wf));
+            // The designer's Juice tools run through the connector's sign-in.
+            wf.set_design_service(svc.juice().clone());
         }
         let report = svc.recover()?;
         svc.flush();
