@@ -317,6 +317,7 @@ pub struct Workflows {
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
+    thread_switch: Mutex<Option<Arc<dyn crate::tools::ThreadSwitchSource>>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
@@ -385,6 +386,7 @@ impl Workflows {
             waker: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
+            thread_switch: Mutex::new(None),
             models: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
@@ -493,6 +495,17 @@ impl Workflows {
             return Ok(None);
         };
         source(repo, entry.role, entry.action).map(Some)
+    }
+
+    /// Installs the project-scoped sub-agent switch port.
+    pub fn set_thread_switch_source(&self, source: Arc<dyn crate::tools::ThreadSwitchSource>) {
+        *lock(&self.thread_switch) = Some(source);
+    }
+
+    pub(crate) fn thread_switch_source(&self) -> Result<Arc<dyn crate::tools::ThreadSwitchSource>> {
+        lock(&self.thread_switch)
+            .clone()
+            .ok_or_else(|| WorkflowError::invalid("No thread switch source is available."))
     }
 
     /// Where Tamma's `providers.limits` tool reads account limits.

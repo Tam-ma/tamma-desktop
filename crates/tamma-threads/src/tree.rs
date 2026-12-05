@@ -528,6 +528,7 @@ struct ListParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageParams {
+    context: Option<tamma_providers::handoff::SuppliedContext>,
     agent_token: Option<crate::messaging::AgentToken>,
     thread_id: String,
     text: String,
@@ -583,6 +584,16 @@ fn bounded_text(s: &str) -> Result<String> {
         )));
     }
     Ok(t.to_owned())
+}
+
+pub(crate) fn with_supplied_context(
+    text: String,
+    context: Option<tamma_providers::handoff::SuppliedContext>,
+) -> String {
+    match context {
+        Some(context) => format!("{text}\n\n{}", context.framed()),
+        None => text,
+    }
 }
 
 fn valid_project_id(s: &str) -> Result<()> {
@@ -981,7 +992,7 @@ impl Threads {
         force: Option<&str>,
         receipt: Option<(&str, &str, &Value)>,
     ) -> Result<Value> {
-        let text = bounded_text(&p.text)?;
+        let text = with_supplied_context(bounded_text(&p.text)?, p.context);
         let requested = force.or(p.mode.as_deref()).unwrap_or("auto");
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
@@ -1921,6 +1932,19 @@ impl Threads {
                         params![intent.attempt_id, clip(&e.message, 500), now()],
                     )?;
                     fail(tx, &mut row, &e.message)?;
+                    Ok(true)
+                }
+                Ok(r) if r.reason.as_ref().is_some_and(|v| v["reconcile_required"] == true) => {
+                    let detail = "A previous tool call may have changed the workspace. Inspect its state before starting new work.";
+                    tx.execute(
+                        "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
+                        params![intent.attempt_id, detail, now()],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_messages SET state = 'failed' WHERE message_id = ?1",
+                        [&intent.message_id],
+                    )?;
+                    fail(tx, &mut row, detail)?;
                     Ok(true)
                 }
                 Ok(r) if r.status != "completed" => {

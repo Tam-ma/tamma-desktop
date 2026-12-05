@@ -594,13 +594,13 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow (the engine executes it).",
+        "Start a catalog workflow, optionally with structured context (summary, conversation, documents, findings, work_state).",
     ),
     (
         "workflow.resume",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Resume a paused or stalled workflow.",
+        "Resume a paused or stalled workflow. Optional context: summary, conversation, documents, findings, work_state.",
     ),
     (
         "workflow.cancel",
@@ -709,6 +709,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         Some("tool:watch.list"),
         "read",
         "List this project's watchers and wake-ups.",
+    ),
+    (
+        crate::tools::PROVIDER_SWITCH,
+        Some(crate::tools::SWITCH_IN_FALLBACK),
+        "mutation",
+        crate::tools::SWITCH_DESCRIPTION,
     ),
     (
         "providers.limits",
@@ -825,6 +831,7 @@ pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in
 
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
 const ORC_START_FIELDS: &[&str] = &[
+    "context",
     "definition_id",
     "issue_id",
     "project_id",
@@ -954,6 +961,11 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
         )));
     }
     let mut out = args.clone();
+    if let Some(context) = out.get_mut("context") {
+        let supplied: Option<tamma_providers::handoff::SuppliedContext> =
+            crate::docs::parse(context.take())?;
+        *context = json!(supplied.map(|context| context.sanitize_and_bound()));
+    }
     out["wait"] = json!(false);
     if out.get("project_id").is_some_and(|id| id != project) {
         return Err(WorkflowError::invalid(
@@ -1131,13 +1143,23 @@ impl Workflows {
                     Some(a) => serde_json::to_value(crate::policy::decide(c, a)?.decision)?,
                     None => json!("automated"),
                 };
-                tools.push(json!({
+                let outside_fallback = if *name == crate::tools::PROVIDER_SWITCH {
+                    let key = crate::tools::SWITCH_OUTSIDE_FALLBACK;
+                    json!({"action_key": key, "decision": crate::policy::decide(c, key)?.decision})
+                } else {
+                    Value::Null
+                };
+                let mut view = json!({
                     "name": name,
                     "kind": kind,
                     "action_key": action,
                     "decision": decision,
                     "description": description,
-                }));
+                });
+                if !outside_fallback.is_null() {
+                    view["outside_fallback"] = outside_fallback;
+                }
+                tools.push(view);
             }
             Ok(json!({
                 "tools": tools,
@@ -1575,6 +1597,7 @@ impl Workflows {
                             return json!({"tool":name,"status":"failed","reason":e.message});
                         }
                         let dry_run = args.get("dry_run").cloned();
+                        let local_context = args.get("context").cloned();
                         let playbook = match playbook.as_ref().and_then(Value::as_str) {
                             Some(id @ ("issue-to-pr" | "bugfix-fast" | "parallel-feature")) => id,
                             _ => cloud_playbook(&chat.text),
@@ -1583,6 +1606,9 @@ impl Workflows {
                         // history and paths must never become the remote issue.
                         args = json!({"definition_id":format!("tamma-ai.{playbook}"), "project_id":project,
                                 "brief":chat.text, "wait":false});
+                        if let Some(value) = local_context {
+                            args["context"] = value;
+                        }
                         if let Some(value) = dry_run {
                             args["dry_run"] = value;
                         }
@@ -1711,13 +1737,13 @@ impl Workflows {
         match self.builtin_tool_call(&caller, tool.name, call.args.clone()) {
             Ok(v) => match v["status"].as_str() {
                 Some("completed") => {
-                    json!({"tool": tool.name, "status": "completed", "action_key": tool.action_id, "result": v["result"]})
+                    json!({"tool": tool.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
                 }
                 Some("needs_you") => {
-                    json!({"tool": tool.name, "status": "approval_required", "action_key": tool.action_id, "reason": v["message"], "decision_id": v["decision_id"]})
+                    json!({"tool": tool.name, "status": "approval_required", "action_key": v["action_id"], "reason": v["message"], "decision_id": v["decision_id"]})
                 }
                 _ => {
-                    json!({"tool": tool.name, "status": "denied", "action_key": tool.action_id, "reason": v["reason"]})
+                    json!({"tool": tool.name, "status": "denied", "action_key": v["action_id"], "reason": v["reason"]})
                 }
             },
             Err(e) => json!({"tool": tool.name, "status": "failed", "reason": e.message}),

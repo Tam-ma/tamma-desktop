@@ -83,6 +83,7 @@ pub(crate) trait TurnIntegrity: std::fmt::Debug + Send + Sync {
 /// Workflow context a stage runs in.
 #[derive(Debug, Clone)]
 pub(crate) struct StageCtx {
+    pub graph_stage_id: Option<String>,
     pub turn_integrity: Option<std::sync::Arc<dyn TurnIntegrity>>,
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
@@ -1392,6 +1393,7 @@ impl Workflows {
         }
         let (inputs, available) = produce_inputs(ctx, spec, &run);
         let req = AgentRequest {
+            stage_id: ctx.graph_stage_id.clone(),
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
@@ -1806,6 +1808,7 @@ impl Workflows {
                 brief.push_str(&previous_issues_text(&own_previous));
             }
             let req = AgentRequest {
+                stage_id: ctx.graph_stage_id.clone(),
                 approval_policy: ctx.approval_policy.clone(),
                 cwd: ctx.cwd.clone(),
                 review_authors: review_author.iter().cloned().collect(),
