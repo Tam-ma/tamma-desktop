@@ -835,6 +835,11 @@ mod tests {
 
     #[test]
     fn registry_has_seventeen_unique_types() {
+        let descriptor = s("evidence", "Evidence", Items("id", &["source"]), false);
+        assert_eq!(descriptor.field, "evidence");
+        assert_eq!(descriptor.title, "Evidence");
+        assert!(matches!(descriptor.kind, Items("id", &["source"])));
+        assert!(!descriptor.required);
         let types = document_types();
         assert_eq!(types.len(), 17);
         let set: std::collections::BTreeSet<_> = types.iter().collect();

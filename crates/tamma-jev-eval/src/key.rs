@@ -35,6 +35,13 @@ const KEY_FILE_MAX: u64 = 4096;
 /// with any group or other permission bit (it must be 0600 or 0400). One trailing newline is
 /// trimmed. Errors never name the path or echo the contents.
 pub fn read_key_file(path: &Path) -> Result<Secret, String> {
+    read_key_file_with_metadata(path, std::fs::File::metadata)
+}
+
+fn read_key_file_with_metadata(
+    path: &Path,
+    metadata: impl FnOnce(&std::fs::File) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Secret, String> {
     let refuse = |why: &str| format!("--key-file refused: {why}");
     let link = std::fs::symlink_metadata(path).map_err(|_| refuse("it cannot be read"))?;
     if link.file_type().is_symlink() {
@@ -50,7 +57,7 @@ pub fn read_key_file(path: &Path) -> Result<Secret, String> {
     }
     let file = open.open(path).map_err(|_| refuse("it cannot be read"))?;
     // Checked on the opened file itself, so the checks and the read see the same file.
-    let meta = file.metadata().map_err(|_| refuse("it cannot be read"))?;
+    let meta = metadata(&file).map_err(|_| refuse("it cannot be read"))?;
     if !meta.is_file() {
         return Err(refuse("it is not a regular file"));
     }
@@ -137,3 +144,6 @@ pub fn load(
         read_keychain(state_root)
     })
 }
+
+#[cfg(test)]
+mod metadata_tests;

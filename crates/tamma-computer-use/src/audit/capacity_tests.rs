@@ -40,6 +40,7 @@ fn retry_preserves_order_across_different_backoff_deadlines() {
         Arc::new(clock.clone()),
     );
     auditor.record(AuditEvent::new("LEASE.PAUSE.ONE", Value::Null));
+    assert!(format!("{auditor:?}").contains("outbox: 1"));
     clock.set(500);
     auditor.retry_outbox(false);
     auditor.record(AuditEvent::new("LEASE.RESUME.TWO", Value::Null));
@@ -55,4 +56,17 @@ fn retry_preserves_order_across_different_backoff_deadlines() {
             .collect::<Vec<_>>(),
         ["LEASE.PAUSE.ONE", "LEASE.RESUME.TWO"]
     );
+}
+
+#[test]
+fn memory_sink_recovers_logged_events_after_a_poisoned_lock() {
+    let (sink, log) = memory_sink();
+    assert!(std::panic::catch_unwind(|| {
+        let _guard = log.lock().unwrap();
+        panic!("interrupted consumer")
+    })
+    .is_err());
+    let event = AuditEvent::new("TEST.CONSUMER.RESUMED", Value::Null);
+    sink(&event).unwrap();
+    assert_eq!(*lock(&log), [event]);
 }

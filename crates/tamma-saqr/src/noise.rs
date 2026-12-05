@@ -438,6 +438,7 @@ mod tests {
 
     #[test]
     fn handshake_and_transport_round_trip() {
+        assert_eq!(read_key(&[0; 31]).unwrap_err().code, handshake_error().code);
         let host = keypair();
         let device = keypair();
         let p = prologue("host_0123456789abcdef");

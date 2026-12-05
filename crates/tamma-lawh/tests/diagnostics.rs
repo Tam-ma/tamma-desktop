@@ -44,3 +44,16 @@ fn derived_key_diagnostics_identify_only_the_epoch() {
         assert_eq!(format!("{key:?}"), "Key(<redacted>)");
     }
 }
+
+#[test]
+fn incomplete_seed_payload_has_a_distinct_storage_error() {
+    use tamma_lawh::crypto::{seal, unwrap_seed};
+    let root = Key::random();
+    let wrapped = seal(&root, b"lawh/tenant-seed/v1|fixture|2", b"truncated").unwrap();
+    assert_eq!(
+        unwrap_seed(&root, "fixture", 2, &wrapped)
+            .unwrap_err()
+            .message,
+        "tenant seed has the wrong length"
+    );
+}
