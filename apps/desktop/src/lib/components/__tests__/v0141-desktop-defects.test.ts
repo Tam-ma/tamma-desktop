@@ -1152,6 +1152,98 @@ describe("PR #413 & PR #415 UI audit bug fixes", () => {
     await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
   });
 
+  it("issues a fresh real task_inbox request when batched disconnect and reconnect arrive while the first read is pending and later rejects", async () => {
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "connected" }]);
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: (raw: unknown) => void;
+    let inboxCalls = 0;
+
+    vi.spyOn(daemon, "request").mockImplementation((_cmd, args) => {
+      const { op } = args as { op: Record<string, unknown> };
+      if (op["op"] === "task_inbox") {
+        inboxCalls += 1;
+        if (inboxCalls === 1) {
+          return new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const decision: LawhDecision = {
+      id: "task-clarify-coalesced",
+      projectId: "gridcalc",
+      workflowId: "wf-coalesced",
+      title: "Clarify requirements",
+      summary: "Open questions.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "clarification",
+      taskRevision: 1,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+    daemon.state.decisions = [decision];
+
+    render(DecisionCard, { props: { decision } });
+    expect(screen.getByTestId("clarification-loading")).toBeInTheDocument();
+    expect(inboxCalls).toBe(1);
+
+    // Batched disconnect + reconnect while the first task_inbox RPC is still pending:
+    // the real refreshTasks store must start a fresh task_inbox request instead of joining the dying read.
+    applyBatch(daemon.state, [
+      { kind: "tammad.connection", state: "disconnected", reason: "socket reset" },
+      { kind: "tammad.connection", state: "connected" },
+    ]);
+    await waitFor(() => expect(inboxCalls).toBe(2));
+
+    // The stale pre-reconnect request rejects after reconnect: must not poison the fresh read.
+    rejectFirst(new Error("old socket closed"));
+    await tick();
+    expect(screen.getByTestId("clarification-loading")).toBeInTheDocument();
+
+    // Fresh request resolves with the hydrated questions and clears the spinner.
+    resolveSecond({
+      tasks: [
+        {
+          task_id: "task-clarify-coalesced",
+          project_id: "gridcalc",
+          workflow_id: "wf-coalesced",
+          kind: "clarification",
+          title: "Clarify requirements",
+          summary: "1 open question.",
+          state: "pending",
+          revision: 1,
+          subject: {
+            kind: "requirements",
+            questions: [{ questionId: "q-sort", question: "Should ties preserve row order?", impact: "high" }],
+          },
+          options: [
+            { id: "accept", label: "Accept", recommended: true },
+            { id: "request_revision", label: "Request revision", recommended: false },
+            { id: "reject", label: "Reject", recommended: false },
+          ],
+        },
+      ],
+    });
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+    expect(daemon.state.decisions.find((d) => d.id === "task-clarify-coalesced")?.questions).toEqual([
+      { id: "q-sort", text: "Should ties preserve row order?", impact: "high" },
+    ]);
+  });
+
   it("keeps ordinary single-question clarity-check free-text replies on request_revision while requirements open points send accept + answers", async () => {
     const responses: Record<string, unknown>[] = [];
     vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {

@@ -1403,21 +1403,27 @@ export class DaemonStore {
    */
   refreshTasks(opts: TaskRefresh = {}): Promise<LawhDecision[]> {
     const key = `${opts.state ?? "all"}|${opts.workflowId ?? ""}`;
+    const live = this.state.live;
     const running = this.taskRefreshes.get(key);
-    if (running) {
+    if (running && running.live === live) {
       running.again = true;
       return running.done;
     }
     const epoch = this.epoch;
-    const entry = { again: false, done: Promise.resolve<LawhDecision[]>([]) };
+    const entry = { again: false, live, done: Promise.resolve<LawhDecision[]>([]) };
     entry.done = (async () => {
       try {
         let out: LawhDecision[];
-        do {
+        for (;;) {
           entry.again = false;
-          out = await this.readTasks(opts);
-        } while (entry.again && epoch === this.epoch);
-        return out;
+          try {
+            out = await this.readTasks(opts, live);
+          } catch (err) {
+            if (entry.again && epoch === this.epoch && live === this.state.live) continue;
+            throw err;
+          }
+          if (!entry.again || epoch !== this.epoch || live !== this.state.live) return out;
+        }
       } finally {
         if (this.taskRefreshes.get(key) === entry) this.taskRefreshes.delete(key);
       }
@@ -1426,7 +1432,7 @@ export class DaemonStore {
     return entry.done;
   }
 
-  private readonly taskRefreshes = new Map<string, { again: boolean; done: Promise<LawhDecision[]> }>();
+  private readonly taskRefreshes = new Map<string, { again: boolean; live: DaemonState["live"]; done: Promise<LawhDecision[]> }>();
   /** Test command loads running, by workflow; `stop()` cancels them (and their waits). */
   private readonly testCommandLoads = new Map<string, { token: symbol; cancel: () => void }>();
 
@@ -1489,7 +1495,7 @@ export class DaemonStore {
     }
   }
 
-  private async readTasks(opts: TaskRefresh): Promise<LawhDecision[]> {
+  private async readTasks(opts: TaskRefresh, live: DaemonState["live"]): Promise<LawhDecision[]> {
     const epoch = this.epoch;
     const raw = await this.request("daemon_call", {
       op: {
@@ -1499,8 +1505,8 @@ export class DaemonStore {
         limit: 200,
       },
     });
-    // A read from before a stop or restart describes another session.
-    if (epoch !== this.epoch) return [];
+    // A read from before a stop, restart, or live reconnect describes another session.
+    if (epoch !== this.epoch || live !== this.state.live) return [];
     const out: LawhDecision[] = [];
     for (const row of arr(obj(raw)["tasks"])) {
       const id = sOrNull(obj(row)["task_id"]);
