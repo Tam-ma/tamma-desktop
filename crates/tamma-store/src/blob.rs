@@ -96,12 +96,17 @@ impl BlobFiles {
         self.dir.join(&digest[..2]).join(digest)
     }
 
-    /// Durably writes `data`; returns its digest and whether a new file was created.
+    /// Durably writes `data`; returns its digest and whether a file was created or replaced.
     pub fn write(&self, data: &[u8]) -> io::Result<(String, bool)> {
         let digest = sha256_hex(data);
         let dest = self.path_for(&digest);
-        if let Ok(meta) = fs::metadata(&dest) {
-            if meta.len() == data.len() as u64 {
+        if fs::metadata(&dest).is_ok_and(|meta| meta.is_file() && meta.len() == data.len() as u64) {
+            let mut existing_digest = Sha256::new();
+            if File::open(&dest)
+                .and_then(|mut file| io::copy(&mut file, &mut existing_digest))
+                .is_ok()
+                && hex::encode(existing_digest.finalize()) == digest
+            {
                 return Ok((digest, false));
             }
         }
@@ -242,5 +247,16 @@ mod tests {
         fs::write(tmp.path().join("tmp/abandoned.part"), b"x").unwrap();
         assert_eq!(files.sweep_tmp().unwrap(), 1);
         assert_eq!(files.read_verified(&sha256_hex(b"nope")).unwrap(), None);
+    }
+
+    #[test]
+    fn write_replaces_equal_length_corrupt_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = BlobFiles::new(tmp.path()).unwrap();
+        let (digest, _) = files.write(b"hello").unwrap();
+        fs::write(files.path_for(&digest), b"world").unwrap();
+
+        assert_eq!(files.write(b"hello").unwrap(), (digest.clone(), true));
+        assert_eq!(files.read_verified(&digest).unwrap().unwrap(), b"hello");
     }
 }
