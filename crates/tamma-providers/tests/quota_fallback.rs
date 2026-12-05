@@ -827,7 +827,9 @@ fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection()
 
 #[test]
 fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
-    let r = Rig::new();
+    // Use distinct vendors (`claude` vs `openaiApi`) so `b` is strictly more independent
+    // (`CrossProvider`) regardless of when background catalog refresh populates `claude`'s models.
+    let r = Rig::with("openaiApi");
     r.hub
         .set_chain(spec(json!({"chain": {
             "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [

@@ -308,6 +308,10 @@ const HANDOFF_CLOSE: &str = "</tamma-context-handoff>";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lineage {
     pub workflow_id: String,
+    /// Project owning this lineage (recorded from the turn's `project_id`; `None` for legacy
+    /// lineages whose project ownership cannot be verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub branch_generation: u64,
     pub runs: Vec<CanonicalRun>,
     pub threads: Vec<ProviderThread>,

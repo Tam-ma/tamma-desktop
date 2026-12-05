@@ -111,7 +111,7 @@ fn args_for(tool: &str) -> Value {
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
-        "providers.limits" | "providers.models" => json!({}),
+        "providers.limits" | "providers.models" | "chat.history" | "thread.history" => json!({}),
         "provider.switch" => json!({"target_kind": "self", "next_fallback": true}),
         other => panic!("{other}"),
     }
@@ -1712,8 +1712,9 @@ fn providers_models_uses_the_configured_hub_without_an_override() {
 
     let h = Harness::new();
     let mut cfg = h.config();
+    let factory = ScriptedFactory::new();
     let mut hub_cfg = HubConfig::new(h.base.join("providers"));
-    hub_cfg.factory = ScriptedFactory::new();
+    hub_cfg.factory = factory.clone();
     hub_cfg.ambient = AmbientEnv::Fixed(Vec::new());
     let hub = Arc::new(
         ProviderHub::open(hub_cfg, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
@@ -1739,4 +1740,512 @@ fn providers_models_uses_the_configured_hub_without_an_override() {
     assert_eq!(out["status"], "completed", "{out}");
     assert_eq!(out["result"]["accounts"][0]["models"], json!(["my-model"]));
     assert_eq!(out["result"]["accounts"][0]["inFallbackList"], false);
+}
+
+#[test]
+fn chat_history_is_project_scoped_paginated_and_redacted() {
+    let h = Harness::new();
+    let wf = h.open();
+    dial(&wf, 75);
+    let secret = ["gh", "p_", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4"].concat();
+    let fake_home = format!("/{}/bob", "Users");
+
+    // Seed chat messages in two projects via real orc.chat turns.
+    for msg in [
+        "First message in proj-a",
+        &format!(
+            "Second message in proj-a with secret {secret} at {fake_home}/private and /var/run/secret.sock in src/app.rs \u{202E}\x07"
+        ),
+        "Third message in proj-a",
+    ] {
+        h.chat.push(ChatReply {
+            model: None,
+            text: format!("Reply to: {msg}"),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 5,
+        });
+        wf.orc_chat(json!({"text": msg, "project_id": "proj-a"}), "local:test")
+            .unwrap();
+    }
+    // Insert internal non-conversational chat rows (start.proposal & tool.result) that MUST
+    // NEVER appear in chat.history.
+    {
+        let conn =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        let now = "2026-12-04T12:00:00Z";
+        let proposal_body = serde_json::json!({
+            "repo_path": format!("{fake_home}/desktop-only-repo"),
+            "commands": ["rm -rf /tmp/internal"],
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body, state, created_at)
+             VALUES ('prop-1', 'chat', 'outbound', 'proj-a', 'start.proposal', ?1, 'recorded', ?2),
+                    ('tool-1', 'chat', 'outbound', 'proj-a', 'tool.result',
+                     '{\"tool\":\"issue.read\",\"status\":\"completed\"}', 'recorded', ?2)",
+            rusqlite::params![proposal_body, now],
+        )
+        .unwrap();
+    }
+    h.chat.push(ChatReply {
+        model: None,
+        text: "Reply in proj-b".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    wf.orc_chat(
+        json!({"text": "CONFIDENTIAL_PROJ_B_CHAT", "project_id": "proj-b"}),
+        "local:test",
+    )
+    .unwrap();
+
+    // Agent in proj-a reads newest-first page of 2 messages.
+    let page1 = wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 2}))
+        .unwrap();
+    assert_eq!(page1["status"], "completed", "{page1}");
+    assert_eq!(page1["result"]["project_id"], "proj-a");
+    let msgs1 = page1["result"]["messages"].as_array().unwrap();
+    assert_eq!(msgs1.len(), 2);
+    let seq0 = msgs1[0]["seq"].as_i64().unwrap();
+    let seq1 = msgs1[1]["seq"].as_i64().unwrap();
+    assert!(seq0 > seq1, "ordered newest-first");
+    let next_cursor = page1["result"]["next_before_seq"]
+        .as_i64()
+        .expect("more pages exist");
+    assert_eq!(next_cursor, seq1);
+
+    // Page 2 using before_seq returns strictly older proj-a messages and redacts secrets.
+    let page2 = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "chat.history",
+            json!({"before_seq": next_cursor, "limit": 10}),
+        )
+        .unwrap();
+    assert_eq!(page2["status"], "completed");
+    let msgs2 = page2["result"]["messages"].as_array().unwrap();
+    assert!(msgs2.len() >= 4);
+    assert!(msgs2
+        .iter()
+        .all(|m| m["seq"].as_i64().unwrap() < next_cursor));
+    assert!(page2["result"]["next_before_seq"].is_null());
+
+    let combined = format!("{page1}{page2}");
+    assert!(!combined.contains("CONFIDENTIAL_PROJ_B_CHAT"));
+    assert!(!combined.contains(&secret), "secret leaked in chat.history");
+    assert!(combined.contains("[REDACTED]"), "redacted marker missing");
+    assert!(
+        !combined.contains(&fake_home),
+        "personal home path leaked in chat.history"
+    );
+    assert!(
+        !combined.contains("/var/run/secret.sock"),
+        "local absolute path leaked in chat.history"
+    );
+    assert!(
+        combined.contains("src/app.rs"),
+        "relative repo path must remain intact in chat.history"
+    );
+    assert!(
+        !combined.contains('\u{202E}') && !combined.contains('\x07'),
+        "control or BiDi characters leaked in chat.history"
+    );
+    assert!(
+        !combined.contains("desktop-only-repo") && !combined.contains("start.proposal"),
+        "internal start.proposal row must be excluded from chat.history"
+    );
+    assert!(
+        !combined.contains("tool.result"),
+        "internal tool.result row must be excluded from chat.history"
+    );
+
+    // Passing project_id or out-of-range limit is rejected.
+    assert!(wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "chat.history",
+            json!({"project_id": "proj-b"})
+        )
+        .is_err());
+    assert!(wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 0}))
+        .is_err());
+    assert!(wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 101}))
+        .is_err());
+
+    // Orchestrator sees chat.history and thread.history in orc.tools.
+    let tools = wf.orc_tools().unwrap();
+    let tool_list = tools["tools"].as_array().unwrap();
+    assert!(tool_list
+        .iter()
+        .any(|t| t["name"] == "chat.history" && t["action_key"] == "tool:chat.history"));
+    assert!(tool_list
+        .iter()
+        .any(|t| t["name"] == "thread.history" && t["action_key"] == "tool:thread.history"));
+}
+
+#[test]
+fn thread_history_uses_source_port_enforces_project_scope_and_supports_predecessor() {
+    #[derive(Debug)]
+    struct StubHistory;
+    impl tamma_workflows::tools::ThreadHistorySource for StubHistory {
+        fn thread_history(
+            &self,
+            query: &tamma_workflows::tools::ThreadHistoryQuery,
+        ) -> tamma_workflows::Result<Value> {
+            if query.thread_id.as_deref() == Some("th-other-proj") {
+                return Err(tamma_workflows::WorkflowError::new(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "cannot read threads from another project",
+                ));
+            }
+            let resolved = if query.predecessor || query.thread_id.is_none() {
+                "th-parent"
+            } else {
+                query.thread_id.as_deref().unwrap_or("th-sub")
+            };
+            Ok(json!({
+                "project_id": query.project_id,
+                "found": true,
+                "thread": {
+                    "thread_id": resolved,
+                    "parent_thread_id": if resolved == "th-sub" { json!("th-parent") } else { Value::Null },
+                    "role_id": "implementer",
+                    "title": "Sub-agent task",
+                    "work_state": "completed",
+                    "provider_instance_id": "claude-1",
+                    "model_id": "claude-sonnet-4",
+                },
+                "messages": [
+                    {"ordinal": 2, "kind": "attempt", "output": "Implemented feature cleanly."},
+                    {"ordinal": 1, "kind": "message", "body": "Please implement X."},
+                ],
+                "next_before_ordinal": Value::Null,
+            }))
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    dial(&wf, 75);
+    wf.set_thread_history_source(Arc::new(StubHistory));
+
+    // Orchestrator reads a sub-agent's full transcript in its own project.
+    let sub = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-sub"}),
+        )
+        .unwrap();
+    assert_eq!(sub["status"], "completed", "{sub}");
+    assert_eq!(sub["result"]["thread"]["thread_id"], "th-sub");
+    assert_eq!(sub["result"]["messages"].as_array().unwrap().len(), 2);
+
+    // Agent omits thread_id to read its predecessor/parent thread.
+    let pred = wf
+        .builtin_tool_call(&agent("proj-a"), "thread.history", json!({}))
+        .unwrap();
+    assert_eq!(pred["status"], "completed", "{pred}");
+    assert_eq!(pred["result"]["thread"]["thread_id"], "th-parent");
+
+    // Cross-project thread_id is rejected.
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-other-proj"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("another project"), "{}", err.message);
+
+    // Cross-project workflow_id is rejected before querying lineage.
+    let other_wf = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj-b", "issue_id": "ISS-B"}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wf_err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"workflow_id": other_wf}),
+        )
+        .unwrap_err();
+    assert!(
+        wf_err.message.contains("does not belong to this project"),
+        "{}",
+        wf_err.message
+    );
+}
+
+#[test]
+fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_legacy() {
+    use tamma_providers::{drivers::ScriptedFactory, AmbientEnv, HubConfig, ProviderHub};
+
+    let h = Harness::new();
+    let mut cfg = h.config();
+    let factory = ScriptedFactory::new();
+    let mut hub_cfg = HubConfig::new(h.base.join("providers"));
+    hub_cfg.factory = factory.clone();
+    hub_cfg.ambient = AmbientEnv::Fixed(Vec::new());
+    let hub = Arc::new(
+        ProviderHub::open(hub_cfg, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
+    );
+    hub.register(
+        serde_json::from_value(json!({
+            "instance_id": "acct-1",
+            "driver": "acpRegistry:kimi-code",
+            "models": ["m1"],
+            "account_home": "isolated",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "developer",
+                "scope": {"role": "developer"},
+                "entries": [{"instance_id": "acct-1", "model": "m1"}],
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "reviewer",
+                "scope": {"role": "reviewer"},
+                "entries": [{"instance_id": "acct-1", "model": "m1"}],
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Run a turn owned by proj-a, a turn owned by proj-b, and a legacy turn with no project_id.
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-a",
+            "project_id": "proj-a",
+            "role": "developer",
+            "input": "hello proj-a",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-b",
+            "project_id": "proj-b",
+            "role": "developer",
+            "input": "SECRET_LINEAGE_B",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-legacy-none",
+            "role": "developer",
+            "input": "LEGACY_UNOWNED_LINEAGE",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(hub.lineage_for_project("proj-a", "th-own-a").is_some());
+    assert!(hub.lineage_for_project("proj-a", "th-own-b").is_none());
+    assert!(
+        hub.lineage_for_project("proj-a", "th-legacy-none")
+            .is_none(),
+        "legacy lineage without project_id must be withheld"
+    );
+
+    // Cross-project write to an existing lineage MUST be refused BEFORE provider dispatch
+    // and never overwrite ownership.
+    let turns_before_cross = factory.account("acct-1").counters().turns;
+    let cross_write = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-a",
+            "project_id": "proj-b",
+            "role": "developer",
+            "input": "cross-project write attempt",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_write.is_err(),
+        "writing to another project's lineage must fail"
+    );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_cross,
+        "cross-project turn must fail before dispatching to the provider"
+    );
+    assert!(hub.lineage_for_project("proj-a", "th-own-a").is_some());
+    assert!(hub.lineage_for_project("proj-b", "th-own-a").is_none());
+
+    // Cross-project `#review` lineage write MUST also fail BEFORE provider dispatch.
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-rev-own",
+            "project_id": "proj-a",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "review for proj-a",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(hub
+        .lineage_for_project("proj-a", "th-rev-own#review")
+        .is_some());
+    let turns_before_cross_review = factory.account("acct-1").counters().turns;
+    let cross_review = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-rev-own",
+            "project_id": "proj-b",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "cross-project review attempt",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_review.is_err(),
+        "writing to another project's #review lineage must fail"
+    );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_cross_review,
+        "cross-project #review turn must fail before dispatching to the provider"
+    );
+    assert!(hub
+        .lineage_for_project("proj-a", "th-rev-own#review")
+        .is_some());
+    assert!(hub
+        .lineage_for_project("proj-b", "th-rev-own#review")
+        .is_none());
+
+    // Cross-project review turn MUST also fail before dispatch when another project owns
+    // the primary lineage and `#review` does not exist yet.
+    let turns_before_primary_rev = factory.account("acct-1").counters().turns;
+    let cross_primary_rev = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-a",
+            "project_id": "proj-b",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "cross-project review against primary-owned workflow",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_primary_rev.is_err(),
+        "reviewing another project's workflow must fail before dispatch even when #review is absent"
+    );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_primary_rev,
+        "cross-project review on primary-owned workflow must not dispatch"
+    );
+    assert!(hub
+        .lineage_for_project("proj-b", "th-own-a#review")
+        .is_none());
+
+    // Writing with a project_id to a non-empty legacy unowned lineage isolates/resets it
+    // instead of adopting unowned legacy history into the project.
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-legacy-reset",
+            "role": "developer",
+            "input": "LEGACY_BEFORE_RESET",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let legacy_before = hub.lineage("th-legacy-reset").unwrap();
+    assert_eq!(legacy_before.project_id, None);
+    assert_eq!(legacy_before.runs.len(), 1);
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-legacy-reset",
+            "project_id": "proj-a",
+            "role": "developer",
+            "input": "NEW_PROJECT_TURN",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reset_lineage = hub
+        .lineage_for_project("proj-a", "th-legacy-reset")
+        .expect("reset lineage now belongs strictly to proj-a");
+    assert_eq!(reset_lineage.runs.len(), 1);
+    assert!(
+        !serde_json::to_string(&reset_lineage)
+            .unwrap()
+            .contains("LEGACY_BEFORE_RESET"),
+        "legacy unowned runs must not be adopted into proj-a"
+    );
+
+    cfg.ports.hub = Some(hub);
+    let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+    h.seed_finished_tutorial();
+    dial(&wf, 75);
+
+    #[derive(Debug)]
+    struct LineageStub;
+    impl tamma_workflows::tools::ThreadHistorySource for LineageStub {
+        fn thread_history(
+            &self,
+            query: &tamma_workflows::tools::ThreadHistoryQuery,
+        ) -> tamma_workflows::Result<Value> {
+            let tid = query.thread_id.as_deref().unwrap_or("th-own-a");
+            Ok(json!({
+                "project_id": query.project_id,
+                "found": true,
+                "thread": {"thread_id": tid},
+                "messages": [],
+                "next_before_ordinal": Value::Null,
+            }))
+        }
+    }
+    wf.set_thread_history_source(Arc::new(LineageStub));
+
+    let own = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-own-a"}),
+        )
+        .unwrap();
+    assert_eq!(own["result"]["provider_lineage"]["workflow_id"], "th-own-a");
+
+    let cross = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-own-b"}),
+        )
+        .unwrap();
+    assert!(cross["result"]["provider_lineage"].is_null());
+
+    let legacy = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-legacy-none"}),
+        )
+        .unwrap();
+    assert!(legacy["result"]["provider_lineage"].is_null());
 }

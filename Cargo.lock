@@ -3577,6 +3577,7 @@ dependencies = [
 name = "tamma-mcp"
 version = "0.1.39"
 dependencies = [
+ "rusqlite",
  "serde_json",
  "tamma-core",
  "tamma-providers",

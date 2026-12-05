@@ -63,7 +63,9 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
                 && !crate::launch_env::looks_like_credential(k);
             if (crate::launch_env::is_forbidden_override(k)
                 && !(s.name == "tamma"
-                    && (k == "TAMMA_AGENT_TOKEN" || k == tamma_core::AGENT_SESSION_ENV))
+                    && (k == "TAMMA_AGENT_TOKEN"
+                        || k == "TAMMA_TURN_TOKEN"
+                        || k == tamma_core::AGENT_SESSION_ENV))
                 && !tamma_setting)
                 || k.is_empty()
                 || bad(k)
@@ -120,14 +122,16 @@ pub(crate) fn private_agent_config(
     root: &Path,
     servers: &mut [McpServerSpec],
 ) -> Result<Option<McpConfigFile>, ProviderError> {
-    let Some(server) = servers
-        .iter_mut()
-        .find(|s| s.name == "tamma" && s.env.contains_key("TAMMA_AGENT_TOKEN"))
-    else {
+    let Some(server) = servers.iter_mut().find(|s| {
+        s.name == "tamma"
+            && (s.env.contains_key("TAMMA_AGENT_TOKEN") || s.env.contains_key("TAMMA_TURN_TOKEN"))
+    }) else {
         return Ok(None);
     };
     let file = McpConfigFile::write(root, std::slice::from_ref(server))?;
     server.env.remove("TAMMA_AGENT_TOKEN");
+    server.env.remove("TAMMA_TURN_TOKEN");
+    server.env.remove("TAMMA_TURN_ID");
     server.env.insert(
         "TAMMA_AGENT_CONFIG".into(),
         file.path().to_string_lossy().into_owned(),
