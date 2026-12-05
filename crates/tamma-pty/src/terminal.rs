@@ -206,15 +206,23 @@ impl Terminal {
     /// failure after the child started, the child's tree is terminated and reaped before the
     /// error is returned, so no orphan survives.
     pub(crate) fn spawn(spec: SpawnSpec, ctx: SpawnContext) -> Result<Arc<Terminal>> {
+        Self::spawn_with(spec, ctx, |size| {
+            portable_pty::native_pty_system().openpty(size)
+        })
+    }
+
+    fn spawn_with<E: std::fmt::Display>(
+        spec: SpawnSpec,
+        ctx: SpawnContext,
+        open: impl FnOnce(portable_pty::PtySize) -> std::result::Result<portable_pty::PtyPair, E>,
+    ) -> Result<Arc<Terminal>> {
         let size = spec.size.validate()?;
         let program = spec
             .argv
             .first()
             .cloned()
             .ok_or_else(|| PtyError::Invalid("argv must not be empty".into()))?;
-        let pair = portable_pty::native_pty_system()
-            .openpty(size.pty())
-            .map_err(|e| PtyError::Spawn(format!("openpty: {e}")))?;
+        let pair = open(size.pty()).map_err(|e| PtyError::Spawn(format!("openpty: {e}")))?;
         let mut cmd = portable_pty::CommandBuilder::from_argv(
             spec.argv.iter().map(std::ffi::OsString::from).collect(),
         );
@@ -640,6 +648,19 @@ impl Terminal {
         frame: u64,
         size: TermSize,
     ) -> Result<()> {
+        self.resize_with(holder, fence, frame, size, |master, size| {
+            master.resize(size)
+        })
+    }
+
+    fn resize_with<E: std::fmt::Display>(
+        &self,
+        holder: ConnectionId,
+        fence: u64,
+        frame: u64,
+        size: TermSize,
+        resize: impl FnOnce(&dyn MasterPty, PtySize) -> std::result::Result<(), E>,
+    ) -> Result<()> {
         let size = size.validate()?;
         let _writer = self
             .writer
@@ -660,7 +681,7 @@ impl Terminal {
         let m = master
             .as_ref()
             .ok_or_else(|| PtyError::Exited(self.id.clone()))?;
-        m.resize(size.pty())
+        resize(m.as_ref(), size.pty())
             .map_err(|e| PtyError::Io(std::io::Error::other(e.to_string())))
     }
 
@@ -707,3 +728,7 @@ impl Terminal {
 fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
+
+#[cfg(all(test, unix))]
+#[path = "terminal_recovery.rs"]
+mod recovery_tests;

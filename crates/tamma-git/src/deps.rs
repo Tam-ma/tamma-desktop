@@ -1240,8 +1240,7 @@ pub fn evaluate_match(
         return no_match(NoMatchReason::ManifestHashMismatch);
     }
 
-    let canonical_project = tamma_core::paths::canonicalize(project_root)
-        .unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical_project = canonical_project_path(project_root);
     MatchEvaluation::Matched(SharePlan {
         ecosystem: wt.ecosystem,
         lockfile_rel: wt_lock_rel,
@@ -1296,16 +1295,16 @@ pub fn verify_install_matches_lockfile(
     }
 }
 
+pub(super) fn canonical_project_path(root: &Path) -> PathBuf {
+    tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 fn lockfile_newer_than_marker(root: &Path, lockfile_rel: &str, marker_rel: &str) -> bool {
     let (Some(lock_path), Some(marker_path)) = (
         contained_regular_file(root, lockfile_rel),
-        resolve_contained_path_no_follow(
-            &tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-            marker_rel,
-            false,
-        )
-        .ok()
-        .flatten(),
+        resolve_contained_path_no_follow(&canonical_project_path(root), marker_rel, false)
+            .ok()
+            .flatten(),
     ) else {
         return true;
     };
@@ -4971,3 +4970,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "deps_error_tests.rs"]
+mod error_tests;
