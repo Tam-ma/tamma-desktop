@@ -233,3 +233,104 @@ fn cloud_review_receipts_control_the_review_check_when_no_local_review_was_writt
         }
     }
 }
+
+#[test]
+fn standalone_completion_verifies_the_test_script_that_was_confirmed_for_the_project() {
+    let (h, repo) = common::Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    wf.set_project_config(std::sync::Arc::new(|_| {
+        Ok(json!({"test_command":["npm","test"],"confirmed_commands":[["npm","test"]]}))
+    }));
+    let write = |script: &str| {
+        std::fs::write(
+            repo.join("package.json"),
+            json!({"name":"invoice-tests","scripts":{"test":script}}).to_string(),
+        )
+        .unwrap()
+    };
+    write("node check-invoices.js");
+    common::git(&repo, &["add", "package.json"]);
+    common::git(&repo, &["commit", "-qm", "Record invoice test command"]);
+    write("node check-ledger.js");
+    let report = wf
+        .standalone_completion("changed-invoice-check", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["verdict"], "not_finished");
+    assert!(report["summary"].as_str().unwrap().contains("test_command"));
+    assert!(h.runner.calls().is_empty());
+    write("node check-invoices.js");
+    let verified = wf
+        .standalone_completion("original-invoice-check", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified["verdict"], "all_done", "{verified}");
+    assert_eq!(h.runner.calls()[0].1, ["npm", "test"]);
+    assert_eq!(
+        wf.recorded_brain_completion("changed-invoice-check")
+            .unwrap(),
+        Some(report)
+    );
+}
+
+#[test]
+fn the_saved_stop_decision_rejects_each_unverified_delivery_before_the_forge_is_called() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let graph = definition("adl.issue-to-pr").unwrap().stages;
+    let mut actions = std::collections::BTreeSet::new();
+    for (index, stage) in graph.iter().enumerate() {
+        let StageDef::Effect {
+            stage_id,
+            action_key,
+        } = stage
+        else {
+            continue;
+        };
+        let start = wf
+            .workflow_start(
+                json!({"definition_id":"adl.issue-to-pr","wait":false}),
+                "local:test",
+            )
+            .unwrap();
+        let id = start["workflow_id"].as_str().unwrap();
+        db.execute(
+            "UPDATE workflows SET graph=?2,stage_index=?3,outputs=?4 WHERE workflow_id=?1",
+            params![
+                id,
+                json!(graph).to_string(),
+                index,
+                json!({"implement":{"head":"invoice-revision"}}).to_string()
+            ],
+        )
+        .unwrap();
+        db.execute("INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,attempt,request,response_schema,opened_at,closed_at,response)
+            VALUES(?1,?2,0,'user_escalation','not_done','check',1,'{}','not-done/v1','yesterday','today',?3)",params![format!("stop-{id}"),id,json!({"decision":"reject"}).to_string()]).unwrap();
+        let reopened = h.open();
+        assert_eq!(reopened.drive(id).unwrap(), "rejected");
+        let saved = common::status(&reopened, id);
+        assert_eq!(
+            saved["escalation"],
+            json!({"reason":"not_done","stage_id":stage_id})
+        );
+        assert!(saved["outputs"].get(stage_id).is_none());
+        assert!(h.forge.performed().is_empty());
+        actions.insert(action_key.as_str());
+    }
+    assert_eq!(
+        actions,
+        [
+            "effect:git.push",
+            "effect:forge.pr.create",
+            "effect:forge.pr.merge"
+        ]
+        .into_iter()
+        .collect()
+    );
+}

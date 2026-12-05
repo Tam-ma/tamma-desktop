@@ -170,3 +170,72 @@ fn historical_reviews_resolve_the_account_label_without_rewriting_the_journal() 
     assert_eq!(old_plan["reviewers"][0]["account"], "invoice-editor");
     assert!(old_plan["reviewers"][0]["provider"].is_null());
 }
+
+#[test]
+fn thread_history_reads_the_root_workflows_provider_handoff_and_the_hub_reports_its_accounts() {
+    use tamma_workflows::tools::{ThreadHistoryQuery, ThreadHistorySource, ToolCaller};
+    #[derive(Debug)]
+    struct InvoiceThread(String);
+    impl ThreadHistorySource for InvoiceThread {
+        fn thread_history(
+            &self,
+            q: &ThreadHistoryQuery,
+        ) -> tamma_workflows::Result<serde_json::Value> {
+            Ok(
+                json!({"project_id":q.project_id,"found":true,"thread":{"thread_id":"billing-thread","root_workflow_id":self.0},"messages":[]}),
+            )
+        }
+    }
+    let h = common::Harness::new();
+    let (hub, _factory) = provider(&h);
+    hub.register(serde_json::from_value(json!({"instance_id":"invoice-review","driver":"acpRegistry:kimi-code","account":"Review","account_home":"isolated","models":["m2"]})).unwrap()).unwrap();
+    let mut cfg = h.config();
+    cfg.ports.hub = Some(hub.clone());
+    let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_limits_source(hub.clone());
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","project_id":"shop","wait":false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    for (account, model, prompt) in [
+        ("invoice-editor", "m", "Plan invoice tax."),
+        ("invoice-review", "m2", "Review invoice tax."),
+    ] {
+        hub.run_turn(serde_json::from_value(json!({"workflow_id":id,"project_id":"shop","role":"implementer","input":prompt,"model":{"instance_id":account,"model":model}})).unwrap()).unwrap();
+    }
+    wf.set_thread_history_source(Arc::new(InvoiceThread(id.to_owned())));
+    let caller = ToolCaller::Tamma {
+        project_id: "shop".into(),
+        orc_id: "billing".into(),
+    };
+    let history = wf
+        .builtin_tool_call(
+            &caller,
+            "thread.history",
+            json!({"thread_id":"billing-thread"}),
+        )
+        .unwrap();
+    let lineage = &history["result"]["provider_lineage"];
+    let handoff = &lineage["handoffs"][0];
+    assert_eq!(handoff["target_instance_id"], "invoice-review", "{history}");
+    assert_eq!(handoff["handoff_id"], lineage["runs"][0]["handoff_id"]);
+    assert_eq!(lineage["runs"][0]["input"], "Review invoice tax.");
+    assert_eq!(lineage["runs"][1]["input"], "Plan invoice tax.");
+    let limits = wf
+        .builtin_tool_call(&caller, "providers.limits", json!({}))
+        .unwrap();
+    let accounts = limits["result"]["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(
+        accounts
+            .iter()
+            .any(|a| a["accountId"] == "invoice-editor" && a["account"] == "Billing"),
+        "{limits}"
+    );
+}

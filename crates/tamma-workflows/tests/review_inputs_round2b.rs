@@ -422,3 +422,54 @@ fn approving_an_extra_plan_revision_after_restart_passes_the_open_issue_to_the_p
         "document-type:plan"
     );
 }
+
+#[test]
+fn an_unavailable_visual_runtime_or_checkout_is_kept_as_a_stage_failure_for_the_next_driver() {
+    use tamma_workflows::engine::{definition, StageDef};
+    for missing_checkout in [false, true] {
+        let (h, repo) = common::Harness::new().with_git();
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        wf.set_kicker(std::sync::Arc::new(|_| {}));
+        let started=wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","project_id":"shop","repo_path":repo,"wait":false}),"local:test").unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let stage = definition("adl.issue-to-pr")
+            .unwrap()
+            .stages
+            .into_iter()
+            .find(|s| matches!(s, StageDef::VisualVerify { .. }))
+            .unwrap();
+        let outputs = if missing_checkout {
+            json!({"implement":{"worktree_id":"retired-invoice-checkout"}})
+        } else {
+            json!({})
+        };
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute("UPDATE workflows SET graph=?2,stage_index=0,outputs=?3,params=json_set(params,'$.preview_url','http://127.0.0.1:1') WHERE workflow_id=?1",rusqlite::params![id,json!([stage]).to_string(),outputs.to_string()]).unwrap();
+        // A leftover ordinary file prevents the browser runtime from creating its local state.
+        std::fs::write(
+            h.config().dir.join("native-headless"),
+            "incomplete installation",
+        )
+        .unwrap();
+        wf.drive(id).unwrap();
+        let saved = common::status(&h.open(), id);
+        if missing_checkout {
+            assert_eq!(
+                saved["escalation"]["code"], "IMPLEMENT.DEPS.FAILED",
+                "{saved}"
+            );
+        } else {
+            assert!(
+                saved["escalation"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("background browser runtime")),
+                "{saved}"
+            );
+        }
+        assert_eq!(saved["escalation"]["stage_id"], stage.id());
+        assert!(saved["outputs"].get(stage.id()).is_none());
+        assert!(h.forge.performed().is_empty());
+    }
+}

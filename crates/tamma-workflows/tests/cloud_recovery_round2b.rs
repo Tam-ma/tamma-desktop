@@ -531,3 +531,41 @@ fn an_unstructured_provider_limit_parks_the_original_run_for_manual_resume() {
     assert_eq!(waits[0]["canAutoCheck"], false);
     assert_eq!(waits[0]["workflow_id"], row.workflow_id);
 }
+
+#[test]
+fn a_cloud_planner_without_presence_support_preserves_the_owned_triage_marker() {
+    use tamma_workflows::{
+        issues::{Issue, IssueRef, RecordingIssues},
+        triage_markers::{TriageReconcileOutcome, TriageReconcileTrigger},
+    };
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_cloud_planner(Arc::new(Started::default()));
+    let issues = RecordingIssues::new();
+    let reference = IssueRef::parse("sample/invoices#1").unwrap();
+    let issue:Issue=serde_json::from_value(json!({"tracker":"github","reference":"sample/invoices#1","title":"Invoice totals","body":"","state":"open","labels":[],"comments":[],"linked_prs":[],"url":"","updated_at":"2026-01-01","triaging":false,"blocked":false})).unwrap();
+    issues.add(issue);
+    wf.set_issue_tracker(issues.clone());
+    wf.triage_marker_set("shop", &reference, "invoice-cell", Some("work"))
+        .unwrap()
+        .unwrap();
+    for trigger in [
+        TriageReconcileTrigger::Resume,
+        TriageReconcileTrigger::Nudge,
+    ] {
+        assert_eq!(
+            wf.reconcile_triage_marker("invoice-cell", trigger).unwrap(),
+            TriageReconcileOutcome::SkippedUnknown {
+                run_id: "invoice-cell".into()
+            }
+        );
+        assert!(issues.issue("sample/invoices#1").unwrap().triaging);
+        assert_eq!(
+            wf.triage_marker_for_workflow("work")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "invoice-cell"
+        );
+    }
+}

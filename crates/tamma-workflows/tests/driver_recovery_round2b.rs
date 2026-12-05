@@ -728,3 +728,55 @@ fn a_coding_step_keeps_the_measured_test_report_and_counts_only_new_tests_in_an_
         }
     }
 }
+
+#[test]
+fn a_failed_dependency_recheck_keeps_the_step_for_recovery_before_calling_the_agent() {
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    h.dev_agent = Some(agent.clone());
+    let ws = h.workspace.as_ref().unwrap();
+    let rec = ws
+        .create(&tamma_git::CreateRequest {
+            repo_path: repo,
+            workflow_id: "invoice-debug".into(),
+            base_ref: "main".into(),
+            mode: tamma_git::CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let id = "saved-deps-debug";
+    seed_debug_wait(&db, id, "invoice-export", "billing");
+    db.execute("UPDATE dev_runs SET engine='brain',phase='step',step_seq=7,bookmark_token='old-token' WHERE run_id=?1",[id]).unwrap();
+    db.execute(
+        "UPDATE dev_run_data SET worktree=?2 WHERE run_id=?1",
+        rusqlite::params![id, rec.worktree_path.to_str()],
+    )
+    .unwrap();
+    let backend = Waiting::new(Kind::Debug);
+    wf.set_dev_brain(backend.clone());
+    // The checkout gained a Cargo manifest. Recording that change must succeed
+    // before the workflow hands the checkout to the next stage.
+    std::fs::write(rec.worktree_path.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let registry = h.base.join("state/worktrees/registry.json");
+    let original = registry.with_extension("saved");
+    std::fs::rename(&registry, &original).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    wf.devrun_drive(id).unwrap();
+    let saved = wf.devruns_get(json!({"run_id":id})).unwrap();
+    assert_eq!(saved["last_error_code"], "IMPLEMENT.DEPS.FAILED", "{saved}");
+    assert!(agent.calls().is_empty());
+    assert!(backend.receipts.lock().unwrap().is_empty());
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::rename(original, registry).unwrap();
+    agent.on(Kind::Debug,debug::INTAKE,json!({"status":"succeeded","document":"Invoice totals are wrong.","environment":"local","verdict":"clarify","questions":[{"text":"Which invoice?","options":["Paid","Pending"]}]}));
+    wf.devrun_drive(id).unwrap();
+    let receipts = backend.receipts.lock().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1, 7);
+    assert!(!receipts[0].3.documents.is_empty());
+    let recovered = wf.devruns_get(json!({"run_id":id})).unwrap();
+    assert!(recovered["last_error_code"].is_null(), "{recovered}");
+    assert_eq!(recovered["wait"]["wait_id"], "ask-debug");
+}

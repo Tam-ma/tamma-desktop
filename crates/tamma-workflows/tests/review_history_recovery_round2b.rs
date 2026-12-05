@@ -346,3 +346,103 @@ fn a_plan_question_expands_the_criterion_reference_from_the_approved_requirement
     );
     assert!(!text.contains("AC-1"), "{text}");
 }
+
+#[test]
+fn restored_diff_reviews_keep_the_saved_author_and_fail_when_their_checkout_or_revision_stage_is_gone(
+) {
+    use tamma_workflows::engine::{definition, StageDef};
+    use tamma_workflows::ports::{ChatReply, Scripted};
+    for (case, round) in [
+        ("lost-checkout", 0),
+        ("missing-revision-stage", 0),
+        ("missing-settlement-stage", 1),
+    ] {
+        let (h, repo) = common::Harness::new().with_git();
+        let mut cfg = h.config();
+        cfg.limits.max_rounds = 1;
+        let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+        wf.set_kicker(std::sync::Arc::new(|_| {}));
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        let start=wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","brief":"Calculate invoice tax.","repo_path":repo,"wait":false}),"local:test").unwrap();
+        let id = start["workflow_id"].as_str().unwrap();
+        let checkout = h
+            .workspace
+            .as_ref()
+            .unwrap()
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo,
+                workflow_id: id.into(),
+                base_ref: "main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        let head = &checkout.resolved_base_oid;
+        let stage = definition("adl.issue-to-pr")
+            .unwrap()
+            .stages
+            .into_iter()
+            .find(|s| {
+                matches!(
+                    s,
+                    StageDef::Lifecycle {
+                        review_of: Some(_),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let output = json!({"implement":{"subject":{"kind":"diff","id":"invoice-diff","revision":head},"head":head,"base_oid":head,
+            "worktree_id":if case=="lost-checkout"{"previous-checkout"}else{&checkout.worktree_id},"review_round":round,
+            "green":{"devrun_id":"saved-invoice-author"},"devrun_authors":[{"provider_instance_id":"invoice-editor","model":"ledger"}]}});
+        let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute("INSERT INTO dev_runs(run_id,kind,workflow_id,engine,project_id,thread_id,wire_thread_id,origin,status,phase,stage,waiting_for,started_at_ms,updated_at_ms)
+            VALUES('saved-invoice-author','coding','desktop-coding','local','shop','billing','wire','issue','completed','done','verify','none',0,0)",[]).unwrap();
+        db.execute("INSERT INTO dev_run_data(run_id,request) VALUES('saved-invoice-author','Calculate invoice tax')",[]).unwrap();
+        db.execute(
+            "UPDATE workflows SET graph=?2,stage_index=0,outputs=?3 WHERE workflow_id=?1",
+            params![id, json!([stage]).to_string(), output.to_string()],
+        )
+        .unwrap();
+        let issue = json!({"id":"tax","severity":"major","category":"correctness","description":"Invoice total is missing tax.","proposedAction":"Include tax in the total."});
+        h.agent.push(
+            K::Review,
+            Scripted::Review {
+                verdict: "request_changes".into(),
+                issues: vec![issue],
+            },
+        );
+        for _ in 0..3 {
+            h.chat.push(ChatReply {
+                output_tokens: 1,
+                model: None,
+                text: json!({"decision":"revise","reason":"Include invoice tax."}).to_string(),
+                tool_calls: vec![],
+                provider_instance_id: None,
+            });
+        }
+        wf.drive(id).unwrap();
+        let state = common::status(&wf, id);
+        let message = state["escalation"]["message"].as_str().unwrap_or("");
+        if case == "lost-checkout" {
+            assert!(message.contains("previous-checkout"), "{state}");
+            assert!(state["review_history"].as_array().unwrap().is_empty());
+        } else {
+            assert!(message.contains("missing implementation stage"), "{state}");
+            let saved = &state["review_history"][0];
+            assert_eq!(saved["kind"], "diff");
+            assert_eq!(saved["subject_id"], "invoice-diff");
+            if round > 0 {
+                assert!(h.chat.calls().iter().any(|c| {
+                    c.strict_pin
+                        && c.model.as_ref().is_some_and(|m| {
+                            m.instance_id == "invoice-editor" && m.model == "ledger"
+                        })
+                }));
+            }
+        }
+        assert!(h.implementer.calls().is_empty());
+        assert!(h.forge.performed().is_empty());
+    }
+}
