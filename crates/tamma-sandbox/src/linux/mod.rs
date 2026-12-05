@@ -150,10 +150,11 @@ impl Backend for LinuxBwrap {
         }
         match self.level {
             Level::Full => {
-                if user_namespaces_disabled_by_sysctl() {
+                let bwrap = trusted_bwrap(&self.bwrap)?;
+                if user_namespaces_disabled_by_sysctl(&bwrap) {
                     return Err(Unavailable::ToolMissing);
                 }
-                trusted_bwrap(&self.bwrap).map(|_| ())
+                Ok(())
             }
             Level::Reduced if landlock_supported() => Ok(()),
             Level::Reduced => Err(Unavailable::ToolMissing),
@@ -602,15 +603,26 @@ fn walk_stack(
     Some(())
 }
 
-/// Fast, zero-spawn sysctl check for kernels where unprivileged user namespaces are globally off.
-fn user_namespaces_disabled_by_sysctl() -> bool {
+/// Fast, zero-spawn sysctl check for kernels where `bwrap` cannot create a user namespace.
+///
+/// `user.max_user_namespaces == 0` blocks every caller (including root).
+/// `kernel.unprivileged_userns_clone == 0` only blocks unprivileged callers, so a setuid `bwrap`
+/// (e.g. `bubblewrap-suid` on `linux-hardened`) or root-owned daemon still works.
+fn user_namespaces_disabled_by_sysctl(bwrap: &Path) -> bool {
     let is_zero = |path: &str| {
         std::fs::read_to_string(path)
             .ok()
             .is_some_and(|s| s.trim() == "0")
     };
-    is_zero("/proc/sys/kernel/unprivileged_userns_clone")
-        || is_zero("/proc/sys/user/max_user_namespaces")
+    if is_zero("/proc/sys/user/max_user_namespaces") {
+        return true;
+    }
+    if is_zero("/proc/sys/kernel/unprivileged_userns_clone") {
+        let is_setuid = std::fs::metadata(bwrap).is_ok_and(|m| m.mode() & 0o4000 != 0);
+        let is_root = nix::unistd::geteuid().as_raw() == 0;
+        return !is_setuid && !is_root;
+    }
+    false
 }
 
 /// bwrap must be a root-owned regular file at its fixed system path, not writable by group
