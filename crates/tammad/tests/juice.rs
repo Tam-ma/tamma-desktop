@@ -152,14 +152,14 @@ async fn the_person_signs_in_from_desktop_and_the_sign_in_is_stored_and_reused()
         "kept in the credential store's Juice slot"
     );
 
-    let account = call(
+    let balance = call(
         &mut desktop,
         "orc.tool.juice.get_account",
         json!({"project_id": "proj-a"}),
     )
     .await;
-    assert_eq!(account["outcome"], "ok", "{account}");
-    assert_eq!(account["result"]["credits"], 100);
+    assert_eq!(balance["outcome"], "ok", "{balance}");
+    assert_eq!(balance["result"]["credits"], 100);
     daemon.shutdown().await;
 
     // A restarted daemon finds the sign-in and renews the access token it had.
@@ -171,13 +171,13 @@ async fn the_person_signs_in_from_desktop_and_the_sign_in_is_stored_and_reused()
         (&status["connected"], &status["method"]),
         (&json!(true), &json!("oauth"))
     );
-    let account = call(
+    let balance = call(
         &mut desktop,
         "orc.tool.juice.get_account",
         json!({"project_id": "proj-a"}),
     )
     .await;
-    assert_eq!(account["outcome"], "ok", "{account}");
+    assert_eq!(balance["outcome"], "ok", "{balance}");
 
     // An API key replaces it; signing out removes it.
     let status = call(&mut desktop, "connector.juice.key.set", json!({"key": KEY})).await;

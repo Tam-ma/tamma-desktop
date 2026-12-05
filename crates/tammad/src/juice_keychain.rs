@@ -93,13 +93,9 @@ mod tests {
     #[test]
     fn only_the_one_juice_slot_is_accepted() {
         assert!(check(VAULT_ACCOUNT, 1).is_ok());
-        for (account, generation) in [("jev", 1), (VAULT_ACCOUNT, 2), ("", 1), (VAULT_ACCOUNT, 0)] {
-            let error = check(account, generation).unwrap_err();
-            assert_eq!(
-                error.code,
-                ErrorCode::InvalidParams,
-                "{account} {generation}"
-            );
+        for (slot, generation) in [("jev", 1), (VAULT_ACCOUNT, 2), ("", 1), (VAULT_ACCOUNT, 0)] {
+            let error = check(slot, generation).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidParams, "{slot} {generation}");
         }
         assert!(check_reference(VAULT_ACCOUNT, &reference(BACKEND, VAULT_ACCOUNT, 1)).is_ok());
         for bad in [
