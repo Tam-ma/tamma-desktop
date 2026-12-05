@@ -26,6 +26,7 @@ pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
 pub mod receipt;
+pub mod shell;
 pub mod stages;
 pub(crate) mod store;
 pub mod test_report;

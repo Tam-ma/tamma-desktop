@@ -1408,9 +1408,12 @@ impl Workflows {
         })
     }
 
-    /// When the workflow already has approved requirements with no unanswered open points,
-    /// short-circuit `ambiguity-assessment` with a synthetic zero-LLM-turn `"proceed"` document
-    /// so we never reopen or contradict requirements the person just approved.
+    /// When the workflow already has approved requirements, short-circuit
+    /// `ambiguity-assessment` with a synthetic zero-LLM-turn `"proceed"` document so we never
+    /// reopen or contradict requirements the person just approved. Their open points are not
+    /// assessed again here: the open-points gate asks each one once, in the document's own
+    /// words, and records the answers under them (an assessment would ask them again in new
+    /// words, which the gate cannot recognise as answered, so the person was asked three times).
     fn approved_requirements_ambiguity(&self, ctx: &StageCtx) -> Result<Option<AgentOutput>> {
         let approved = self.read(|conn| {
             let Ok(wf) = crate::engine::load_workflow(conn, &ctx.workflow_id) else {
@@ -1418,10 +1421,7 @@ impl Workflows {
             };
             crate::requirements::driver::approved_requirements(conn, &wf)
         })?;
-        let Some(req) = approved else {
-            return Ok(None);
-        };
-        if !crate::requirements::stages::open_points(&req.document).is_empty() {
+        if approved.is_none() {
             return Ok(None);
         }
         Ok(Some(AgentOutput {

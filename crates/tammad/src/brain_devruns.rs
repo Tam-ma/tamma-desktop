@@ -75,7 +75,12 @@ impl BrainDev {
 /// A stage's receipt on the wire. The runtime's receipt already has the cells' shape (closed
 /// values, hashes, Desktop's own counts); the Brain client refuses anything outside it.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> Result<WireReceipt> {
-    serde_json::to_value(r)
+    // Whether the turn was stopped is the local policy's business, not the cell's.
+    let r = StepReceipt {
+        turn_stopped: false,
+        ..r.clone()
+    };
+    serde_json::to_value(&r)
         .and_then(serde_json::from_value)
         .map_err(|_| WorkflowError::internal("the step's receipt does not fit the cell"))
 }
