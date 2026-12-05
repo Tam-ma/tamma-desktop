@@ -2325,3 +2325,6 @@ mod tests {
         assert!(ctl.is_latched_failed());
     }
 }
+
+#[cfg(all(test, unix))]
+mod launcher_lifetime_tests;

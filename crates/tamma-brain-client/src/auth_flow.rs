@@ -827,8 +827,12 @@ impl SeatAuth {
         self.tasks
             .spawn(flight.run())
             .await
-            .unwrap_or_else(|_| Err(BrainClientError::Local("seat refresh stopped".into())))
+            .unwrap_or_else(stopped_refresh)
     }
+}
+
+fn stopped_refresh(_: tokio::task::JoinError) -> BrainResult<Zeroizing<String>> {
+    Err(BrainClientError::Local("seat refresh stopped".into()))
 }
 
 /// One refresh in flight: the request and what it stores, owned so it can finish on its own.
@@ -1587,6 +1591,10 @@ impl LoginFlow {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/auth_flow_recovery.rs"]
+mod auth_flow_recovery;
 
 #[cfg(test)]
 mod tests {
