@@ -473,7 +473,7 @@ mod tests {
         let pass = phrase();
         let p = KdfParams::MIN;
         assert_eq!(
-            derive(&pass, b"", p).unwrap_err().message,
+            derive(&pass, &random_bytes::<7>(), p).unwrap_err().message,
             "key derivation failed"
         );
         let mut container = export(&HostIdentity::generate(), None, &pass, p, 0).unwrap();
