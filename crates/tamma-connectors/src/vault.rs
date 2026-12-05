@@ -323,6 +323,10 @@ fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/vault_recovery.rs"]
+mod vault_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

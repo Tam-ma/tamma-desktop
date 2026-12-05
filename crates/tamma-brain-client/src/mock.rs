@@ -2410,3 +2410,7 @@ fn dev_active(st: &State, body: &Value) -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/mock_validation.rs"]
+mod validation_tests;

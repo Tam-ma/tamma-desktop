@@ -56,7 +56,14 @@ impl Default for HttpSettings {
 
 /// Builds the shared pooled client.
 pub fn build_http(settings: &HttpSettings) -> BrainResult<reqwest::Client> {
-    reqwest::Client::builder()
+    build_http_with(reqwest::Client::builder(), settings)
+}
+
+fn build_http_with(
+    builder: reqwest::ClientBuilder,
+    settings: &HttpSettings,
+) -> BrainResult<reqwest::Client> {
+    builder
         .connect_timeout(settings.connect_timeout)
         .timeout(settings.request_timeout)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -866,3 +873,7 @@ mod tests {
         assert!(e.is_unauthorized());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/request_encoding.rs"]
+mod request_encoding;

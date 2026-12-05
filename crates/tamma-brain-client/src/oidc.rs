@@ -540,6 +540,10 @@ fn oauth_api_error(status: u16, bytes: &[u8]) -> BrainClientError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/oidc_recovery.rs"]
+mod oidc_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

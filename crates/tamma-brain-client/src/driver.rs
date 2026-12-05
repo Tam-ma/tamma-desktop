@@ -1214,6 +1214,10 @@ impl RemoteRunDriver {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/driver_recovery.rs"]
+mod driver_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
