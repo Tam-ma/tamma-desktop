@@ -1607,8 +1607,16 @@ impl ProviderDriver for ClaudeDriver {
         };
         let extra_env_owned: Vec<(&str, String)> = launcher_guard
             .as_ref()
-            .and_then(|g| g.script_path().to_str().map(str::to_owned))
-            .map(|p| vec![(crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, p)])
+            .and_then(|g| {
+                let script = g.script_path().to_str()?.to_owned();
+                // Claude Code writes `<tmpdir>/claude-*-cwd` after every Bash call; inside the
+                // sandbox only the turn's scratch folder is writable.
+                let tmpdir = g.scratch().to_str()?.to_owned();
+                Some(vec![
+                    (crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, script),
+                    (crate::sandbox::CLAUDE_TMPDIR_ENV, tmpdir),
+                ])
+            })
             .unwrap_or_default();
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
