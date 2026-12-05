@@ -831,3 +831,15 @@ mod tests {
         daemon.wait().await;
     }
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn termination_delivers_the_requested_signal_to_the_owned_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    send_signal(child.id(), libc::SIGTERM);
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+}

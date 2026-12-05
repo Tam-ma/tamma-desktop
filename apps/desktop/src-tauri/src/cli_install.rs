@@ -862,6 +862,16 @@ pub fn cli_install(
     target: Option<String>,
     confirmed: bool,
 ) -> Result<CliInstallResult, CommandError> {
+    cli_install_to(target, confirmed, Path::new("/usr/local/bin"))
+}
+
+fn cli_install_to(
+    target: Option<String>,
+    confirmed: bool,
+    system_bin: &Path,
+) -> Result<CliInstallResult, CommandError> {
+    #[cfg(windows)]
+    let _ = system_bin;
     if !confirmed {
         return Err(err(
             "CLI.CONSENT_REQUIRED",
@@ -951,7 +961,7 @@ pub fn cli_install(
                 })
             }
             "usr_local_bin" if cfg!(target_os = "macos") => {
-                let dest = PathBuf::from("/usr/local/bin/tamma");
+                let dest = system_bin.join("tamma");
                 match install_unix_link(&bundled, &dest, false) {
                     Ok(()) => {}
                     Err(UnixInstallError::ExistingForeign(p)) => {
@@ -972,7 +982,7 @@ pub fn cli_install(
                         ));
                     }
                 }
-                let on_path = dir_on_path(Path::new("/usr/local/bin"), path_env.as_deref());
+                let on_path = dir_on_path(system_bin, path_env.as_deref());
                 Ok(CliInstallResult {
                     installed: true,
                     installed_path: "/usr/local/bin/tamma".to_owned(),
@@ -1277,3 +1287,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"custom");
     }
 }
+
+#[cfg(test)]
+#[path = "cli_install_command_tests.rs"]
+mod command_tests;
