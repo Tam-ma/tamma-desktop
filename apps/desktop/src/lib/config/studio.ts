@@ -355,8 +355,7 @@ function parseValue(raw: string): TomlValue | undefined {
     let i = 1;
     const body = v.slice(0, -1);
     while (i < body.length) {
-      const ch = body[i];
-      if (ch === undefined) break;
+      const ch = body.charAt(i);
       if (/[\s,]/.test(ch)) {
         i++;
         continue;

@@ -65,7 +65,7 @@ function atSentenceStart(prefix: string): boolean {
 }
 
 function capitalizeFirst(text: string): string {
-  return text.length > 0 ? text[0]!.toUpperCase() + text.slice(1) : text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function replaceStepRefs(input: string, id: string, title: string): string {

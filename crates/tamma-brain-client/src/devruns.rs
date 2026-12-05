@@ -210,8 +210,10 @@ fn opaque_id(id: &str) -> bool {
 
 /// `h1`…`h99`.
 pub fn is_hypothesis_id(id: &str) -> bool {
-    id.strip_prefix('h')
-        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    matches!(
+        id.as_bytes(),
+        [b'h', b'1'..=b'9'] | [b'h', b'1'..=b'9', b'0'..=b'9']
+    )
 }
 
 impl DebugReceipt {
@@ -558,6 +560,34 @@ mod tests {
             ..DebugReceipt::default()
         }
         .is_closed());
+    }
+
+    #[test]
+    fn hypothesis_ids_reject_zero_and_leading_zeros() {
+        for (id, valid) in [
+            ("h0", false),
+            ("h00", false),
+            ("h01", false),
+            ("h09", false),
+            ("h", false),
+            ("h1", true),
+            ("h9", true),
+            ("h10", true),
+            ("h99", true),
+            ("h100", false),
+        ] {
+            assert_eq!(is_hypothesis_id(id), valid, "{id}");
+            let exp: DebugReceipt = serde_json::from_value(json!({
+                "results": [{"id": id, "result": "confirmed"}]
+            }))
+            .unwrap();
+            assert_eq!(exp.is_closed(), valid, "results: {id}");
+            let hyp: DebugReceipt = serde_json::from_value(json!({
+                "hypotheses": [{"id": id, "rank": 1}]
+            }))
+            .unwrap();
+            assert_eq!(hyp.is_closed(), valid, "hypotheses: {id}");
+        }
     }
 
     #[test]
