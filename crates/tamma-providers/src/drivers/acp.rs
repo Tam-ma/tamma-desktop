@@ -1595,3 +1595,6 @@ impl ProviderDriver for AcpDriver {
         ))
     }
 }
+
+#[cfg(test)]
+mod update_tests;
