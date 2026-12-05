@@ -63,6 +63,38 @@ fn pair_desktop(
 }
 
 #[test]
+fn peer_configure_applies_route_and_envelope_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _) = open_host(dir.path(), Some("fixture"));
+    let peer = DeviceKeys::generate();
+    pair_desktop(&host, &peer, "fixture", "host-remote", "fixture").unwrap();
+    let configure = |params| host.call("device.peer.configure", params);
+    let original = configure(json!({"deviceId":peer.device_id})).unwrap();
+    let route = "wss://peer.example.invalid/saqr";
+    assert!(configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route, "envelopeSecret": "invalid",
+    }))
+    .is_err());
+    assert!(configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route,
+        "envelopeSecret": b64url(&[7; 32]), "envelopeEpoch": u64::MAX,
+    }))
+    .is_err());
+    assert_eq!(
+        configure(json!({"deviceId":peer.device_id})).unwrap(),
+        original
+    );
+
+    let updated = configure(json!({
+        "deviceId": peer.device_id, "peerRoute": route,
+        "envelopeSecret": b64url(&[7; 32]), "envelopeEpoch": 2,
+    }))
+    .unwrap();
+    assert_eq!(updated["peerRoute"], route);
+    assert_eq!(updated["envelopeEpoch"], 2);
+}
+
+#[test]
 fn desktop_peer_allows_same_user_and_refuses_other_user() {
     let dir = tempfile::tempdir().unwrap();
     let (host, capture) = open_host(dir.path(), Some("alice@example.com"));

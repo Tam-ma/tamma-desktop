@@ -150,12 +150,12 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         None => println!("{json}"),
     }
     if let Some(path) = &args.records {
-        let lines: Vec<String> = output
-            .records
-            .iter()
-            .map(|r| serde_json::to_string(r).expect("record serializes"))
-            .collect();
-        write(path, &(lines.join("\n") + "\n"))?;
+        let mut jsonl = String::new();
+        for record in &output.records {
+            jsonl.push_str(&serde_json::to_string(record).expect("record serializes"));
+            jsonl.push('\n');
+        }
+        write(path, &jsonl)?;
     }
     if let Some(path) = &args.thresholds_out {
         if output.stopped.is_some() {

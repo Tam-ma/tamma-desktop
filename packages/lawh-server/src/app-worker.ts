@@ -138,16 +138,22 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
       const bucket = new ScopedBucket(env.BLOBS, tenantId);
       const written: string[] = [];
       const files = [];
-      for (const f of checked.files) {
-        const key = blobKey(tenantId, f.sha256, ulid(options.now));
-        await bucket.put(key, f.bytes.slice().buffer);
-        written.push(key);
-        files.push({ path: f.path, r2Key: key, mime: f.mime, size: f.bytes.byteLength, sha256: f.sha256 });
+      try {
+        for (const f of checked.files) {
+          const key = blobKey(tenantId, f.sha256, ulid(options.now));
+          written.push(key);
+          await bucket.put(key, f.bytes.slice().buffer);
+          files.push({ path: f.path, r2Key: key, mime: f.mime, size: f.bytes.byteLength, sha256: f.sha256 });
+        }
+      } catch (error) {
+        // Each key belongs to this upload, including a put whose outcome is unknown.
+        await Promise.allSettled(written.map((key) => bucket.delete(key)));
+        throw error;
       }
       const r = await tenantCall(env, tenantId, { op: "publish", account, project, page, files, decisions: body["decisions"] ?? [], expectedBaseVersion: body["expectedBaseVersion"] });
       if (!r.ok) {
         // Compensate: a failed commit leaves no orphaned objects behind.
-        for (const k of written) await bucket.delete(k);
+        await Promise.all(written.map((key) => bucket.delete(key)));
         return r;
       }
       const out = (await r.json()) as { pageId: string; projectId: string; version: number };

@@ -270,8 +270,8 @@ pub fn gitignore_rules(path: &str) -> Vec<String> {
             for e in ENTRIES {
                 let hit = match e.matches {
                     Match::Dir(d) => parts[..parts.len() - 1].contains(&d) || (is_dir && last == d),
-                    Match::Name(n) => !is_dir && last.eq_ignore_ascii_case(n),
-                    Match::Suffix(x) => !is_dir && last.to_ascii_lowercase().ends_with(x),
+                    Match::Name(n) => !is_dir && last == n,
+                    Match::Suffix(x) => !is_dir && last.ends_with(x),
                 };
                 if hit {
                     return vec![e.gitignore.to_owned()];
@@ -281,6 +281,17 @@ pub fn gitignore_rules(path: &str) -> Vec<String> {
         }
         None => vec![anchored(&norm)],
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_case_local_files_use_the_exact_escaped_path() {
+    assert_eq!(
+        gitignore_rules("logs/build[1].LOG"),
+        [r"/logs/build\[1\].LOG"]
+    );
+    assert_eq!(gitignore_rules("logs/.ds_store"), ["/logs/.ds_store"]);
+    assert_eq!(gitignore_rules("logs/build.log"), ["*.log"]);
 }
 
 /// Escapes glob and comment characters so a name matches only itself.

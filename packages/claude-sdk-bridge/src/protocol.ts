@@ -20,6 +20,8 @@
  *   - `done`              the session ended
  */
 
+import { Buffer } from "node:buffer";
+
 export const PROTOCOL_VERSION = 1;
 
 /** Upper bound on any single inbound line. */
@@ -242,7 +244,7 @@ function parseApproval(o: Json): ApprovalFrame {
 
 /** Parses and strictly validates one inbound line. */
 export function parseInbound(line: string): InboundFrame {
-  if (line.length > MAX_LINE_BYTES) throw new ProtocolError("frame too large");
+  if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) throw new ProtocolError("frame too large");
   let raw: unknown;
   try {
     raw = JSON.parse(line);

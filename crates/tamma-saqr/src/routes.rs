@@ -178,7 +178,7 @@ impl RouteManager {
         let target = match self.pinned {
             Some(p) if self.healthy(p) => Some(p),
             _ => match self.active {
-                Some(a) if self.healthy(a) && self.pinned.is_none() => Some(a),
+                Some(a) if self.healthy(a) => Some(a),
                 _ => self.routes.iter().find(|r| r.healthy).map(|r| r.kind),
             },
         };
@@ -290,6 +290,20 @@ mod tests {
         // An explicit pin moves it.
         m.pin(Some(RouteKind::Lan)).unwrap();
         assert_eq!(m.select().unwrap().kind, RouteKind::Lan);
+    }
+
+    #[test]
+    fn healthy_fallback_stays_active_until_pin_recovers() {
+        let mut m = manager();
+        m.pin(Some(RouteKind::Tunnel)).unwrap();
+        m.report(RouteKind::Relay, true, None, 1).unwrap();
+        let fallback = m.select().unwrap();
+        m.report(RouteKind::Lan, true, None, 2).unwrap();
+        assert_eq!(m.select().unwrap(), fallback);
+        m.report(RouteKind::Tunnel, true, None, 3).unwrap();
+        let pinned = m.select().unwrap();
+        assert_eq!(pinned.kind, RouteKind::Tunnel);
+        assert_eq!(pinned.switched_from, Some(RouteKind::Relay));
     }
 
     #[test]
