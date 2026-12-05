@@ -139,6 +139,21 @@ pub fn launcher_arg(url: &Url) -> String {
 
 /// Launch the validated target with direct argv (no shell interpolation).
 pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), ExternalError> {
+    open_with(target, link, open::that_detached, || {
+        std::process::Command::new("open")
+            .args(["-a", "Simulator"])
+            .spawn()
+            .map(|_| ())
+    })
+    .await
+}
+
+pub(crate) async fn open_with(
+    target: &ExternalTarget,
+    link: &DaemonLink,
+    open_url: impl FnOnce(String) -> std::io::Result<()>,
+    open_simulator: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), ExternalError> {
     match target {
         ExternalTarget::Url { url } => {
             let validated = match validate_url(url, &[]) {
@@ -154,14 +169,10 @@ pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), Exte
                 }
                 result => result?,
             };
-            open::that_detached(launcher_arg(&validated)).map_err(|_| ExternalError::LaunchFailed)
+            open_url(launcher_arg(&validated)).map_err(|_| ExternalError::LaunchFailed)
         }
         ExternalTarget::Simulator if cfg!(target_os = "macos") => {
-            std::process::Command::new("open")
-                .args(["-a", "Simulator"])
-                .spawn()
-                .map(|_| ())
-                .map_err(|_| ExternalError::LaunchFailed)
+            open_simulator().map_err(|_| ExternalError::LaunchFailed)
         }
         ExternalTarget::Simulator => Err(ExternalError::Unsupported),
     }
