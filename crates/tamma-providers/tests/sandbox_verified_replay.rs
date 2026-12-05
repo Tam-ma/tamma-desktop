@@ -337,12 +337,22 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
             d.action.primary.action_id, "shell.run.sandboxed",
             "must not emit shell.run.sandboxed when sandbox disabled: {input}"
         );
-        assert_eq!(
-            d.action.primary.level,
-            Some(85),
-            "primary classifier must treat command as unsandboxed (85), not 40: {input} -> {:?}",
-            d.action
-        );
+        if input.get("dangerouslyDisableSandbox").is_some() {
+            // Turning the sandbox off is its own locked, always-ask action.
+            assert_eq!(
+                d.action.primary.action_id, "shell.run.unsandboxed",
+                "{input} -> {:?}",
+                d.action
+            );
+            assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN), "{input}");
+        } else {
+            assert_eq!(
+                d.action.primary.level,
+                Some(85),
+                "primary classifier must treat command as unsandboxed (85), not 40: {input} -> {:?}",
+                d.action
+            );
+        }
         assert!(d.action.primary.force_human, "{input}");
         assert_eq!(effective_level(&p75, &f.wt, &no_sandbox_req), ALWAYS_HUMAN);
         assert!(!p75.allows(Some(&f.wt), &no_sandbox_req));
