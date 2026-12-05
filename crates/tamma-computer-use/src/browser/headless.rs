@@ -1793,3 +1793,9 @@ mod tests {
         assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
     }
 }
+
+#[cfg(all(test, unix))]
+mod protocol_tests;
+
+#[cfg(test)]
+mod process_tests;

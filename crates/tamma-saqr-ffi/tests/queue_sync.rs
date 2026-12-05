@@ -298,3 +298,30 @@ fn resume_plans_and_cas_revisions() {
     assert!(accept_decision_revision(Some(4), 4));
     assert!(!accept_decision_revision(Some(5), 4));
 }
+
+#[test]
+fn reports_for_an_unknown_id_leave_the_queue_snapshot_untouched() {
+    let q = q();
+    prompt(&q, "known", "thread:t1", "hello", T0);
+    let before = q.snapshot_json();
+    let missing = || "missing".to_owned();
+    let failure = SaqrQueueFailure {
+        code: SaqrQueueFailureCode::Rejected,
+        reason: "offline".into(),
+        retryable: true,
+        conflict_by: None,
+        conflict_at_ms: None,
+    };
+    for result in [
+        q.edit(missing(), "{}".into(), T0),
+        q.mark_sending(missing(), T0),
+        q.requeue(missing(), T0),
+        q.mark_delivered(missing(), T0),
+        q.mark_acked(missing(), "r".into(), T0),
+        q.mark_failed(missing(), failure, T0),
+        q.retry(missing(), T0),
+    ] {
+        assert_eq!(result.unwrap_err().code(), "QUEUE.UNKNOWN_COMMAND");
+    }
+    assert_eq!(q.snapshot_json(), before);
+}
