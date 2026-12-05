@@ -131,7 +131,8 @@
   </div>
   <p class="leading-relaxed text-muted">{i18n.t("connectors.juice.description")}</p>
 
-  {#if failure}<p class="text-2xs text-danger" role="alert" data-testid="juice-error">{failure}</p>{/if}
+  <!-- A failed first load is a quiet note: the page already announces what it could not load. -->
+  {#if failure}<p class="text-2xs text-danger" role={status === null ? "status" : "alert"} data-testid="juice-error">{failure}</p>{/if}
 
   {#if status === null}
     {#if !error}<p class="text-muted" role="status">{i18n.t("connectors.loading")}</p>{/if}

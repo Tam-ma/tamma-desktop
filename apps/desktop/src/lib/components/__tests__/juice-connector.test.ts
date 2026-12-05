@@ -130,6 +130,7 @@ describe("Juice connector card", () => {
     transport.wire = { ...transport.wire, sign_in: "failed", sign_in_error: reason, sign_in_message: "daemon text" };
     const card = await openCard(transport);
     expect(within(card).getByTestId("juice-error")).toHaveTextContent(en[`connectors.juice.error.${reason}`]);
+    expect(within(card).getByTestId("juice-error")).toHaveAttribute("role", "alert");
     expect(ar[`connectors.juice.error.${reason}`]).not.toBe(en[`connectors.juice.error.${reason}`]);
     // The person can always try again.
     expect(within(card).getByTestId("juice-sign-in")).toBeEnabled();
@@ -225,7 +226,10 @@ describe("Juice connector card", () => {
     await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
     ui.showSettings("connectors");
     const card = await screen.findByTestId("connector-juice");
-    expect(await within(card).findByTestId("juice-error")).toHaveTextContent("the daemon is busy");
+    const note = await within(card).findByTestId("juice-error");
+    expect(note).toHaveTextContent("the daemon is busy");
+    // Quiet: the page's own load error is the one alert.
+    expect(note).toHaveAttribute("role", "status");
     expect(card.dataset["state"]).toBe("loading");
     expect(within(card).queryByTestId("juice-sign-in")).not.toBeInTheDocument();
   });
