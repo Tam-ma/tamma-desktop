@@ -9,7 +9,8 @@
 //! where a failing `source` is fatal, and the default `/tmp` cwd file is not writable inside
 //! the sandbox.
 //!
-//! Set `TAMMA_E2E_CLAUDE=1` to also run a real Claude Code turn through the launcher.
+//! Set `TAMMA_E2E_CLAUDE=1` to also run a real Claude Code turn through the launcher, and
+//! `TAMMA_E2E_TAMMAD=<path>` to confine commands with a built `tammad` instead of this binary.
 #![allow(clippy::unwrap_used)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,10 @@ impl Turn {
             std::fs::create_dir_all(d).unwrap();
         }
         let config = SandboxConfig {
-            probe: std::env::current_exe().unwrap().canonicalize().unwrap(),
+            probe: std::env::var_os("TAMMA_E2E_TAMMAD")
+                .map_or_else(|| std::env::current_exe().unwrap(), PathBuf::from)
+                .canonicalize()
+                .unwrap(),
             state_root: state,
             home,
         };
