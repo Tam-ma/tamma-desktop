@@ -430,3 +430,7 @@ mod tests {
         assert!(self_confine(&["landlock".into()]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "probe_reports.rs"]
+mod probe_reports;

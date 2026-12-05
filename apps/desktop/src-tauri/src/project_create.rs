@@ -539,18 +539,25 @@ pub async fn projects_root_pick(
     dialog.pick_folder(move |folder| {
         let _ = send.send(folder);
     });
-    let Some(folder) = recv
+    let folder = recv
         .await
-        .map_err(|_| err("DIALOG.CLOSED", "The folder dialog closed"))?
-    else {
+        .map_err(|_| err("DIALOG.CLOSED", "The folder dialog closed"))?;
+    save_picked_root(&app, folder)
+}
+
+pub(crate) fn save_picked_root<R: Runtime>(
+    app: &AppHandle<R>,
+    folder: Option<tauri_plugin_dialog::FilePath>,
+) -> Result<Option<ProjectsRoot>, CommandError> {
+    let Some(folder) = folder else {
         return Ok(None);
     };
     let picked = folder
         .into_path()
         .map_err(|_| err("DIALOG.PATH", "That folder can't be used"))?;
-    let home = user_home(&app)?;
+    let home = user_home(app)?;
     let root = validate_root(&picked, data_folder(&home).as_deref())?;
-    save_root(&app, Some(&root)).map(Some)
+    save_root(app, Some(&root)).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -926,8 +933,8 @@ pub fn create_project(
 
 /// New project: makes a plain empty folder under the projects root.
 #[tauri::command]
-pub async fn project_create(
-    app: tauri::AppHandle,
+pub async fn project_create<R: Runtime>(
+    app: AppHandle<R>,
     name: String,
 ) -> Result<ProjectTarget, CommandError> {
     let root = current_root(&app)?.path;
@@ -1462,8 +1469,8 @@ pub fn clone_project(
 /// Clones a Git URL (pasted, or a connected host's repository) into the projects root.
 /// Progress arrives as `shell.clone_progress` events with this request id.
 #[tauri::command]
-pub async fn project_clone(
-    app: tauri::AppHandle,
+pub async fn project_clone<R: Runtime>(
+    app: AppHandle<R>,
     jobs: State<'_, CloneJobs>,
     url: String,
     request_id: String,
@@ -2502,3 +2509,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "clone_cancel_test.rs"]
+mod clone_cancel_test;

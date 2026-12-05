@@ -305,3 +305,13 @@ mod tests {
         assert!(!contains(pid));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn global_helpers_share_the_guard_registration() {
+    let guard = register(4_100_003);
+    assert!(contains(guard.pid()));
+    assert!(snapshot().contains(&guard.pid()));
+    drop(guard);
+    assert!(!contains(4_100_003));
+}

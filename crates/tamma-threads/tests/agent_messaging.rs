@@ -504,3 +504,26 @@ fn migration_adds_who_answered_an_approval() {
         .unwrap();
     assert_eq!(version, "4");
 }
+
+#[test]
+fn live_session_identity_tracks_the_active_attempt_then_expires() {
+    let h = Harness::new("human");
+    let (id, token, join) = h.agent();
+    let session = h.t.agent_session_info(&token).unwrap();
+    let detail = ok(&h.t, "thread.get", json!({"thread_id":id}));
+    assert_eq!(session.thread_id, id);
+    assert_eq!(session.project_id, "p");
+    assert_eq!(
+        session.attempt_id,
+        detail["attempts"][0]["attempt_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        session.role_id,
+        detail["thread"]["role_id"].as_str().unwrap()
+    );
+    h.end(join);
+    assert_eq!(
+        h.t.agent_session_info(&token).unwrap_err().stable_code(),
+        Some("AGENT_TOKEN_INVALID")
+    );
+}
