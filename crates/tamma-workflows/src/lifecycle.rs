@@ -3273,6 +3273,9 @@ impl Workflows {
                         run.round += 1;
                         run.repair_attempt = 0;
                         run.context.violations.clear();
+                        if bm.request["outcome"] == LifecycleOutcome::ValidationExhausted.as_str() {
+                            run.context.needs_person_rounds += 1;
+                        }
                         run.phase = Phase::Produce;
                     }
                 }
@@ -3367,10 +3370,12 @@ impl Workflows {
                             }
                         }
                     }
-                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
-                        // The answer to a stop reply goes back with the question it answers,
-                        // after the notes the step already had (earlier answers, or the
-                        // reviewer's requested changes in a revision round).
+                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str()
+                        || bm.request["outcome"] == LifecycleOutcome::ValidationExhausted.as_str()
+                    {
+                        // The answer to a stop reply (or a retry after validation exhaustion) goes
+                        // back after the notes the step already had, without spending one of the
+                        // stage's regular review revision rounds.
                         run.context.needs_person_rounds += 1;
                     } else if gate == "escalation"
                         && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()

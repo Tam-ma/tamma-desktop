@@ -57,7 +57,7 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_checks: Option<crate::project_checks::ProjectChecks>,
     /// Lets the pinned checks run without being in `commands`. Off unless the turn is one
-    /// where project checks are expected: the research, implement and fix turns and the
+    /// where project checks are expected: research, diff review, implement and fix turns, and the
     /// Orchestrator's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declared_checks: bool,
@@ -1196,24 +1196,32 @@ impl ReadPolicy {
     }
 
     /// On a read-only turn (`!worktree_edits`), declared project checks (`npm test`, `cargo test`,
-    /// ...) may auto-run only while the checkout is clean relative to its pinned `base_oid` and
-    /// ignored-file baseline (no unsafe Git filters, no `assume-unchanged`/`skip-worktree` index
-    /// flags, no uncommitted or newly-ignored changes): `project_checks` hashes manifests and
-    /// configs, not test sources or invoked scripts, so any worktree mutation asks.
+    /// ...) may auto-run only while `base_oid` is pinned AND either:
+    /// - a sealed `reviewed_checkout` is attached (diff-review turns) and the live worktree still
+    ///   matches that exact sealed commit, `HEAD`, real index tree, and ignored-file baseline, or
+    /// - the checkout is clean relative to its pinned `base_oid` and ignored-file baseline (for
+    ///   research and Orchestrator turns: no unsafe Git filters, no `assume-unchanged` /
+    ///   `skip-worktree` index flags, no uncommitted or newly-ignored changes).
+    ///
+    /// Check manifests and configs remain verified against `base_oid` in both cases.
     fn read_only_declared_checks_clean(&self, root: &Path) -> bool {
         if self.worktree_edits {
             return true;
         }
-        self.project_checks
-            .as_ref()
-            .and_then(|c| {
-                c.base_oid
-                    .as_deref()
-                    .map(|oid| (oid, c.ignored_baseline.as_ref()))
-            })
-            .is_some_and(|(base_oid, baseline)| {
-                crate::project_checks::worktree_clean_at_base(root, base_oid, baseline)
-            })
+        let Some(checks) = self.project_checks.as_ref() else {
+            return false;
+        };
+        let Some(base_oid) = checks.base_oid.as_deref() else {
+            return false;
+        };
+        if let Some(reviewed) = checks.reviewed_checkout.as_ref() {
+            return reviewed.matches(root);
+        }
+        crate::project_checks::worktree_clean_at_base(
+            root,
+            base_oid,
+            checks.ignored_baseline.as_ref(),
+        )
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare

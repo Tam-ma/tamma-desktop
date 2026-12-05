@@ -222,11 +222,11 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .any(|event| event["agent"] == "ux_designer"));
 }
 
-/// Only the research, implement and fix turns (and the Orchestrator's) may run the project's own
-/// pinned checks without a person confirming them. A design turn, which clears the confirmed
-/// commands, cannot run `npm test`, and neither can ambiguity/plan/test-spec/review turns;
-/// research keeps `worktree_edits = false` and still refuses unconfirmed commands or a modified
-/// check script.
+/// Only the research, diff-review, implement and fix turns (and the Orchestrator's) may run the
+/// project's own pinned checks without a person confirming them. A design turn, which clears the
+/// confirmed commands, cannot run `npm test`, and neither can ambiguity/plan/test-spec/plan-review
+/// turns; research and diff-review keep `worktree_edits = false` and still refuse unconfirmed
+/// commands or a modified check script.
 #[test]
 fn project_checks_follow_each_stages_approval_policy() {
     let (h, repo) = Harness::new().with_git();
@@ -327,7 +327,42 @@ fn project_checks_follow_each_stages_approval_policy() {
             call.document_type
         );
         assert!(!call.approval_policy.worktree_edits);
-        assert!(!at_75(&call.approval_policy), "{:?}", call.document_type);
+        if diff_review {
+            let cwd = call.cwd.as_deref().expect("diff_review runs in worktree");
+            let at_75_cwd = |req: &tamma_providers::driver::ApprovalRequest| {
+                let policy = tamma_providers::approvals::ReadPolicy {
+                    dial: 75,
+                    ..call.approval_policy.clone()
+                };
+                policy.allows(Some(cwd), req)
+            };
+            assert!(
+                at_75_cwd(&npm_test),
+                "diff_review runs pinned npm test at dial 75"
+            );
+            assert!(
+                at_75_cwd(&npm_lint),
+                "diff_review runs pinned npm run lint at dial 75"
+            );
+            assert!(
+                !at_75_cwd(&unconfirmed),
+                "diff_review refuses unconfirmed custom scripts"
+            );
+            assert!(!at_75_cwd(&edit_file), "diff_review refuses worktree edits");
+            // Modifying an unpinned script/test file after sealing revokes declared checks.
+            std::fs::write(cwd.join("lint.mjs"), "console.log('post-seal');\n").unwrap();
+            assert!(
+                !at_75_cwd(&npm_test),
+                "post-seal modification asks on diff_review"
+            );
+            std::fs::remove_file(cwd.join("lint.mjs")).unwrap();
+            assert!(
+                at_75_cwd(&npm_test),
+                "restoring sealed state allows pinned npm test again"
+            );
+        } else {
+            assert!(!at_75(&call.approval_policy), "{:?}", call.document_type);
+        }
     }
     let implement = h.implementer.calls();
     let policy = &implement
