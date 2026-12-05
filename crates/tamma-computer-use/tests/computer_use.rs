@@ -502,3 +502,6 @@ fn policy_modes_replay_and_uncertain_effects() {
         Some(FakeEffect::Perform(1, _, _))
     ));
 }
+
+#[path = "computer_use/lease_lifecycle.rs"]
+mod lease_lifecycle;

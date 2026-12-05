@@ -288,3 +288,6 @@ fn platform_defaults_report_honestly() {
         assert!(caps["reason"].is_string());
     }
 }
+
+#[path = "devices/device_commands.rs"]
+mod device_commands;

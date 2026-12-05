@@ -4270,8 +4270,8 @@ pub async fn execute_with_client(
 }
 
 #[tauri::command]
-pub async fn pick_account_folder(
-    app: tauri::AppHandle,
+pub async fn pick_account_folder<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
     // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
@@ -4296,8 +4296,8 @@ pub async fn pick_account_folder(
 /// "Choose the file…" for a tool Tamma didn't find: the person picks the program. Only a path
 /// comes back; it is saved through `provider_account_update` like a typed one (Desktop only).
 #[tauri::command]
-pub async fn pick_tool_binary(
-    app: tauri::AppHandle,
+pub async fn pick_tool_binary<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
     // The native panel can show hidden folders such as `~/.local/bin`; the dialog plugin cannot.
@@ -4343,8 +4343,8 @@ fn picker_closed() -> CommandError {
 }
 
 /// The plain folder picker (projects, and account folders off macOS).
-async fn pick_folder_with_plugin(
-    app: &tauri::AppHandle,
+async fn pick_folder_with_plugin<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     start: Option<std::path::PathBuf>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
@@ -4396,8 +4396,8 @@ where
 
 /// Runs one typed op against the attached tammad.
 #[tauri::command]
-pub async fn daemon_call(
-    app: tauri::AppHandle,
+pub async fn daemon_call<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     link: Link<'_>,
     op: DaemonOp,
 ) -> Result<Value, CommandError> {
@@ -6483,3 +6483,7 @@ mod tests {
 #[cfg(test)]
 #[path = "daemon_controls_test.rs"]
 mod daemon_controls_test;
+
+#[cfg(test)]
+#[path = "daemon_op_cases.rs"]
+pub(crate) mod daemon_op_cases;

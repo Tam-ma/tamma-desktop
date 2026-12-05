@@ -422,6 +422,17 @@ fn external_grant_is_single_tab_and_scope_bound() {
     .unwrap_err();
     assert_eq!(e.code, codes::UNSUPPORTED);
 
+    for expected in [true, false] {
+        assert_eq!(
+            call(
+                &rt,
+                "browser.external.revoke",
+                json!({"grant_id":g4["grant_id"]})
+            )
+            .unwrap()["revoked"],
+            expected
+        );
+    }
     let pop = call(
         &rt,
         "browser.external.open",
@@ -514,3 +525,6 @@ fn generic_agent_rpc_cannot_open_headless_chromium_without_governance() {
         .unwrap_err();
     assert_eq!(err.code, codes::CONSENT_REQUIRED);
 }
+
+#[path = "browser/session_artifacts.rs"]
+mod session_artifacts;
