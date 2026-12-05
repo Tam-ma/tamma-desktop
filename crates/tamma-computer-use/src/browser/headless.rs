@@ -198,6 +198,9 @@ struct ChromeProcessGuard {
     pid: u32,
     stderr_buf: Arc<Mutex<String>>,
     cdp_port: Option<u16>,
+    // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
+    // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
+    request_methods: RequestMethodTracker,
 }
 
 impl ChromeProcessGuard {
@@ -243,6 +246,7 @@ impl ChromeProcessGuard {
             pid,
             stderr_buf,
             cdp_port: None,
+            request_methods: RequestMethodTracker::default(),
         })
     }
 
@@ -360,11 +364,6 @@ impl RequestMethodTracker {
         removed
     }
 
-    fn clear(&mut self) {
-        self.methods.clear();
-        self.order.clear();
-    }
-
     fn compact_order_if_needed(&mut self) {
         if self.order.len() > MAX_PENDING_REQUEST_METHODS * 2 {
             self.order.retain(|(seq, id)| {
@@ -387,6 +386,28 @@ struct TabSessionRef<'a> {
 }
 
 impl TabSessionRef<'_> {
+    fn push_response(&mut self, req_id: Option<&str>, rtype: Option<&str>, resp: &Value) {
+        let url = resp["url"].as_str().unwrap_or_default().to_owned();
+        let status = resp["status"].as_u64().unwrap_or(0) as u16;
+        let resource_type = rtype
+            .filter(|s| !s.is_empty())
+            .unwrap_or("other")
+            .to_ascii_lowercase();
+        let method = req_id
+            .and_then(|id| self.request_methods.get(id))
+            .unwrap_or("GET")
+            .to_owned();
+        if !url.is_empty() {
+            self.network.push(NetworkEntry {
+                method,
+                url,
+                status,
+                resource_type,
+                request_headers: Vec::new(),
+            });
+        }
+    }
+
     fn ingest(&mut self, events: Vec<CdpEvent>) {
         for ev in events {
             if ev.session_id.as_deref() != Some(self.session_id) {
@@ -463,9 +484,15 @@ impl TabSessionRef<'_> {
                     }
                 }
                 "Network.requestWillBeSent" => {
-                    let rtype = ev.params["type"].as_str().unwrap_or_default();
-                    if let Some(req_id) = ev.params["requestId"].as_str() {
-                        if !matches!(rtype, "WebSocket" | "EventSource") {
+                    let rtype = ev.params["type"].as_str();
+                    let req_id = ev.params["requestId"].as_str();
+                    if let Some(redirect) =
+                        ev.params.get("redirectResponse").filter(|v| v.is_object())
+                    {
+                        self.push_response(req_id, rtype, redirect);
+                    }
+                    if let Some(req_id) = req_id {
+                        if !matches!(rtype.unwrap_or_default(), "WebSocket" | "EventSource") {
                             self.in_flight.insert(req_id.to_owned());
                         }
                         if let Some(method) = ev.params["request"]["method"].as_str() {
@@ -480,27 +507,11 @@ impl TabSessionRef<'_> {
                     }
                 }
                 "Network.responseReceived" => {
-                    let resp = &ev.params["response"];
-                    let url = resp["url"].as_str().unwrap_or_default().to_owned();
-                    let status = resp["status"].as_u64().unwrap_or(0) as u16;
-                    let resource_type = ev.params["type"]
-                        .as_str()
-                        .unwrap_or("other")
-                        .to_ascii_lowercase();
-                    let method = ev.params["requestId"]
-                        .as_str()
-                        .and_then(|req_id| self.request_methods.get(req_id))
-                        .unwrap_or("GET")
-                        .to_owned();
-                    if !url.is_empty() {
-                        self.network.push(NetworkEntry {
-                            method,
-                            url,
-                            status,
-                            resource_type,
-                            request_headers: Vec::new(),
-                        });
-                    }
+                    self.push_response(
+                        ev.params["requestId"].as_str(),
+                        ev.params["type"].as_str(),
+                        &ev.params["response"],
+                    );
                 }
                 "Network.loadingFailed" => {
                     let method = ev.params["requestId"]
@@ -549,7 +560,6 @@ struct HeadlessTab {
     console: Vec<ConsoleEntry>,
     network: Vec<NetworkEntry>,
     in_flight: HashSet<String>,
-    request_methods: RequestMethodTracker,
 }
 
 impl HeadlessTab {
@@ -561,7 +571,7 @@ impl HeadlessTab {
             console: &mut self.console,
             network: &mut self.network,
             in_flight: &mut self.in_flight,
-            request_methods: &mut self.request_methods,
+            request_methods: &mut self.process.request_methods,
         }
         .ingest(events);
     }
@@ -1014,7 +1024,6 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 console: Vec::new(),
                 network: Vec::new(),
                 in_flight: HashSet::new(),
-                request_methods: RequestMethodTracker::default(),
             },
         );
         Ok(tab_id)
@@ -1042,7 +1051,11 @@ impl BrowserBackend for HeadlessChromiumBackend {
             t.console.clear();
             t.network.clear();
             t.in_flight.clear();
-            t.request_methods.clear();
+            // Do not clear `t.process.request_methods`: an in-flight request (e.g. a POST
+            // spanning a same-document `#fragment` navigation) still needs its original method
+            // when `Network.responseReceived` / `Network.loadingFailed` arrives afterwards.
+            // Entries are retired on `Network.loadingFinished`, `Network.loadingFailed`, and
+            // bounded FIFO eviction.
             let nav = t
                 .cdp
                 .send(Some(&t.session_id), "Page.navigate", json!({"url": url}))?;
@@ -1406,6 +1419,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1497,7 +1511,12 @@ mod tests {
             ),
             event(
                 "Network.requestWillBeSent",
-                json!({"requestId": "redir", "type": "Document", "request": {"method": "GET", "url": "https://fixture.invalid/done"}}),
+                json!({
+                    "requestId": "redir",
+                    "type": "Document",
+                    "request": {"method": "GET", "url": "https://fixture.invalid/done"},
+                    "redirectResponse": {"url": "https://fixture.invalid/submit", "status": 303}
+                }),
             ),
             event(
                 "Network.responseReceived",
@@ -1527,6 +1546,7 @@ mod tests {
             vec![
                 ("POST", "https://fixture.invalid/form", 201),
                 ("PATCH", "https://fixture.invalid/item", 200),
+                ("POST", "https://fixture.invalid/submit", 303),
                 ("GET", "https://fixture.invalid/done", 200),
                 ("DELETE", "failed:net::ERR_FAILED", 0),
                 ("GET", "https://fixture.invalid/unknown", 200),
@@ -1538,21 +1558,218 @@ mod tests {
     }
 
     #[test]
-    fn request_method_tracker_bounds_pending_entries_and_handles_reused_ids() {
-        let mut tracker = RequestMethodTracker::default();
-        tracker.record("reused", "POST");
-        assert_eq!(tracker.remove("reused").as_deref(), Some("POST"));
-        tracker.record("reused", "PUT");
+    fn in_flight_post_preserves_method_across_fragment_navigation() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
 
-        let total = MAX_PENDING_REQUEST_METHODS + 128;
-        for i in 0..total {
-            tracker.record(&format!("req-{i}"), "DELETE");
+        fn read_ws_command(sock: &mut std::net::TcpStream) -> Option<Value> {
+            let mut header = [0u8; 2];
+            if sock.read_exact(&mut header).is_err() {
+                return None;
+            }
+            assert_eq!(header[0], 0x81);
+            let len = match header[1] & 0x7f {
+                126 => {
+                    let mut b = [0u8; 2];
+                    sock.read_exact(&mut b).ok()?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => panic!("unexpected 64-bit test frame"),
+                n => usize::from(n),
+            };
+            let mut mask = [0u8; 4];
+            sock.read_exact(&mut mask).ok()?;
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).ok()?;
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            serde_json::from_slice(&body).ok()
+        }
+
+        fn send_ws_json(sock: &mut std::net::TcpStream, msg: &Value) {
+            let bytes = serde_json::to_vec(msg).unwrap();
+            let mut frame = vec![0x81];
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+            }
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).unwrap();
+            sock.flush().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut handshake = Vec::new();
+            let mut chunk = [0u8; 256];
+            while !handshake.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                handshake.extend_from_slice(&chunk[..n]);
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+
+            while let Some(req) = read_ws_command(&mut sock) {
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                match method {
+                    "Page.navigate" => {
+                        // Same-document `#fragment` navigation omits `loaderId`.
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        // In-flight POST started before `navigate` finishes afterwards.
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "method": "Network.responseReceived",
+                                "sessionId": "session",
+                                "params": {
+                                    "requestId": "inflight-save",
+                                    "type": "Fetch",
+                                    "response": {"url": "https://fixture.invalid/api/save", "status": 200}
+                                }
+                            }),
+                        );
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "method": "Network.loadingFinished",
+                                "sessionId": "session",
+                                "params": {"requestId": "inflight-save"}
+                            }),
+                        );
+                    }
+                    "Runtime.evaluate" => {
+                        send_ws_json(
+                            &mut sock,
+                            &json!({
+                                "id": id,
+                                "result": {"result": {"value": "https://fixture.invalid/app#saved"}}
+                            }),
+                        );
+                    }
+                    "Browser.close" => {
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        break;
+                    }
+                    _ => {
+                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                    }
+                }
+            }
+        });
+
+        let cdp = CdpClient::connect(
+            &format!("ws://127.0.0.1:{port}/devtools"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let process = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let backend = HeadlessChromiumBackend::with_binary(None);
+        // Construct `HeadlessTab` with its exact 10 fields (matching protocol test fixtures).
+        let mut tab = HeadlessTab {
+            process,
+            cdp,
+            session_id: "session".to_owned(),
+            target_id: "target".to_owned(),
+            url: "https://fixture.invalid/app".to_owned(),
+            document_seq: 1,
+            viewport: DEFAULT_VIEWPORT,
+            console: Vec::new(),
+            network: Vec::new(),
+            in_flight: HashSet::new(),
+        };
+        tab.ingest(vec![CdpEvent {
+            session_id: Some("session".to_owned()),
+            method: "Network.requestWillBeSent".to_owned(),
+            params: json!({
+                "requestId": "inflight-save",
+                "type": "Fetch",
+                "request": {"method": "POST", "url": "https://fixture.invalid/api/save"}
+            }),
+        }]);
+        lock(&backend.state).tabs.insert("tab".to_owned(), tab);
+
+        let doc = backend
+            .navigate("tab", "https://fixture.invalid/app#saved")
+            .unwrap();
+        assert_eq!(doc.url, "https://fixture.invalid/app#saved");
+
+        let log = backend.network("tab").unwrap();
+        let summary: Vec<(&str, &str, u16)> = log
+            .iter()
+            .map(|e| (e.method.as_str(), e.url.as_str(), e.status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("POST", "https://fixture.invalid/api/save", 200)]
+        );
+        backend
+            .with_tab("tab", |t| {
+                assert!(t.process.request_methods.methods.is_empty());
+                assert!(t.process.request_methods.order.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        backend.close_tab("tab");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_method_tracker_skips_stale_evictions_and_compacts_queue() {
+        let mut tracker = RequestMethodTracker::default();
+        tracker.record("ignored", "   ");
+        assert_eq!(tracker.get("ignored"), None);
+
+        // Fill tracker to exact capacity with `"live"` as the oldest entry at the front of `order`.
+        tracker.record("live", "POST");
+        for i in 0..(MAX_PENDING_REQUEST_METHODS - 1) {
+            tracker.record(&format!("req-{i}"), "GET");
         }
         assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
-        assert!(tracker.order.len() <= MAX_PENDING_REQUEST_METHODS * 2);
-        assert_eq!(tracker.get("reused"), None);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+
+        // Overwrite `"live"` at capacity: its old sequence stays at the front of `order` as a stale
+        // entry while its new sequence sits at the back.
+        tracker.record("live", "PUT");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS + 1);
+
+        // Inserting one more distinct ID triggers eviction: the stale front entry for `"live"` must
+        // be skipped so `"live"` survives and `"req-0"` (the true oldest live ID) is evicted.
+        tracker.record("evictor", "DELETE");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("PUT"));
         assert_eq!(tracker.get("req-0"), None);
-        assert_eq!(tracker.get(&format!("req-{}", total - 1)), Some("DELETE"));
+        assert_eq!(tracker.get("req-1"), Some("GET"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+
+        // Churn `"live"` up to the compaction threshold (`MAX_PENDING_REQUEST_METHODS * 2`) and
+        // then one step past it so queue compaction genuinely runs and strips all stale entries.
+        let before_threshold = MAX_PENDING_REQUEST_METHODS * 2 - tracker.order.len();
+        for i in 0..before_threshold {
+            let method = if i % 2 == 0 { "PATCH" } else { "PUT" };
+            tracker.record("live", method);
+        }
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS * 2);
+
+        tracker.record("live", "POST");
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.order.len(), MAX_PENDING_REQUEST_METHODS);
+        assert_eq!(tracker.get("live"), Some("POST"));
+        assert_eq!(tracker.get("evictor"), Some("DELETE"));
+        assert_eq!(tracker.remove("live").as_deref(), Some("POST"));
+        assert_eq!(tracker.methods.len(), MAX_PENDING_REQUEST_METHODS - 1);
     }
 
     #[test]
