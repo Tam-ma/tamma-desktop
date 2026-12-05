@@ -387,6 +387,15 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
     expect(run().codingStalled).toBeUndefined();
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+
+    // The person runs a held step again: coding again at once, not at the retried turn's end.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "call_failed" });
+    fx.length = 0;
+    dev("DEVRUN.RUN.RETRIED", { stage: "green", retriedBy: "person" });
+    expect(run().codingStalled).toBeUndefined();
+    expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+    expect(project().status).toBe("running");
+    expect(fx).toContainEqual({ type: "devruns.refresh", projectId: "shop" });
   });
 
   it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {
