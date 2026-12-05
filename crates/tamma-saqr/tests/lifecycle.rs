@@ -932,3 +932,6 @@ fn a_device_cannot_pair_under_this_computers_own_id() {
     // Any other device still pairs.
     h.pair(&DeviceKeys::generate());
 }
+
+#[path = "lifecycle/event_updates.rs"]
+mod event_updates;
