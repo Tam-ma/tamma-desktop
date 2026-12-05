@@ -81,7 +81,6 @@ fn partial_and_full_acceptances_survive_restart_and_reach_the_review_brief() {
 }
 
 #[test]
-#[ignore = "BUG: a single string finding ID accepts every finding and clears the completion blocker"]
 fn explicit_findings_require_a_valid_selection_before_the_blocker_can_be_cleared() {
     let (h, id) = run_with_findings();
     let answer = h.open().accept_visual_findings(

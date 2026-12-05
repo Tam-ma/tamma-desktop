@@ -268,7 +268,6 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
 }
 
 #[test]
-#[ignore = "BUG: the browser network log reports POST responses as GET"]
 fn response_log_preserves_the_method_of_its_request() {
     let (backend, worker) = tab_fixture();
     let event = |method: &str, params: Value| CdpEvent {
