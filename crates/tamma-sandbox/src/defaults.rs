@@ -76,6 +76,46 @@ pub fn system_read_roots() -> Vec<PathBuf> {
     existing(roots.iter().map(PathBuf::from))
 }
 
+/// Minimal system read roots needed to run the sandbox probe binary itself during
+/// `Sandbox::start_with`'s `Mode::Noop` self-test.
+///
+/// On Linux, `Plan::new` scans every mounted read root for `.env*` masks. The self-test only
+/// executes the probe binary (`Mode::Noop`) and never invokes user toolchains or `/opt` tools, so
+/// restricting the self-test to dynamic-linker library folders avoids walking hundreds of thousands
+/// of unrelated files in `/opt`, `/usr/share`, `/usr/local`, and `/snap` at daemon startup while
+/// keeping every deny rule and confinement check intact.
+pub(crate) fn self_test_system_read_roots(probe: &Path) -> Vec<PathBuf> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut roots: Vec<PathBuf> = [
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/libx32",
+            "/usr/lib",
+            "/usr/lib32",
+            "/usr/lib64",
+            "/usr/libx32",
+            "/etc",
+            "/proc",
+            "/sys",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        // On NixOS (or a probe built against Nix), the dynamic linker and libc live in `/nix/store`.
+        if probe.starts_with("/nix/store") || Path::new("/etc/NIXOS").exists() {
+            roots.push(PathBuf::from("/nix/store"));
+        }
+        existing(roots.into_iter())
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = probe;
+        system_read_roots()
+    }
+}
+
 /// Toolchain folders under home: version managers and the shared, read-only cargo registry.
 /// Caches tools write to are per run (see the policy's environment), so they are not here.
 /// Only the parts of `~/.cargo` a build needs: its `config.toml` and `credentials.toml` can
