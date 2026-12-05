@@ -5,7 +5,12 @@ use tamma_providers::sandbox::{CommandSandbox, PreparedTurnSandbox, TurnSandboxC
 use tamma_sandbox::{probe, SandboxConfig};
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(probe::MARKER)) {
+    use tamma_providers::sandbox::{exec_main, EXEC_MARKER};
+    let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some(std::ffi::OsStr::new(EXEC_MARKER)) {
+        std::process::exit(exec_main());
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new(probe::MARKER)) {
         std::process::exit(probe::main());
     }
     sandbox_context_reaches_the_next_account_attempt();
@@ -20,7 +25,7 @@ fn sandbox_context_reaches_the_next_account_attempt() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
     let probe = std::env::current_exe().unwrap().canonicalize().unwrap();
-    let controller = TurnSandboxController::new();
+    let controller = Arc::new(TurnSandboxController::new());
     assert!(controller.receipt().is_none());
     let config = SandboxConfig {
         probe: probe.clone(),
@@ -63,5 +68,60 @@ fn sandbox_context_reaches_the_next_account_attempt() {
     let attempt = controller.take_prepared().unwrap();
     assert_eq!(attempt.receipt.spawn_id(), id);
     assert_eq!(attempt.policy.run_root(), run);
+    let launcher = attempt
+        .sandbox
+        .prepare_launcher(&attempt.policy, &attempt.read_only, None)
+        .unwrap();
+    let paths = [
+        launcher.script_path(),
+        launcher.failure_marker(),
+        launcher.seen_marker(),
+        launcher.pgids_dir(),
+    ]
+    .map(std::path::Path::to_path_buf);
+    assert!(paths[0].is_file());
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"");
+    assert_eq!(std::fs::read(&paths[2]).unwrap(), b"");
+    assert!(paths[3].is_dir());
+    let active = controller.activate(
+        attempt.receipt,
+        paths[1].clone(),
+        Some(launcher.failure_marker_id()),
+        paths[2].clone(),
+        Some(launcher.seen_marker_id()),
+        launcher.seen_nonce().to_owned(),
+    );
+    let execution = tamma_providers::driver::TurnExecutionContext::new(Arc::new(
+        tamma_providers::driver::CollectingSink::new(),
+    ))
+    .with_sandbox_controller(controller.clone());
+    assert!(!execution.sandbox_verified());
+    for args in [
+        &["/bin/echo", "sample"][..],
+        &["echo", "sample"],
+        &["echo sample"],
+    ] {
+        let output = std::process::Command::new(launcher.script_path())
+            .args(args)
+            .current_dir(&run)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} returned {}",
+            output.status
+        );
+        assert_eq!(output.stdout, b"sample\n");
+        assert!(execution.sandbox_verified());
+        assert_eq!(controller.receipt().unwrap().spawn_id(), id);
+    }
+    drop(active);
+    assert!(!execution.sandbox_verified());
+    assert!(controller.receipt().is_none());
+    drop(launcher);
+    assert!(paths.iter().all(|p| !p.exists()));
     assert!(controller.take_prepared().is_none());
 }

@@ -1,7 +1,6 @@
 //! Keeps test runs out of the person's real keychain.
 //!
-//! Cargo test binaries live in a `deps` folder and are named `<test>-<16 hex digits>` (for
-//! example `target/debug/deps/d12_8-0123456789abcdef`). Tamma's own programs never are. A test
+//! Cargo test binaries have a hashed name in the deps or per-unit build directory. A test
 //! that reaches the real OS credential store (the macOS login keychain, Windows Credential
 //! Manager, the Secret Service) would leave items there that belong to a throwaway binary, so
 //! every OS store calls [`forbid_in_tests`] first, and daemon configs pick in-memory stores
@@ -34,20 +33,30 @@ pub fn env_switch_honoured(debug: bool, value: Option<&str>) -> bool {
     debug && value == Some("1")
 }
 
-/// A Cargo test binary's path: `…/deps/<name>-<16 hex digits>[.exe]`.
+/// Cargo places hashed test executables in `deps/` or `build/<crate>/<hash>/out/`.
 pub fn is_test_binary_path(exe: &Path) -> bool {
-    let in_deps = exe
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "deps");
-    let hashed = exe
+    let Some((name, hash)) = exe
         .file_stem()
         .and_then(|s| s.to_str())
         .and_then(|s| s.rsplit_once('-'))
-        .is_some_and(|(name, hash)| {
-            !name.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        });
-    in_deps && hashed
+    else {
+        return false;
+    };
+    if name.is_empty() || hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    if dir.ends_with("deps") {
+        return true;
+    }
+    dir.ends_with("out")
+        && dir.parent().is_some_and(|unit| unit.ends_with(hash))
+        && dir
+            .ancestors()
+            .nth(3)
+            .is_some_and(|build| build.ends_with("build"))
 }
 
 /// Panics in a test binary: tests use a mock store or a temporary keychain, never the real one.
@@ -69,6 +78,7 @@ mod tests {
         for test in [
             "/repo/target/debug/deps/d12_8-0123456789abcdef",
             "/repo/target/debug/deps/tammad-89ABCDEF01234567",
+            "/repo/target/debug/build/tammad/0123456789abcdef/out/tammad-0123456789abcdef",
             r"C:\repo\target\debug\deps\d12_8-0123456789abcdef.exe",
         ] {
             let path = Path::new(test);
@@ -84,6 +94,7 @@ mod tests {
             "/repo/target/debug/deps/tammad",
             "/repo/target/debug/deps/libfoo-0123.rlib",
             "/opt/deps/tammad-not-a-hash",
+            "/repo/target/debug/build/tammad/1111111111111111/out/tammad-0123456789abcdef",
         ] {
             assert!(!is_test_binary_path(Path::new(program)), "{program}");
         }

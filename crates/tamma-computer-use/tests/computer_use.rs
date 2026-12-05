@@ -505,3 +505,6 @@ fn policy_modes_replay_and_uncertain_effects() {
 
 #[path = "computer_use/lease_lifecycle.rs"]
 mod lease_lifecycle;
+
+#[path = "computer_use/action_targets.rs"]
+mod action_targets;

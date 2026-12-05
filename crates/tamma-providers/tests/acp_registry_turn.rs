@@ -278,3 +278,6 @@ fn acp_model_discovery_uses_local_bundled_recipe_and_preserves_account_default()
     assert_eq!(updated["default_model"], "kimi-k2");
     assert_eq!(updated["custom_models"], json!(["kimi", "kimi-k2"]));
 }
+
+#[path = "acp_registry_turn/terminal_methods.rs"]
+mod terminal_methods;

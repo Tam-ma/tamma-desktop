@@ -1,20 +1,12 @@
 use super::*;
-use std::os::{fd::OwnedFd, unix::net::UnixStream};
+use std::os::unix::net::UnixStream;
 
 #[test]
 fn command_response_is_correlated_and_interleaved_events_remain_available() {
     // CDP's framed stream needs only read, write, and read timeouts here. A local
     // socket pair supplies those operations without opening a listening port.
     let (socket, mut peer) = UnixStream::pair().unwrap();
-    let reader = TcpStream::from(OwnedFd::from(socket));
-    let mut client = CdpClient {
-        writer: reader.try_clone().unwrap(),
-        reader,
-        next_id: 1,
-        events: VecDeque::new(),
-        read_buf: vec![],
-        assembled: vec![],
-    };
+    let mut client = CdpClient::from_test_socket(socket).unwrap();
     for message in [
         json!({"method":"Page.ready","sessionId":"test","params":{"ready":true}}),
         json!({"id":1,"result":{"title":"Ready"}}),
@@ -51,4 +43,29 @@ fn command_response_is_correlated_and_interleaved_events_remain_available() {
         .unwrap_err()
         .message
         .contains("tab closed"));
+}
+
+#[test]
+fn fragmented_event_survives_interleaved_ping_and_pong() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let mut client = CdpClient::from_test_socket(socket).unwrap();
+    let mut wire = Vec::new();
+    for (opcode, body) in [
+        (0x01, br#"{"method":"Page."#.as_slice()),
+        (0x89, b"k"),
+        (0x8a, b"ok"),
+        (0x80, br#"loaded","sessionId":"test"}"#),
+    ] {
+        wire.extend([opcode, u8::try_from(body.len()).unwrap()]);
+        wire.extend_from_slice(body);
+    }
+    peer.write_all(&wire).unwrap();
+    let (matched, events) = client.wait_for_event("test", "Page.loaded", Duration::from_secs(1));
+    assert!(matched);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].params, json!({}));
+    let mut pong = [0; 7];
+    peer.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong[..2], &[0x8a, 0x81]);
+    assert_eq!(pong[6] ^ pong[2], b'k');
 }
