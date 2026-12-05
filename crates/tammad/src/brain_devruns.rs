@@ -76,10 +76,16 @@ impl BrainDev {
 /// values, hashes, Desktop's own counts); the Brain client refuses anything outside it.
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
-/// `StepReceipt` has a field or variant of the same name and type in the Brain client's, so the
-/// conversion cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
+/// `turn_stopped`, which is cleared first (it is never serialized when false), so the conversion
+/// cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
-    serde_json::to_value(r)
+    // Whether the turn was stopped is the local policy's business, not the cell's.
+    let r = StepReceipt {
+        turn_stopped: false,
+        ..r.clone()
+    };
+    serde_json::to_value(&r)
         .and_then(serde_json::from_value)
         .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
 }
@@ -461,6 +467,7 @@ mod tests {
                 action_outcome: Some(actions[i % actions.len()]),
                 debug: Some(debug.clone()),
                 coding: Some(coding.clone()),
+                turn_stopped: i % 2 == 0,
             };
             let wire = wire_receipt(&r);
             assert_eq!(wire.documents.len(), kinds.len());
