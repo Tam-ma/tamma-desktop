@@ -809,23 +809,24 @@ pub fn set_path(v: &mut Value, path: &str, value: Value) -> Result<(), String> {
     let Some((last, parents)) = segs.split_last() else {
         return Err("empty config path".into());
     };
-    if !v.is_object() {
-        *v = json!({});
-    }
-    let mut cur = v;
-    for seg in parents {
-        let obj = cur
-            .as_object_mut()
-            .ok_or_else(|| format!("`{seg}` is not a table"))?;
-        cur = obj.entry((*seg).to_owned()).or_insert_with(|| json!({}));
-        if !cur.is_object() {
-            return Err(format!("`{seg}` is not a table"));
+    let mut map = match std::mem::take(v) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let result = (|| {
+        let mut cur = &mut map;
+        for seg in parents {
+            cur = cur
+                .entry((*seg).to_owned())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| format!("`{seg}` is not a table"))?;
         }
-    }
-    cur.as_object_mut()
-        .ok_or_else(|| "parent is not a table".to_owned())?
-        .insert((*last).to_owned(), value);
-    Ok(())
+        cur.insert((*last).to_owned(), value);
+        Ok(())
+    })();
+    *v = Value::Object(map);
+    result
 }
 
 /// Removes `path`; returns whether anything was removed. Empty parent tables are pruned.

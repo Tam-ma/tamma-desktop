@@ -107,6 +107,30 @@ struct DigestState {
     entries: HashMap<[u8; 32], DigestKind>,
 }
 
+impl DigestState {
+    fn register(&mut self, kind: DigestKind, value: &str) -> bool {
+        let v = value.trim();
+        if v.chars().count() < kind.min_len() {
+            return false;
+        }
+        let normalized = if kind.folds_case() {
+            v.to_lowercase()
+        } else {
+            v.to_owned()
+        };
+        let mac = Digests::mac(&self.key, &normalized);
+        // A secret wins over an identity value with the same HMAC.
+        match self.entries.get(&mac) {
+            Some(existing) if *existing == kind => false,
+            Some(DigestKind::TammaToken) => false,
+            _ => {
+                self.entries.insert(mac, kind);
+                true
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for Digests {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Digests(<{} entries>)", self.len())
@@ -145,13 +169,12 @@ impl Digests {
         file: &DigestFile,
         registrations: impl IntoIterator<Item = (DigestKind, &'a str)>,
     ) -> bool {
-        let Some(loaded) = Self::from_file(file) else {
+        let Some(mut state) = Self::decode_file(file) else {
             return false;
         };
         for (kind, value) in registrations {
-            loaded.register(kind, value);
+            state.register(kind, value);
         }
-        let state = loaded.state.into_inner().unwrap_or_else(|p| p.into_inner());
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         true
     }
@@ -209,26 +232,10 @@ impl Digests {
     /// Keeps the HMAC of `value` as `kind`. Returns whether it was new. Too-short values are
     /// not kept (they would match ordinary words).
     pub fn register(&self, kind: DigestKind, value: &str) -> bool {
-        let v = value.trim();
-        if v.chars().count() < kind.min_len() {
-            return false;
-        }
-        let normalized = if kind.folds_case() {
-            v.to_lowercase()
-        } else {
-            v.to_owned()
-        };
-        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-        let mac = Self::mac(&state.key, &normalized);
-        // A secret wins over an identity value with the same HMAC.
-        match state.entries.get(&mac) {
-            Some(existing) if *existing == kind => false,
-            Some(DigestKind::TammaToken) => false,
-            _ => {
-                state.entries.insert(mac, kind);
-                true
-            }
-        }
+        self.state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(kind, value)
     }
 
     /// The kind of `word`, if its HMAC (as written, or lowercased) is stored.

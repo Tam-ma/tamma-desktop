@@ -636,3 +636,28 @@ fn labels_round_trip_and_bad_files_mean_prod() {
     std::fs::write(&path, b"{not json").unwrap();
     assert_eq!(load_labels(&path), EnvLabels::default());
 }
+
+#[test]
+fn failed_label_replacement_removes_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LABELS_FILE);
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("keep"), b"blocker").unwrap();
+
+    let labels = EnvLabels {
+        targets: vec![EnvLabel {
+            kind: TargetKind::Kube,
+            name: "prod-eu".into(),
+            environment: E::Prod,
+            read_only_role: false,
+            redacting: false,
+        }],
+    };
+    assert!(save_labels(&path, &labels).is_err());
+
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from(LABELS_FILE)]);
+}
