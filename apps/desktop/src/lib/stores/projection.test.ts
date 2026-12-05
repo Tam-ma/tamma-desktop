@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StoredEvent } from "../ipc/types";
-import { applyStoredEvents, codingStatusLines, codingWaitText, MAX_DCB_LOG, runApprovalCount, runChipText, seqGreater } from "./projection";
+import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, runApprovalCount, runChipText, seqGreater } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
 
 let n = 0;
@@ -379,6 +379,55 @@ describe("live projection", () => {
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "glm", notice: "back", detection: "early" })], false, fx);
     expect(s.accounts.find((a) => a.id === "glm")?.status).toBe("standby");
     expect(fx.at(-1)).toMatchObject({ type: "notice", level: "info", message: "GLM Work is available again" });
+  });
+
+  it("deduplicates doubled provider prefixes in limit and recovery notices", () => {
+    expect(formatAccountDisplayName("claude", "claude-Hamza")).toBe("claude-Hamza");
+    expect(formatAccountDisplayName("claude", "Claude")).toBe("Claude");
+    expect(formatAccountDisplayName("claude", "claude_work")).toBe("claude_work");
+    expect(formatAccountDisplayName("claude", "Claude Code")).toBe("Claude Code");
+    expect(formatAccountDisplayName("claude", "claude:pro")).toBe("claude:pro");
+    expect(formatAccountDisplayName("claude", "claude/team")).toBe("claude/team");
+    expect(formatAccountDisplayName("claude", "claude(personal)")).toBe("claude(personal)");
+    expect(formatAccountDisplayName("GLM", "Work")).toBe("GLM Work");
+    expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai Team");
+    expect(formatAccountDisplayName("Pi", "")).toBe("Pi");
+    expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi pipeline");
+
+    const s = live();
+    const fx: Effect[] = [];
+    const resets = new Date(2026, 11, 1, 23, 39).getTime();
+
+    applyStoredEvents(
+      s,
+      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets })],
+      false,
+      fx,
+    );
+    const hamzaNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).toMatch(/^claude-Hamza is out until \w{3} 23:39$/);
+    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).not.toContain("claude claude-Hamza");
+
+    applyStoredEvents(
+      s,
+      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-plain", provider: "claude", account: "Claude", notice: "out", resetsAt: resets })],
+      false,
+      fx,
+    );
+    const plainNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(plainNotice?.type === "notice" && plainNotice.message).toMatch(/^Claude is out until \w{3} 23:39$/);
+
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex-work", provider: "codex", account: "codex-work", status: "active" }),
+        ev("PROVIDER.QUOTA.RECOVERED", { accountId: "claude-hamza", switchedFrom: "codex-work", provider: "claude", account: "claude-Hamza" }),
+      ],
+      false,
+      fx,
+    );
+    const recoveredNotice = fx.filter((e) => e.type === "notice").at(-1);
+    expect(recoveredNotice).toMatchObject({ type: "notice", level: "info", message: "Quota recovered — switched back to claude-Hamza" });
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

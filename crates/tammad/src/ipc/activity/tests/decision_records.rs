@@ -277,7 +277,6 @@ fn recorded_answers_keep_the_choice_and_subject_across_activity_formats() {
 }
 
 #[test]
-#[ignore = "BUG: activity omits the answer stored by CLI approval commands in status"]
 fn activity_displays_the_approval_status_recorded_by_the_cli() {
     let (_dir, store) = fixture();
     append(

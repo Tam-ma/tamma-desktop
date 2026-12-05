@@ -2342,17 +2342,13 @@ impl Workflows {
             let rows = store::list(
                 c,
                 p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                p.work_workflow_id.as_deref(),
                 p.open_only.unwrap_or(true),
                 limit,
             )?;
             let runs = rows
                 .iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .filter(|r| {
-                    p.work_workflow_id
-                        .as_deref()
-                        .is_none_or(|w| Some(w) == r.work_workflow_id.as_deref())
-                })
                 .map(|r| view(c, r))
                 .collect::<Result<Vec<_>>>()?;
             Ok(json!({"runs": runs}))
@@ -2391,24 +2387,35 @@ impl Workflows {
                 "Only the person can answer Tamma's debugging and coding questions.",
             ));
         }
-        if let Some(cid) = &p.command_id {
-            if let (_, Some(previous)) =
-                self.read(|c| receipt_lookup(c, "devruns.respond", cid, &normalized))?
-            {
-                return Ok(previous);
-            }
-        }
         let choice = p.choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
         let on_device = self.device_of(principal);
-        let response = self.tx(|tx| {
+        let (response, replayed) = self.tx(|tx| {
+            let receipt_entry = match &p.command_id {
+                Some(cid) => {
+                    let (digest, previous) =
+                        receipt_lookup(tx, "devruns.respond", cid, &normalized)?;
+                    if let Some(mut prev) = previous {
+                        if prev.get("status").is_none() || prev.get("phase").is_none() {
+                            let stored_run_id = prev["run_id"].as_str().unwrap_or(&p.run_id);
+                            prev = view(tx, &store::load(tx, stored_run_id)?)?;
+                        }
+                        prev["replayed"] = json!(true);
+                        return Ok((prev, true));
+                    }
+                    Some((cid.as_str(), digest))
+                }
+                None => None,
+            };
             let mut row = store::load(tx, &p.run_id)?;
             let Some(wait) = row.wait.clone().filter(|w| w.wait_id == p.wait_id && row.status == status::ACTIVE) else {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             };
             if row.phase == phase::RESPOND {
                 if p.command_id.is_some() && row.choice_command_id == p.command_id {
-                    return Ok(json!({"run_id": p.run_id, "replayed": true}));
+                    let mut v = view(tx, &row)?;
+                    v["replayed"] = json!(true);
+                    return Ok((v, true));
                 }
                 return Err(WorkflowError::conflict("This was already answered."));
             }
@@ -2458,17 +2465,30 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
-            let response = json!({"run_id": p.run_id, "replayed": false});
-            if let Some(cid) = &p.command_id {
-                let (digest, _) = receipt_lookup(tx, "devruns.respond", cid, &normalized)?;
+            let response = view(tx, &row)?;
+            if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;
             }
-            Ok(response)
+            Ok((response, false))
         })?;
-        if response["replayed"] != true {
-            self.kick_devrun(&p.run_id);
+        if replayed {
+            return Ok(response);
         }
-        self.read(|c| view(c, &store::load(c, &p.run_id)?))
+        self.kick_devrun(&p.run_id);
+        if self.has_kicker() {
+            return Ok(response);
+        }
+        let latest = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+        if let Some(cid) = &p.command_id {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE receipts SET response = ?3 WHERE scope = ?1 AND command_id = ?2",
+                    params!["devruns.respond", cid, serde_json::to_string(&latest)?],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(latest)
     }
 
     /// `devruns.cancel`: ends the run (and its debug hand-off). Idempotent. The work run that
@@ -2602,32 +2622,38 @@ impl Workflows {
         // interrupted (a restart), so nothing will collect its result. It ends, with its
         // hand-off; it is never driven on its own.
         let orphans: Vec<String> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| r.parent_run_id.is_none())
-                .filter(|r| {
-                    r.work_stage
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("child/"))
-                })
-                .filter(|r| {
-                    let key = child_key(
-                        r.work_workflow_id.as_deref().unwrap_or_default(),
-                        r.work_stage.as_deref().unwrap_or_default(),
-                    );
-                    !lock(&self.live_children).contains_key(&key)
-                })
-                .map(|r| r.run_id)
-                .collect())
+            Ok(
+                store::list(c, p.project_id.as_deref(), None, None, true, 200)?
+                    .into_iter()
+                    .filter(|r| r.parent_run_id.is_none())
+                    .filter(|r| {
+                        r.work_stage
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("child/"))
+                    })
+                    .filter(|r| {
+                        let key = child_key(
+                            r.work_workflow_id.as_deref().unwrap_or_default(),
+                            r.work_stage.as_deref().unwrap_or_default(),
+                        );
+                        !lock(&self.live_children).contains_key(&key)
+                    })
+                    .map(|r| r.run_id)
+                    .collect(),
+            )
         })?;
         for id in orphans {
             self.devrun_stop(&id)?;
         }
         let open: Vec<DevRunRow> = self.read(|c| {
-            Ok(store::list(c, p.project_id.as_deref(), true, 200)?
-                .into_iter()
-                .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
-                .collect())
+            store::list(
+                c,
+                p.project_id.as_deref(),
+                p.thread_id.as_deref(),
+                None,
+                true,
+                200,
+            )
         })?;
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =
