@@ -123,3 +123,30 @@ fn invalid_saved_governance_requests_leave_the_card_and_policy_intact() {
     assert_eq!(accepted["task"]["state"], "resolved");
     assert_ne!(wf.governance_dial_get().unwrap(), policy);
 }
+
+#[test]
+fn status_lists_both_a_run_decision_and_its_project_card_exactly_once() {
+    let h = common::Harness::new();
+    let wf = h.open_without_confirmed_test_commands();
+    wf.governance_dial_set(json!({"value":0}), "local:test")
+        .unwrap();
+    let start=wf.workflow_start(json!({"definition_id":"adl.plan","project_id":"shop","brief":"Plan an invoice export."}),"local:test").unwrap();
+    let id = start["workflow_id"].as_str().unwrap();
+    let pending = common::status(&wf, id)["pending_tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(pending.len(), 1);
+    let TestCommandState::Asked { task_id, .. } = wf.test_command_stage("shop", &h.base).unwrap()
+    else {
+        panic!("expected a new project card")
+    };
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for (wait, expected) in [
+        (task_id.as_str(), json!([pending[0], task_id])),
+        (pending[0].as_str().unwrap(), json!([pending[0]])),
+    ] {
+        db.execute("UPDATE workflows SET outputs=json_set(outputs,'$.test_command_wait',?2) WHERE workflow_id=?1",params![id,wait]).unwrap();
+        assert_eq!(common::status(&h.open(), id)["pending_tasks"], expected);
+    }
+}

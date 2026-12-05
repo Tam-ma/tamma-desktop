@@ -309,3 +309,55 @@ fn a_design_can_cite_a_component_use_but_similarly_named_components_do_not_groun
         brief["designSystem"]
     );
 }
+
+#[test]
+fn a_design_without_a_readable_base_or_snapshot_directory_stops_before_the_design_turn() {
+    use rusqlite::{params, Connection};
+    for missing_ref in [false, true] {
+        let (h, repo) = common::Harness::new().with_git();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"dependencies":{"react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        common::git(&repo, &["add", "package.json"]);
+        common::git(&repo, &["commit", "-qm", "add UI package"]);
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        wf.set_kicker(std::sync::Arc::new(|_| {}));
+        let start = wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","project_id":"shop",
+            "issue_id":"UI-5","brief":"Add a preferences screen","repo_path":repo,"test_command":["true"],"wait":false}),"local:test").unwrap();
+        let id = start["workflow_id"].as_str().unwrap();
+        let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        if missing_ref {
+            // Research creates the managed checkout before the original branch disappears.
+            h.faults.arm("workflow.stage.after_commit", 1);
+            assert_eq!(
+                wf.drive(id).unwrap_err().stable_code(),
+                Some("FAULT.INJECTED")
+            );
+            let design = start["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|s| s["stage_id"] == "ux_design")
+                .unwrap();
+            db.execute("UPDATE workflows SET stage_index=?2,params=json_set(params,'$.base_ref','removed-feature') WHERE workflow_id=?1",params![id,design]).unwrap();
+        } else {
+            std::fs::write(h.config().dir.join("design-snapshots"), "old file").unwrap();
+        }
+        wf.drive(id).unwrap();
+        let run = common::status(&h.open(), id);
+        assert!(
+            run["escalation"]
+                .to_string()
+                .contains("UX_DESIGN.SNAPSHOT_UNAVAILABLE"),
+            "{}",
+            run["escalation"]
+        );
+        assert!(run["outputs"].get("ux_design").is_none());
+        assert!(h.agent.calls().iter().all(|r| r.role != "ux_designer"));
+        assert_eq!(common::git(&repo, &["status", "--porcelain"]), "");
+    }
+}

@@ -372,3 +372,27 @@ fn a_standalone_requirements_run_keeps_its_id_and_reports_provider_loss_on_its_o
         ["only-requirements"; 3]
     );
 }
+
+#[test]
+fn resuming_a_thread_only_schedules_its_own_open_runs() {
+    use std::sync::{Arc, Mutex};
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for (id, thread) in [("billing-debug", "billing"), ("help-debug", "help")] {
+        seed_debug_wait(&db, id, "parent", thread);
+    }
+    let scheduled = Arc::new(Mutex::new(Vec::new()));
+    let calls = scheduled.clone();
+    wf.set_kicker(Arc::new(move |id| calls.lock().unwrap().push(id)));
+    let listed = wf
+        .devruns_resume(json!({"project_id":"shop","thread_id":"billing"}))
+        .unwrap();
+    assert_eq!(listed["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["runs"][0]["run_id"], "billing-debug");
+    assert_eq!(*scheduled.lock().unwrap(), ["billing-debug"]);
+    assert_eq!(
+        wf.devruns_get(json!({"run_id":"help-debug"})).unwrap()["wait"]["wait_id"],
+        "ask-debug"
+    );
+}
