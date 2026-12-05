@@ -1271,6 +1271,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.testCommandRetry": "حاول مجددًا",
   "decision.testCommandPlaceholder": "مثال: npm test",
   "decision.testCommandConfirm": "أكّد",
+  "decision.testCommandLintAsk": "وهذا الأمر للتدقيق؟ أكّده أو عدّله، أو امسحه لتخطي التدقيق.",
   "review.reviewerFallback": "المراجع",
 
   "stamp.done": "تمّ",

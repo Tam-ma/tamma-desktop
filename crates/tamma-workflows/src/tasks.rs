@@ -671,6 +671,10 @@ pub(crate) struct RespondParams {
     /// A help request's chosen option (`option_{n}`), with `response: accept`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// The test command card: the lint command the person confirms with the test command
+    /// (as typed; empty confirms none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_command: Option<String>,
 }
 
 /// The task kinds a caller without Tamma Desktop's session (the benchmark kit's `tamma
@@ -733,7 +737,9 @@ impl Workflows {
                     }
                     if t.kind == crate::test_command::KIND && t.state == "pending" {
                         // The commands to confirm, for the person (never in an event).
-                        v["subject"]["candidates"] = self.test_command_candidates(c, &t);
+                        let (candidates, lint) = self.test_command_candidates(c, &t);
+                        v["subject"]["candidates"] = candidates;
+                        v["subject"]["lint_candidates"] = lint;
                     }
                     if t.subject["kind"] == crate::done_gates::NOT_DONE {
                         let subject = &mut v["subject"];

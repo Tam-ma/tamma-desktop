@@ -367,15 +367,26 @@ impl Threads {
             runtime_value(&inputs.runtime, "project.test_command_declined") == Some(&json!(true))
         );
         project["test_candidates"] = json!(config::commands::test_candidates(repo));
+        // The lint command the card offers with the test command: found in the manifests only.
+        project["lint_candidates"] = json!(config::commands::detect(repo)["lint_command"]
+            .as_array()
+            .map(|argv| vec![argv.clone()])
+            .unwrap_or_default());
         Ok(project)
     }
 
     /// Records the person's answer to the test command question for the project at `repo`,
     /// in Tamma's own runtime config (the store a confirmed test command is read from):
     /// `Some(argv)` confirms that command (with the digest of what it runs now), `None`
-    /// declines.
-    pub fn set_project_test_command(&self, repo: &Path, answer: Option<&[String]>) -> Result<()> {
-        let edits = match answer {
+    /// declines. `lint`: the lint command the person confirmed with it, stored as the
+    /// project's confirmed `project.lint_command`.
+    pub fn set_project_test_command(
+        &self,
+        repo: &Path,
+        answer: Option<&[String]>,
+        lint: Option<&[String]>,
+    ) -> Result<()> {
+        let mut edits = match answer {
             Some(argv) => vec![
                 Edit {
                     path: "project.test_command".into(),
@@ -395,6 +406,12 @@ impl Threads {
                 value: Some(json!(true)),
             }],
         };
+        if let Some(lint) = lint {
+            edits.push(Edit {
+                path: "project.lint_command".into(),
+                value: Some(json!(lint)),
+            });
+        }
         self.apply(Some(repo), Some("runtime"), edits, None)?;
         Ok(())
     }

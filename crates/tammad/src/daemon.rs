@@ -676,9 +676,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // The person's answer to "which command checks work here?", in the same runtime
         // settings a confirmed test command is read from.
         let threads = threads.clone();
-        wf.set_test_command_store(Arc::new(move |repo, answer| {
+        wf.set_test_command_store(Arc::new(move |repo, answer, lint| {
             threads
-                .set_project_test_command(repo, answer)
+                .set_project_test_command(repo, answer, lint)
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
     }

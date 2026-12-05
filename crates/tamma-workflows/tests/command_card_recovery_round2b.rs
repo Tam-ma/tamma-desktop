@@ -55,7 +55,7 @@ fn a_command_answer_remains_pending_until_its_folder_and_store_are_available() {
     }
     let stored = Arc::new(Mutex::new(Vec::new()));
     let sink = stored.clone();
-    wf.set_test_command_store(Arc::new(move |path, argv| {
+    wf.set_test_command_store(Arc::new(move |path, argv, _lint| {
         sink.lock()
             .unwrap()
             .push((path.to_owned(), argv.unwrap().to_vec()));

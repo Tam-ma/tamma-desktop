@@ -74,6 +74,11 @@
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
   let command = $state<string | null>(null);
   const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
+  // The project's lint command, offered with the test command while it has none confirmed.
+  // Confirm sends it as shown or edited; cleared, no lint command is confirmed.
+  let lintCommand = $state<string | null>(null);
+  const lintOffered = $derived((decision.lintCommandCandidates?.length ?? 0) > 0);
+  const lintValue = $derived(lintCommand ?? decision.lintCommandCandidates?.[0] ?? "");
   // Its commands load from the task inbox after the card arrives: until then (and unless that
   // failed) nothing can be answered, so "none found" never shows before the files were read.
   // A card without its workflow cannot load them: the person types one.
@@ -244,6 +249,7 @@
       feedback = "";
       answers = {};
       command = null;
+      lintCommand = null;
     }
   });
 
@@ -299,15 +305,17 @@
         : optionId === "accept" && answered.length
           ? { answers: answered }
           : {};
+      const lint = isTestCommand && optionId === "accept" && lintOffered ? lintValue.trim() : "";
       const r = decision.escalated
         ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId: effectiveOptionId, ...(notes ? { notes } : {}), ...withAnswers })
-        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers });
+        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers, ...(lint ? { lintCommand: lint } : {}) });
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
         feedback = "";
         answers = {};
         command = null;
+        lintCommand = null;
         if (r.settled) {
           announcer.announce("decision", { title: displayTitle, state: i18n.t("decision.locked") });
         }
@@ -657,6 +665,21 @@
                 </datalist>
               {/if}
             </label>
+            {#if lintOffered}
+              <label class="flex flex-col gap-1 text-2xs text-muted">
+                <span class="text-xs text-fg">{i18n.t("decision.testCommandLintAsk")}</span>
+                <input
+                  type="text"
+                  class="field w-full font-mono text-xs"
+                  spellcheck="false"
+                  autocomplete="off"
+                  value={lintValue}
+                  oninput={(e) => (lintCommand = e.currentTarget.value)}
+                  disabled={busy || blockedByCliDaemon || testCommandLoading}
+                  data-testid="test-command-lint-input"
+                />
+              </label>
+            {/if}
             <div class="flex justify-end gap-2">
               {#if testCommandFailed && decision.workflowId}
                 {@const workflowId = decision.workflowId}

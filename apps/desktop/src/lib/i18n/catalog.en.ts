@@ -1270,6 +1270,7 @@ export const en = {
   "decision.testCommandRetry": "Try again",
   "decision.testCommandPlaceholder": "For example: npm test",
   "decision.testCommandConfirm": "Confirm",
+  "decision.testCommandLintAsk": "And this command to lint? Confirm or edit it, or clear it to skip lint.",
   "review.reviewerFallback": "Reviewer",
 
   "stamp.done": "Done",

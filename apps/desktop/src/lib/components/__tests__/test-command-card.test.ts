@@ -129,6 +129,32 @@ describe("A test command card", () => {
     expect(screen.getByTestId("test-command-input")).toHaveValue("node --test");
   });
 
+  // v0.1.42 benchmark: the person confirmed `npm run test` and the run showed "Lint passes: Not
+  // configured", because the card never asked about the project's lint command.
+  it("offers the project's lint command and sends it with the test command", async () => {
+    const { decision } = arrived();
+    const answer = vi.spyOn(daemon, "answerDecision").mockResolvedValue({ state: "committed", settled: true });
+    render(DecisionCard, {
+      props: { decision: { ...decision, testCommandCandidates: ["npm run test"], lintCommandCandidates: ["npm run lint"] } },
+    });
+    expect(screen.getByTestId("test-command-lint-input")).toHaveValue("npm run lint");
+    await fireEvent.click(screen.getByTestId("test-command-confirm"));
+    expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { notes: "npm run test", lintCommand: "npm run lint" });
+  });
+
+  it("confirms no lint command when the person clears it, and offers none when none was found", async () => {
+    const { decision } = arrived();
+    const answer = vi.spyOn(daemon, "answerDecision").mockResolvedValue({ state: "committed", settled: true });
+    const view = render(DecisionCard, {
+      props: { decision: { ...decision, testCommandCandidates: ["npm run test"], lintCommandCandidates: ["npm run lint"] } },
+    });
+    await fireEvent.input(screen.getByTestId("test-command-lint-input"), { target: { value: "  " } });
+    await fireEvent.click(screen.getByTestId("test-command-confirm"));
+    expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { notes: "npm run test" });
+    await view.rerender({ decision: { ...decision, testCommandCandidates: ["npm run test"], lintCommandCandidates: [] } });
+    expect(screen.queryByTestId("test-command-lint-input")).toBeNull();
+  });
+
   it("shows the loading text in Arabic too", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");

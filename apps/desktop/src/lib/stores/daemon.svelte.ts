@@ -1333,6 +1333,8 @@ export class DaemonStore {
     // a task without the field (an answer's reply) keeps the ones already loaded.
     const testCommandCandidates =
       taskKind === "test_command" && "candidates" in subject ? commandCandidates(subject["candidates"]) : undefined;
+    const lintCommandCandidates =
+      taskKind === "test_command" && "lint_candidates" in subject ? commandCandidates(subject["lint_candidates"]) : undefined;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     const commitPush = subject["kind"] === "git-commit-push";
@@ -1386,6 +1388,11 @@ export class DaemonStore {
         ? { testCommandCandidates }
         : existing?.testCommandCandidates
           ? { testCommandCandidates: existing.testCommandCandidates }
+          : {}),
+      ...(lintCommandCandidates
+        ? { lintCommandCandidates }
+        : existing?.lintCommandCandidates
+          ? { lintCommandCandidates: existing.lintCommandCandidates }
           : {}),
       ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
       ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
@@ -1566,7 +1573,7 @@ export class DaemonStore {
   private async answerTaskDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[] },
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string },
   ): Promise<DecisionAnswerResult> {
     // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
     const agentChoice = /^option_\d{1,2}$/.test(optionId) ? optionId : null;
@@ -1601,6 +1608,7 @@ export class DaemonStore {
           response,
           ...(agentChoice ? { choice: agentChoice } : {}),
           ...(response === "accept" && opts.answers?.length ? { answers: opts.answers } : {}),
+          ...(opts.lintCommand?.trim() ? { lint_command: opts.lintCommand.trim() } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
@@ -1649,7 +1657,7 @@ export class DaemonStore {
   async answerDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[] } = {},
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[]; lintCommand?: string } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);
     if (this.isTaskDecision(decisionId, current)) {

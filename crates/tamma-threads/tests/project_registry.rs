@@ -63,7 +63,7 @@ fn project_check_confirmation_is_bound_to_the_definition_the_person_saw() {
     let manifest = fx.repo.join("Makefile");
     std::fs::write(&manifest, "test:\n\t@echo first\n").unwrap();
     let command = ["make".to_owned(), "test".to_owned()];
-    t.set_project_test_command(&fx.repo, Some(&command))
+    t.set_project_test_command(&fx.repo, Some(&command), None)
         .unwrap();
     let read = || t.workflow_project_config(&fx.repo).unwrap();
     let original = read();
@@ -74,15 +74,44 @@ fn project_check_confirmation_is_bound_to_the_definition_the_person_saw() {
     let changed = read();
     assert_eq!(changed["test_command_fingerprint"], confirmed);
     assert_ne!(changed["test_command_current_fingerprint"], confirmed);
-    t.set_project_test_command(&fx.repo, None).unwrap();
+    t.set_project_test_command(&fx.repo, None, None).unwrap();
     assert_eq!(read()["test_command_declined"], true);
-    t.set_project_test_command(&fx.repo, Some(&command))
+    t.set_project_test_command(&fx.repo, Some(&command), None)
         .unwrap();
     let renewed = read();
     assert_eq!(renewed["test_command_declined"], false);
     assert_eq!(
         renewed["test_command_fingerprint"],
         changed["test_command_current_fingerprint"]
+    );
+}
+
+/// The test command card offers the lint command found in the project's manifests, and the
+/// one the person confirms with the test command is the project's confirmed lint command.
+#[test]
+fn the_lint_command_confirmed_on_the_card_is_the_projects_confirmed_lint_command() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    std::fs::write(
+        fx.repo.join("package.json"),
+        r#"{"scripts": {"test": "node --test", "lint": "node scripts/lint.mjs"}}"#,
+    )
+    .unwrap();
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let read = || t.workflow_project_config(&fx.repo).unwrap();
+    assert_eq!(read()["lint_candidates"], json!([[npm, "run", "lint"]]));
+    let test = [npm, "run", "test"].map(str::to_owned);
+    let lint = [npm, "run", "lint"].map(str::to_owned);
+    t.set_project_test_command(&fx.repo, Some(&test), Some(&lint))
+        .unwrap();
+    let project = read();
+    assert_eq!(project["lint_command"], json!(lint));
+    assert!(
+        project["confirmed_commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(lint)),
+        "{project}"
     );
 }
 
