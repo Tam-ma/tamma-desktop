@@ -1,0 +1,1158 @@
+//! OAuth 2.1 sign-in for a remote MCP server, as the MCP authorization rules describe it:
+//! find the authorization server from the resource's metadata (RFC 9728, RFC 8414), register
+//! this app as a public client (RFC 7591), send the person to the browser with a PKCE
+//! challenge, take the code back on a loopback address, and exchange it for tokens.
+//!
+//! Nothing here stores or logs a token. Every endpoint must be HTTPS; the only plain-HTTP
+//! address is the loopback redirect on `127.0.0.1`, which never carries a token.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use reqwest::Url;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::outcome::is_juice_https;
+use crate::http::{HttpRequest, HttpTransport};
+
+/// Why a sign-in, or saving a key, did not finish. Closed codes only: never a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInError {
+    /// Juice's sign-in service could not be reached.
+    Unreachable,
+    /// The server does not offer browser sign-in this app can use.
+    NotSupported,
+    /// The person said no in the browser.
+    Denied,
+    /// The browser came back with an answer that does not belong to this sign-in.
+    BadCallback,
+    /// Nobody finished the sign-in in time.
+    TimedOut,
+    /// The person cancelled, or started another sign-in.
+    Cancelled,
+    /// Juice refused to turn the code into a sign-in.
+    Exchange,
+    /// The OS credential store could not be used.
+    Store,
+    /// The text is not a Juice API key.
+    InvalidKey,
+    /// Juice did not accept the key.
+    KeyRefused,
+    /// Juice gave no answer that proves the key (it timed out, or the reply was lost or said
+    /// nothing about the account), so the key was not saved.
+    KeyUnchecked,
+}
+
+impl SignInError {
+    pub const ALL: [SignInError; 11] = [
+        SignInError::Unreachable,
+        SignInError::NotSupported,
+        SignInError::Denied,
+        SignInError::BadCallback,
+        SignInError::TimedOut,
+        SignInError::Cancelled,
+        SignInError::Exchange,
+        SignInError::Store,
+        SignInError::InvalidKey,
+        SignInError::KeyRefused,
+        SignInError::KeyUnchecked,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SignInError::Unreachable => "unreachable",
+            SignInError::NotSupported => "not_supported",
+            SignInError::Denied => "denied",
+            SignInError::BadCallback => "bad_callback",
+            SignInError::TimedOut => "timed_out",
+            SignInError::Cancelled => "cancelled",
+            SignInError::Exchange => "exchange",
+            SignInError::Store => "store",
+            SignInError::InvalidKey => "invalid_key",
+            SignInError::KeyRefused => "key_refused",
+            SignInError::KeyUnchecked => "key_unchecked",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            SignInError::Unreachable => {
+                "Juice could not be reached. Check your connection and try again."
+            }
+            SignInError::NotSupported => {
+                "Juice did not offer a browser sign-in this app can use. Use an API key instead."
+            }
+            SignInError::Denied => "The sign-in was not approved in the browser.",
+            SignInError::BadCallback => {
+                "The browser's answer did not match this sign-in. Try again."
+            }
+            SignInError::TimedOut => "The sign-in was not finished in time. Try again.",
+            SignInError::Cancelled => "The sign-in was cancelled.",
+            SignInError::Exchange => "Juice did not complete the sign-in. Try again.",
+            SignInError::Store => "The operating system's credential store could not be used.",
+            SignInError::InvalidKey => "That is not a Juice API key. Keys start with ms_live_.",
+            SignInError::KeyRefused => {
+                "Juice did not accept that key. Check that it has not expired or been revoked."
+            }
+            SignInError::KeyUnchecked => {
+                "Tamma couldn't check the key with Juice, so it was not saved. Try again."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for SignInError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for SignInError {}
+
+/// The authorization server's endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthServer {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: Option<String>,
+    /// The server says it sends `iss` with the code (RFC 9207), so its absence is an error.
+    pub iss_required: bool,
+}
+
+/// Tokens from the token endpoint. `Debug` never prints them.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Tokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: Option<u64>,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("refresh", &self.refresh_token.is_some())
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `raw` as an HTTPS address with no user info, or nothing.
+pub(crate) fn https_url(raw: &str) -> Option<Url> {
+    Url::parse(raw).ok().filter(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn origin(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// A `.well-known` address with the resource's own path after the suffix, as RFC 8414 and
+/// RFC 9728 place it.
+fn well_known(url: &Url, suffix: &str) -> String {
+    let path = url.path().trim_end_matches('/');
+    format!("{}/.well-known/{suffix}{path}", origin(url))
+}
+
+fn get_json(transport: &dyn HttpTransport, url: &str) -> Result<Option<Value>, SignInError> {
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: url.to_owned(),
+        headers: vec![("Accept".into(), "application/json".into())],
+        body: None,
+    };
+    let response = transport
+        .send_read(&request)
+        .map_err(|_| SignInError::Unreachable)?;
+    if !response.is_success() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .filter(Value::is_object))
+}
+
+/// Finds the authorization server that protects `mcp_url`.
+pub(crate) fn discover(
+    transport: &dyn HttpTransport,
+    mcp_url: &str,
+) -> Result<AuthServer, SignInError> {
+    let resource = https_url(mcp_url).ok_or(SignInError::NotSupported)?;
+    // The resource says who protects it; a server that publishes nothing is its own.
+    let mut issuer = origin(&resource);
+    for url in [
+        well_known(&resource, "oauth-protected-resource"),
+        format!("{}/.well-known/oauth-protected-resource", origin(&resource)),
+    ] {
+        if let Some(meta) = get_json(transport, &url)? {
+            if let Some(first) = meta["authorization_servers"][0].as_str() {
+                issuer = first.trim_end_matches('/').to_owned();
+            }
+            break;
+        }
+    }
+    let issuer_url = https_url(&issuer).ok_or(SignInError::NotSupported)?;
+    let candidates = [
+        well_known(&issuer_url, "oauth-authorization-server"),
+        well_known(&issuer_url, "openid-configuration"),
+        format!("{issuer}/.well-known/openid-configuration"),
+    ];
+    let mut meta = None;
+    for url in candidates {
+        meta = get_json(transport, &url)?;
+        if meta.is_some() {
+            break;
+        }
+    }
+    let meta = meta.ok_or(SignInError::NotSupported)?;
+    // The metadata must be the issuer's own (RFC 8414 §3.3).
+    if meta["issuer"]
+        .as_str()
+        .is_some_and(|i| i.trim_end_matches('/') != issuer)
+    {
+        return Err(SignInError::NotSupported);
+    }
+    // Only Juice's own host gets the sign-in: the refresh token later goes to the token
+    // endpoint, so an endpoint elsewhere is never taken from the metadata.
+    let endpoint = |key: &str| {
+        meta[key]
+            .as_str()
+            .filter(|raw| is_juice_https(raw))
+            .map(str::to_owned)
+    };
+    let pkce = meta["code_challenge_methods_supported"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|v| v == "S256"));
+    if !pkce {
+        return Err(SignInError::NotSupported);
+    }
+    Ok(AuthServer {
+        issuer,
+        authorization_endpoint: endpoint("authorization_endpoint")
+            .ok_or(SignInError::NotSupported)?,
+        token_endpoint: endpoint("token_endpoint").ok_or(SignInError::NotSupported)?,
+        registration_endpoint: endpoint("registration_endpoint"),
+        iss_required: meta["authorization_response_iss_parameter_supported"] == true,
+    })
+}
+
+/// Registers this app as a public client and returns its client id.
+pub(crate) fn register(
+    transport: &dyn HttpTransport,
+    server: &AuthServer,
+    redirect_uri: &str,
+) -> Result<String, SignInError> {
+    let endpoint = server
+        .registration_endpoint
+        .as_deref()
+        .ok_or(SignInError::NotSupported)?;
+    let body = json!({
+        "client_name": "Tamma Desktop",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "application_type": "native",
+    });
+    let request = HttpRequest {
+        method: "POST".into(),
+        url: endpoint.to_owned(),
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: Some(serde_json::to_vec(&body).unwrap_or_default()),
+    };
+    let response = transport
+        .send(&request)
+        .map_err(|_| SignInError::Unreachable)?;
+    if !response.is_success() {
+        return Err(SignInError::NotSupported);
+    }
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .and_then(|v| v["client_id"].as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty() && id.len() <= 512)
+        .ok_or(SignInError::NotSupported)
+}
+
+/// A random URL-safe string of 64 characters.
+pub(crate) fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// The S256 challenge for a PKCE verifier.
+pub(crate) fn challenge(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// The address the person's browser opens.
+pub(crate) fn authorize_url(
+    server: &AuthServer,
+    client_id: &str,
+    redirect_uri: &str,
+    verifier: &str,
+    state: &str,
+    resource: &str,
+) -> Result<String, SignInError> {
+    let mut url = https_url(&server.authorization_endpoint).ok_or(SignInError::NotSupported)?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", &challenge(verifier))
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state)
+        .append_pair("resource", resource);
+    Ok(url.into())
+}
+
+fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut encoded = reqwest::Url::parse("https://form.invalid/")
+        .map(|mut url| {
+            url.query_pairs_mut().extend_pairs(pairs);
+            url.query().unwrap_or_default().to_owned()
+        })
+        .unwrap_or_default();
+    encoded.shrink_to_fit();
+    encoded.into_bytes()
+}
+
+/// What a token request came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenReply {
+    Tokens(Tokens),
+    /// The server refused the grant: the code or refresh token is no longer good.
+    Refused,
+    /// No usable answer (network, server error, unreadable body).
+    Failed,
+}
+
+fn token_request(
+    transport: &dyn HttpTransport,
+    token_endpoint: &str,
+    pairs: &[(&str, &str)],
+) -> TokenReply {
+    if !is_juice_https(token_endpoint) {
+        return TokenReply::Failed;
+    }
+    let request = HttpRequest {
+        method: "POST".into(),
+        url: token_endpoint.to_owned(),
+        headers: vec![
+            (
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: Some(form(pairs)),
+    };
+    let Ok(response) = transport.send(&request) else {
+        return TokenReply::Failed;
+    };
+    if matches!(response.status, 400 | 401 | 403) {
+        return TokenReply::Refused;
+    }
+    if !response.is_success() {
+        return TokenReply::Failed;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&response.body) else {
+        return TokenReply::Failed;
+    };
+    let bearer = body["token_type"]
+        .as_str()
+        .is_none_or(|t| t.eq_ignore_ascii_case("bearer"));
+    match body["access_token"].as_str().filter(|t| !t.is_empty()) {
+        Some(access) if bearer => TokenReply::Tokens(Tokens {
+            access_token: access.to_owned(),
+            refresh_token: body["refresh_token"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            expires_in: body["expires_in"].as_u64(),
+        }),
+        _ => TokenReply::Failed,
+    }
+}
+
+/// Exchanges the authorization code for tokens.
+pub(crate) fn exchange(
+    transport: &dyn HttpTransport,
+    server: &AuthServer,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    resource: &str,
+) -> TokenReply {
+    token_request(
+        transport,
+        &server.token_endpoint,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id),
+            ("code_verifier", verifier),
+            ("resource", resource),
+        ],
+    )
+}
+
+/// Trades a refresh token for new tokens.
+pub(crate) fn refresh(
+    transport: &dyn HttpTransport,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: &str,
+    resource: &str,
+) -> TokenReply {
+    token_request(
+        transport,
+        token_endpoint,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+            ("resource", resource),
+        ],
+    )
+}
+
+/// What a request to the loopback address means for the waiting sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Callback {
+    /// Not the redirect, or not this sign-in's: answer and keep waiting.
+    Ignore(u16),
+    Code(String),
+    Failed(SignInError),
+}
+
+/// Reads the redirect's request target (`/callback?code=…&state=…`).
+pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callback {
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        return Callback::Ignore(400);
+    };
+    if url.path() != "/callback" {
+        return Callback::Ignore(404);
+    }
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    // A request without this sign-in's state is someone else's: it can neither finish nor
+    // fail the sign-in.
+    if param("state").as_deref() != Some(state) {
+        return Callback::Ignore(400);
+    }
+    if param("error").is_some() {
+        return Callback::Failed(SignInError::Denied);
+    }
+    match param("iss") {
+        Some(iss) if iss.trim_end_matches('/') != server.issuer => {
+            return Callback::Failed(SignInError::BadCallback)
+        }
+        None if server.iss_required => return Callback::Failed(SignInError::BadCallback),
+        _ => {}
+    }
+    match param("code").filter(|c| !c.is_empty() && c.len() <= 4096) {
+        Some(code) => Callback::Code(code),
+        None => Callback::Failed(SignInError::BadCallback),
+    }
+}
+
+/// Binds the loopback redirect on a free port.
+pub(crate) fn bind_loopback() -> std::io::Result<(TcpListener, String)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+}
+
+fn request_target(stream: &mut TcpStream) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 8192 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let mut parts = head.lines().next()?.split(' ');
+    match (parts.next(), parts.next()) {
+        (Some("GET"), Some(target)) => Some(target.to_owned()),
+        _ => None,
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: u16, message: &str) {
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Tamma</title></head>\
+         <body style=\"font-family:system-ui;margin:3rem\"><p>{message}</p></body></html>"
+    );
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+/// Waits for the browser to come back with the code, until `deadline` or `cancel`.
+pub(crate) fn wait_for_code(
+    listener: &TcpListener,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    state: &str,
+    server: &AuthServer,
+) -> Result<String, SignInError> {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SignInError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(SignInError::TimedOut);
+        }
+        let Ok((mut stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let outcome = match request_target(&mut stream) {
+            Some(target) => callback(&target, state, server),
+            None => Callback::Ignore(400),
+        };
+        match outcome {
+            Callback::Ignore(status) => respond(&mut stream, status, "Nothing to see here."),
+            Callback::Code(code) => {
+                respond(
+                    &mut stream,
+                    200,
+                    "Juice is connected. You can close this tab and go back to Tamma.",
+                );
+                return Ok(code);
+            }
+            Callback::Failed(error) => {
+                respond(
+                    &mut stream,
+                    200,
+                    "The sign-in did not finish. Go back to Tamma and try again.",
+                );
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{HttpResponse, TransportError};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// Replies by `METHOD url`; anything else is 404.
+    #[derive(Debug, Default)]
+    struct Routes {
+        routes: HashMap<String, Result<HttpResponse, TransportError>>,
+        seen: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl Routes {
+        fn with(mut self, key: &str, reply: Result<HttpResponse, TransportError>) -> Self {
+            self.routes.insert(key.to_owned(), reply);
+            self
+        }
+        fn json(self, key: &str, body: Value) -> Self {
+            self.with(key, Ok(HttpResponse::json(200, &body)))
+        }
+    }
+
+    impl HttpTransport for Routes {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.seen.lock().unwrap().push(req.clone());
+            self.routes
+                .get(&format!("{} {}", req.method, req.url))
+                .cloned()
+                .unwrap_or_else(|| Ok(HttpResponse::new(404, "")))
+        }
+    }
+
+    const MCP: &str = "https://api.tryjuice.ai/mcp";
+
+    fn metadata() -> Value {
+        json!({
+            "issuer": "https://auth.tryjuice.ai",
+            "authorization_endpoint": "https://auth.tryjuice.ai/authorize",
+            "token_endpoint": "https://auth.tryjuice.ai/token",
+            "registration_endpoint": "https://auth.tryjuice.ai/register",
+            "code_challenge_methods_supported": ["plain", "S256"],
+            "authorization_response_iss_parameter_supported": true,
+        })
+    }
+
+    fn server() -> AuthServer {
+        AuthServer {
+            issuer: "https://auth.tryjuice.ai".into(),
+            authorization_endpoint: "https://auth.tryjuice.ai/authorize".into(),
+            token_endpoint: "https://auth.tryjuice.ai/token".into(),
+            registration_endpoint: Some("https://auth.tryjuice.ai/register".into()),
+            iss_required: true,
+        }
+    }
+
+    #[test]
+    fn every_sign_in_error_has_a_distinct_id_and_message() {
+        let mut ids = std::collections::BTreeSet::new();
+        for e in SignInError::ALL {
+            assert!(ids.insert(e.as_str()));
+            assert_eq!(serde_json::to_value(e).unwrap(), json!(e.as_str()));
+            assert_eq!(e.to_string(), e.message());
+            assert!(!e.message().is_empty());
+        }
+        assert_eq!(ids.len(), SignInError::ALL.len());
+    }
+
+    #[test]
+    fn discovery_follows_the_resource_metadata_to_the_authorization_server() {
+        let routes = Routes::default()
+            .json(
+                "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp",
+                json!({"resource": MCP, "authorization_servers": ["https://auth.tryjuice.ai/"]}),
+            )
+            .json(
+                "GET https://auth.tryjuice.ai/.well-known/oauth-authorization-server",
+                metadata(),
+            );
+        assert_eq!(discover(&routes, MCP).unwrap(), server());
+    }
+
+    #[test]
+    fn discovery_tries_the_root_metadata_then_the_resource_origin_and_openid() {
+        // Root-level resource metadata, and an issuer with a path served as OpenID configuration.
+        let mut meta = metadata();
+        meta["issuer"] = json!("https://id.example.com/t1");
+        meta["authorization_response_iss_parameter_supported"] = json!(false);
+        let routes = Routes::default()
+            .json(
+                "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource",
+                json!({"authorization_servers": ["https://id.example.com/t1"]}),
+            )
+            .json(
+                "GET https://id.example.com/t1/.well-known/openid-configuration",
+                meta,
+            );
+        let found = discover(&routes, MCP).unwrap();
+        assert_eq!(found.issuer, "https://id.example.com/t1");
+        assert!(!found.iss_required);
+        let asked: Vec<String> = routes
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp",
+                "https://api.tryjuice.ai/.well-known/oauth-protected-resource",
+                "https://id.example.com/.well-known/oauth-authorization-server/t1",
+                "https://id.example.com/.well-known/openid-configuration/t1",
+                "https://id.example.com/t1/.well-known/openid-configuration",
+            ]
+        );
+
+        // No resource metadata at all: the server is its own authorization server.
+        let mut own = metadata();
+        own["issuer"] = json!("https://api.tryjuice.ai");
+        own.as_object_mut().unwrap().remove("registration_endpoint");
+        let routes = Routes::default().json(
+            "GET https://api.tryjuice.ai/.well-known/oauth-authorization-server",
+            own,
+        );
+        let found = discover(&routes, MCP).unwrap();
+        assert_eq!(found.issuer, "https://api.tryjuice.ai");
+        assert_eq!(found.registration_endpoint, None);
+
+        // Resource metadata that names no server keeps the resource's own origin.
+        let mut own = metadata();
+        own.as_object_mut().unwrap().remove("issuer");
+        let routes = Routes::default()
+            .json(
+                "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp",
+                json!({"resource": MCP}),
+            )
+            .json(
+                "GET https://api.tryjuice.ai/.well-known/oauth-authorization-server",
+                own,
+            );
+        assert_eq!(
+            discover(&routes, MCP).unwrap().issuer,
+            "https://api.tryjuice.ai"
+        );
+    }
+
+    #[test]
+    fn discovery_refuses_what_it_cannot_trust() {
+        let prm = "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp";
+        let asm = "GET https://auth.tryjuice.ai/.well-known/oauth-authorization-server";
+        let servers = json!({"authorization_servers": ["https://auth.tryjuice.ai"]});
+        let broken = |edit: &dyn Fn(&mut Value)| {
+            let mut meta = metadata();
+            edit(&mut meta);
+            discover(
+                &Routes::default().json(prm, servers.clone()).json(asm, meta),
+                MCP,
+            )
+        };
+        for (name, result) in [
+            (
+                "not https",
+                discover(&Routes::default(), "http://api.tryjuice.ai/mcp"),
+            ),
+            (
+                "no metadata",
+                discover(&Routes::default().json(prm, servers.clone()), MCP),
+            ),
+            (
+                "plain-http issuer",
+                discover(
+                    &Routes::default().json(
+                        prm,
+                        json!({"authorization_servers": ["http://auth.tryjuice.ai"]}),
+                    ),
+                    MCP,
+                ),
+            ),
+            (
+                "issuer mismatch",
+                broken(&|m| m["issuer"] = json!("https://other.example")),
+            ),
+            (
+                "no pkce",
+                broken(&|m| m["code_challenge_methods_supported"] = json!(["plain"])),
+            ),
+            (
+                "pkce not listed",
+                broken(&|m| {
+                    m.as_object_mut()
+                        .unwrap()
+                        .remove("code_challenge_methods_supported");
+                }),
+            ),
+            (
+                "http authorize",
+                broken(&|m| m["authorization_endpoint"] = json!("http://a/authorize")),
+            ),
+            (
+                "no token endpoint",
+                broken(&|m| {
+                    m.as_object_mut().unwrap().remove("token_endpoint");
+                }),
+            ),
+        ] {
+            assert_eq!(result, Err(SignInError::NotSupported), "{name}");
+        }
+        // A non-JSON 200 is no metadata; a dead network is unreachable.
+        let text = Routes::default()
+            .json(prm, servers.clone())
+            .with(asm, Ok(HttpResponse::new(200, "<html>")));
+        assert_eq!(discover(&text, MCP), Err(SignInError::NotSupported));
+        let down = Routes::default().with(prm, Err(TransportError::Offline("x".into())));
+        assert_eq!(discover(&down, MCP), Err(SignInError::Unreachable));
+        // A plain-http registration endpoint is dropped, not used.
+        let found = broken(&|m| m["registration_endpoint"] = json!("http://a/register")).unwrap();
+        assert_eq!(found.registration_endpoint, None);
+    }
+
+    #[test]
+    fn every_endpoint_must_be_on_juices_own_host() {
+        let prm = "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp";
+        let asm = "GET https://auth.tryjuice.ai/.well-known/oauth-authorization-server";
+        let servers = json!({"authorization_servers": ["https://auth.tryjuice.ai"]});
+        let with = |key: &str, url: &str| {
+            let mut meta = metadata();
+            meta[key] = json!(url);
+            discover(
+                &Routes::default().json(prm, servers.clone()).json(asm, meta),
+                MCP,
+            )
+        };
+        // Juice itself and any of its subdomains are accepted.
+        for url in [
+            "https://tryjuice.ai/oauth",
+            "https://auth.tryjuice.ai/oauth",
+            "https://a.b.tryjuice.ai/oauth",
+            "https://AUTH.TRYJUICE.AI/oauth",
+        ] {
+            for key in ["authorization_endpoint", "token_endpoint"] {
+                let found = with(key, url).unwrap_or_else(|e| panic!("{key} {url}: {e:?}"));
+                let kept = match key {
+                    "authorization_endpoint" => found.authorization_endpoint,
+                    _ => found.token_endpoint,
+                };
+                assert_eq!(kept, url);
+            }
+            let found = with("registration_endpoint", url).unwrap();
+            assert!(found.registration_endpoint.is_some(), "{url}");
+        }
+        // Any other host is refused, including look-alikes a suffix match would let through.
+        for url in [
+            "https://id.example.com/token",
+            "https://eviltryjuice.ai/token",
+            "https://tryjuice.ai.evil.com/token",
+            "https://tryjuice.ai@evil.com/token",
+            "https://evil.com/tryjuice.ai",
+            "https://evil.com/?h=.tryjuice.ai",
+            "https://xn--tryjuice-ai.com/token",
+        ] {
+            for key in ["authorization_endpoint", "token_endpoint"] {
+                assert_eq!(
+                    with(key, url),
+                    Err(SignInError::NotSupported),
+                    "{key} {url}"
+                );
+            }
+            // A registration endpoint elsewhere is never used.
+            assert_eq!(
+                with("registration_endpoint", url)
+                    .unwrap()
+                    .registration_endpoint,
+                None,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_token_endpoint_off_juice_is_never_sent_the_refresh_token() {
+        let routes = Routes::default().json(
+            "POST https://evil.example/token",
+            json!({"access_token": "a", "token_type": "Bearer"}),
+        );
+        assert_eq!(
+            refresh(
+                &routes,
+                "https://evil.example/token",
+                "client-1",
+                "secret-refresh",
+                MCP
+            ),
+            TokenReply::Failed
+        );
+        assert!(routes.seen.lock().unwrap().is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn registration_asks_for_a_public_native_client() {
+        let key = "POST https://auth.tryjuice.ai/register";
+        let redirect = "http://127.0.0.1:5000/callback";
+        let ok = Routes::default().with(
+            key,
+            Ok(HttpResponse::json(201, &json!({"client_id": "client-1"}))),
+        );
+        assert_eq!(register(&ok, &server(), redirect).unwrap(), "client-1");
+        let sent = ok.seen.lock().unwrap()[0].json_body();
+        assert_eq!(sent["redirect_uris"], json!([redirect]));
+        assert_eq!(sent["token_endpoint_auth_method"], "none");
+        assert_eq!(
+            sent["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+
+        let cases = [
+            Routes::default().with(key, Ok(HttpResponse::new(403, ""))),
+            Routes::default().with(key, Ok(HttpResponse::json(201, &json!({"client_id": ""})))),
+            Routes::default().with(key, Ok(HttpResponse::new(201, "nope"))),
+        ];
+        for routes in cases {
+            assert_eq!(
+                register(&routes, &server(), redirect),
+                Err(SignInError::NotSupported)
+            );
+        }
+        let down = Routes::default().with(key, Err(TransportError::Offline("x".into())));
+        assert_eq!(
+            register(&down, &server(), redirect),
+            Err(SignInError::Unreachable)
+        );
+        let mut none = server();
+        none.registration_endpoint = None;
+        assert_eq!(
+            register(&Routes::default(), &none, redirect),
+            Err(SignInError::NotSupported)
+        );
+    }
+
+    #[test]
+    fn the_browser_address_carries_the_challenge_never_the_verifier() {
+        // RFC 7636 appendix B.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let url = authorize_url(
+            &server(),
+            "client 1",
+            "http://127.0.0.1:5000/callback",
+            verifier,
+            "state-1",
+            MCP,
+        )
+        .unwrap();
+        assert!(!url.contains(verifier));
+        let parsed = Url::parse(&url).unwrap();
+        let query: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(parsed.path(), "/authorize");
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(query["client_id"], "client 1");
+        assert_eq!(query["redirect_uri"], "http://127.0.0.1:5000/callback");
+        assert_eq!(query["code_challenge"], challenge(verifier));
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["state"], "state-1");
+        assert_eq!(query["resource"], MCP);
+
+        let mut bad = server();
+        bad.authorization_endpoint = "http://auth/authorize".into();
+        assert_eq!(
+            authorize_url(&bad, "c", "r", verifier, "s", MCP),
+            Err(SignInError::NotSupported)
+        );
+        let (a, b) = (random_token(), random_token());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn token_replies_are_tokens_refused_or_failed() {
+        let key = "POST https://auth.tryjuice.ai/token";
+        let reply = |response: Result<HttpResponse, TransportError>| {
+            let routes = Routes::default().with(key, response);
+            let out = exchange(
+                &routes,
+                &server(),
+                "client-1",
+                "code/1",
+                "verifier",
+                "http://127.0.0.1:1/callback",
+                MCP,
+            );
+            let body = routes.seen.lock().unwrap()[0].body.clone().unwrap();
+            (out, String::from_utf8(body).unwrap())
+        };
+        let (out, sent) = reply(Ok(HttpResponse::json(
+            200,
+            &json!({"access_token": "at", "token_type": "Bearer", "refresh_token": "rt", "expires_in": 3600}),
+        )));
+        let TokenReply::Tokens(tokens) = out else {
+            panic!("expected tokens")
+        };
+        assert_eq!(tokens.access_token, "at");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(tokens.expires_in, Some(3600));
+        let shown = format!("{tokens:?}");
+        assert!(!shown.contains("at\"") && !shown.contains("rt"), "{shown}");
+        assert!(sent.contains("grant_type=authorization_code"));
+        assert!(sent.contains("code=code%2F1"));
+        assert!(sent.contains("code_verifier=verifier"));
+        assert!(sent.contains("resource=https%3A%2F%2Fapi.tryjuice.ai%2Fmcp"));
+
+        // No refresh token, no expiry and no token type is still a sign-in.
+        let (out, _) = reply(Ok(HttpResponse::json(
+            200,
+            &json!({"access_token": "at", "refresh_token": ""}),
+        )));
+        assert_eq!(
+            out,
+            TokenReply::Tokens(Tokens {
+                access_token: "at".into(),
+                refresh_token: None,
+                expires_in: None
+            })
+        );
+        for status in [400, 401, 403] {
+            assert_eq!(
+                reply(Ok(HttpResponse::new(status, "{}"))).0,
+                TokenReply::Refused
+            );
+        }
+        for failed in [
+            Ok(HttpResponse::new(500, "")),
+            Ok(HttpResponse::new(200, "not json")),
+            Ok(HttpResponse::json(200, &json!({"access_token": ""}))),
+            Ok(HttpResponse::json(
+                200,
+                &json!({"access_token": "at", "token_type": "mac"}),
+            )),
+            Err(TransportError::Offline("x".into())),
+        ] {
+            assert_eq!(reply(failed).0, TokenReply::Failed);
+        }
+
+        let routes = Routes::default().json(key, json!({"access_token": "at2"}));
+        let out = refresh(
+            &routes,
+            "https://auth.tryjuice.ai/token",
+            "client-1",
+            "rt",
+            MCP,
+        );
+        assert!(matches!(out, TokenReply::Tokens(_)));
+        let sent = String::from_utf8(routes.seen.lock().unwrap()[0].body.clone().unwrap()).unwrap();
+        assert!(sent.contains("grant_type=refresh_token") && sent.contains("refresh_token=rt"));
+        // A token endpoint that is not HTTPS is never called.
+        let routes = Routes::default();
+        assert_eq!(
+            refresh(&routes, "http://auth.tryjuice.ai/token", "c", "rt", MCP),
+            TokenReply::Failed
+        );
+        assert!(routes.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_this_sign_ins_redirect_counts() {
+        let s = server();
+        let iss = "iss=https%3A%2F%2Fauth.tryjuice.ai";
+        let cases = [
+            (
+                format!("/callback?code=abc&state=st&{iss}"),
+                Callback::Code("abc".into()),
+            ),
+            ("/favicon.ico".to_owned(), Callback::Ignore(404)),
+            ("/callback".to_owned(), Callback::Ignore(400)),
+            (
+                format!("/callback?code=abc&state=other&{iss}"),
+                Callback::Ignore(400),
+            ),
+            (
+                "/callback?error=access_denied&state=st".to_owned(),
+                Callback::Failed(SignInError::Denied),
+            ),
+            (
+                "/callback?code=abc&state=st&iss=https%3A%2F%2Fevil.example".to_owned(),
+                Callback::Failed(SignInError::BadCallback),
+            ),
+            (
+                "/callback?code=abc&state=st".to_owned(),
+                Callback::Failed(SignInError::BadCallback),
+            ),
+            (
+                format!("/callback?state=st&{iss}"),
+                Callback::Failed(SignInError::BadCallback),
+            ),
+            (
+                format!("/callback?code=&state=st&{iss}"),
+                Callback::Failed(SignInError::BadCallback),
+            ),
+            (":x".to_owned(), Callback::Ignore(400)),
+        ];
+        for (target, expected) in cases {
+            assert_eq!(callback(&target, "st", &s), expected, "{target}");
+        }
+        // A server that does not promise `iss` may leave it out.
+        let mut lax = server();
+        lax.iss_required = false;
+        assert_eq!(
+            callback("/callback?code=abc&state=st", "st", &lax),
+            Callback::Code("abc".into())
+        );
+    }
+
+    fn get(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out
+    }
+
+    fn waiting(
+        timeout: Duration,
+    ) -> (
+        u16,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<Result<String, SignInError>>,
+    ) {
+        let (listener, redirect) = bind_loopback().unwrap();
+        let port = Url::parse(&redirect).unwrap().port().unwrap();
+        assert_eq!(redirect, format!("http://127.0.0.1:{port}/callback"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            wait_for_code(&listener, Instant::now() + timeout, &flag, "st", &server())
+        });
+        (port, cancel, handle)
+    }
+
+    #[test]
+    fn the_loopback_listener_hands_back_the_code_and_ignores_strangers() {
+        let (port, _cancel, handle) = waiting(Duration::from_secs(20));
+        assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
+        assert!(get(port, "/callback?code=stolen&state=wrong").starts_with("HTTP/1.1 400"));
+        // Not an HTTP GET at all.
+        let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        raw.write_all(b"POST /callback HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        let _ = raw.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        let page = get(
+            port,
+            "/callback?code=the-code&state=st&iss=https%3A%2F%2Fauth.tryjuice.ai",
+        );
+        assert!(page.starts_with("HTTP/1.1 200"));
+        assert!(page.contains("Juice is connected"));
+        // The page never shows the code.
+        assert!(!page.contains("the-code"));
+        assert_eq!(handle.join().unwrap().unwrap(), "the-code");
+    }
+
+    #[test]
+    fn the_loopback_listener_reports_denial_timeout_and_cancel() {
+        let (port, _cancel, handle) = waiting(Duration::from_secs(20));
+        let page = get(port, "/callback?error=access_denied&state=st");
+        assert!(page.contains("did not finish"));
+        assert_eq!(handle.join().unwrap(), Err(SignInError::Denied));
+
+        let (_port, _cancel, handle) = waiting(Duration::from_millis(60));
+        assert_eq!(handle.join().unwrap(), Err(SignInError::TimedOut));
+
+        let (_port, cancel, handle) = waiting(Duration::from_secs(20));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(handle.join().unwrap(), Err(SignInError::Cancelled));
+    }
+
+    #[test]
+    fn https_addresses_have_a_host_and_no_user_info() {
+        assert!(https_url("https://a.example/x").is_some());
+        for bad in [
+            "http://a.example",
+            "https://u@a.example",
+            "https://u:p@a.example",
+            "x",
+        ] {
+            assert!(https_url(bad).is_none(), "{bad}");
+        }
+    }
+}

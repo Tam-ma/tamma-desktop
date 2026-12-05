@@ -463,6 +463,125 @@ pub static TOOLS: &[ToolDef] = &[
         ],
         route: |_| "orc.tool.orc.ask.reply",
     },
+    // The designer's Juice tools (the Juice connector). The daemon holds the sign-in and decides
+    // each call by the caller's role and the project's automation level.
+    ToolDef {
+        name: "tamma_juice_get_account",
+        description: "Juice (design service, designer role only): read the account's credits, designs in progress and limits. Every answer has a `status` and a typed `outcome`; on `needs_you`, stop and ask the person instead of designing without Juice.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.juice.get_account",
+    },
+    ToolDef {
+        name: "tamma_juice_list_models",
+        description: "Juice (designer role only): list the design models the account can use.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.juice.list_models",
+    },
+    ToolDef {
+        name: "tamma_juice_list_generations",
+        description: "Juice (designer role only): list designs already made, newest first.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[Arg {name:"limit",description:"How many to return (1-100).",..LIMIT}, s("cursor","Where the previous page ended."), s("status","pending, processing, completed, failed or canceled.")],
+        route: |_| "orc.tool.juice.list_generations",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation",
+        description: "Juice (designer role only): read one design's status, title, progress and warnings.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_wait_for_generation",
+        description: "Juice (designer role only): wait until a design is finished. Outcome `timeout` means it is not done yet (call again); any other failure is how the design ended. Give `id`, or `ids` for up to 4.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[s("id","One design's id."), s("ids","Up to 4 design ids, comma-separated.")],
+        route: |_| "orc.tool.juice.wait_for_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_html",
+        description: "Juice (designer role only): get a finished design's page. It is saved in the project's designs folder (`path`) and returned as text (`html`). The page is the design direction: build from it and keep its look.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_html",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_download_url",
+        description: "Juice (designer role only): download a finished design's page into the project's designs folder and return where it is (`path`).",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_download_url",
+    },
+    ToolDef {
+        name: "tamma_juice_get_generation_share",
+        description: "Juice (designer role only): read a design's public link, if it has one.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.get_generation_share",
+    },
+    ToolDef {
+        name: "tamma_juice_create_generation",
+        description: "Juice (designer role only): ask Juice to make a design from a brief. Each design spends credits from the person's account, so the automation level may hold the call for their OK. Every answer has a `status` and a typed `outcome`; on `needs_you`, stop and ask the person instead of designing without Juice.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("prompt","The brief: what to design, for whom, and what any image or reference is for."), Arg {name:"count",description:"How many directions to make (1-4, default 1).",..LIMIT}, s("model","A model id from tamma_juice_list_models."), s("reference_ids","Up to 5 earlier design ids to build on, comma-separated."), s("images","Up to 4 https image links, separated by spaces.")],
+        route: |_| "orc.tool.juice.create_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_cancel_generation",
+        description: "Juice (designer role only): stop a design that is still being made.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.cancel_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_share_generation",
+        description: "Juice (designer role only): make a finished design readable by anyone who has the link. Needs the person's OK at most automation levels.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.share_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_unshare_generation",
+        description: "Juice (designer role only): turn off a design's public link.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.unshare_generation",
+    },
+    ToolDef {
+        name: "tamma_juice_delete_generation",
+        description: "Juice (designer role only): delete a design and its images from Juice for good. Always needs the person's OK.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[req("id", "The design's id, from tamma_juice_create_generation or tamma_juice_list_generations.")],
+        route: |_| "orc.tool.juice.delete_generation",
+    },
 ];
 
 fn valid_help_options(v: &Value) -> bool {
@@ -519,6 +638,8 @@ impl ToolDef {
             {
                 (1, 100)
             }
+            "limit" if self.name == "tamma_juice_list_generations" => (1, 100),
+            "count" => (1, 4),
             "interval_minutes" => (5, 1440),
             "in_minutes" => (1, 527_040),
             _ => (1, 1000),
@@ -576,7 +697,12 @@ impl ToolDef {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema(),
-            "annotations": {"readOnlyHint": self.read_only, "destructiveHint": false, "openWorldHint": false},
+            // Juice tools reach a service outside this computer, and one of them deletes for good.
+            "annotations": {
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.name == "tamma_juice_delete_generation",
+                "openWorldHint": JUICE_TOOLS.contains(&self.name),
+            },
         })
     }
 
@@ -798,6 +924,29 @@ const THREAD_READ_TOOLS: &[&str] = &[
     "tamma_thread_list",
 ];
 const TURN_ASK_TOOLS: &[&str] = &["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"];
+/// The designer's Juice tools. A workflow's design step has no agent token, only its turn's
+/// credential, so these are also offered to a turn-authenticated session; the daemon then
+/// checks the turn's role.
+const JUICE_TOOLS: &[&str] = &[
+    "tamma_juice_get_account",
+    "tamma_juice_list_models",
+    "tamma_juice_list_generations",
+    "tamma_juice_get_generation",
+    "tamma_juice_wait_for_generation",
+    "tamma_juice_get_generation_html",
+    "tamma_juice_get_generation_download_url",
+    "tamma_juice_get_generation_share",
+    "tamma_juice_create_generation",
+    "tamma_juice_cancel_generation",
+    "tamma_juice_share_generation",
+    "tamma_juice_unshare_generation",
+    "tamma_juice_delete_generation",
+];
+
+/// Tools a running turn may call with its turn credential when it has no agent token.
+fn turn_auth_tool(name: &str) -> bool {
+    TURN_ASK_TOOLS.contains(&name) || JUICE_TOOLS.contains(&name)
+}
 
 impl<C: ControlPlane> McpServer<C> {
     pub fn new(plane: C, policy: ToolPolicy) -> Self {
@@ -903,7 +1052,9 @@ impl<C: ControlPlane> McpServer<C> {
         if self.agent_token.is_none() {
             effective = effective.narrow(ToolPolicy::read_only());
             if self.has_turn_auth() {
-                effective = effective.with_from(&self.base_policy, TURN_ASK_TOOLS);
+                effective = effective
+                    .with_from(&self.base_policy, TURN_ASK_TOOLS)
+                    .with_from(&self.base_policy, JUICE_TOOLS);
             }
             if self.agent_session {
                 effective = effective.without(THREAD_READ_TOOLS);
@@ -996,11 +1147,7 @@ impl<C: ControlPlane> McpServer<C> {
         if def.needs_agent_token {
             if let Some(token) = &self.agent_token {
                 args["agent_token"] = json!(token);
-            } else if !matches!(
-                def.name,
-                "tamma_ask_orchestrator" | "tamma_ask_orchestrator_reply"
-            ) || !self.has_turn_auth()
-            {
+            } else if !turn_auth_tool(def.name) || !self.has_turn_auth() {
                 return rpc_result(
                     id,
                     tool_text(
@@ -1022,7 +1169,7 @@ impl<C: ControlPlane> McpServer<C> {
                 );
             }
         }
-        if TURN_ASK_TOOLS.contains(&def.name) {
+        if turn_auth_tool(def.name) {
             if let Some(turn_id) = &self.turn_id {
                 args["turn_id"] = json!(turn_id);
             }
@@ -1039,6 +1186,12 @@ impl<C: ControlPlane> McpServer<C> {
             } else {
                 args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
             }
+        } else if def.name == "tamma_juice_wait_for_generation" {
+            // Juice holds a wait open for up to two and a half minutes.
+            200_000
+        } else if JUICE_TOOLS.contains(&def.name) {
+            // One call to Juice, a sign-in renewal and, for a download, the page itself.
+            135_000
         } else if def.name == "tamma_ask_orchestrator" {
             // Orchestrator reply may invoke a chat model turn.
             120_000

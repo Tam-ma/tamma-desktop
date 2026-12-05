@@ -957,12 +957,12 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 311);
+        assert_eq!(m.actions.len(), 317);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 54);
+        assert_eq!(always_ask_count, 56);
 
         let locked: Vec<&str> = m
             .actions

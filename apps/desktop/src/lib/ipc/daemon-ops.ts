@@ -328,7 +328,13 @@ export type DaemonOp =
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }
   | { op: "decision_key_check" }
-  | { op: "decision_key_verify" };
+  | { op: "decision_key_verify" }
+  // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
+  | { op: "connector_juice_status" }
+  | { op: "connector_juice_sign_in_start" }
+  | { op: "connector_juice_sign_in_cancel" }
+  | { op: "connector_juice_key_set"; key: string }
+  | { op: "connector_juice_sign_out" };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

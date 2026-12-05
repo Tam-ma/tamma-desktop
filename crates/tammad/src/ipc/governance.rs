@@ -225,6 +225,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
             Some("manage or verify Fast-decisions credentials")
         }
+        // The Juice sign-in is the person's: an agent never connects, disconnects or reads
+        // how the sign-in stands. Agents reach Juice only through the governed designer tools.
+        m if m.starts_with("connector.juice.") => Some("manage the Juice sign-in"),
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
         // A paused Tamma AI run may be waiting to approve a push, a pull request or a merge:
         // an agent must never answer it, its own or another's.
@@ -925,6 +928,11 @@ mod tests {
             "decision.key.set",
             "decision.key.clear",
             "decision.key.verify",
+            "connector.juice.status",
+            "connector.juice.sign_in.start",
+            "connector.juice.sign_in.cancel",
+            "connector.juice.key.set",
+            "connector.juice.sign_out",
             "brain.workflow_consent",
             "brain.configure",
             "brain.run.respond",
