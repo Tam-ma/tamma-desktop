@@ -680,9 +680,14 @@ pub fn load_local(repo_root: &Path) -> LayerDoc {
     out
 }
 
+/// `<repo>/.tamma`, the folder that holds `local.toml`.
+pub fn local_dir(repo_root: &Path) -> PathBuf {
+    repo_root.join(".tamma")
+}
+
 /// `<repo>/.tamma/local.toml`.
 pub fn local_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".tamma").join("local.toml")
+    local_dir(repo_root).join("local.toml")
 }
 
 // ------------------------------------------------------------------ merge

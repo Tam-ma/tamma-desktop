@@ -268,8 +268,8 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
 
 /// Atomic write of `local.toml` (temp file + rename, `0600`).
 fn write_local(repo: &Path, doc: &Value) -> Result<()> {
-    let dir = repo.join(".tamma");
-    let path = dir.join("local.toml");
+    let dir = config::local_dir(repo);
+    let path = config::local_path(repo);
     std::fs::create_dir_all(&dir)?;
     let body = config::to_toml(doc).map_err(|e| {
         ThreadsError::invalid(format!("local config cannot be written as TOML: {e}"))

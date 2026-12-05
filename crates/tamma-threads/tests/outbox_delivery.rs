@@ -3,8 +3,16 @@
 use serde_json::json;
 use tamma_core::{EventFilter, Seq};
 use tamma_store::{EventQuery, Store, StoreConfig};
-use tamma_threads::events::{derived_uuid, ev, mark_delivered, pending, store_request};
+use tamma_threads::events::{
+    derived_uuid, ev, mark_delivered, pending, store_request, STORE_PRINCIPAL,
+};
 use tamma_threads::{db, store_sink};
+
+#[test]
+fn the_static_store_principal_is_a_valid_principal_id() {
+    // `store_request` relies on this to `expect` the parse.
+    assert!(tamma_core::PrincipalId::new(STORE_PRINCIPAL).is_ok());
+}
 
 #[test]
 fn redelivery_after_restart_leaves_one_matching_store_event() {
