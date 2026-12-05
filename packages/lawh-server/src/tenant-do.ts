@@ -8,6 +8,7 @@
 
 import { fail, json, readJson } from "./http.js";
 import { ID, newId } from "./ids.js";
+import { isTenantBlobKey } from "./r2-paths.js";
 import type { DurableObjectStateLike, LawhEnv, SqlRow, SqlValue } from "./runtime.js";
 
 export const INTERNAL_TENANT = "x-lawh-internal-tenant";
@@ -29,6 +30,8 @@ const SCHEMA = [
      state TEXT NOT NULL, PRIMARY KEY(page_id, version))`,
   `CREATE TABLE IF NOT EXISTS files (page_id TEXT NOT NULL, version INTEGER NOT NULL, path TEXT NOT NULL, r2_key TEXT NOT NULL,
      mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(page_id, version, path))`,
+  `CREATE INDEX IF NOT EXISTS files_r2_key ON files(r2_key)`,
+  `CREATE TABLE IF NOT EXISTS pending_blob_deletes (r2_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS decisions (decision_id TEXT PRIMARY KEY, page_id TEXT NOT NULL, key TEXT NOT NULL, question TEXT NOT NULL,
      options TEXT NOT NULL, answer_seq INTEGER NOT NULL DEFAULT 0, settled_option TEXT, UNIQUE(page_id, key))`,
   `CREATE TABLE IF NOT EXISTS answers (answer_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, account TEXT NOT NULL,
@@ -128,9 +131,17 @@ export class TenantDO {
       case "member_set":
         return this.memberSet(role, body);
       case "can_publish":
-        return rank(role) >= rank("manager") ? json({ ok: true }) : fail("NOT_FOUND");
+        return rank(role) >= rank("manager") ? json({ ok: true, pendingBlobDeletes: this.pendingBlobDeleteKeys(100) }) : fail("NOT_FOUND");
       case "publish":
         return this.publish(role, body);
+      case "uncommitted_keys":
+        return this.uncommittedKeys(tenant, body);
+      case "enqueue_blob_deletes":
+        return this.enqueueBlobDeletes(tenant, body);
+      case "pending_blob_deletes":
+        return this.pendingBlobDeletes(body);
+      case "ack_blob_deletes":
+        return this.ackBlobDeletes(tenant, body);
       case "page":
         return this.readPage(role, body);
       case "answer":
@@ -189,6 +200,7 @@ export class TenantDO {
         this.sql(`INSERT INTO files (page_id, version, path, r2_key, mime, size, sha256) VALUES (?, ?, ?, ?, ?, ?, ?)`,
           pageId, version, f["path"], f["r2Key"], f["mime"], f["size"], f["sha256"]);
       }
+      const resolvedDecisions = new Map<string, { key: string; question: string; options: string[] }>();
       for (const d of decisions) {
         if (typeof d !== "object" || d === null) continue;
         const spec = d as Record<string, unknown>;
@@ -196,6 +208,9 @@ export class TenantDO {
         const question = text(spec["question"], 500);
         const options = Array.isArray(spec["options"]) ? spec["options"].filter((o): o is string => typeof o === "string" && ID.test(o)) : [];
         if (!key || !question || options.length === 0) continue;
+        resolvedDecisions.set(key, { key, question, options });
+      }
+      for (const { key, question, options } of resolvedDecisions.values()) {
         const existingDecision = this.sql(
           `SELECT decision_id, settled_option FROM decisions WHERE page_id = ? AND key = ?`,
           pageId,
@@ -312,5 +327,89 @@ export class TenantDO {
     )[0];
     if (!r) return fail("NOT_FOUND");
     return json({ r2Key: str(r["r2_key"]), mime: str(r["mime"]), grantGeneration: this.grantGeneration, keyEpoch: Number(this.meta("key_epoch") ?? "1") });
+  }
+
+  private parseBlobKeys(tenant: string, raw: unknown): string[] | null {
+    if (!Array.isArray(raw)) return null;
+    const valid: string[] = [];
+    const seen = new Set<string>();
+    for (const k of raw) {
+      if (typeof k !== "string" || !isTenantBlobKey(tenant, k)) return null;
+      if (!seen.has(k)) {
+        seen.add(k);
+        valid.push(k);
+      }
+    }
+    return valid;
+  }
+
+  private committedKeySet(keys: readonly string[]): Set<string> {
+    const committed = new Set<string>();
+    const CHUNK = 50;
+    for (let i = 0; i < keys.length; i += CHUNK) {
+      const slice = keys.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.sql(`SELECT DISTINCT r2_key FROM files WHERE r2_key IN (${placeholders})`, ...slice);
+      for (const row of rows) committed.add(str(row["r2_key"]));
+    }
+    return committed;
+  }
+
+  private pendingBlobDeleteKeys(limit: number): string[] {
+    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    return this.sql(
+      `SELECT p.r2_key FROM pending_blob_deletes p
+       WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.r2_key = p.r2_key)
+       ORDER BY p.created_at, p.r2_key
+       LIMIT ?`,
+      capped,
+    ).map((r) => str(r["r2_key"]));
+  }
+
+  private uncommittedKeys(tenant: string, body: Record<string, unknown>): Response {
+    const valid = this.parseBlobKeys(tenant, body["keys"]);
+    if (!valid) return fail("BAD_REQUEST");
+    if (valid.length === 0) return json({ keys: [] });
+    const committed = this.committedKeySet(valid);
+    return json({ keys: valid.filter((k) => !committed.has(k)) });
+  }
+
+  private enqueueBlobDeletes(tenant: string, body: Record<string, unknown>): Response {
+    const valid = this.parseBlobKeys(tenant, body["keys"]);
+    if (!valid) return fail("BAD_REQUEST");
+    if (valid.length === 0) return json({ enqueued: 0 });
+    const now = this.deps.now();
+    const enqueued = this.state.storage.transactionSync(() => {
+      const committed = this.committedKeySet(valid);
+      let count = 0;
+      for (const k of valid) {
+        if (committed.has(k)) continue;
+        this.sql(`INSERT OR IGNORE INTO pending_blob_deletes (r2_key, created_at) VALUES (?, ?)`, k, now);
+        count += 1;
+      }
+      return count;
+    });
+    return json({ enqueued });
+  }
+
+  private pendingBlobDeletes(body: Record<string, unknown>): Response {
+    const rawLimit = body["limit"];
+    const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit) ? rawLimit : 100;
+    return json({ keys: this.pendingBlobDeleteKeys(limit) });
+  }
+
+  private ackBlobDeletes(tenant: string, body: Record<string, unknown>): Response {
+    const valid = this.parseBlobKeys(tenant, body["keys"]);
+    if (!valid) return fail("BAD_REQUEST");
+    if (valid.length === 0) return json({ deleted: 0 });
+    this.state.storage.transactionSync(() => {
+      const CHUNK = 50;
+      for (let i = 0; i < valid.length; i += CHUNK) {
+        const slice = valid.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(", ");
+        this.sql(`DELETE FROM pending_blob_deletes WHERE r2_key IN (${placeholders})`, ...slice);
+      }
+    });
+    return json({ deleted: valid.length });
   }
 }
