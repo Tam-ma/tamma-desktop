@@ -204,6 +204,24 @@ fn resolve_windows_program_files(
     None
 }
 
+fn chromium_in_applications(applications: &Path, excluded: &[PathBuf]) -> Option<PathBuf> {
+    for candidate in [
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "Chromium.app/Contents/MacOS/Chromium",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ] {
+        let p = applications.join(candidate);
+        if p.is_file() {
+            if let Some(allowed) = allowed_path(p, excluded) {
+                return Some(allowed);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_chromium_in_env(
     env: &[(String, String)],
     excluded: &[PathBuf],
@@ -211,19 +229,8 @@ fn resolve_chromium_in_env(
     is_macos: bool,
 ) -> Option<PathBuf> {
     if is_macos {
-        for candidate in [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
-                if let Some(allowed) = allowed_path(p, excluded) {
-                    return Some(allowed);
-                }
-            }
+        if let Some(p) = chromium_in_applications(Path::new("/Applications"), excluded) {
+            return Some(p);
         }
     }
     if is_windows {
@@ -365,7 +372,7 @@ pub async fn detect_system_tools(
         _ => CORE_SYSTEM_TOOLS.to_vec(),
     };
 
-    tokio::task::spawn_blocking(move || {
+    crate::ipc::spawn_blocking(move || {
         let env = live_env();
         let excluded = excluded_roots(&env);
         detect_system_tools_in_env(
@@ -674,3 +681,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "system_tool_lookup_tests.rs"]
+mod lookup_tests;
