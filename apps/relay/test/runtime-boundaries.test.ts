@@ -55,7 +55,7 @@ it("returns the default HTTP status for frame errors without a dedicated status"
 });
 
 // BUG: a zero-capacity registry retains the first bucket, exceeding its configured bound.
-it.fails("never retains an entry beyond a zero bucket limit", async () => {
+it("never retains an entry beyond a zero bucket limit", async () => {
   const { BucketRegistry } = await import("@tamma/saqr-relay/rate-limit");
   let registry: InstanceType<typeof BucketRegistry>;
   try {

@@ -228,3 +228,7 @@ mod tests {
         assert_eq!(row["workspace_mode"], "shared");
     }
 }
+
+#[cfg(test)]
+#[path = "handoff_host/tests/project_lifecycle.rs"]
+mod project_lifecycle;

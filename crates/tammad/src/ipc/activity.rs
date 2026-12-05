@@ -4379,4 +4379,5 @@ mod tests {
             );
         }
     }
+    mod decision_records;
 }

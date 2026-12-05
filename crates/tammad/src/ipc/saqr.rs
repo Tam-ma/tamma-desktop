@@ -1514,4 +1514,5 @@ mod tests {
         assert_eq!(reply["tool_results"][0]["proposal_id"], "prop-1");
         assert_eq!(reply["tool_results"][0]["flow_kind"], "adl.issue-to-pr");
     }
+    mod route_selection;
 }

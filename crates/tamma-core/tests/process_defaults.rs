@@ -1,0 +1,93 @@
+#![allow(clippy::unwrap_used)]
+use std::{path::PathBuf, process::Command};
+use tamma_core::StateRoot;
+
+#[test]
+fn default_state_root_uses_the_profile_or_reports_missing_home() {
+    const CASE: &str = "TAMMA_TEST_DEFAULT_STATE_ROOT_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        match case.as_str() {
+            "profile" => {
+                let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+                let root = StateRoot::resolve().unwrap();
+                assert_eq!(
+                    root.path(),
+                    std::fs::canonicalize(profile.join(".tamma")).unwrap()
+                );
+                assert!(root.logs_dir().is_dir());
+            }
+            "missing" => assert!(StateRoot::resolve()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot determine home directory")),
+            _ => panic!("unexpected case"),
+        }
+        return;
+    }
+    let profile = tempfile::tempdir().unwrap();
+    for case in ["profile", "missing"] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "default_state_root_uses_the_profile_or_reports_missing_home",
+        ])
+        .env(CASE, case)
+        .env_remove("TAMMA_HOME")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE");
+        if case == "profile" {
+            cmd.env("USERPROFILE", profile.path());
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn preparing_a_child_without_a_cached_path_prefers_its_last_path_entry() {
+    use tamma_core::tool_path::{apply_to_vars, sanitize};
+    let bin = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+    } else {
+        PathBuf::from("/usr/bin")
+    };
+    let last = bin.to_string_lossy().into_owned();
+    let mut vars = vec![
+        ("PATH".into(), "relative".into()),
+        ("KEEP".into(), "yes".into()),
+        ("Path".into(), last.clone()),
+    ];
+    apply_to_vars(&mut vars);
+    assert_eq!(
+        vars,
+        [
+            ("KEEP".into(), "yes".into()),
+            ("PATH".into(), sanitize(&last))
+        ]
+    );
+}
+
+#[test]
+fn manager_folders_use_the_resolvers_xdg_setting_for_mise() {
+    use tamma_core::tool_path::Resolver;
+    let dir = tempfile::tempdir().unwrap();
+    let resolver = Resolver {
+        inherited: None,
+        home: None,
+        shell: None,
+        npm_prefix: None,
+        excluded: vec![],
+        shell_env: vec![],
+        timeout: std::time::Duration::ZERO,
+        registry: None,
+        windows: None,
+        manager_vars: vec![("XDG_DATA_HOME", dir.path().to_string_lossy().into_owned())],
+    };
+    assert!(resolver
+        .known_dirs()
+        .contains(&dir.path().join("mise/shims")));
+}

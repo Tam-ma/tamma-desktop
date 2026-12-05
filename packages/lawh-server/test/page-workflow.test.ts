@@ -112,7 +112,7 @@ it("serves the signed entry point of an accepted mixed-case index upload", async
 });
 
 // BUG: updating the options on a settled decision leaves its removed option in the page read model.
-it.fails("keeps the effective answer and the reader's vote consistent with the published options", async () => {
+it("keeps the effective answer and the reader's vote consistent with the published options", async () => {
   const { request, h } = await setup();
   const readDecision = async () => (await (await request("editor", page)).json()).decisions[0];
   const { decisionId } = await readDecision();
@@ -128,7 +128,7 @@ it.fails("keeps the effective answer and the reader's vote consistent with the p
 });
 
 // BUG: rollback of the SQLite publication transaction leaves the staged R2 file behind.
-it.fails("preserves only committed blobs after SQLite rolls back a new version", async () => {
+it("preserves only committed blobs after SQLite rolls back a new version", async () => {
   const { request, h } = await setup();
   const original = [...h.r2.objects.keys()];
   h.tenants.states.get("work")!.sql.db.exec(

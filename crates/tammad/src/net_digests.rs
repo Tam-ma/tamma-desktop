@@ -445,3 +445,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "net_digests/tests/git_config.rs"]
+mod git_config_tests;
