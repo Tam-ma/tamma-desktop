@@ -764,9 +764,16 @@ mod tests {
     #[test]
     fn claude_limit_notices_are_out_of_quota() {
         crate::limits::set_local_zone_name(Some("America/New_York"));
+        // Yearless reset dates resolve relative to wall-clock time; keep the fixture in the future.
+        let future = time::OffsetDateTime::now_utc() + time::Duration::days(3);
+        let month = &future.month().to_string()[..3];
+        let weekly_notice = format!(
+            "You\u{2019}ve hit your weekly limit \u{b7} resets {month} {}, 4:59am",
+            future.day()
+        );
         for text in [
             "You've hit your limit \u{b7} resets 5am (America/New_York)",
-            "You\u{2019}ve hit your weekly limit \u{b7} resets Dec 5, 4:59am",
+            weekly_notice.as_str(),
             "You're out of extra usage \u{b7} resets 3pm",
             "Claude AI usage limit reached|1890000000",
             "5-hour limit reached \u{2219} resets 3pm",

@@ -104,6 +104,23 @@ pub(crate) async fn dispatch(
             "threads are unavailable: thread state failed to open at daemon start",
         )
     })?;
+    if matches!(
+        method,
+        "thread.messages" | "thread.get" | "thread.list" | "thread.tree"
+    ) {
+        let has_token = raw
+            .as_ref()
+            .and_then(|v| v.get("agent_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty());
+        if !has_token && super::governance::peer_is_agent(state, peer).await {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "agent sessions must present a valid agent_token to read threads",
+            )
+            .with_data(json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
+        }
+    }
     let changes_config = matches!(
         method,
         "config.set_local" | "config.reset_section" | "project.jev_reasoning.set"

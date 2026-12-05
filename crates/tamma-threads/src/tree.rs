@@ -108,6 +108,10 @@ pub(crate) const NEXT_TURN_START: &str = "next_turn_start";
 pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
 
 impl ThreadRow {
+    pub(crate) fn from_row_pub(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row(r)
+    }
+
     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
         let options: String = r.get(12)?;
         Ok(ThreadRow {
@@ -510,6 +514,8 @@ struct CreateParams {
 #[serde(deny_unknown_fields)]
 struct IdParams {
     thread_id: String,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,6 +529,8 @@ struct ListParams {
     work_state: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -860,6 +868,20 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let limit = i64::from(p.limit.unwrap_or(200).clamp(1, 1000));
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            let effective_project = if let Some(project_id) = caller_project {
+                if p.project_id
+                    .as_deref()
+                    .is_some_and(|claimed| claimed != project_id)
+                {
+                    return Err(ThreadsError::denied(
+                        "agents can only list threads in their own project",
+                    ));
+                }
+                Some(project_id)
+            } else {
+                p.project_id
+            };
             let mut stmt = c.prepare(&format!(
                 "SELECT {THREAD_COLS} FROM threads
                  WHERE (?1 IS NULL OR project_id = ?1)
@@ -869,7 +891,7 @@ impl Threads {
             ))?;
             let rows = stmt
                 .query_map(
-                    params![p.project_id, p.root_thread_id, p.work_state, limit],
+                    params![effective_project, p.root_thread_id, p.work_state, limit],
                     ThreadRow::from_row,
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -887,13 +909,32 @@ impl Threads {
 
     pub(crate) fn thread_get(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
-        self.read(|c| thread_detail(c, &p.thread_id))
+        self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            if let Some(ref project_id) = caller_project {
+                let row = load_thread(c, &p.thread_id)?;
+                if row.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
+            thread_detail(c, &p.thread_id)
+        })
     }
 
     pub(crate) fn thread_tree(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
             let start = load_thread(c, &p.thread_id)?;
+            if let Some(ref project_id) = caller_project {
+                if start.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             fn node(c: &Connection, row: &ThreadRow) -> Result<Value> {
                 let kids = children(c, &row.thread_id)?;
                 let mut v = json!({
@@ -923,6 +964,13 @@ impl Threads {
             } else {
                 load_thread(c, &start.root_thread_id)?
             };
+            if let Some(ref project_id) = caller_project {
+                if root.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             let count: i64 = c.query_row(
                 "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1",
                 [&root.thread_id],

@@ -151,6 +151,12 @@
       "locked": false
     },
     {
+      "about": "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply.",
+      "id": "orc.ask",
+      "level": 15,
+      "locked": false
+    },
+    {
       "about": "Search the web.",
       "id": "web.search",
       "level": 15,

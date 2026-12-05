@@ -341,6 +341,10 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         "brain.device.register" => Some("link this device to Tamma AI"),
         "brain.device.revoke" => Some("unlink a Tamma AI device"),
         "brain.auth.enroll_test_seat" => Some("enroll a Tamma AI test seat"),
+        // `orc.chat` is the person's conversation with the Orchestrator; agents must use
+        // `tamma_ask_orchestrator` (`orc.tool.orc.ask` / `orc.agent.request`), never impersonate
+        // the person or post into another project's chat.
+        "orc.chat" => Some("send chat messages as the person"),
         "workflow.start" => Some("start work directly"),
         "schedule.create" => Some("schedule work"),
         _ => None,

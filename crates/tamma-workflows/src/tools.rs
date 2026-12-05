@@ -188,6 +188,20 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         step: "Start work on the issue",
         description: "Take on an issue: read it, check it is clear, give an up-front verdict in chat and on the issue, and start work unless the person is needed first. Args: issue.",
     },
+    BuiltinTool {
+        name: "chat.history",
+        action_id: "tool:chat.history",
+        read_only: true,
+        step: "Read project chat history",
+        description: "Read this project's chat history between the person and Tamma, newest first. Args: before_seq (optional cursor), limit (1-100, default 50).",
+    },
+    BuiltinTool {
+        name: "thread.history",
+        action_id: "tool:thread.history",
+        read_only: true,
+        step: "Read thread history",
+        description: "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in this project. Omit thread_id or set predecessor=true to read your predecessor/parent thread. Args: thread_id, predecessor, workflow_id, before_ordinal, limit (1-100, default 50).",
+    },
 ];
 
 /// The built-in tool called `name`.
@@ -418,6 +432,35 @@ struct CancelArgs {
     watch_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatHistoryArgs {
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadHistoryArgs {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    predecessor: Option<bool>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    before_ordinal: Option<i64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+const DEFAULT_HISTORY_LIMIT: usize = 50;
+const MAX_HISTORY_LIMIT: usize = 100;
+const CHAT_MESSAGE_BUDGET: usize = 16 * 1024;
+const HISTORY_PAGE_BUDGET: usize = 192 * 1024;
+
 /// Arguments validated against the tool's closed schema.
 #[derive(Debug)]
 enum Planned {
@@ -432,6 +475,17 @@ enum Planned {
     Limits,
     Switch(Box<ProviderSwitchArgs>),
     Models(ModelsArgs),
+    ChatHistory {
+        before_seq: Option<i64>,
+        limit: usize,
+    },
+    ThreadHistory {
+        thread_id: Option<String>,
+        predecessor: bool,
+        workflow_id: Option<String>,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    },
 }
 
 impl Planned {
@@ -445,7 +499,12 @@ impl Planned {
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
             Planned::Switch(args) => args.thread_id.clone().or_else(|| args.workflow_id.clone()),
-            Planned::List | Planned::Limits | Planned::Models(_) | Planned::IssueFind(_) => None,
+            Planned::ThreadHistory { thread_id, .. } => thread_id.clone(),
+            Planned::List
+            | Planned::Limits
+            | Planned::Models(_)
+            | Planned::IssueFind(_)
+            | Planned::ChatHistory { .. } => None,
         }
     }
 
@@ -769,6 +828,75 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
         "watch.cancel" => {
             let a: CancelArgs = parse(args)?;
             Planned::Cancel(a.watch_id)
+        }
+        "chat.history" => {
+            let a: ChatHistoryArgs = parse(args)?;
+            if let Some(seq) = a.before_seq {
+                if seq <= 0 {
+                    return Err(WorkflowError::invalid("`before_seq` must be positive"));
+                }
+            }
+            let limit = match a.limit {
+                None => DEFAULT_HISTORY_LIMIT,
+                Some(n) if (1..=MAX_HISTORY_LIMIT as u64).contains(&n) => n as usize,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_HISTORY_LIMIT}"
+                    )))
+                }
+            };
+            Planned::ChatHistory {
+                before_seq: a.before_seq,
+                limit,
+            }
+        }
+        "thread.history" => {
+            let a: ThreadHistoryArgs = parse(args)?;
+            if let Some(ord) = a.before_ordinal {
+                if ord <= 0 {
+                    return Err(WorkflowError::invalid("`before_ordinal` must be positive"));
+                }
+            }
+            let thread_id = match a.thread_id {
+                Some(id) => {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        crate::service::stable_id("thread_id", trimmed)?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+            let workflow_id = match a.workflow_id {
+                Some(id) => {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        crate::service::stable_id("workflow_id", trimmed)?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+            let limit = match a.limit {
+                None => DEFAULT_HISTORY_LIMIT as u32,
+                Some(n) if (1..=MAX_HISTORY_LIMIT as u64).contains(&n) => n as u32,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_HISTORY_LIMIT}"
+                    )))
+                }
+            };
+            Planned::ThreadHistory {
+                thread_id,
+                predecessor: a.predecessor.unwrap_or(false),
+                workflow_id,
+                before_ordinal: a.before_ordinal,
+                limit,
+            }
         }
         other => return Err(WorkflowError::invalid(format!("unknown tool `{other}`"))),
     })
@@ -1395,7 +1523,210 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"accounts": accounts}))?;
                 Ok(out)
             }
+            Planned::ChatHistory { before_seq, limit } => {
+                let out = self.chat_history_page(project_id, before_seq, limit)?;
+                let count = out["messages"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"count": count}))?;
+                Ok(out)
+            }
+            Planned::ThreadHistory {
+                thread_id,
+                predecessor,
+                workflow_id,
+                before_ordinal,
+                limit,
+            } => {
+                let out = self.thread_history_page(
+                    caller,
+                    thread_id,
+                    predecessor,
+                    workflow_id,
+                    before_ordinal,
+                    limit,
+                )?;
+                let count = out["messages"].as_array().map_or(0, Vec::len);
+                let found = out["found"].as_bool().unwrap_or(false);
+                self.tool_event(caller, tool, json!({"found": found, "count": count}))?;
+                Ok(out)
+            }
         }
+    }
+
+    /// Reads one project-scoped page of conversational `orc_messages` (`channel = 'chat'`),
+    /// newest first, with every message redacted and bounded. Excludes internal proposal and
+    /// control rows (`start.proposal`, `tool.result`, etc.). Never accepts a caller-supplied project.
+    fn chat_history_page(
+        &self,
+        project_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let fetch_limit = i64::try_from(limit + 1).unwrap_or(101);
+        let cursor = before_seq.unwrap_or(i64::MAX);
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT seq, message_id, direction, kind, body, created_at
+                 FROM orc_messages
+                 WHERE project_id = ?1
+                   AND channel = 'chat'
+                   AND kind IN ('user', 'orc', 'reply', 'orc.unavailable')
+                   AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![project_id, cursor, fetch_limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            let mut messages = Vec::new();
+            let mut size = 0usize;
+            let mut has_more = false;
+            for row in rows {
+                let (seq, message_id, direction, kind, raw_body, created_at) = row?;
+                if messages.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                let text = extract_chat_text(&raw_body);
+                let item = tamma_core::redact::scrub_history_json(
+                    json!({
+                        "seq": seq,
+                        "message_id": message_id,
+                        "direction": direction,
+                        "kind": kind,
+                        "text": text,
+                        "created_at": created_at,
+                    }),
+                    CHAT_MESSAGE_BUDGET,
+                );
+                size += serde_json::to_vec(&item)?.len();
+                if size > HISTORY_PAGE_BUDGET && !messages.is_empty() {
+                    has_more = true;
+                    break;
+                }
+                messages.push(item);
+            }
+            let next_before_seq = if has_more {
+                messages.last().and_then(|m| m["seq"].as_i64())
+            } else {
+                None
+            };
+            Ok(json!({
+                "project_id": project_id,
+                "messages": messages,
+                "next_before_seq": next_before_seq,
+            }))
+        })
+    }
+
+    /// Reads a project-scoped full thread transcript plus any matching provider-switch
+    /// lineage for the same project.
+    fn thread_history_page(
+        &self,
+        caller: &ToolCaller,
+        thread_id: Option<String>,
+        predecessor: bool,
+        workflow_id: Option<String>,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    ) -> Result<Value> {
+        let project_id = caller.project_id().to_owned();
+        let caller_thread_id = match caller {
+            ToolCaller::Agent { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        };
+        if let Some(ref wf_id) = workflow_id {
+            let owner = self.read(|c| crate::orc::agent::workflow_project(c, wf_id))?;
+            if owner.as_deref() != Some(project_id.as_str()) {
+                return Err(WorkflowError::new(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "workflow does not belong to this project",
+                ));
+            }
+        }
+        let mut out = if let Some(source) = self.thread_history_source() {
+            source.thread_history(&ThreadHistoryQuery {
+                project_id: project_id.clone(),
+                caller_thread_id: caller_thread_id.clone(),
+                thread_id,
+                predecessor,
+                before_ordinal,
+                limit,
+            })?
+        } else {
+            json!({
+                "project_id": project_id,
+                "found": false,
+                "reason": "thread history is unavailable",
+                "thread": Value::Null,
+                "messages": [],
+                "next_before_ordinal": Value::Null,
+            })
+        };
+        let lineage = self.resolve_project_lineage(
+            &project_id,
+            workflow_id.as_deref(),
+            out["thread"]["thread_id"].as_str(),
+            out["thread"]["root_workflow_id"].as_str(),
+            caller_thread_id.as_deref(),
+        )?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("provider_lineage".into(), lineage.unwrap_or(Value::Null));
+        }
+        Ok(out)
+    }
+
+    fn resolve_project_lineage(
+        &self,
+        project_id: &str,
+        explicit_workflow_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        target_root_workflow_id: Option<&str>,
+        caller_thread_id: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let Some(hub) = self.cfg.ports.hub.as_ref() else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(wf_id) = explicit_workflow_id {
+            candidates.push(wf_id.to_owned());
+        }
+        if let Some(tid) = target_thread_id {
+            candidates.push(tid.to_owned());
+        }
+        if let Some(rw) = target_root_workflow_id {
+            if self
+                .read(|c| crate::orc::agent::workflow_project(c, rw))?
+                .as_deref()
+                == Some(project_id)
+            {
+                candidates.push(rw.to_owned());
+            }
+        }
+        if let Some(ctid) = caller_thread_id {
+            // Only fall back to caller_thread_id as a workflow route if it belongs to this
+            // project (either as a workflow row or as the agent's own verified thread).
+            let owns_workflow = self
+                .read(|c| crate::orc::agent::workflow_project(c, ctid))?
+                .as_deref()
+                == Some(project_id);
+            if owns_workflow || target_thread_id.is_none() {
+                candidates.push(ctid.to_owned());
+            }
+        }
+        for key in candidates {
+            if let Some(lineage) = hub.lineage_for_project(project_id, &key) {
+                if !lineage.runs.is_empty() || !lineage.handoffs.is_empty() {
+                    return Ok(Some(format_provider_lineage(&lineage)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Metadata-only record of a completed tool call.
@@ -1459,6 +1790,92 @@ impl LimitsSource for NoLimits {
     fn limits(&self, _project_id: &str) -> Value {
         json!({"accounts": []})
     }
+}
+
+/// Parameters for reading one project-scoped thread transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadHistoryQuery {
+    /// Caller's project (always derived from [`ToolCaller`], never from tool arguments).
+    pub project_id: String,
+    /// Calling agent's own thread id (`None` for the Orchestrator or a person).
+    pub caller_thread_id: Option<String>,
+    /// Target thread id in `project_id`; omitted or `predecessor == true` resolves the
+    /// caller's predecessor/parent thread.
+    pub thread_id: Option<String>,
+    pub predecessor: bool,
+    pub before_ordinal: Option<i64>,
+    pub limit: u32,
+}
+
+/// Read-only port from [`Workflows`] into the thread store (`tamma-threads`) for full,
+/// project-scoped thread transcripts and predecessor lineage.
+pub trait ThreadHistorySource: Send + Sync + std::fmt::Debug {
+    fn thread_history(&self, query: &ThreadHistoryQuery) -> Result<Value>;
+}
+
+/// Extracts and redacts message text from an `orc_messages.body` JSON string.
+pub(crate) fn extract_chat_text(raw_body: &str) -> String {
+    let parsed: Value = serde_json::from_str(raw_body).unwrap_or_else(|_| json!(raw_body));
+    let raw = match parsed.get("text").and_then(Value::as_str) {
+        Some(t) => t.to_owned(),
+        None => {
+            let safe = tamma_core::redact::scrub_history_json(parsed, CHAT_MESSAGE_BUDGET);
+            match safe {
+                Value::String(s) => s,
+                other => other.to_string(),
+            }
+        }
+    };
+    tamma_core::redact::sanitize_history_text(&raw, CHAT_MESSAGE_BUDGET)
+}
+
+/// Redacted, bounded view of a [`tamma_providers::handoff::Lineage`] (never includes private
+/// native provider thread handles).
+fn format_provider_lineage(lineage: &tamma_providers::handoff::Lineage) -> Value {
+    let runs: Vec<Value> = lineage
+        .runs
+        .iter()
+        .rev()
+        .take(50)
+        .map(|r| {
+            json!({
+                "ordinal": r.ordinal,
+                "instance_id": r.instance_id,
+                "model": r.model,
+                "input": tamma_core::redact::sanitize_history_text(&r.input, 2048),
+                "output": tamma_core::redact::sanitize_history_text(&r.output, 4096),
+                "at_ms": r.at_ms,
+                "handoff_id": r.handoff_id,
+            })
+        })
+        .collect();
+    let handoffs: Vec<Value> = lineage
+        .handoffs
+        .iter()
+        .rev()
+        .take(20)
+        .map(|h| {
+            json!({
+                "handoff_id": h.handoff_id,
+                "target_instance_id": h.target_instance_id,
+                "strategy": h.strategy,
+                "covered_runs": h.covered_runs,
+                "through_ordinal": h.through_ordinal,
+                "summary": tamma_core::redact::sanitize_history_text(&h.summary, 8192),
+                "status": h.status,
+                "created_at_ms": h.created_at_ms,
+            })
+        })
+        .collect();
+    tamma_core::redact::scrub_history_json(
+        json!({
+            "workflow_id": lineage.workflow_id,
+            "branch_generation": lineage.branch_generation,
+            "runs": runs,
+            "handoffs": handoffs,
+        }),
+        8192,
+    )
 }
 
 /// The set of action ids the toolset uses (one per tool).

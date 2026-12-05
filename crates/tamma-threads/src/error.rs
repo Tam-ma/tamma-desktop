@@ -113,6 +113,10 @@ impl ThreadsError {
         Self::coded(ErrorCode::Conflict, stable, message)
     }
 
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self::coded(ErrorCode::InvalidRequest, codes::SCOPE, message)
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
     }

@@ -54,11 +54,15 @@ A pure-Rust MCP stdio server: JSON-RPC 2.0, one message per line, with `initiali
 | Tool | Daemon method | Access |
 |---|---|---|
 | `tamma_workflow_status` | `workflow.status` (with `workflow_id`) / `workflow.list` | Read |
-| `tamma_thread_list` | `thread.list` | Read |
-| `tamma_thread_read` | `thread.get` | Read |
-| `tamma_thread_messages` | `thread.messages` | Read; paged transcript with sender provenance |
+| `tamma_thread_list` | `thread.list` | Read (project-scoped when `agent_token` is present) |
+| `tamma_thread_read` | `thread.get` | Read (project-scoped when `agent_token` is present) |
+| `tamma_thread_messages` | `thread.messages` | Read; paged, secret-scrubbed transcript (project-scoped when `agent_token` is present) |
 | `tamma_thread_send` | `thread.send` | Agent write; `auto`, `queue` or `steer` |
 | `tamma_thread_wait` | `thread.wait` | Agent long-poll; `readOnlyHint: true` |
+| `tamma_chat_history` | `orc.tool.chat.history` | Agent read (`data.read`, level 1); own-project Orchestrator ↔ person chat history |
+| `tamma_thread_history` | `orc.tool.thread.history` | Agent read (`data.read`, level 1); own-project full thread/predecessor transcript + provider lineage |
+| `tamma_ask_orchestrator` | `orc.tool.orc.ask` | Agent read (`orc.ask`, level 15); ask the project's Orchestrator mid-work |
+| `tamma_ask_orchestrator_reply` | `orc.tool.orc.ask.reply` | Agent long-poll (`orc.ask`, level 15); check/wait for reply to a prior ask |
 | `tamma_document_list` | `document.list` | Read |
 | `tamma_provider_status` | `provider.account.status` (with `instance_id`) / `provider.account.list` | Read |
 | `tamma_providers_models` | `orc.tool.providers.models` | Project-scoped read with an agent token |
@@ -67,15 +71,15 @@ A pure-Rust MCP stdio server: JSON-RPC 2.0, one message per line, with `initiali
 
 ### Tool profiles and turn injection
 
-`ToolPolicy::read_only()` exposes tools that do not need an agent token, including `tamma_thread_messages`. `ToolPolicy::agent()` also exposes agent-token tools, including `tamma_thread_send`, `tamma_thread_wait`, and the project-scoped model and limit tools. Every tool has `destructiveHint: false` and `openWorldHint: false`.
+`ToolPolicy::read_only()` exposes the tools that do not require an agent token, including `tamma_thread_messages`, `tamma_thread_read`, and `tamma_thread_list`. `ToolPolicy::agent()` adds the credentialed tools (`tamma_thread_send`, `tamma_thread_wait`, `tamma_chat_history`, `tamma_thread_history`, `tamma_ask_orchestrator`, `tamma_ask_orchestrator_reply`, `tamma_providers_models`, `tamma_providers_limits`, and the built-in issue/watch/git tools). Every tool has `destructiveHint: false` and `openWorldHint: false`.
 
-Even with the `agent` policy, `McpServer` narrows the effective set to `read_only` when no nonempty agent token is available. For tools that require it, the server adds the token as `agent_token` when it calls the daemon.
+The credential is a second gate. Even with the `agent` policy, `McpServer` narrows the effective set to `read_only` when no nonempty agent token is available. Credentialed tools are then neither listed nor callable. When an agent token is present, `McpServer` injects it as `agent_token` on every credentialed tool AND automatically on `tamma_thread_messages`, `tamma_thread_read`, and `tamma_thread_list` so the daemon enforces strict project scoping on every thread read; `agent_token` is never exposed as an MCP argument to the model. When `TAMMA_TURN_ID` is set, `McpServer` also injects `turn_id` on `tamma_ask_orchestrator` and `tamma_ask_orchestrator_reply` (falling back to `agent_token` session binding when `TAMMA_TURN_ID` is absent).
 
 For a thread attempt, `begin_attempt` mints a token only when `agents.messaging.enabled` is true. The thread provider clones the default `tamma` server and adds that token when present. If the server has no explicit `--tools`, it adds `--tools agent` with a token and `--tools read_only` without one. A configured explicit tool list is preserved.
 
 `--tools` accepts `read_only`, `agent`, or a comma-separated tool allowlist. `all` is an alias for `read_only`. With no flag, `TAMMA_MCP_TOOLS` selects the policy and otherwise defaults to `read_only`. When both the flag and environment variable are present, their policies are intersected. Disabled tools are neither listed nor callable, and every argument is validated against a per-tool allowlist before the daemon call.
 
-Normal daemon calls have a 30-second IPC deadline. Live model discovery has a 120-second deadline because it can probe multiple accounts. `tamma_thread_wait` uses its requested `timeout_ms` (default 120,000, capped at 600,000) plus 10 seconds. Send and wait are not retried after a dropped connection, because delivery or the wait may already have started.
+Normal daemon calls have a 30-second IPC deadline. Live model discovery (`tamma_providers_models`) and `tamma_ask_orchestrator` use a 120-second deadline because they can probe multiple accounts or invoke the Orchestrator's chat model. `tamma_thread_wait` uses its requested `timeout_ms` (default 120,000, capped at 600,000) plus 10 seconds, and `tamma_ask_orchestrator_reply` uses `timeout_ms + 10s` when `timeout_ms > 0` (else 30 seconds). Send, wait, and ask calls are not retried after a dropped connection.
 
 ### Private agent-token transport
 

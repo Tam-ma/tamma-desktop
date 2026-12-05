@@ -218,6 +218,8 @@ const BUILTIN_ACTIVITY: Record<string, string> = {
   "watch.cancel": "cancelled a watcher",
   "providers.limits": "checked account limits",
   "providers.models": "checked available models",
+  "chat.history": "read project chat history",
+  "thread.history": "read thread history",
 };
 for (const [tool, did] of Object.entries(BUILTIN_ACTIVITY)) TOOL_ACTIVITY[tool] = `Tamma ${did}`;
 

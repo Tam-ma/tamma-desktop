@@ -474,6 +474,8 @@ match    = [
             "mcp__tamma__tamma_*_read",
             "mcp__tamma__tamma_*_status",
             "mcp__tamma__tamma_thread_messages",
+            "mcp__tamma__tamma_chat_history",
+            "mcp__tamma__tamma_thread_history",
             "mcp__tamma__tamma_providers_limits",
             "mcp__tamma__tamma_providers_models",
             "tool(document_get)",
@@ -495,6 +497,8 @@ aliases  = [
             "tool:watch.list",
             "tool:providers.limits",
             "tool:providers.models",
+            "tool:chat.history",
+            "tool:thread.history",
         ]
 
 [[action]]
@@ -900,6 +904,23 @@ aliases  = [
             "agent-action:write-runbook",
             "agent-action:write-user-docs",
         ]
+
+[[action]]
+id       = "orc.ask"
+level    = 15
+about    = "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply."
+examples = ["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"]
+match    = [
+            "mcp__tamma__tamma_ask_orchestrator",
+            "mcp__tamma__tamma_ask_orchestrator_reply",
+            "rpc(orc.agent.request)",
+            "rpc(orc.agent.reply)",
+           ]
+traits   = { group = "planning-and-analysis", scope = "project", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["tool:orc.ask"]
 
 [[action]]
 id       = "web.search"
