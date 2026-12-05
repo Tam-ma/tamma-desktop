@@ -1335,6 +1335,7 @@ export class DaemonStore {
       taskKind === "test_command" && "candidates" in subject ? commandCandidates(subject["candidates"]) : undefined;
     const lintCommandCandidates =
       taskKind === "test_command" && "lint_candidates" in subject ? commandCandidates(subject["lint_candidates"]) : undefined;
+    const lintOnly = (taskKind === "test_command" && subject["lint_only"] === true) || existing?.lintOnly === true;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     const commitPush = subject["kind"] === "git-commit-push";
@@ -1394,6 +1395,7 @@ export class DaemonStore {
         : existing?.lintCommandCandidates
           ? { lintCommandCandidates: existing.lintCommandCandidates }
           : {}),
+      ...(lintOnly ? { lintOnly: true } : {}),
       ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
       ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
       ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
@@ -1608,7 +1610,8 @@ export class DaemonStore {
           response,
           ...(agentChoice ? { choice: agentChoice } : {}),
           ...(response === "accept" && opts.answers?.length ? { answers: opts.answers } : {}),
-          ...(opts.lintCommand?.trim() ? { lint_command: opts.lintCommand.trim() } : {}),
+          // Sent whenever the card offered lint: empty, the person cleared it (declined).
+          ...(opts.lintCommand !== undefined ? { lint_command: opts.lintCommand.trim() } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },

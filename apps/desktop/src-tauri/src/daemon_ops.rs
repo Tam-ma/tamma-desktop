@@ -4205,7 +4205,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 12] = [
+const SURFACED_CODE_FAMILIES: [&str; 13] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4219,6 +4219,9 @@ const SURFACED_CODE_FAMILIES: [&str; 12] = [
     "DEVICE.",
     "REMOTE.",
     "SAQR.",
+    // The test command card's refusals (a lint command that isn't one), shown in the UI's
+    // language.
+    "TEST_COMMAND.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -5985,6 +5988,16 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn a_refused_lint_command_keeps_its_code_for_the_card() {
+        let refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32600,
+            message: "The lint command isn't a command Tamma can run.".into(),
+            data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
+        });
+        assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
     }
 
     #[test]

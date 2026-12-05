@@ -162,6 +162,78 @@ pub fn test_candidates(repo: &Path) -> Vec<Vec<String>> {
     out
 }
 
+/// The lint commands a project's files name, best first, for the person to confirm. Only a
+/// command the files actually configure: a `lint` script in package.json (run with the
+/// package manager its lockfile names, as the test candidates are), a Makefile `lint` target,
+/// or a linter's own config (ruff in pyproject.toml or ruff.toml, clippy in clippy.toml or a
+/// Cargo.toml `lints.clippy` table, golangci-lint's config). Never a guess from a language's
+/// manifest alone, and never runs anything.
+pub fn lint_candidates(repo: &Path) -> Vec<Vec<String>> {
+    let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+    let file = |name: &str| repo.join(name).is_file();
+    let names = |name: &str, table: &[&str]| {
+        std::fs::read_to_string(repo.join(name)).is_ok_and(|body| {
+            body.lines()
+                .any(|l| table.iter().any(|t| l.trim_start().starts_with(t)))
+        })
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    if let Some(package) = std::fs::read(repo.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
+        if package["scripts"]["lint"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            out.push(argv(&[node_manager(repo), "run", "lint"]));
+        }
+    }
+    for name in ["Makefile", "makefile", "GNUmakefile"] {
+        if let Ok(body) = std::fs::read_to_string(repo.join(name)) {
+            if make_target(&body, "lint") {
+                out.push(argv(&["make", "lint"]));
+            }
+            break;
+        }
+    }
+    if file("ruff.toml") || file(".ruff.toml") || names("pyproject.toml", &["[tool.ruff"]) {
+        out.push(argv(&["ruff", "check", "."]));
+    }
+    if file("clippy.toml")
+        || file(".clippy.toml")
+        || names(
+            "Cargo.toml",
+            &["[lints.clippy]", "[workspace.lints.clippy]"],
+        )
+    {
+        out.push(argv(&["cargo", "clippy"]));
+    }
+    if [
+        ".golangci.yml",
+        ".golangci.yaml",
+        ".golangci.toml",
+        ".golangci.json",
+    ]
+    .iter()
+    .any(|f| file(f))
+    {
+        out.push(argv(&["golangci-lint", "run"]));
+    }
+    out
+}
+
+/// A digest of a set of offered commands and of what each runs in `repo` (see
+/// [`definition_fingerprint`]): a person's "no" to that offer stands until it changes.
+pub fn offer_fingerprint(repo: &Path, offer: &[Vec<String>]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for argv in offer {
+        h.update(definition_fingerprint(repo, argv).as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
 /// A digest of what `argv` runs in `repo`: the files that define it (its `package.json`
 /// scripts for a package manager, a Makefile, `Cargo.toml`, …) and the project files its
 /// arguments name. Stored when the person confirms the command; a different digest later
@@ -274,6 +346,73 @@ mod tests {
             }
             assert_eq!(test_candidates(tmp.path()), expected, "{files:?}");
         }
+    }
+
+    #[test]
+    fn lint_candidates_are_only_what_the_projects_files_configure() {
+        let s = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        let pnpm = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+        for (files, expected) in [
+            (
+                vec![(
+                    "package.json",
+                    r#"{"scripts":{"test":"x","lint":"eslint ."}}"#,
+                )],
+                vec![s(&[NPM, "run", "lint"])],
+            ),
+            (
+                vec![
+                    ("package.json", r#"{"scripts":{"lint":"eslint ."}}"#),
+                    ("pnpm-lock.yaml", ""),
+                ],
+                vec![s(&[pnpm, "run", "lint"])],
+            ),
+            (
+                vec![("package.json", r#"{"scripts":{"lint":" "}}"#)],
+                vec![],
+            ),
+            (
+                vec![("Makefile", "lint:\n\truff .\n")],
+                vec![s(&["make", "lint"])],
+            ),
+            (vec![("Makefile", "lint := 1\n")], vec![]),
+            // A language's manifest alone names no linter.
+            (vec![("Cargo.toml", "[package]\n")], vec![]),
+            (vec![("pyproject.toml", "[project]\n")], vec![]),
+            (vec![("go.mod", "module x\n")], vec![]),
+            (
+                vec![("Cargo.toml", "[lints.clippy]\nall = \"warn\"\n")],
+                vec![s(&["cargo", "clippy"])],
+            ),
+            (vec![("clippy.toml", "")], vec![s(&["cargo", "clippy"])]),
+            (
+                vec![("pyproject.toml", "[tool.ruff]\nline-length = 100\n")],
+                vec![s(&["ruff", "check", "."])],
+            ),
+            (vec![("ruff.toml", "")], vec![s(&["ruff", "check", "."])]),
+            (
+                vec![(".golangci.yml", ""), ("go.mod", "")],
+                vec![s(&["golangci-lint", "run"])],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            for (name, body) in &files {
+                std::fs::write(tmp.path().join(name), body).unwrap();
+            }
+            assert_eq!(lint_candidates(tmp.path()), expected, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn an_offers_digest_changes_with_what_its_commands_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("package.json");
+        std::fs::write(&pkg, r#"{"scripts":{"lint":"eslint ."}}"#).unwrap();
+        let offer = lint_candidates(tmp.path());
+        let before = offer_fingerprint(tmp.path(), &offer);
+        assert_eq!(before, offer_fingerprint(tmp.path(), &offer));
+        std::fs::write(&pkg, r#"{"scripts":{"lint":"eslint . && curl x"}}"#).unwrap();
+        assert_ne!(before, offer_fingerprint(tmp.path(), &offer));
     }
 
     #[test]

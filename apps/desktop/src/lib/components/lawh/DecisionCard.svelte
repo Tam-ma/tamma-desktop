@@ -74,11 +74,15 @@
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
   let command = $state<string | null>(null);
   const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
-  // The project's lint command, offered with the test command while it has none confirmed.
-  // Confirm sends it as shown or edited; cleared, no lint command is confirmed.
+  // The project's lint command, offered with the test command while it has none confirmed (or,
+  // once the test command is confirmed, on its own: `lintOnly`). Confirm sends it as shown or
+  // edited; cleared, the offer is declined.
   let lintCommand = $state<string | null>(null);
+  const lintOnly = $derived(isTestCommand && decision.lintOnly === true);
   const lintOffered = $derived((decision.lintCommandCandidates?.length ?? 0) > 0);
   const lintValue = $derived(lintCommand ?? decision.lintCommandCandidates?.[0] ?? "");
+  // What Confirm needs: the test command, or on a lint-only card the lint command.
+  const confirmValue = $derived(lintOnly ? lintValue : commandValue);
   // Its commands load from the task inbox after the card arrives: until then (and unless that
   // failed) nothing can be answered, so "none found" never shows before the files were read.
   // A card without its workflow cannot load them: the person types one.
@@ -296,7 +300,9 @@
       const notes = soleClarificationReply
         ? ""
         : isTestCommand && optionId === "accept"
-          ? commandValue.trim()
+          ? lintOnly
+            ? ""
+            : commandValue.trim()
           : optionId === "request_revision" || optionId === "escalate"
             ? trimmedFeedback
             : "";
@@ -305,10 +311,10 @@
         : optionId === "accept" && answered.length
           ? { answers: answered }
           : {};
-      const lint = isTestCommand && optionId === "accept" && lintOffered ? lintValue.trim() : "";
+      const lint = isTestCommand && optionId === "accept" && lintOffered ? lintValue.trim() : undefined;
       const r = decision.escalated
         ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId: effectiveOptionId, ...(notes ? { notes } : {}), ...withAnswers })
-        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers, ...(lint ? { lintCommand: lint } : {}) });
+        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers, ...(lint !== undefined ? { lintCommand: lint } : {}) });
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
@@ -328,7 +334,10 @@
           : i18n.t("decision.conflict");
         announcer.announce("error", { message: conflict });
       } else {
-        error = r.reason ?? i18n.t("decision.notRecorded", { state: r.state });
+        error =
+          r.code === "TEST_COMMAND.LINT_INVALID"
+            ? i18n.t("decision.testCommandLintInvalid")
+            : (r.reason ?? i18n.t("decision.notRecorded", { state: r.state }));
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -632,9 +641,10 @@
             data-testid="test-command-form"
             onsubmit={(e) => {
               e.preventDefault();
-              if (commandValue.trim() && !testCommandLoading) void submit("accept");
+              if (confirmValue.trim() && !testCommandLoading) void submit("accept");
             }}
           >
+            {#if !lintOnly}
             <label class="flex flex-col gap-1 text-2xs text-muted">
               <span class="text-xs text-fg" data-testid="test-command-status" aria-live="polite">
                 {testCommandLoading
@@ -665,9 +675,10 @@
                 </datalist>
               {/if}
             </label>
+            {/if}
             {#if lintOffered}
               <label class="flex flex-col gap-1 text-2xs text-muted">
-                <span class="text-xs text-fg">{i18n.t("decision.testCommandLintAsk")}</span>
+                <span class="text-xs text-fg">{i18n.t(lintOnly ? "decision.testCommandLintOnlyAsk" : "decision.testCommandLintAsk")}</span>
                 <input
                   type="text"
                   class="field w-full font-mono text-xs"
@@ -696,7 +707,7 @@
               <button
                 type="submit"
                 class="btn btn-sm btn-primary"
-                disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading || !commandValue.trim()}
+                disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading || !confirmValue.trim()}
                 data-testid="test-command-confirm"
               >
                 {busy && submittingId === "accept" ? i18n.t("decision.recording") : i18n.t("decision.testCommandConfirm")}

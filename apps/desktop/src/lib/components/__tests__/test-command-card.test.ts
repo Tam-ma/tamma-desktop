@@ -142,7 +142,7 @@ describe("A test command card", () => {
     expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { notes: "npm run test", lintCommand: "npm run lint" });
   });
 
-  it("confirms no lint command when the person clears it, and offers none when none was found", async () => {
+  it("declines the lint command when the person clears it, and offers none when none was found", async () => {
     const { decision } = arrived();
     const answer = vi.spyOn(daemon, "answerDecision").mockResolvedValue({ state: "committed", settled: true });
     const view = render(DecisionCard, {
@@ -150,9 +150,46 @@ describe("A test command card", () => {
     });
     await fireEvent.input(screen.getByTestId("test-command-lint-input"), { target: { value: "  " } });
     await fireEvent.click(screen.getByTestId("test-command-confirm"));
-    expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { notes: "npm run test" });
+    expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { notes: "npm run test", lintCommand: "" });
     await view.rerender({ decision: { ...decision, testCommandCandidates: ["npm run test"], lintCommandCandidates: [] } });
     expect(screen.queryByTestId("test-command-lint-input")).toBeNull();
+  });
+
+  // The v0.1.42 project had confirmed its test command already: the card comes back for lint only.
+  it("asks for the lint command alone once the test command is confirmed", async () => {
+    const { decision } = arrived();
+    const answer = vi.spyOn(daemon, "answerDecision").mockResolvedValue({ state: "committed", settled: true });
+    render(DecisionCard, {
+      props: { decision: { ...decision, lintOnly: true, testCommandCandidates: [], lintCommandCandidates: ["npm run lint"] } },
+    });
+    expect(screen.queryByTestId("test-command-input")).toBeNull();
+    expect(screen.getByText(i18n.t("decision.testCommandLintOnlyAsk"))).toBeInTheDocument();
+    await fireEvent.input(screen.getByTestId("test-command-lint-input"), { target: { value: "npm run lint -- --fix" } });
+    await fireEvent.click(screen.getByTestId("test-command-confirm"));
+    expect(answer).toHaveBeenCalledWith("task-tc1", "accept", { lintCommand: "npm run lint -- --fix" });
+  });
+
+  it("names the lint field when the lint command is refused, in Arabic too", async () => {
+    for (const [locale, text] of [
+      ["en", "The lint command isn't one Tamma can run."],
+      ["ar", "أمر التدقيق ليس أمرًا يستطيع Tamma تشغيله."],
+    ] as const) {
+      i18n.setExperimental(locale === "ar" ? ["arabic"] : []);
+      i18n.setLocale(locale);
+      const { decision } = arrived();
+      vi.spyOn(daemon, "answerDecision").mockResolvedValue({
+        state: "denied",
+        code: "TEST_COMMAND.LINT_INVALID",
+        reason: "Send the command that checks work in this project.",
+      });
+      const view = render(DecisionCard, {
+        props: { decision: { ...decision, testCommandCandidates: ["npm run test"], lintCommandCandidates: ["npm 'run"] } },
+      });
+      await fireEvent.click(screen.getByTestId("test-command-confirm"));
+      expect(await screen.findByTestId("decision-error")).toHaveTextContent(text);
+      view.unmount();
+      vi.restoreAllMocks();
+    }
   });
 
   it("shows the loading text in Arabic too", () => {

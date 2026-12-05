@@ -1271,6 +1271,8 @@ export const en = {
   "decision.testCommandPlaceholder": "For example: npm test",
   "decision.testCommandConfirm": "Confirm",
   "decision.testCommandLintAsk": "And this command to lint? Confirm or edit it, or clear it to skip lint.",
+  "decision.testCommandLintOnlyAsk": "Run this command to lint this project? Confirm or edit it, or decline: runs then go on without lint.",
+  "decision.testCommandLintInvalid": "The lint command isn't one Tamma can run. Type it as you would in a terminal, or clear the lint field.",
   "review.reviewerFallback": "Reviewer",
 
   "stamp.done": "Done",

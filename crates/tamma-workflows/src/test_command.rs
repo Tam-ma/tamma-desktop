@@ -10,10 +10,13 @@
 //! * **Stored where the check reads it.** The answer goes to the project's runtime config
 //!   through [`TestCommandStore`]: a confirmed `project.test_command`, or
 //!   `project.test_command_declined`. A decline ends the waiting runs not done.
-//! * **The lint command too.** When the project has no confirmed lint command, the card also
-//!   offers the one found in its manifests (`lint_candidates`). The person may confirm it (as
-//!   shown or edited) with the test command; it is then stored as `project.lint_command` and
-//!   the waiting runs check with it. Left empty, nothing about lint changes.
+//! * **The lint command too.** While the project has no confirmed lint command, the card also
+//!   offers the ones its files configure (`lint_candidates`). The person may confirm one (as
+//!   shown or edited) with the test command; it is then stored as `project.lint_command`, with
+//!   the digest of what it runs, and the waiting runs check with it. Cleared, the offer is
+//!   declined until it changes. A project whose test command is already confirmed gets the
+//!   same card for lint only (`lint_only`), once, when a run with no lint command reaches
+//!   this stage. A confirmed lint command whose definition changed is offered again.
 //! * **Private.** The command text and the folder stay in the card's bookmark and the local
 //!   store; events carry ids, kinds and counts only.
 
@@ -36,11 +39,22 @@ use crate::tasks::{
 pub const KIND: &str = "test_command";
 /// The failed check a run ends with when the person declined.
 pub const FAILED_CHECK: &str = "test_command";
-/// Records the person's answer for the project at a folder: `Some(argv)` confirms that test
-/// command, `None` declines. The third argument is the lint command the person confirmed with
-/// it (only ever with a confirmed test command).
+/// One command's part of the person's answer on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAnswer<'a> {
+    /// The card did not ask about it, or the person's client said nothing about it: left as
+    /// it is.
+    Unasked,
+    /// The person confirmed this command.
+    Confirmed(&'a [String]),
+    /// The person declined what the card offered.
+    Declined,
+}
+
+/// Records the person's answer for the project at a folder: its test command, then its lint
+/// command.
 pub type TestCommandStore =
-    Arc<dyn Fn(&Path, Option<&[String]>, Option<&[String]>) -> Result<()> + Send + Sync>;
+    Arc<dyn Fn(&Path, CommandAnswer<'_>, CommandAnswer<'_>) -> Result<()> + Send + Sync>;
 
 /// Where a project stands on its test command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,34 +80,44 @@ pub fn card_owner(project_id: &str) -> String {
 /// another command's confirmation), and only while what it runs is what it ran when it was
 /// confirmed (the definition digests match).
 pub(crate) fn confirmed_in(config: &Value) -> Option<Vec<String>> {
+    confirmed_with(config, "test_command")
+}
+
+/// The confirmed lint command in a project config, bound the same way as the test command:
+/// the person's `project.lint_command` from Tamma's own runtime config
+/// (`lint_command_confirmed`), only while what it runs is what it ran when confirmed.
+pub(crate) fn confirmed_lint_in(config: &Value) -> Option<Vec<String>> {
+    confirmed_with(config, "lint_command")
+}
+
+fn confirmed_with(config: &Value, key: &str) -> Option<Vec<String>> {
     let argv: Vec<String> =
-        serde_json::from_value(config["test_command_confirmed"].clone()).ok()?;
-    let stored = config["test_command_fingerprint"].as_str()?;
-    let current = config["test_command_current_fingerprint"].as_str()?;
+        serde_json::from_value(config[format!("{key}_confirmed")].clone()).ok()?;
+    let stored = config[format!("{key}_fingerprint")].as_str()?;
+    let current = config[format!("{key}_current_fingerprint")].as_str()?;
     (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
 }
 
-/// The project's confirmed lint command: its `project.lint_command`, counted only when the
-/// person confirmed it in Tamma's own runtime config (`confirmed_commands`), as a run's start
-/// counts it.
-fn confirmed_lint_in(config: &Value) -> Option<Vec<String>> {
-    let argv: Vec<String> = serde_json::from_value(config["lint_command"].clone()).ok()?;
-    let confirmed: Vec<Vec<String>> =
-        serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
-    (!argv.is_empty() && confirmed.contains(&argv)).then_some(argv)
-}
-
-/// The lint commands the card offers: the ones found in the project's manifests, while the
-/// project has no confirmed lint command.
+/// The lint commands the card offers (the host's `lint_candidates`: an earlier answer whose
+/// definition changed, then the ones the project's files configure), while the project has no
+/// confirmed lint command and the person has not declined that offer.
 fn lint_candidates_of(config: &Value) -> Vec<Vec<String>> {
-    if confirmed_lint_in(config).is_some() {
+    if confirmed_lint_in(config).is_some() || config["lint_command_declined"] == true {
         return Vec::new();
     }
-    serde_json::from_value::<Vec<Vec<String>>>(config["lint_candidates"].clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| !c.is_empty())
-        .collect()
+    serde_json::from_value(config["lint_candidates"].clone()).unwrap_or_default()
+}
+
+/// A lint command the person typed, as arguments; refused with a message that names the lint
+/// field.
+fn parse_lint_command(text: &str) -> Result<Vec<String>> {
+    parse_command(text).map_err(|_| {
+        WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TEST_COMMAND.LINT_INVALID",
+            "The lint command isn't a command Tamma can run: type it as you would in a terminal, with at most 64 arguments, or clear the lint field.",
+        )
+    })
 }
 
 /// Only the local person answers: a local client (`local-uid:`), never Tamma, an agent, a
@@ -129,6 +153,7 @@ fn open_card(
     repo: &Path,
     candidates: &[Vec<String>],
     lint_candidates: &[Vec<String>],
+    lint_only: bool,
     now: &str,
 ) -> Result<(String, String)> {
     let owner = card_owner(project_id);
@@ -157,12 +182,26 @@ fn open_card(
         attempt: attempt + 1,
     };
     // The folder and the commands stay in the bookmark (never in an event).
-    let request = json!({"kind": KIND, "repo_path": repo, "candidates": candidates, "lint_candidates": lint_candidates});
+    let request = json!({"kind": KIND, "repo_path": repo, "candidates": candidates, "lint_candidates": lint_candidates, "lint_only": lint_only});
     let (bm, _) = open_bookmark(tx, &gate, &request, "test-command/v1", now)?;
-    let summary = if candidates.is_empty() {
-        "Tamma checks its work by running this project's tests, and found no test command. Type the command that runs them, or decline: runs then end not done."
+    let (title, summary, reason) = if lint_only {
+        (
+            "Which command lints this project?",
+            "Tamma checks its work with this project's confirmed test command. It also found a lint command: confirm it, edit it, or decline: runs then go on without lint.",
+            "Tamma found a lint command nobody has confirmed for this project.",
+        )
+    } else if candidates.is_empty() {
+        (
+            "Which command checks work in this project?",
+        "Tamma checks its work by running this project's tests, and found no test command. Type the command that runs them, or decline: runs then end not done.",
+            "Tamma needs a confirmed test command to check its work.",
+        )
     } else {
-        "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done."
+        (
+            "Which command checks work in this project?",
+            "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
+            "Tamma needs a confirmed test command to check its work.",
+        )
     };
     let task = create_task(
         tx,
@@ -172,11 +211,11 @@ fn open_card(
             workflow_id: owner.clone(),
             issue_id: owner.clone(),
             project_id: project_id.to_owned(),
-            title: "Which command checks work in this project?".into(),
+            title: title.into(),
             summary: summary.into(),
-            subject: json!({"kind": KIND}),
+            subject: json!({"kind": KIND, "lint_only": lint_only}),
             action_key: "platform-task:workflow.control".into(),
-            reason: "Tamma needs a confirmed test command to check its work.".into(),
+            reason: reason.into(),
             always_escalate: true,
         },
         now,
@@ -187,6 +226,8 @@ fn open_card(
             "project_id": project_id,
             "task_id": task.task_id,
             "candidates": candidates.len(),
+            "lint_candidates": lint_candidates.len(),
+            "lint_only": lint_only,
         }),
     )
     .tag("projectId", project_id)
@@ -220,7 +261,10 @@ fn candidates_of(config: &Value, suggested: Option<&[String]>) -> Vec<Vec<String
 /// The person's answer to the card, in its `task.respond` transaction. Only the local person
 /// may answer: confirm (`accept` with the command, as shown or edited, as `feedback`), edit
 /// (`request_revision` with the command as `feedback`) or decline (`reject`). A confirm always
-/// names its command: a suggestion is never taken without the person sending it.
+/// names its command: a suggestion is never taken without the person sending it. Where the
+/// card offers lint, `lint_command` carries the lint command with a confirm (empty: the offer
+/// is declined; absent: lint is left as it is). On a lint-only card the confirm names the lint
+/// command in `lint_command`, and a decline declines lint only.
 pub(crate) fn answer(
     workflows: &Workflows,
     tx: &Connection,
@@ -244,12 +288,83 @@ pub(crate) fn answer(
         .to_owned();
     let candidates: Vec<Vec<String>> =
         serde_json::from_value(bm.request["candidates"].clone()).unwrap_or_default();
+    let lint_candidates: Vec<Vec<String>> =
+        serde_json::from_value(bm.request["lint_candidates"].clone()).unwrap_or_default();
+    let lint_typed = p.lint_command.as_deref().map(str::trim);
+    if p.response == TaskResponse::Reject && p.lint_command.is_some() {
+        return Err(WorkflowError::invalid(
+            "A decline names no command: confirm the commands, or decline without one.",
+        ));
+    }
+    let (test, lint, kind) = if bm.request["lint_only"] == true {
+        match (p.response, lint_typed.filter(|l| !l.is_empty())) {
+            (TaskResponse::Accept | TaskResponse::RequestRevision, Some(text)) => {
+                let argv = parse_lint_command(text)?;
+                let kind = if lint_candidates.first() == Some(&argv) {
+                    "lint_confirmed"
+                } else {
+                    "lint_edited"
+                };
+                (Answer::Unasked, Answer::Confirmed(argv), kind)
+            }
+            (TaskResponse::Reject, _) => (Answer::Unasked, Answer::Declined, "lint_declined"),
+            (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
+                return Err(WorkflowError::invalid(
+                    "Send the lint command (the one shown, or yours), or decline.",
+                ))
+            }
+            _ => {
+                return Err(WorkflowError::invalid(
+                    "Confirm the lint command, edit it, or decline.",
+                ))
+            }
+        }
+    } else {
+        let (argv, kind) = test_answer(p, &candidates)?;
+        let lint = match lint_typed {
+            Some("") if !lint_candidates.is_empty() => Answer::Declined,
+            Some(text) if !text.is_empty() => Answer::Confirmed(parse_lint_command(text)?),
+            _ => Answer::Unasked,
+        };
+        (argv.map_or(Answer::Declined, Answer::Confirmed), lint, kind)
+    };
+    let store = lock(&workflows.test_command_store)
+        .clone()
+        .ok_or_else(|| WorkflowError::internal("no test command store is installed"))?;
+    // Written in the answer's transaction: if the store refuses, the card stays open.
+    store(Path::new(&repo), test.as_answer(), lint.as_answer())?;
+    resolve(tx, task, p, principal, now, kind)
+}
+
+/// One command's part of an answer, owning what the person typed.
+enum Answer {
+    Unasked,
+    Confirmed(Vec<String>),
+    Declined,
+}
+
+impl Answer {
+    fn as_answer(&self) -> CommandAnswer<'_> {
+        match self {
+            Self::Unasked => CommandAnswer::Unasked,
+            Self::Confirmed(argv) => CommandAnswer::Confirmed(argv),
+            Self::Declined => CommandAnswer::Declined,
+        }
+    }
+}
+
+/// The test command's part of a full card's answer: the command (`None`: declined) and how
+/// the person answered.
+fn test_answer(
+    p: &RespondParams,
+    candidates: &[Vec<String>],
+) -> Result<(Option<Vec<String>>, &'static str)> {
     let typed = p
         .feedback
         .as_deref()
         .map(str::trim)
         .filter(|f| !f.is_empty());
-    let (argv, kind) = match (p.response, typed) {
+    Ok(match (p.response, typed) {
         (TaskResponse::Accept | TaskResponse::RequestRevision, Some(text)) => {
             let argv = parse_command(text)?;
             let kind = if candidates.first() == Some(&argv) {
@@ -258,11 +373,6 @@ pub(crate) fn answer(
                 "edited"
             };
             (Some(argv), kind)
-        }
-        (TaskResponse::Reject, _) if p.lint_command.is_some() => {
-            return Err(WorkflowError::invalid(
-                "A decline names no command: confirm the commands, or decline without one.",
-            ))
         }
         (TaskResponse::Reject, _) => (None, "declined"),
         (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
@@ -275,19 +385,18 @@ pub(crate) fn answer(
                 "Confirm the command, edit it, or decline.",
             ))
         }
-    };
-    let lint = p
-        .lint_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(parse_command)
-        .transpose()?;
-    let store = lock(&workflows.test_command_store)
-        .clone()
-        .ok_or_else(|| WorkflowError::internal("no test command store is installed"))?;
-    // Written in the answer's transaction: if the store refuses, the card stays open.
-    store(Path::new(&repo), argv.as_deref(), lint.as_deref())?;
+    })
+}
+
+/// Resolves the answered card, in the answer's transaction.
+fn resolve(
+    tx: &Connection,
+    task: &TaskItem,
+    p: &RespondParams,
+    principal: &str,
+    now: &str,
+    kind: &str,
+) -> Result<Value> {
     let decision = json!({
         "decision": p.response.as_str(),
         "answer": kind,
@@ -406,29 +515,46 @@ impl Workflows {
     /// person has not declined, opens the project's card (once: a card still waiting is
     /// reused, and an answered project is never asked again).
     pub fn test_command_stage(&self, project_id: &str, repo: &Path) -> Result<TestCommandState> {
-        self.test_command_stage_with(project_id, repo, None)
+        self.test_command_stage_with(project_id, repo, None, false)
     }
 
     /// [`Self::test_command_stage`], with a command the run's caller suggested (offered on the
-    /// card, never confirmed by being suggested).
+    /// card, never confirmed by being suggested). `ask_lint`: the run has no lint command, so a
+    /// project whose test command is confirmed but whose lint offer is unanswered gets the card
+    /// for lint only.
     pub(crate) fn test_command_stage_with(
         &self,
         project_id: &str,
         repo: &Path,
         suggested: Option<&[String]>,
+        ask_lint: bool,
     ) -> Result<TestCommandState> {
         let config = self.test_command_config(repo)?;
         if config["test_command_declined"] == true {
             return Ok(TestCommandState::Declined);
         }
-        if let Some(argv) = confirmed_in(&config) {
-            return Ok(TestCommandState::Confirmed(argv));
-        }
-        let candidates = candidates_of(&config, suggested);
         let lint_candidates = lint_candidates_of(&config);
+        let confirmed = confirmed_in(&config);
+        let lint_only = confirmed.is_some();
+        let candidates = match confirmed {
+            Some(argv) if !ask_lint || lint_candidates.is_empty() => {
+                return Ok(TestCommandState::Confirmed(argv));
+            }
+            Some(_) => Vec::new(),
+            None => candidates_of(&config, suggested),
+        };
         let now = self.now();
-        let (task_id, bookmark_id) =
-            self.tx(|tx| open_card(tx, project_id, repo, &candidates, &lint_candidates, &now))?;
+        let (task_id, bookmark_id) = self.tx(|tx| {
+            open_card(
+                tx,
+                project_id,
+                repo,
+                &candidates,
+                &lint_candidates,
+                lint_only,
+                &now,
+            )
+        })?;
         Ok(TestCommandState::Asked {
             task_id,
             bookmark_id,
@@ -542,16 +668,16 @@ impl Workflows {
             self.test_command_answer(repo)?
                 .unwrap_or(TestCommandState::Declined)
         } else {
-            self.test_command_stage_with(project, repo, passed.as_deref())?
+            self.test_command_stage_with(project, repo, passed.as_deref(), !has_confirmed_lint(wf))?
         };
         let now = self.now();
         match state {
             TestCommandState::Confirmed(argv) => {
-                // The lint command the person confirmed, for a run that has none yet.
-                let lint = if wf.params["lint_command"].is_null() {
-                    confirmed_lint_in(&self.test_command_config(repo)?)
-                } else {
+                // The lint command the person confirmed, for a run without a confirmed one.
+                let lint = if has_confirmed_lint(wf) {
                     None
+                } else {
+                    confirmed_lint_in(&self.test_command_config(repo)?)
                 };
                 let mut confirmed: Vec<Vec<String>> =
                     serde_json::from_value(wf.params["confirmed_commands"].clone())
@@ -611,6 +737,15 @@ impl Workflows {
             }
         }
     }
+}
+
+/// Whether a run's params carry a lint command that is confirmed for it (a project's lint
+/// command its start found unconfirmed, or none, is not).
+fn has_confirmed_lint(wf: &WorkflowRow) -> bool {
+    let confirmed: Vec<Vec<String>> =
+        serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+    serde_json::from_value::<Vec<String>>(wf.params["lint_command"].clone())
+        .is_ok_and(|lint| confirmed.contains(&lint))
 }
 
 /// What a run does at its test command stage.

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tamma_workflows::ports::{
     ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError, ToolCall,
 };
-use tamma_workflows::test_command::{card_owner, TestCommandState};
+use tamma_workflows::test_command::{card_owner, CommandAnswer, TestCommandState};
 use tamma_workflows::{WorkflowEvent, Workflows};
 
 #[derive(Debug)]
@@ -90,7 +90,15 @@ impl ChatModel for ClaimsDone {
 struct Project {
     config: Mutex<Value>,
     stored: Mutex<Vec<Option<Vec<String>>>>,
-    stored_lint: Mutex<Vec<Option<Vec<String>>>>,
+    stored_lint: Mutex<Vec<Lint>>,
+}
+
+/// The lint command's part of a stored answer.
+#[derive(Debug, Clone, PartialEq)]
+enum Lint {
+    Unasked,
+    Confirmed(Vec<String>),
+    Declined,
 }
 
 impl Project {
@@ -114,9 +122,43 @@ impl Project {
         self.stored.lock().unwrap().clone()
     }
 
-    /// The lint command stored with each answer (`None`: the person confirmed none).
-    fn stored_lint(&self) -> Vec<Option<Vec<String>>> {
+    /// The lint command's part of each answer.
+    fn stored_lint(&self) -> Vec<Lint> {
         self.stored_lint.lock().unwrap().clone()
+    }
+
+    /// The project's test command is confirmed already (as a v0.1.42 project's is).
+    fn test_confirmed(self: Arc<Self>, argv: Value) -> Arc<Self> {
+        {
+            let mut config = self.config.lock().unwrap();
+            config["test_command_confirmed"] = argv.clone();
+            config["test_command_fingerprint"] = json!("a".repeat(64));
+            config["test_command_current_fingerprint"] = json!("a".repeat(64));
+            config["confirmed_commands"] = json!([argv]);
+        }
+        self
+    }
+
+    /// The project's files configure this lint command (offered while none is confirmed).
+    fn lint_found(self: Arc<Self>, argv: Value) -> Arc<Self> {
+        self.config.lock().unwrap()["lint_candidates"] = json!([argv]);
+        self
+    }
+
+    /// The person confirmed this lint command for the project, and it runs what it ran then.
+    fn lint_confirmed(self: Arc<Self>, argv: Value) -> Arc<Self> {
+        {
+            let mut config = self.config.lock().unwrap();
+            config["lint_command"] = argv.clone();
+            config["lint_command_confirmed"] = argv.clone();
+            config["lint_command_fingerprint"] = json!("c".repeat(64));
+            config["lint_command_current_fingerprint"] = json!("c".repeat(64));
+            config["confirmed_commands"]
+                .as_array_mut()
+                .unwrap()
+                .push(argv);
+        }
+        self
     }
 
     /// What the confirmed command runs changed since it was confirmed (its Makefile, its
@@ -148,33 +190,53 @@ fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) ->
     let read = project.clone();
     wf.set_project_config(Arc::new(move |_| Ok(read.config.lock().unwrap().clone())));
     let write = project.clone();
-    wf.set_test_command_store(Arc::new(move |_, answer, lint| {
+    wf.set_test_command_store(Arc::new(move |_, test, lint| {
         let mut config = write.config.lock().unwrap();
-        match answer {
-            Some(argv) => {
+        match test {
+            CommandAnswer::Confirmed(argv) => {
                 config["test_command"] = json!(argv);
-                config["confirmed_commands"] = json!([argv]);
-                if let Some(lint) = lint {
-                    config["lint_command"] = json!(lint);
-                    config["confirmed_commands"] = json!([argv, lint]);
-                }
                 config["test_command_confirmed"] = json!(argv);
                 config["test_command_fingerprint"] = json!("a".repeat(64));
                 config["test_command_current_fingerprint"] = json!("a".repeat(64));
                 config["test_command_declined"] = json!(false);
+                write.stored.lock().unwrap().push(Some(argv.to_vec()));
             }
-            None => config["test_command_declined"] = json!(true),
+            CommandAnswer::Declined => {
+                config["test_command_declined"] = json!(true);
+                write.stored.lock().unwrap().push(None);
+            }
+            CommandAnswer::Unasked => {}
         }
-        write
-            .stored
-            .lock()
-            .unwrap()
-            .push(answer.map(<[String]>::to_vec));
-        write
-            .stored_lint
-            .lock()
-            .unwrap()
-            .push(lint.map(<[String]>::to_vec));
+        let stored_lint = match lint {
+            CommandAnswer::Confirmed(argv) => {
+                config["lint_command"] = json!(argv);
+                config["lint_command_confirmed"] = json!(argv);
+                config["lint_command_fingerprint"] = json!("c".repeat(64));
+                config["lint_command_current_fingerprint"] = json!("c".repeat(64));
+                Lint::Confirmed(argv.to_vec())
+            }
+            CommandAnswer::Declined => {
+                config["lint_command_declined"] = json!(true);
+                Lint::Declined
+            }
+            CommandAnswer::Unasked => Lint::Unasked,
+        };
+        // As the host derives it: the confirmed test command, and the lint command while it
+        // runs what the person confirmed.
+        let lint_ok = config["lint_command_fingerprint"].is_string()
+            && config["lint_command_fingerprint"] == config["lint_command_current_fingerprint"];
+        config["confirmed_commands"] = json!([
+            config["test_command_confirmed"].clone(),
+            if lint_ok {
+                config["lint_command_confirmed"].clone()
+            } else {
+                Value::Null
+            },
+        ]
+        .into_iter()
+        .filter(|c| !c.is_null())
+        .collect::<Vec<_>>());
+        write.stored_lint.lock().unwrap().push(stored_lint);
         Ok(())
     }));
     wf
@@ -346,8 +408,7 @@ fn a_run_asks_once_per_project_and_goes_on_when_the_person_confirms() {
 #[test]
 fn the_card_confirms_the_projects_lint_command_and_the_run_checks_with_it() {
     let (h, repo) = Harness::new().with_git();
-    let project = Project::new();
-    project.config.lock().unwrap()["lint_candidates"] = json!([["npm", "run", "lint"]]);
+    let project = Project::new().lint_found(json!(["npm", "run", "lint"]));
     let wf = open(&h, &project);
     implemented(&h);
     let id = start(&wf, &repo, "ISSUE-1");
@@ -367,6 +428,17 @@ fn the_card_confirms_the_projects_lint_command_and_the_run_checks_with_it() {
     )
     .unwrap_err();
     assert!(e.message.contains("names no command"), "{e:?}");
+    // A bad lint command is reported as the lint command's, and nothing is stored.
+    let e = respond_as(
+        &wf,
+        PERSON,
+        "accept",
+        json!({"feedback": "npm run test", "lint_command": "npm 'unclosed"}),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("lint command"), "{e:?}");
+    assert_eq!(e.data.unwrap()["code"], "TEST_COMMAND.LINT_INVALID");
+    assert!(project.stored().is_empty());
 
     answer(
         &wf,
@@ -374,7 +446,7 @@ fn the_card_confirms_the_projects_lint_command_and_the_run_checks_with_it() {
         json!({"feedback": "npm run test", "lint_command": "npm run lint"}),
     );
     let lint = vec!["npm".to_owned(), "run".into(), "lint".into()];
-    assert_eq!(project.stored_lint(), [Some(lint.clone())]);
+    assert_eq!(project.stored_lint(), [Lint::Confirmed(lint.clone())]);
     let run = common::drive_to_end(&wf, &id);
     assert_eq!(run["status"], "completed", "{run}");
     let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
@@ -387,33 +459,175 @@ fn the_card_confirms_the_projects_lint_command_and_the_run_checks_with_it() {
     nothing_leaks(&h, &repo);
 }
 
-/// Confirming only the test command leaves lint as it was: nothing the person did not send
-/// is ever confirmed, and a project with a confirmed lint command is not offered one.
+/// Cleared, the lint offer is declined (and not asked again); a client that sends nothing
+/// about lint leaves it as it was; a project with a confirmed lint command is offered none.
 #[test]
 fn a_lint_command_is_confirmed_only_when_the_person_sends_it() {
-    let (h, repo) = Harness::new().with_git();
-    let project = Project::new();
-    project.config.lock().unwrap()["lint_candidates"] = json!([["npm", "run", "lint"]]);
-    let wf = open(&h, &project);
-    start(&wf, &repo, "ISSUE-1");
-    answer(
-        &wf,
-        "accept",
-        json!({"feedback": "npm run test", "lint_command": "  "}),
-    );
-    assert_eq!(project.stored_lint(), [None]);
+    for (sent, stored) in [
+        (
+            json!({"feedback": "npm run test", "lint_command": "  "}),
+            Lint::Declined,
+        ),
+        (json!({"feedback": "npm run test"}), Lint::Unasked),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let project = Project::new().lint_found(json!(["npm", "run", "lint"]));
+        let wf = open(&h, &project);
+        start(&wf, &repo, "ISSUE-1");
+        answer(&wf, "accept", sent);
+        assert_eq!(project.stored_lint(), [stored.clone()]);
+        // Declined: the next run goes on without asking. Unanswered: it asks for lint only.
+        start(&wf, &repo, "ISSUE-2");
+        assert_eq!(asked(&h), if stored == Lint::Declined { 1 } else { 2 });
+    }
 
     let (h, repo) = Harness::new().with_git();
-    let project = Project::new();
-    {
-        let mut config = project.config.lock().unwrap();
-        config["lint_candidates"] = json!([["npm", "run", "lint"]]);
-        config["lint_command"] = json!(["eslint", "."]);
-        config["confirmed_commands"] = json!([["eslint", "."]]);
-    }
+    let project = Project::new()
+        .lint_found(json!(["npm", "run", "lint"]))
+        .lint_confirmed(json!(["eslint", "."]));
     let wf = open(&h, &project);
     start(&wf, &repo, "ISSUE-1");
     assert_eq!(card(&wf)["subject"]["lint_candidates"], json!([]));
+}
+
+/// The project in the v0.1.42 report had confirmed `npm run test` before the card offered
+/// lint, so it was never asked: a run with no lint command gets the card for lint only, once,
+/// and checks with what the person confirms.
+#[test]
+fn a_project_with_a_confirmed_test_command_is_asked_for_its_lint_command_once() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .test_confirmed(json!(["npm", "run", "test"]))
+        .lint_found(json!(["npm", "run", "lint"]));
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    assert_eq!(
+        status(&wf, &id)["status"],
+        "waiting",
+        "asked before it works"
+    );
+    let task = card(&wf);
+    assert_eq!(task["title"], "Which command lints this project?");
+    assert_eq!(task["subject"]["lint_only"], true);
+    assert_eq!(task["subject"]["candidates"], json!([]));
+    assert_eq!(
+        task["subject"]["lint_candidates"],
+        json!([["npm", "run", "lint"]])
+    );
+    // A lint-only confirm names the lint command.
+    let e = respond_as(&wf, PERSON, "accept", json!({"feedback": "npm run test"})).unwrap_err();
+    assert!(e.message.contains("lint command"), "{e:?}");
+
+    answer(
+        &wf,
+        "accept",
+        json!({"lint_command": "npm run lint -- --max-warnings 0"}),
+    );
+    let lint: Vec<String> = ["npm", "run", "lint", "--", "--max-warnings", "0"]
+        .map(str::to_owned)
+        .into();
+    assert!(
+        project.stored().is_empty(),
+        "the test command is left as it was"
+    );
+    assert_eq!(project.stored_lint(), [Lint::Confirmed(lint.clone())]);
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(ran.contains(&lint), "the completion check lints: {ran:?}");
+    let next = start(&wf, &repo, "ISSUE-2");
+    assert_ne!(status(&wf, &next)["status"], "waiting");
+    assert_eq!(asked(&h), 1);
+    nothing_leaks(&h, &repo);
+
+    // Declined: the run goes on without lint, and the project isn't asked again.
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .test_confirmed(json!(["npm", "run", "test"]))
+        .lint_found(json!(["npm", "run", "lint"]));
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    answer(&wf, "reject", json!({}));
+    assert_eq!(project.stored_lint(), [Lint::Declined]);
+    assert_eq!(
+        project.config.lock().unwrap()["test_command_declined"],
+        false
+    );
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    start(&wf, &repo, "ISSUE-2");
+    assert_eq!(asked(&h), 1);
+}
+
+/// A run waiting on the test command card picks up the lint command the project already had
+/// confirmed (the card offered none), and its checks run it.
+#[test]
+fn a_waiting_run_picks_up_the_projects_confirmed_lint_command() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .lint_found(json!(["npm", "run", "lint"]))
+        .lint_confirmed(json!(["eslint", "."]));
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    answer(&wf, "accept", json!({"feedback": "npm run test"}));
+    assert_eq!(project.stored_lint(), [Lint::Unasked]);
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    let lint = vec!["eslint".to_owned(), ".".into()];
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(ran.contains(&lint), "the completion check lints: {ran:?}");
+}
+
+/// A confirmed lint command is bound to what it runs: once its definition changed, a run
+/// neither confirms nor runs it (even while the host still lists it), and the project is
+/// asked again, the earlier answer offered first.
+#[test]
+fn a_lint_command_whose_definition_changed_is_asked_again() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .test_confirmed(json!(["npm", "run", "test"]))
+        .lint_confirmed(json!(["npm", "run", "lint"]));
+    {
+        let mut config = project.config.lock().unwrap();
+        config["lint_command_current_fingerprint"] = json!("d".repeat(64));
+        config["lint_candidates"] = json!([["npm", "run", "lint"]]);
+    }
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    let lint = vec!["npm".to_owned(), "run".into(), "lint".into()];
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let params: Value = serde_json::from_str(&params).unwrap();
+    assert!(
+        !params["confirmed_commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(lint)),
+        "the changed lint command is not confirmed for the run: {params}"
+    );
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    let task = card(&wf);
+    assert_eq!(task["subject"]["lint_only"], true);
+    assert_eq!(task["subject"]["lint_candidates"], json!([lint]));
+    answer(&wf, "accept", json!({"lint_command": "npm run lint"}));
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(
+        ran.contains(&lint),
+        "checked with the reconfirmed lint command: {ran:?}"
+    );
 }
 
 #[test]

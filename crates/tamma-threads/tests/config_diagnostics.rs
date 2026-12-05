@@ -30,6 +30,12 @@ fn invalid_field_values_identify_the_field_to_correct_in_the_studio() {
             json!("abc"),
             json!("a".repeat(64)),
         ),
+        (
+            "project.lint_command_fingerprint",
+            json!("abc"),
+            json!("a".repeat(64)),
+        ),
+        ("project.lint_command_declined", json!(true), json!("")),
         ("project.jev_reasoning", json!("true"), json!(true)),
         ("project.visual_verify", json!(1), json!("auto")),
         ("agents.messaging.enabled", json!([]), json!(true)),
