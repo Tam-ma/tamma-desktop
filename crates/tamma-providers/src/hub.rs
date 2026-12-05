@@ -1704,6 +1704,16 @@ impl HubState {
             .or_insert_with(|| Lineage::new(wf))
     }
 
+    fn lineage_mut_for_project(&mut self, wf: &str, project_id: Option<&str>) -> &mut Lineage {
+        let lineage = self.lineage_mut(wf);
+        if lineage.project_id.is_none() {
+            if let Some(pid) = project_id.filter(|p| !p.is_empty()) {
+                lineage.project_id = Some(pid.to_owned());
+            }
+        }
+        lineage
+    }
+
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
         if u.is_some_and(|u| u.cannot_run.is_some()) {
@@ -6087,6 +6097,34 @@ impl ProviderHub {
         self.lock().state.lineages.get(workflow_id).cloned()
     }
 
+    /// Canonical lineage for a workflow strictly scoped to `project_id`.
+    ///
+    /// Returns `None` if the lineage does not exist, belongs to another project, or is a legacy
+    /// lineage whose project ownership was never recorded (fail-closed).
+    pub fn lineage_for_project(&self, project_id: &str, workflow_id: &str) -> Option<Lineage> {
+        if project_id.is_empty() {
+            return None;
+        }
+        let inner = self.lock();
+        let lineage = inner.state.lineages.get(workflow_id)?;
+        let owner = lineage
+            .project_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                inner
+                    .state
+                    .routes
+                    .get(workflow_id)
+                    .and_then(|r| r.request.project.as_deref())
+                    .filter(|p| !p.is_empty())
+            });
+        if owner != Some(project_id) {
+            return None;
+        }
+        Some(lineage.clone())
+    }
+
     // ----------------------------------------------------------------- turns
 
     /// `provider.turn.run`: admission → budget hold → handoff → fenced dispatch → settle,
@@ -6516,7 +6554,10 @@ impl ProviderHub {
                 // conversation, whichever account it lands on — even when the caller named no
                 // authors (any reviewer-role turn).
                 let lineage = if !is_review(&spec) {
-                    inner.state.lineage_mut(&spec.workflow_id).clone()
+                    inner
+                        .state
+                        .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
+                        .clone()
                 } else {
                     Lineage::new(&spec.workflow_id)
                 };
@@ -7036,11 +7077,10 @@ impl ProviderHub {
         } else {
             format!("{}#review", spec.workflow_id)
         };
-        let ordinal = inner.state.lineage_mut(&lineage_key).record_run(
-            run,
-            d.credential_generation,
-            d.request.handoff.as_ref(),
-        );
+        let ordinal = inner
+            .state
+            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())
+            .record_run(run, d.credential_generation, d.request.handoff.as_ref());
         // Cost ledger.
         let usage_id = outcome
             .usage_id
@@ -7304,7 +7344,7 @@ impl ProviderHub {
             };
             inner
                 .state
-                .lineage_mut(&spec.workflow_id)
+                .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
                 .record_unconsumed(h, status);
         }
         let policy = inner

@@ -155,32 +155,76 @@ fn agent_call(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let turn_token = raw["turn_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
     let token = raw["agent_token"]
         .as_str()
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
     let session = if let Some(tid) = turn_id.as_deref() {
-        if let Some(identity) = turns.running_identity(tid) {
-            if let Some(tok) = token.as_deref() {
+        let identity = match (turn_token.as_deref(), token.as_deref()) {
+            (Some(ttok), Some(tok)) => {
+                let id_by_turn = turns
+                    .authenticate_running_turn(tid, ttok)
+                    .ok_or_else(|| {
+                        refused(
+                            "only a running agent can ask its project's Tamma, and only for its own turn",
+                        )
+                    })?;
+                let id_by_agent = turns
+                    .authenticate_running_agent(tid, tok)
+                    .ok_or_else(|| refused("agent token does not match the running turn"))?;
+                if id_by_turn.turn_id != id_by_agent.turn_id {
+                    return Err(refused("agent token does not match the running turn"));
+                }
                 let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
                 let info = threads
                     .agent_session_info(tok)
                     .map_err(|_| refused("invalid or expired agent token"))?;
-                if identity
-                    .project_id
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .is_some_and(|p| p != info.project_id)
+                if id_by_turn.sub_thread_id.as_deref() != Some(info.thread_id.as_str())
+                    || id_by_turn
+                        .project_id
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_some_and(|p| p != info.project_id)
                 {
-                    return Err(refused("agent token does not match the running turn's project"));
+                    return Err(refused("agent token does not match the running turn"));
                 }
+                id_by_turn
             }
-            tamma_workflows::orc::agent::AgentSession::from(identity)
-        } else {
-            return Err(refused(
-                "only a running agent can ask its project's Tamma, and only for its own turn",
-            ));
-        }
+            (Some(ttok), None) => turns.authenticate_running_turn(tid, ttok).ok_or_else(|| {
+                refused(
+                    "only a running agent can ask its project's Tamma, and only for its own turn",
+                )
+            })?,
+            (None, Some(tok)) => {
+                let id_by_agent = turns
+                    .authenticate_running_agent(tid, tok)
+                    .ok_or_else(|| refused("agent token does not match the running turn"))?;
+                let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+                let info = threads
+                    .agent_session_info(tok)
+                    .map_err(|_| refused("invalid or expired agent token"))?;
+                if id_by_agent.sub_thread_id.as_deref() != Some(info.thread_id.as_str())
+                    || id_by_agent
+                        .project_id
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_some_and(|p| p != info.project_id)
+                {
+                    return Err(refused("agent token does not match the running turn"));
+                }
+                id_by_agent
+            }
+            (None, None) => {
+                return Err(refused(
+                    "only a running agent can ask its project's Tamma, and only for its own turn",
+                ));
+            }
+        };
+        tamma_workflows::orc::agent::AgentSession::from(identity)
     } else if let Some(tok) = token.as_deref() {
         let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
         let info = threads
@@ -207,6 +251,7 @@ fn agent_call(
     };
     if let Some(obj) = raw.as_object_mut() {
         obj.remove("agent_token");
+        obj.remove("turn_token");
         if method == "orc.tool.orc.ask" {
             obj.entry("kind".to_owned())
                 .or_insert_with(|| Value::String("help".into()));
@@ -425,7 +470,10 @@ pub(crate) async fn dispatch(
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
         if method.starts_with("orc.agent.")
-            || matches!(method.as_str(), "orc.tool.orc.ask" | "orc.tool.orc.ask.reply")
+            || matches!(
+                method.as_str(),
+                "orc.tool.orc.ask" | "orc.tool.orc.ask.reply"
+            )
         {
             return agent_call(&wf, &turns, threads.as_deref(), &principal, &method, raw)
                 .map_err(rpc_error);

@@ -1552,8 +1552,9 @@ impl Workflows {
         }
     }
 
-    /// Reads one project-scoped page of `orc_messages` (`channel = 'chat'`), newest first,
-    /// with every message redacted and bounded. Never accepts a caller-supplied project.
+    /// Reads one project-scoped page of conversational `orc_messages` (`channel = 'chat'`),
+    /// newest first, with every message redacted and bounded. Excludes internal proposal and
+    /// control rows (`start.proposal`, `tool.result`, etc.). Never accepts a caller-supplied project.
     fn chat_history_page(
         &self,
         project_id: &str,
@@ -1566,7 +1567,10 @@ impl Workflows {
             let mut stmt = c.prepare(
                 "SELECT seq, message_id, direction, kind, body, created_at
                  FROM orc_messages
-                 WHERE project_id = ?1 AND channel = 'chat' AND seq < ?2
+                 WHERE project_id = ?1
+                   AND channel = 'chat'
+                   AND kind IN ('user', 'orc', 'reply', 'orc.unavailable')
+                   AND seq < ?2
                  ORDER BY seq DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(rusqlite::params![project_id, cursor, fetch_limit], |r| {
@@ -1589,14 +1593,17 @@ impl Workflows {
                     break;
                 }
                 let text = extract_chat_text(&raw_body);
-                let item = json!({
-                    "seq": seq,
-                    "message_id": message_id,
-                    "direction": direction,
-                    "kind": kind,
-                    "text": text,
-                    "created_at": created_at,
-                });
+                let item = tamma_core::redact::scrub_history_json(
+                    json!({
+                        "seq": seq,
+                        "message_id": message_id,
+                        "direction": direction,
+                        "kind": kind,
+                        "text": text,
+                        "created_at": created_at,
+                    }),
+                    CHAT_MESSAGE_BUDGET,
+                );
                 size += serde_json::to_vec(&item)?.len();
                 if size > HISTORY_PAGE_BUDGET && !messages.is_empty() {
                     has_more = true;
@@ -1669,10 +1676,7 @@ impl Workflows {
             caller_thread_id.as_deref(),
         )?;
         if let Some(obj) = out.as_object_mut() {
-            obj.insert(
-                "provider_lineage".into(),
-                lineage.unwrap_or(Value::Null),
-            );
+            obj.insert("provider_lineage".into(), lineage.unwrap_or(Value::Null));
         }
         Ok(out)
     }
@@ -1716,7 +1720,7 @@ impl Workflows {
             }
         }
         for key in candidates {
-            if let Some(lineage) = hub.lineage(&key) {
+            if let Some(lineage) = hub.lineage_for_project(project_id, &key) {
                 if !lineage.runs.is_empty() || !lineage.handoffs.is_empty() {
                     return Ok(Some(format_provider_lineage(&lineage)));
                 }
@@ -1809,39 +1813,20 @@ pub trait ThreadHistorySource: Send + Sync + std::fmt::Debug {
     fn thread_history(&self, query: &ThreadHistoryQuery) -> Result<Value>;
 }
 
-/// Scrubs credential-shaped keys from a JSON value before formatting it as fallback text.
-fn strip_secret_keys(v: Value) -> Value {
-    match v {
-        Value::Object(m) => Value::Object(
-            m.into_iter()
-                .filter_map(|(k, val)| {
-                    if tamma_core::redact::is_sensitive_key(&k) {
-                        None
-                    } else {
-                        Some((k, strip_secret_keys(val)))
-                    }
-                })
-                .collect(),
-        ),
-        Value::Array(a) => Value::Array(a.into_iter().map(strip_secret_keys).collect()),
-        other => other,
-    }
-}
-
 /// Extracts and redacts message text from an `orc_messages.body` JSON string.
 pub(crate) fn extract_chat_text(raw_body: &str) -> String {
     let parsed: Value = serde_json::from_str(raw_body).unwrap_or_else(|_| json!(raw_body));
     let raw = match parsed.get("text").and_then(Value::as_str) {
         Some(t) => t.to_owned(),
         None => {
-            let safe = strip_secret_keys(parsed);
+            let safe = tamma_core::redact::scrub_history_json(parsed, CHAT_MESSAGE_BUDGET);
             match safe {
                 Value::String(s) => s,
                 other => other.to_string(),
             }
         }
     };
-    tamma_core::redact::sanitize(&raw, CHAT_MESSAGE_BUDGET)
+    tamma_core::redact::sanitize_history_text(&raw, CHAT_MESSAGE_BUDGET)
 }
 
 /// Redacted, bounded view of a [`tamma_providers::handoff::Lineage`] (never includes private
@@ -1857,8 +1842,8 @@ fn format_provider_lineage(lineage: &tamma_providers::handoff::Lineage) -> Value
                 "ordinal": r.ordinal,
                 "instance_id": r.instance_id,
                 "model": r.model,
-                "input": tamma_core::redact::sanitize(&r.input, 2048),
-                "output": tamma_core::redact::sanitize(&r.output, 4096),
+                "input": tamma_core::redact::sanitize_history_text(&r.input, 2048),
+                "output": tamma_core::redact::sanitize_history_text(&r.output, 4096),
                 "at_ms": r.at_ms,
                 "handoff_id": r.handoff_id,
             })
@@ -1876,18 +1861,21 @@ fn format_provider_lineage(lineage: &tamma_providers::handoff::Lineage) -> Value
                 "strategy": h.strategy,
                 "covered_runs": h.covered_runs,
                 "through_ordinal": h.through_ordinal,
-                "summary": tamma_core::redact::sanitize(&h.summary, 8192),
+                "summary": tamma_core::redact::sanitize_history_text(&h.summary, 8192),
                 "status": h.status,
                 "created_at_ms": h.created_at_ms,
             })
         })
         .collect();
-    json!({
-        "workflow_id": lineage.workflow_id,
-        "branch_generation": lineage.branch_generation,
-        "runs": runs,
-        "handoffs": handoffs,
-    })
+    tamma_core::redact::scrub_history_json(
+        json!({
+            "workflow_id": lineage.workflow_id,
+            "branch_generation": lineage.branch_generation,
+            "runs": runs,
+            "handoffs": handoffs,
+        }),
+        8192,
+    )
 }
 
 /// The set of action ids the toolset uses (one per tool).

@@ -25,6 +25,7 @@ fn token_patterns() -> &'static [Regex] {
     PATTERNS.get_or_init(|| {
         [
             r"tamma_agent_[0-9a-f]{64}",
+            r"tamma_turn_[0-9a-f]{64}",
             // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
             // Stripe secret and restricted keys (`sk_live_...`, `rk_test_...`).
             r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
@@ -645,6 +646,67 @@ pub fn truncate_to_budget(input: &str, budget: usize) -> std::borrow::Cow<'_, st
 /// Redacts, then enforces the byte budget.
 pub fn sanitize(input: &str, budget: usize) -> String {
     truncate_to_budget(&redact(input), budget).into_owned()
+}
+
+/// Strips ASCII/Unicode control characters (preserving `\n` and `\t`) and Unicode BiDi
+/// override/isolate formatting characters that can spoof prompt or terminal layout.
+pub fn strip_control_and_bidi(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            if c == '\n' || c == '\t' {
+                return true;
+            }
+            if c.is_control() {
+                return false;
+            }
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+/// Defense-in-depth sanitizer for history/transcript text returned to agents or models:
+/// scrubs secrets/tokens, scrubs personal/local home paths and contacts, strips control and
+/// BiDi spoofing characters (preserving `\n` and `\t`), and enforces the UTF-8 byte budget.
+pub fn sanitize_history_text(input: &str, budget: usize) -> String {
+    let redacted = redact(input);
+    let personal = redact_personal(&redacted);
+    let cleaned = strip_control_and_bidi(&personal);
+    truncate_to_budget(&cleaned, budget).into_owned()
+}
+
+/// Recursively scrubs a JSON value for history outputs: redacts values under credential-shaped
+/// keys (replacing them with [`REDACTED`]) and applies [`sanitize_history_text`] to every string.
+pub fn scrub_history_json(value: serde_json::Value, string_budget: usize) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    if is_sensitive_key(&k) {
+                        (k, serde_json::Value::String(REDACTED.to_owned()))
+                    } else {
+                        (k, scrub_history_json(v, string_budget))
+                    }
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(|v| scrub_history_json(v, string_budget))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(sanitize_history_text(&s, string_budget))
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]

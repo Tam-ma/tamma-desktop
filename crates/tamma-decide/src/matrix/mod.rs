@@ -1194,7 +1194,10 @@ aliases = ["platform-task:governance.policy.update"]
 
         let data_read = m.action_by_id("data.read").expect("data.read exists");
         assert_eq!(data_read.level, 1);
-        assert_eq!(m.canonical_action_id("tool:chat.history"), Some("data.read"));
+        assert_eq!(
+            m.canonical_action_id("tool:chat.history"),
+            Some("data.read")
+        );
         assert_eq!(
             m.canonical_action_id("tool:thread.history"),
             Some("data.read")

@@ -475,12 +475,10 @@ fn valid_help_options(v: &Value) -> bool {
     items.iter().all(|item| match item {
         Value::String(s) => !s.trim().is_empty() && s.len() <= 500,
         Value::Object(m) => {
-            if !m.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "label" | "text" | "action_key" | "recommended"
-                )
-            }) {
+            if !m
+                .keys()
+                .all(|k| matches!(k.as_str(), "label" | "text" | "action_key" | "recommended"))
+            {
                 return false;
             }
             let text_ok = m.get("text").is_none_or(|v| {
@@ -670,6 +668,22 @@ impl ToolPolicy {
         self
     }
 
+    fn without(mut self, names: &[&'static str]) -> Self {
+        for name in names {
+            self.enabled.remove(name);
+        }
+        self
+    }
+
+    fn with_from(mut self, original: &Self, names: &[&'static str]) -> Self {
+        for name in names {
+            if original.enabled.contains(name) {
+                self.enabled.insert(name);
+            }
+        }
+        self
+    }
+
     /// Parses a comma-separated allowlist (`all` = every read-only tool). Unknown names fail.
     pub fn from_allowlist(list: &str) -> Result<Self, String> {
         let list = list.trim();
@@ -749,8 +763,11 @@ pub fn scrub(v: Value) -> Value {
 pub struct McpServer<C> {
     plane: C,
     policy: ToolPolicy,
+    base_policy: ToolPolicy,
     agent_token: Option<String>,
     turn_id: Option<String>,
+    turn_token: Option<String>,
+    agent_session: bool,
     initialized: bool,
 }
 
@@ -775,45 +792,95 @@ fn tool_text(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
+const THREAD_READ_TOOLS: &[&str] = &[
+    "tamma_thread_messages",
+    "tamma_thread_read",
+    "tamma_thread_list",
+];
+const TURN_ASK_TOOLS: &[&str] = &["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"];
+
+fn read_agent_config_env(config: Option<&Value>, key: &str) -> Option<String> {
+    config
+        .and_then(|v| v.pointer(&format!("/mcpServers/tamma/env/{key}")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
+}
+
 impl<C: ControlPlane> McpServer<C> {
     pub fn new(plane: C, policy: ToolPolicy) -> Self {
-        let token = if let Some(path) = std::env::var_os("TAMMA_AGENT_CONFIG") {
-            std::fs::read(path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| {
-                    v.pointer("/mcpServers/tamma/env/TAMMA_AGENT_TOKEN")?
-                        .as_str()
-                        .map(str::to_owned)
-                })
-        } else {
-            std::env::var("TAMMA_AGENT_TOKEN").ok()
-        };
-        let turn_id = std::env::var("TAMMA_TURN_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let config = std::env::var_os("TAMMA_AGENT_CONFIG")
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let token = read_agent_config_env(config.as_ref(), "TAMMA_AGENT_TOKEN");
+        let turn_id = read_agent_config_env(config.as_ref(), "TAMMA_TURN_ID");
+        let turn_token = read_agent_config_env(config.as_ref(), "TAMMA_TURN_TOKEN");
+        let agent_session =
+            read_agent_config_env(config.as_ref(), tamma_core::AGENT_SESSION_ENV).is_some();
         let mut server = Self::with_token(plane, policy, token);
         server.turn_id = turn_id;
+        server.turn_token = turn_token;
+        server.agent_session = agent_session;
+        server.recompute_policy();
         server
     }
-    pub fn with_token(plane: C, mut policy: ToolPolicy, token: Option<String>) -> Self {
+    pub fn with_token(plane: C, policy: ToolPolicy, token: Option<String>) -> Self {
         let agent_token = token.filter(|s| !s.is_empty());
-        if agent_token.is_none() {
-            policy = policy.narrow(ToolPolicy::read_only());
-        }
-        McpServer {
+        let mut server = McpServer {
             agent_token,
             turn_id: None,
+            turn_token: None,
+            agent_session: false,
             plane,
+            base_policy: policy.clone(),
             policy,
             initialized: false,
-        }
+        };
+        server.recompute_policy();
+        server
     }
 
     /// Associates a running turn id (e.g. `TAMMA_TURN_ID`) for ask-orchestrator session binding.
     pub fn with_turn_id(mut self, turn_id: Option<String>) -> Self {
         self.turn_id = turn_id.filter(|s| !s.trim().is_empty());
+        self.recompute_policy();
         self
+    }
+
+    /// Associates a running turn credential (`TAMMA_TURN_ID`, `TAMMA_TURN_TOKEN`) for workflow
+    /// stage turns authenticating to `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`.
+    pub fn with_turn_auth(mut self, turn_id: Option<String>, turn_token: Option<String>) -> Self {
+        self.turn_id = turn_id.filter(|s| !s.trim().is_empty());
+        self.turn_token = turn_token.filter(|s| !s.is_empty());
+        self.recompute_policy();
+        self
+    }
+
+    /// Marks whether this MCP server is running inside an agent session (`TAMMA_AGENT_SESSION`).
+    /// When `true` and no `agent_token` is present, tokenless thread-history reads are disabled.
+    pub fn with_agent_session(mut self, agent_session: bool) -> Self {
+        self.agent_session = agent_session;
+        self.recompute_policy();
+        self
+    }
+
+    fn has_turn_auth(&self) -> bool {
+        self.turn_id.is_some() && self.turn_token.is_some()
+    }
+
+    fn recompute_policy(&mut self) {
+        let mut effective = self.base_policy.clone();
+        if self.agent_token.is_none() {
+            effective = effective.narrow(ToolPolicy::read_only());
+            if self.has_turn_auth() {
+                effective = effective.with_from(&self.base_policy, TURN_ASK_TOOLS);
+            }
+            if self.agent_session {
+                effective = effective.without(THREAD_READ_TOOLS);
+            }
+        }
+        self.policy = effective;
     }
 
     pub fn initialized(&self) -> bool {
@@ -898,21 +965,40 @@ impl<C: ControlPlane> McpServer<C> {
             Err(e) => return rpc_result(id, tool_text(e, true)),
         };
         if def.needs_agent_token {
-            args["agent_token"] = json!(self.agent_token);
-        } else if matches!(
-            def.name,
-            "tamma_thread_messages" | "tamma_thread_read" | "tamma_thread_list"
-        ) {
             if let Some(token) = &self.agent_token {
                 args["agent_token"] = json!(token);
+            } else if !matches!(
+                def.name,
+                "tamma_ask_orchestrator" | "tamma_ask_orchestrator_reply"
+            ) || !self.has_turn_auth()
+            {
+                return rpc_result(
+                    id,
+                    tool_text(
+                        "missing required agent credential for this tool".into(),
+                        true,
+                    ),
+                );
+            }
+        } else if THREAD_READ_TOOLS.contains(&def.name) {
+            if let Some(token) = &self.agent_token {
+                args["agent_token"] = json!(token);
+            } else if self.agent_session {
+                return rpc_result(
+                    id,
+                    tool_text(
+                        "agent sessions require an agent_token to read thread history".into(),
+                        true,
+                    ),
+                );
             }
         }
-        if matches!(
-            def.name,
-            "tamma_ask_orchestrator" | "tamma_ask_orchestrator_reply"
-        ) {
+        if TURN_ASK_TOOLS.contains(&def.name) {
             if let Some(turn_id) = &self.turn_id {
                 args["turn_id"] = json!(turn_id);
+            }
+            if let Some(turn_token) = &self.turn_token {
+                args["turn_token"] = json!(turn_token);
             }
         }
         let timeout = if def.wait_timeout {

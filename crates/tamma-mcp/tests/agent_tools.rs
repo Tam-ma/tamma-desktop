@@ -634,10 +634,7 @@ fn read_tools_inject_agent_token_when_present_and_new_history_and_ask_tools_vali
     }
     for (offset, response) in responses[8..=10].iter().enumerate() {
         let idx = offset + 8;
-        assert_eq!(
-            response["result"]["isError"], true,
-            "idx {idx}: {response}"
-        );
+        assert_eq!(response["result"]["isError"], true, "idx {idx}: {response}");
     }
 
     let plane = server.into_plane();
@@ -655,7 +652,10 @@ fn read_tools_inject_agent_token_when_present_and_new_history_and_ask_tools_vali
         ]
     );
     for (m, params) in &plane.calls {
-        assert_eq!(params["agent_token"], TOKEN, "{m} must carry agent_token");
+        assert!(
+            params["agent_token"].as_str() == Some(TOKEN),
+            "{m} must carry expected agent_token"
+        );
     }
     assert_eq!(plane.calls[5].1["turn_id"], "turn-live-1");
     assert_eq!(plane.calls[6].1["turn_id"], "turn-live-1");
@@ -666,5 +666,78 @@ fn read_tools_inject_agent_token_when_present_and_new_history_and_ask_tools_vali
     assert_eq!(
         plane.timeouts[6], 25_000,
         "ask reply extends timeout_ms by 10s"
+    );
+}
+
+#[test]
+fn agent_session_without_token_blocks_thread_reads_and_turn_auth_unlocks_ask_only() {
+    let turn_secret = format!("tamma_turn_{}", "0123456789abcdef".repeat(4));
+    let mut server = McpServer::with_token(Plane::default(), ToolPolicy::agent(), None)
+        .with_agent_session(true)
+        .with_turn_auth(Some("turn-stage-1".into()), Some(turn_secret.clone()));
+
+    let names = tool_names(&mut server);
+    assert!(
+        names.contains(&"tamma_ask_orchestrator".to_owned()),
+        "stage turn auth unlocks tamma_ask_orchestrator"
+    );
+    assert!(
+        names.contains(&"tamma_ask_orchestrator_reply".to_owned()),
+        "stage turn auth unlocks tamma_ask_orchestrator_reply"
+    );
+    for forbidden in [
+        "tamma_thread_messages",
+        "tamma_thread_read",
+        "tamma_thread_list",
+        "tamma_thread_send",
+        "tamma_git_commit",
+    ] {
+        assert!(
+            !names.contains(&forbidden.to_owned()),
+            "agent session without agent_token must not expose {forbidden}"
+        );
+    }
+
+    let mut requests = init_requests();
+    requests.push(call_request(
+        2,
+        "tamma_thread_messages",
+        json!({"thread_id": "t1"}),
+    ));
+    requests.push(call_request(
+        3,
+        "tamma_ask_orchestrator",
+        json!({"question": "Can we proceed?"}),
+    ));
+    requests.push(call_request(
+        4,
+        "tamma_ask_orchestrator_reply",
+        json!({"request_id": "ask-stage-1", "timeout_ms": 5000}),
+    ));
+    let responses = run(&mut server, &requests);
+    assert_eq!(
+        responses[1]["error"]["code"], -32602,
+        "tokenless thread read must be disabled in agent session"
+    );
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert_eq!(responses[3]["result"]["isError"], false);
+
+    let plane = server.into_plane();
+    assert_eq!(plane.calls.len(), 2);
+    assert_eq!(plane.calls[0].0, "orc.tool.orc.ask");
+    assert_eq!(plane.calls[0].1["turn_id"], "turn-stage-1");
+    assert!(
+        plane.calls[0].1["turn_token"].as_str() == Some(turn_secret.as_str()),
+        "stage turn ask must forward turn_token"
+    );
+    assert!(
+        plane.calls[0].1.get("agent_token").is_none(),
+        "stage turn without agent_token must not inject null agent_token"
+    );
+    assert_eq!(plane.calls[1].0, "orc.tool.orc.ask.reply");
+    assert_eq!(plane.calls[1].1["turn_id"], "turn-stage-1");
+    assert!(
+        plane.calls[1].1["turn_token"].as_str() == Some(turn_secret.as_str()),
+        "stage turn reply must forward turn_token"
     );
 }

@@ -1956,7 +1956,9 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
     assert_eq!(pred_hist["status"], "completed", "{pred_hist}");
     assert_eq!(pred_hist["result"]["found"], true);
     assert_eq!(pred_hist["result"]["thread"]["thread_id"], parent_id);
-    assert!(pred_hist.to_string().contains("Parent context: keep API v1 stable"));
+    assert!(pred_hist
+        .to_string()
+        .contains("Parent context: keep API v1 stable"));
 
     let cross_err = call_err(
         &mut peer,
@@ -1964,7 +1966,10 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
         json!({"agent_token": token, "thread_id": other_id}),
     )
     .await;
-    assert_eq!(cross_err.kind(), Some(tamma_core::ErrorCode::InvalidRequest));
+    assert_eq!(
+        cross_err.kind(),
+        Some(tamma_core::ErrorCode::InvalidRequest)
+    );
     assert!(!cross_err.message.contains("OTHER_PROJECT_TRANSCRIPT"));
 
     // 3. orc.tool.orc.ask binds via agent_token and answers using proj-a chat context.
@@ -2036,6 +2041,370 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
     assert_eq!(reply["state"], "answered", "{reply}");
     assert_eq!(reply["answer"]["writer"], "user");
     assert_eq!(reply["answer"]["choice"], "option_2");
+
+    // 5. Agent-peer enforcement: an agent process without agent_token cannot read threads or
+    //    impersonate the person via orc.chat.
+    {
+        let _guard = daemon.agent_pids().register(std::process::id());
+        for (method, params) in [
+            ("thread.messages", json!({"thread_id": other_id})),
+            ("thread.get", json!({"thread_id": other_id})),
+            ("thread.list", json!({"project_id": "proj-b"})),
+            ("thread.tree", json!({"thread_id": other_id})),
+            (
+                "orc.chat",
+                json!({"text": "spoofed", "project_id": "proj-b"}),
+            ),
+        ] {
+            let err = call_err(&mut peer, method, params).await;
+            assert_eq!(
+                stable(&err),
+                Some(tammad::CODE_AGENT_FORBIDDEN),
+                "{method} must refuse agent peer"
+            );
+        }
+    }
+
+    daemon.shutdown().await;
+}
+
+/// End-to-end test covering a real workflow stage turn (`HubAgent` + `ActiveTurnRegistry` +
+/// `ProviderHub` + `private_agent_config`) authenticating to `orc.tool.orc.ask` and
+/// `orc.tool.orc.ask.reply`, escalating at dial < 15, Desktop answering via `task.respond`,
+/// and rejecting forged/mismatched `turn_id` credentials.
+#[tokio::test]
+async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human_answer() {
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+    use tamma_providers::driver::{
+        Capabilities, DriverContext, DriverFactory, HealthReport, HealthStatus, Protocol,
+        ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+    };
+    use tamma_providers::registry::ProviderInstance;
+
+    #[derive(Debug)]
+    struct StageAskDriver {
+        endpoint: Arc<Mutex<Option<std::path::PathBuf>>>,
+        other_agent_token: String,
+        task_tx: std::sync::mpsc::Sender<String>,
+        answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        observed_answer: Arc<Mutex<Option<Value>>>,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProviderDriver for StageAskDriver {
+        fn capabilities(&self, _ctx: &DriverContext) -> Capabilities {
+            let mut caps = Capabilities::none(Protocol::Scripted);
+            caps.structured_turns = true;
+            caps.streaming = true;
+            caps.handoff_injection = true;
+            caps.enforces_tool_allowlist = true;
+            caps.enforces_max_turns = true;
+            caps
+        }
+        fn health(&self, _ctx: &DriverContext) -> HealthReport {
+            HealthReport {
+                status: HealthStatus::Healthy,
+                version: Some("stage-ask-1".into()),
+                detail: "stage-ask-driver".into(),
+            }
+        }
+        fn run_turn(
+            &self,
+            _ctx: &DriverContext,
+            req: &TurnRequest,
+        ) -> Result<TurnOutcome, ProviderError> {
+            if self.ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(TurnOutcome {
+                    output: valid_example(DocumentTypeKey::Review).to_string(),
+                    native_thread_id: Some("native-stage-review".into()),
+                    usage: TokenUsage::default(),
+                    reported_cost_micros: None,
+                    headers: Vec::new(),
+                    usage_id: Some(format!("usage-{}", req.attempt_id)),
+                    model: None,
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+            let tamma_srv = req
+                .mcp_servers
+                .iter()
+                .find(|s| s.name == "tamma")
+                .expect("tamma MCP server must be injected into stage turn");
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_TOKEN"),
+                "TAMMA_TURN_TOKEN must be moved into private TAMMA_AGENT_CONFIG file"
+            );
+            let cfg_path = tamma_srv
+                .env
+                .get("TAMMA_AGENT_CONFIG")
+                .expect("TAMMA_AGENT_CONFIG must be present");
+            let cfg_doc: Value = serde_json::from_slice(&std::fs::read(cfg_path).unwrap()).unwrap();
+            let turn_id = cfg_doc
+                .pointer("/mcpServers/tamma/env/TAMMA_TURN_ID")
+                .and_then(Value::as_str)
+                .expect("TAMMA_TURN_ID in config")
+                .to_owned();
+            let turn_token = cfg_doc
+                .pointer("/mcpServers/tamma/env/TAMMA_TURN_TOKEN")
+                .and_then(Value::as_str)
+                .expect("TAMMA_TURN_TOKEN in config")
+                .to_owned();
+
+            let endpoint = self.endpoint.lock().unwrap().clone().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let other_tok = self.other_agent_token.clone();
+            let task_tx = self.task_tx.clone();
+            let answer_rx = self.answer_rx.lock().unwrap().take().unwrap();
+
+            let answer = rt.block_on(async move {
+                let mut c = Client::connect_and_hello(&endpoint, "stage-turn-mcp")
+                    .await
+                    .unwrap();
+
+                // 1. Bare turn_id without turn_token is refused.
+                let bare_err = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({"turn_id": turn_id, "question": "forged bare turn_id"}),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(bare_err.rpc().is_some(), "bare turn_id must be refused");
+
+                // 2. turn_id paired with another agent's token in the SAME project is refused.
+                let mismatch_err = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "agent_token": other_tok,
+                            "question": "cross-agent token mismatch",
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    mismatch_err.rpc().is_some(),
+                    "mismatched agent_token + turn_id must be refused"
+                );
+
+                // 3. Authenticated stage turn asks at dial 10 (< 15) -> escalates to needs_you.
+                let asked = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-1",
+                            "question": "Should we include migration X in the plan?",
+                            "options": ["Proceed with migration X", "Skip migration X"],
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(asked["state"], "needs_you");
+                let task_id = asked["task_id"].as_str().unwrap().to_owned();
+                let _ = task_tx.send(task_id);
+
+                // Wait for Desktop to respond, then poll orc.tool.orc.ask.reply.
+                answer_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("desktop responded");
+                c.call(
+                    "orc.tool.orc.ask.reply",
+                    json!({
+                        "turn_id": turn_id,
+                        "turn_token": turn_token,
+                        "request_id": "stage-ask-1",
+                        "timeout_ms": 5000,
+                    }),
+                )
+                .await
+                .unwrap()
+            });
+
+            *self.observed_answer.lock().unwrap() = Some(answer);
+            Ok(TurnOutcome {
+                output: valid_example(DocumentTypeKey::Findings).to_string(),
+                native_thread_id: Some("native-stage-1".into()),
+                usage: TokenUsage::default(),
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: Some(format!("usage-{}", req.attempt_id)),
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StageAskFactory(Arc<StageAskDriver>);
+    impl DriverFactory for StageAskFactory {
+        fn driver(&self, _instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+            self.0.clone()
+        }
+    }
+
+    let home = Home::new();
+    let other_tok =
+        "tamma_agent_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111";
+    let (task_tx, task_rx) = std::sync::mpsc::channel();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let endpoint_slot: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let observed_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    let driver = Arc::new(StageAskDriver {
+        endpoint: endpoint_slot.clone(),
+        other_agent_token: other_tok.to_owned(),
+        task_tx,
+        answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
+        observed_answer: observed_answer.clone(),
+        ran: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let mut config = home.config();
+    config.providers.factory = Arc::new(StageAskFactory(driver));
+    config.providers.default_mcp_servers = vec![tammad::tamma_mcp_spec(
+        std::path::Path::new("/usr/bin/true"),
+        &config.state_root,
+    )];
+    config.inject_tamma_mcp = false;
+    config.schedule_tick = None;
+
+    let daemon = tammad::start(config).await.unwrap();
+    *endpoint_slot.lock().unwrap() = Some(daemon.endpoint().to_path_buf());
+    let mut desktop = client(&daemon).await;
+
+    // Register an account & planner role ranking so HubAgent can execute the plan stage.
+    call(
+        &mut desktop,
+        "provider.account.register",
+        json!({
+            "instance_id": "stage-acct",
+            "driver": "codex",
+            "models": ["stage-model"],
+            "account_home": "isolated",
+        }),
+    )
+    .await;
+    call(
+        &mut desktop,
+        "provider.roles.set",
+        json!({
+            "roles": [
+                {"role": "chat", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "architect", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "reviewer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "developer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "lead", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+            ],
+            "expected_revision": 0,
+        }),
+    )
+    .await;
+
+    // Seed an unrelated agent_token in the SAME project to test cross-agent turn_id mismatch.
+    let other_th = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Unrelated sibling", "project_id": "proj-stage", "role": "implementer"}),
+    )
+    .await;
+    let other_th_id = other_th["thread_id"].as_str().unwrap().to_owned();
+    {
+        let db =
+            rusqlite::Connection::open(home.dir.path().join("threads/threads.sqlite")).unwrap();
+        let hash = hex::encode(Sha256::digest(other_tok.as_bytes()));
+        db.execute(
+            "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+             VALUES (?1, ?2, 'att-other-1', 'proj-stage', 0, unixepoch() + 3600)",
+            rusqlite::params![hash, other_th_id],
+        )
+        .unwrap();
+    }
+
+    // Dial 10 (< orc.ask level 15) so the stage turn's ask escalates to Needs you.
+    call(&mut desktop, "governance.dial.set", json!({"value": 10})).await;
+
+    // Start adl.plan in background because workflow.start drives synchronously until the first wait.
+    let ep = daemon.endpoint().to_path_buf();
+    let secret = daemon.user_session_secret().to_owned();
+    let wf_task = tokio::spawn(async move {
+        let mut c = Client::connect_with_user_session(
+            &ep,
+            "desktop-starter",
+            tamma_core::UserSessionAuth::Capability { secret },
+        )
+        .await
+        .unwrap();
+        call(
+            &mut c,
+            "workflow.start",
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj-stage",
+                "issue_id": "ISS-STAGE-ASK",
+            }),
+        )
+        .await
+    });
+
+    // Wait for the running stage turn to escalate its orc.ask question to Needs you.
+    let task_id =
+        tokio::task::spawn_blocking(move || task_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+    let task_id = match task_id {
+        Ok(id) => id,
+        Err(e) => {
+            let started = wf_task.await.unwrap();
+            panic!("stage turn did not escalate ({e}); workflow.start returned: {started}");
+        }
+    };
+
+    // Desktop answers the escalated help task.
+    let responded = call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-stage-answer-1",
+            "response": "accept",
+            "choice": "option_2",
+        }),
+    )
+    .await;
+    assert_eq!(responded["task"]["state"], "resolved");
+    let _ = answer_tx.send(());
+
+    // Wait for workflow.start to settle after the stage turn completes.
+    let started = wf_task.await.unwrap();
+    assert!(
+        matches!(started["status"].as_str(), Some("waiting" | "completed")),
+        "workflow progressed after stage turn answered"
+    );
+
+    let answer = observed_answer
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage turn received human reply");
+    assert_eq!(answer["state"], "answered");
+    assert_eq!(answer["timed_out"], false);
+    assert_eq!(answer["answer"]["writer"], "user");
+    assert_eq!(answer["answer"]["choice"], "option_2");
+    assert_eq!(answer["answer"]["reply"], "Go with: Skip migration X.");
 
     daemon.shutdown().await;
 }

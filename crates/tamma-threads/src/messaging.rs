@@ -153,7 +153,10 @@ struct Page {
 
 /// Resolves an optional `agent_token` to the caller's project id, failing closed if invalid
 /// or unbound to a project. Returns `Ok(None)` for non-agent callers (no token supplied).
-pub(crate) fn caller_project(conn: &Connection, token: Option<&AgentToken>) -> Result<Option<String>> {
+pub(crate) fn caller_project(
+    conn: &Connection,
+    token: Option<&AgentToken>,
+) -> Result<Option<String>> {
     let Some(token) = token else {
         return Ok(None);
     };
@@ -196,14 +199,14 @@ impl Threads {
                 .thread_id
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| {
-                    ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
+                    ThreadsError::conflict(
+                        codes::AGENT_TOKEN_INVALID,
+                        "invalid or expired agent token",
+                    )
                 })?;
-            let attempt_id = sender
-                .attempt
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| {
-                    ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
-                })?;
+            let attempt_id = sender.attempt.filter(|id| !id.is_empty()).ok_or_else(|| {
+                ThreadsError::conflict(codes::AGENT_TOKEN_INVALID, "invalid or expired agent token")
+            })?;
             let row = load_thread(c, &thread_id)?;
             let project_id = sender
                 .project
@@ -590,7 +593,7 @@ impl Threads {
                     });
                     if kind == "message" {
                         item["message_id"] = json!(id);
-                        item["body"] = json!(tamma_core::redact::sanitize(
+                        item["body"] = json!(tamma_core::redact::sanitize_history_text(
                             body.as_deref().unwrap_or_default(),
                             32768
                         ));
@@ -600,16 +603,16 @@ impl Threads {
                         item["hop"] = json!(r.get::<_, i64>(9)?);
                         item["sender_thread_title"] = json!(r
                             .get::<_, Option<String>>(11)?
-                            .map(|t| tamma_core::redact::sanitize(&t, 512)));
+                            .map(|t| tamma_core::redact::sanitize_history_text(&t, 512)));
                         item["mode"] = json!(r.get::<_, String>(10)?);
                     } else {
                         item["attempt_id"] = json!(id);
-                        item["output"] = json!(tamma_core::redact::sanitize(
+                        item["output"] = json!(tamma_core::redact::sanitize_history_text(
                             body.as_deref().unwrap_or_default(),
                             4096
                         ));
                     }
-                    Ok(item)
+                    Ok(tamma_core::redact::scrub_history_json(item, 32768))
                 },
             )?;
             let mut items = Vec::new();
@@ -752,7 +755,7 @@ impl Threads {
                     });
                     if kind == "message" {
                         item["message_id"] = json!(id);
-                        item["body"] = json!(tamma_core::redact::sanitize(
+                        item["body"] = json!(tamma_core::redact::sanitize_history_text(
                             body.as_deref().unwrap_or_default(),
                             32768
                         ));
@@ -762,11 +765,11 @@ impl Threads {
                         item["hop"] = json!(r.get::<_, i64>(9)?);
                         item["sender_thread_title"] = json!(r
                             .get::<_, Option<String>>(11)?
-                            .map(|t| tamma_core::redact::sanitize(&t, 512)));
+                            .map(|t| tamma_core::redact::sanitize_history_text(&t, 512)));
                         item["mode"] = json!(r.get::<_, String>(10)?);
                     } else {
                         item["attempt_id"] = json!(id);
-                        item["output"] = json!(tamma_core::redact::sanitize(
+                        item["output"] = json!(tamma_core::redact::sanitize_history_text(
                             body.as_deref().unwrap_or_default(),
                             16384
                         ));
@@ -774,7 +777,7 @@ impl Threads {
                         item["model_id"] = json!(r.get::<_, Option<String>>(13)?);
                         item["switched_from"] = json!(r.get::<_, Option<String>>(14)?);
                     }
-                    Ok(item)
+                    Ok(tamma_core::redact::scrub_history_json(item, 32768))
                 },
             )?;
             let mut items = Vec::new();
@@ -808,7 +811,7 @@ impl Threads {
                     "root_workflow_id": target_row.root_workflow_id,
                     "fork_of": target_row.fork_of,
                     "role_id": target_row.role_id,
-                    "title": tamma_core::redact::sanitize(&target_row.title, 512),
+                    "title": tamma_core::redact::sanitize_history_text(&target_row.title, 512),
                     "work_state": target_row.work_state,
                     "provider_instance_id": target_row.provider_instance_id,
                     "model_id": target_row.model_id,
