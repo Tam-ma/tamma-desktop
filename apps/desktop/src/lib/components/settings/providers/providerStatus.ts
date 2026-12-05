@@ -5,7 +5,7 @@ import { i18n } from "../../../i18n/i18n.svelte";
  * modeled on T3 Code's `providerStatus.ts`.
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
-import { canonicalDriverKind, registryLabel, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { canonicalDriverKind, registryLabel, getDriverMeta } from "./providerDriverMeta";
 import { normalizeEnvironment, type AccountEnvRow } from "./accountEnvironment";
 
 /** `cannot_run`: the account's setup can't run with the installed tool (see `authReason`). */
@@ -141,9 +141,8 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
   const o = obj(raw);
   const instanceId = s(o["instance_id"]);
   if (!instanceId) return null;
-  const driverRaw = s(o["driver"]);
-  if (!driverRaw || !isSupportedCliDriver(driverRaw)) return null;
-  const driver = canonicalDriverKind(driverRaw) ?? driverRaw;
+  const driver = canonicalDriverKind(s(o["driver"]));
+  if (!driver) return null;
   const cfg = obj(o["config"]);
   const models = arr(o["models"]).filter((m): m is string => typeof m === "string" && m.trim().length > 0);
   const generation = typeof o["config_generation"] === "number"

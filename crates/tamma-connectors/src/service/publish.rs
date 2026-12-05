@@ -543,6 +543,7 @@ impl Connectors {
                 confirmed,
                 account,
                 target: format!("publication:{}:{}:{}", account.account_id, project, source.key),
+                metadata: None,
             },
             || {
                 self.budgets.note_complexity(&Self::budget_key(account), model::DOCUMENT_COST);
@@ -704,6 +705,7 @@ impl Connectors {
                 confirmed,
                 account,
                 target: format!("publication:{}", p.publication_id),
+                metadata: None,
             },
             || {
                 self.budgets.note_complexity(&Self::budget_key(account), model::DOCUMENT_COST);

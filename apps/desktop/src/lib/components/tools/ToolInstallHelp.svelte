@@ -62,11 +62,10 @@
     }
   });
 
-  async function openDocs(): Promise<void> {
-    if (!info) return;
+  async function openDocs(url: string): Promise<void> {
     docsError = null;
     try {
-      await openExternal(info.entry.docsUrl);
+      await openExternal(url);
     } catch (e) {
       docsError = e instanceof Error ? e.message : String(e);
     }
@@ -125,7 +124,7 @@
         class="btn btn-sm {compact ? '!h-7' : '!h-8'} text-xs"
         data-testid="tool-install-docs-{tool}"
         data-href={info.entry.docsUrl}
-        onclick={() => void openDocs()}
+        onclick={() => void openDocs(info.entry.docsUrl)}
       >
         <span>{i18n.t("tool.install.docs", { tool: info.spec.label })}</span>
         <Icon name="external" size={11} />

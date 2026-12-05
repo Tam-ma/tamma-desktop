@@ -59,6 +59,18 @@ pub(crate) fn clean_ignored_baseline(
     tamma_providers::project_checks::capture_clean_ignored_baseline(cwd, base_oid)
 }
 
+/// Captures the sealed implementation checkout state (`head`, `index_tree`, reviewed commit, and
+/// gitignored baseline) so a read-only diff review may run base-pinned project checks only while
+/// the worktree still matches the exact sealed state.
+pub(crate) fn reviewed_checkout(
+    cwd: &Path,
+    commit: &str,
+    head: &str,
+    index_tree: &str,
+) -> Option<tamma_providers::project_checks::ReviewedCheckout> {
+    tamma_providers::project_checks::ReviewedCheckout::capture(cwd, commit, head, index_tree)
+}
+
 /// The checks pinned at the run's base commit, for its stage turns.
 pub(crate) fn for_run(
     ws: &tamma_git::Workspace,

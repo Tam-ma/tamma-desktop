@@ -45,15 +45,37 @@
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let viewportHeight = $state(0);
   let atBottom = $state(untrack(() => followTail));
   const BOTTOM_SLOP_PX = 48;
+  const MAX_UNMEASURED_BOTTOM_PADDING = 160;
+  const MAX_BOTTOM_PADDING_RATIO = 0.4;
+  const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+  const effectiveBottomPadding = $derived.by(() => {
+    if (!followTail) return 0;
+    const requested = Math.max(0, Math.round(bottomPadding));
+    const cap =
+      viewportHeight > 0
+        ? Math.floor(viewportHeight * MAX_BOTTOM_PADDING_RATIO)
+        : MAX_UNMEASURED_BOTTOM_PADDING;
+    return Math.min(requested, cap);
+  });
 
   let programmaticScroll = false;
+  let expectedProgrammaticScrollTop: number | null = null;
+  let scrollToTargetIndex: number | null = null;
+  let scrollToSettleRaf: number | null = null;
+  let scrollToSeq = 0;
   let lastScrollTop = 0;
   let lastScrollHeight = 0;
   let lastClientHeight = 0;
   let pinRaf: number | null = null;
   let pinSeq = 0;
+  let initialPinned = false;
+  let prevItemCount = 0;
+  let prevBottomPadding = untrack(() => effectiveBottomPadding);
+  let prevTotalSize = 0;
+  let userScrollHold = false;
 
   // Stable callbacks so setOptions never invalidates @tanstack/virtual-core's measurement cache.
   const getScrollElement = () => scrollEl;
@@ -65,7 +87,8 @@
     getScrollElement,
     estimateSize: getEstimateSize,
     getItemKey,
-    paddingEnd: untrack(() => (followTail ? bottomPadding : 0)),
+    paddingEnd: untrack(() => effectiveBottomPadding),
+    scrollPaddingEnd: untrack(() => effectiveBottomPadding),
   });
 
   function syncScrollMetrics(el: HTMLDivElement): void {
@@ -74,20 +97,84 @@
     lastClientHeight = el.clientHeight;
   }
 
+  function clearScrollToWatch(): void {
+    scrollToSeq += 1;
+    scrollToTargetIndex = null;
+    if (scrollToSettleRaf !== null) {
+      cancelAnimationFrame(scrollToSettleRaf);
+      scrollToSettleRaf = null;
+    }
+  }
+
+  function cancelPendingPin(cancelVirtualScroll = false): void {
+    pinSeq += 1;
+    if (pinRaf !== null) {
+      cancelAnimationFrame(pinRaf);
+      pinRaf = null;
+    }
+    expectedProgrammaticScrollTop = null;
+    if (cancelVirtualScroll) {
+      clearScrollToWatch();
+      untrack(() => $virtualizer).cancelScroll?.();
+    }
+  }
+
+  function watchScrollToSettle(targetIndex: number): void {
+    clearScrollToWatch();
+    scrollToTargetIndex = targetIndex;
+    if (typeof requestAnimationFrame !== "function") {
+      queueMicrotask(() => {
+        if (scrollToTargetIndex === targetIndex) scrollToTargetIndex = null;
+      });
+      return;
+    }
+    const startedAt = Date.now();
+    let lastOffset = scrollEl?.scrollTop ?? -1;
+    let stableFrames = 0;
+    const check = (): void => {
+      scrollToSettleRaf = null;
+      const el = scrollEl;
+      if (!el || scrollToTargetIndex !== targetIndex) return;
+      const v = untrack(() => $virtualizer);
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const rawTarget = v.getOffsetForIndex(targetIndex, "start")?.[0];
+      const clampedTarget = rawTarget !== undefined ? Math.min(maxTop, Math.max(0, rawTarget)) : null;
+      const atTarget = clampedTarget !== null && Math.abs(el.scrollTop - clampedTarget) <= 2;
+      if (el.scrollTop === lastOffset && atTarget) {
+        stableFrames += 1;
+      } else {
+        stableFrames = 0;
+        lastOffset = el.scrollTop;
+      }
+      if (stableFrames >= 3 || Date.now() - startedAt > 2000) {
+        scrollToTargetIndex = null;
+        return;
+      }
+      scrollToSettleRaf = requestAnimationFrame(check);
+    };
+    scrollToSettleRaf = requestAnimationFrame(check);
+  }
+
   function pinToBottomNow(): void {
     const el = scrollEl;
     if (!el || !followTail || !atBottom || items.length === 0) return;
-    programmaticScroll = true;
     const v = untrack(() => $virtualizer);
-    v.scrollToIndex(items.length - 1, { align: "end" });
+    // Never call scrollToIndex(last, { align: "end" }): virtual-core's async
+    // reconcileScroll targets maxOffset - paddingEnd and can snap scrollTop
+    // backward over the tail item/composer clearance. Cancel any in-flight
+    // virtualizer scroll and advance directly to the true scroll end.
+    clearScrollToWatch();
+    v.cancelScroll?.();
     const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
     if (el.scrollTop < targetTop) {
+      programmaticScroll = true;
+      expectedProgrammaticScrollTop = targetTop;
       el.scrollTop = targetTop;
+      queueMicrotask(() => {
+        programmaticScroll = false;
+      });
     }
     syncScrollMetrics(el);
-    queueMicrotask(() => {
-      programmaticScroll = false;
-    });
   }
 
   function schedulePinToBottom(): void {
@@ -111,33 +198,75 @@
     const count = items.length;
     const _el = scrollEl;
     const os = overscan;
-    const padEnd = followTail ? bottomPadding : 0;
+    const _rawPad = bottomPadding;
+    void _rawPad;
+    if (_el) {
+      const measuredViewport = _el.clientHeight;
+      if (measuredViewport > 0 && measuredViewport !== untrack(() => viewportHeight)) {
+        viewportHeight = measuredViewport;
+      }
+    }
+    const padEnd = effectiveBottomPadding;
     // `setOptions` re-notifies the store; reading it untracked avoids a loop.
     const v = untrack(() => $virtualizer);
     v.setOptions({
       count,
       overscan: os,
       paddingEnd: padEnd,
+      scrollPaddingEnd: padEnd,
       getScrollElement,
       estimateSize: getEstimateSize,
       getItemKey,
     });
+    const isInitial = !initialPinned && count > 0;
+    const itemsGrew = count > prevItemCount;
+    const paddingGrew = padEnd > prevBottomPadding;
+    prevItemCount = count;
+    prevBottomPadding = padEnd;
     if (_el && count > 0) {
       untrack(() => {
-        if (followTail && atBottom) schedulePinToBottom();
+        if (isInitial) {
+          initialPinned = true;
+          if (followTail && atBottom) schedulePinToBottom();
+        } else if (itemsGrew && followTail && atBottom) {
+          userScrollHold = false;
+          schedulePinToBottom();
+        } else if (paddingGrew && followTail && atBottom && !userScrollHold) {
+          schedulePinToBottom();
+        }
       });
     }
   });
 
+  let handledScrollToId: string | null = null;
   $effect(() => {
     const target = scrollToId;
-    if (!target) return;
-    const index = items.findIndex((i) => i.id === target);
-    if (index >= 0) {
-      atBottom = false;
-      untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
+    if (!target) {
+      handledScrollToId = null;
+      return;
     }
-    onScrolled?.();
+    if (target === handledScrollToId) return;
+    handledScrollToId = null;
+    const index = items.findIndex((i) => i.id === target);
+    if (index < 0) return;
+    handledScrollToId = target;
+    atBottom = false;
+    userScrollHold = true;
+    cancelPendingPin(true);
+    watchScrollToSettle(index);
+    const v = untrack(() => $virtualizer);
+    const seq = scrollToSeq;
+    const staleDomHeight = scrollEl !== null && scrollEl.scrollHeight < v.getTotalSize();
+    v.scrollToIndex(index, { align: "start" });
+    if (staleDomHeight) {
+      // Wait for Svelte to flush the updated `totalSize` height to the DOM so the browser
+      // does not clamp `scrollTop` to the previous (smaller) `scrollHeight`.
+      void tick().then(() => {
+        if (seq !== scrollToSeq) return;
+        untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
+      });
+    }
+    untrack(() => onScrolled?.());
   });
 
   let lastResetKey: number | undefined = untrack(() => resetScrollKey);
@@ -148,6 +277,7 @@
     untrack(() => {
       if (followTail && !scrollToId) {
         atBottom = true;
+        userScrollHold = false;
         schedulePinToBottom();
       }
     });
@@ -163,35 +293,60 @@
     }),
   );
 
-  // Re-pin when streaming or async row measurements increase totalSize while following tail.
+  // Re-pin when streaming or async row measurements increase totalSize while following tail
+  // (never after a manual user scroll until the user returns to the end, jumps to latest, or a new message arrives).
   $effect(() => {
     const size = totalSize;
-    if (size > 0) {
+    const grew = size > prevTotalSize;
+    prevTotalSize = size;
+    if (grew && size > 0) {
       untrack(() => {
-        if (scrollEl && followTail && atBottom && items.length > 0) schedulePinToBottom();
+        if (scrollEl && followTail && atBottom && !userScrollHold && items.length > 0) {
+          schedulePinToBottom();
+        }
       });
     }
   });
 
-  // Re-pin when the scroll viewport shrinks (e.g. DevRunCard, RequirementsCard, or SubThreadDock opens).
+  // Re-pin when the scroll viewport shrinks (e.g. DevRunCard, RequirementsCard, or SubThreadDock opens),
+  // only while actively following the tail (!userScrollHold).
   $effect(() => {
     const el = scrollEl;
     if (!el) return;
+    viewportHeight = el.clientHeight;
     syncScrollMetrics(el);
+    const onPointerOrWheel = () => onUserScrollIntent();
+    const onKey = (event: KeyboardEvent) => onUserScrollIntent(event);
+    el.addEventListener("wheel", onPointerOrWheel, { passive: true });
+    el.addEventListener("pointerdown", onPointerOrWheel, { passive: true });
+    el.addEventListener("touchstart", onPointerOrWheel, { passive: true });
+    el.addEventListener("keydown", onKey, { passive: true });
+    const removeIntentListeners = () => {
+      el.removeEventListener("wheel", onPointerOrWheel);
+      el.removeEventListener("pointerdown", onPointerOrWheel);
+      el.removeEventListener("touchstart", onPointerOrWheel);
+      el.removeEventListener("keydown", onKey);
+    };
     if (typeof ResizeObserver === "undefined") {
       return () => {
-        if (pinRaf !== null) {
-          cancelAnimationFrame(pinRaf);
-          pinRaf = null;
-        }
+        removeIntentListeners();
+        cancelPendingPin(true);
       };
     }
     let prevHeight = el.clientHeight;
     const ro = new ResizeObserver(() => {
       const nextHeight = el.clientHeight;
-      const shrank = nextHeight < prevHeight;
+      const priorHeight = prevHeight > 0 ? prevHeight : lastClientHeight;
+      const shrank = nextHeight < priorHeight;
       prevHeight = nextHeight;
-      if (followTail && atBottom && items.length > 0 && (shrank || el.scrollHeight - el.scrollTop - nextHeight > 1)) {
+      viewportHeight = nextHeight;
+      if (
+        followTail &&
+        atBottom &&
+        !userScrollHold &&
+        items.length > 0 &&
+        (shrank || el.scrollHeight - el.scrollTop - nextHeight > 1)
+      ) {
         schedulePinToBottom();
       } else {
         syncScrollMetrics(el);
@@ -199,40 +354,73 @@
     });
     ro.observe(el);
     return () => {
+      removeIntentListeners();
       ro.disconnect();
-      if (pinRaf !== null) {
-        cancelAnimationFrame(pinRaf);
-        pinRaf = null;
-      }
+      cancelPendingPin(true);
     };
   });
+
+  function onUserScrollIntent(event?: KeyboardEvent): void {
+    if (event && !SCROLL_KEYS.has(event.key)) return;
+    cancelPendingPin(true);
+  }
 
   function onScroll(): void {
     const el = scrollEl;
     if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (programmaticScroll) {
       syncScrollMetrics(el);
       return;
     }
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom < BOTTOM_SLOP_PX) {
-      atBottom = true;
-    } else if (
+    if (
+      expectedProgrammaticScrollTop !== null &&
+      Math.abs(el.scrollTop - expectedProgrammaticScrollTop) <= 2
+    ) {
+      expectedProgrammaticScrollTop = null;
+      syncScrollMetrics(el);
+      if (followTail && atBottom && !userScrollHold && distanceFromBottom > 1) {
+        schedulePinToBottom();
+      }
+      return;
+    }
+    expectedProgrammaticScrollTop = null;
+    if (
       followTail &&
       atBottom &&
+      !userScrollHold &&
+      scrollToTargetIndex === null &&
       el.scrollTop >= lastScrollTop - 1 &&
       (el.scrollHeight > lastScrollHeight || el.clientHeight < lastClientHeight)
     ) {
-      // Content grew or viewport shrank without the user scrolling up — stay pinned to bottom.
+      // Content grew or viewport shrank while following the tail — stay pinned to bottom.
       schedulePinToBottom();
+      syncScrollMetrics(el);
+      return;
+    }
+    // Cancel any pending programmatic bottom pin so the view never snaps back.
+    // Do not call virtualizer.cancelScroll() here so scrollToId reconciliation can finish;
+    // genuine user interaction (wheel/pointer/touch/key) cancels in-flight commands immediately.
+    cancelPendingPin(false);
+    if (scrollToTargetIndex !== null) {
+      userScrollHold = true;
+      atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
+      syncScrollMetrics(el);
+      return;
+    }
+    if (distanceFromBottom <= 1) {
+      userScrollHold = false;
+      atBottom = true;
     } else {
-      atBottom = false;
+      userScrollHold = true;
+      atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
     }
     syncScrollMetrics(el);
   }
 
   function jumpToLatest(): void {
     atBottom = true;
+    userScrollHold = false;
     pinToBottomNow();
     schedulePinToBottom();
   }
@@ -261,6 +449,7 @@
     aria-label={label}
     aria-live="off"
     data-virtual-scroller
+    data-bottom-padding={effectiveBottomPadding}
     data-testid={testId}
     tabindex="-1"
   >
@@ -275,14 +464,19 @@
     </div>
   </div>
   {#if followTail && !atBottom && items.length > 0}
-    <button
-      type="button"
-      class="pop-surface btn btn-sm absolute end-4 bottom-3 z-10 shadow-md"
-      onclick={jumpToLatest}
-      data-testid="virtual-stream-jump-latest"
+    <div
+      class="flex shrink-0 justify-end border-t border-line px-4 py-1.5"
+      data-testid="virtual-stream-jump-latest-bar"
     >
-      <Icon name="chevronDown" size={13} />
-      {i18n.t("stream.jumpToLatest")}
-    </button>
+      <button
+        type="button"
+        class="pop-surface btn btn-sm shadow-sm"
+        onclick={jumpToLatest}
+        data-testid="virtual-stream-jump-latest"
+      >
+        <Icon name="chevronDown" size={13} />
+        {i18n.t("stream.jumpToLatest")}
+      </button>
+    </div>
   {/if}
 </div>

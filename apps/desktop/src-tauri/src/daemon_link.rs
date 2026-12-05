@@ -296,13 +296,16 @@ pub enum BridgeEvent {
         code: Option<&'static str>,
     },
     /// Committed DCB events in seq order. `reset` replaces the UI's live
-    /// projection (first hydration page, or after a daemon snapshot).
+    /// projection (first hydration page, or after a daemon snapshot); `replay`
+    /// is true on every page of a historical replay so page 2+ also suppresses
+    /// transient toasts.
     #[serde(rename = "tammad.events", rename_all = "camelCase")]
     Events {
         events: Vec<Value>,
         #[serde(serialize_with = "daemon_client::ser_seq")]
         high_water: u64,
         reset: bool,
+        replay: bool,
     },
 }
 
@@ -537,48 +540,94 @@ pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-/// Locate the bundled `tammad` sidecar (next to the desktop executable) or fall
-/// back to `tammad` on `PATH`.
-pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
+/// Returns whether `path` is a regular executable file that can be launched as `tammad`.
+fn is_executable_binary(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+            && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+/// Returns whether a bundled entry in the desktop executable's directory is a launchable
+/// `tammad-<triple>` sidecar binary (skipping build/debug metadata such as `tammad-*.d`).
+fn is_bundled_sidecar(path: &std::path::Path) -> bool {
+    if !is_executable_binary(path) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !stem.strip_prefix("tammad-").is_some_and(|t| !t.is_empty()) {
+        return false;
+    }
+    // On Windows, `is_executable_binary` already requires a `.exe` extension.
+    // On Unix, bundled sidecars have no extension (`tammad-<target-triple>`), so any
+    // extension (such as Cargo's `.d` dep-info metadata) is not a sidecar binary.
+    cfg!(windows) || path.extension().is_none()
+}
+
+fn find_tammad_in(
+    bundle_dir: Option<&std::path::Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         "tammad.exe"
     } else {
         "tammad"
     };
 
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent() {
-            let direct = dir.join(exe_name);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            // Also check sidecar target-triple naming (e.g. `tammad-x86_64-pc-windows-msvc.exe`).
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if name.starts_with("tammad-") && (!cfg!(windows) || name.ends_with(".exe")) {
-                        return Some(path);
-                    }
+    if let Some(dir) = bundle_dir {
+        let direct = dir.join(exe_name);
+        if is_executable_binary(&direct) {
+            return Some(direct);
+        }
+        // Also check sidecar target-triple naming (e.g. `tammad-x86_64-pc-windows-msvc.exe`).
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if is_bundled_sidecar(&path) {
+                    return Some(path);
                 }
             }
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() {
+            if is_executable_binary(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Locate the bundled `tammad` sidecar (next to the desktop executable) or fall
+/// back to `tammad` on `PATH`.
+pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok();
+    let bundle_dir = current.as_deref().and_then(std::path::Path::parent);
+    let path_var = std::env::var_os("PATH");
+    find_tammad_in(bundle_dir, path_var.as_deref())
 }
 
 /// Spawn `tammad` detached against `root` (with no console window on Windows).
@@ -691,6 +740,11 @@ fn spawn_tammad_bin(
     // Lets the service tell that this app is gone even if it exits while the service starts
     // (`tammad::parent_watch`). An older `tammad` ignores it.
     cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
+    // When running under a test harness, ensure the spawned `tammad` child also stays off the
+    // real OS login keychain so tests never trigger native keychain prompts.
+    if tamma_core::os_keychain::is_test_harness() {
+        cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
+    }
     #[cfg(unix)]
     let pipe = pass_parent_pipe(&mut cmd);
     // Without a pipe of its own, the service must never adopt a descriptor this app inherited.
@@ -975,12 +1029,32 @@ impl DaemonLink {
         daemon_service::ATTACH_BUDGET
     }
 
+    /// Emit the disconnected lifecycle and connection events after a restart stopped the old
+    /// client and then failed to bring a replacement up.
+    fn emit_restart_disconnected<R: Runtime>(app: &AppHandle<R>, g: &Inner) {
+        if let Some(state) = app.try_state::<BridgeState>() {
+            let _ = state.apply(app, LifecycleEvent::DaemonLost);
+        }
+        emit_bridge(
+            app,
+            &BridgeEvent::Connection {
+                state: ConnectionState::Disconnected,
+                daemon: None,
+                reason: g.last_error.clone(),
+                code: g.last_error_code,
+            },
+        );
+    }
+
     /// Restart could not go ahead: say so and start nothing.
-    fn restart_failed(g: &mut Inner, why: &str) -> CommandError {
+    fn restart_failed<R: Runtime>(app: &AppHandle<R>, g: &mut Inner, why: &str) -> CommandError {
         g.restarting = false;
         g.last_error = Some(format!("Tamma could not restart ({why})"));
         g.last_error_code = Some(start_code::RESTART_FAILED);
         g.last_error_folder = None;
+        if g.client.is_none() {
+            Self::emit_restart_disconnected(app, g);
+        }
         err("DAEMON.RESTART_FAILED", why)
     }
 
@@ -1211,8 +1285,6 @@ impl DaemonLink {
                 g.last_error_code = None;
                 g.last_error_folder = None;
                 let info = info_for(&client, g.endpoint.as_ref());
-                drop(g);
-                self.spawn_watchdog(app.clone(), client);
                 emit_bridge(
                     app,
                     &BridgeEvent::Connection {
@@ -1222,6 +1294,8 @@ impl DaemonLink {
                         code: None,
                     },
                 );
+                drop(g);
+                self.spawn_watchdog(app.clone(), client);
             }
             Err((endpoint, e)) => {
                 match endpoint {
@@ -1560,6 +1634,7 @@ impl DaemonLink {
                     if !end_child(&mut child, self.terminate_grace()).await {
                         g.child = Some(child);
                         return Err(Self::restart_failed(
+                            app,
                             &mut g,
                             "the background service it started did not stop",
                         ));
@@ -1569,6 +1644,7 @@ impl DaemonLink {
                 Err(_) => {
                     g.child = Some(child);
                     return Err(Self::restart_failed(
+                        app,
                         &mut g,
                         "it could not tell whether the background service it started is running",
                     ));
@@ -1596,6 +1672,7 @@ impl DaemonLink {
         // Another service still holds the data folder: a second one must not start.
         if !released {
             return Err(Self::restart_failed(
+                app,
                 &mut g,
                 "a background service is still using Tamma's data folder",
             ));
@@ -1608,6 +1685,7 @@ impl DaemonLink {
                 g.last_error = Some(format!("Tamma could not restart ({e})"));
                 g.last_error_code = Some(start_code::RESTART_FAILED);
                 g.last_error_folder = None;
+                Self::emit_restart_disconnected(app, &g);
                 return Err(err("DAEMON.RESTART_FAILED", e.message));
             }
         };
@@ -1655,15 +1733,11 @@ impl DaemonLink {
                 g.last_error_code = None;
                 g.last_error_folder = None;
                 g.restarting = false;
-                let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
-                    err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
-                })?;
-                drop(g);
+                let info = info_for(&client, g.endpoint.as_ref())
+                    .expect("try_dial_once negotiated daemon.hello");
                 if let Some(state) = app.try_state::<BridgeState>() {
                     let _ = state.apply(app, LifecycleEvent::DaemonAttached);
                 }
-                self.spawn_watchdog(app.clone(), client.clone());
-                tauri::async_runtime::spawn(forward(app.clone(), client, notes));
                 emit_bridge(
                     app,
                     &BridgeEvent::Connection {
@@ -1673,6 +1747,9 @@ impl DaemonLink {
                         code: None,
                     },
                 );
+                drop(g);
+                self.spawn_watchdog(app.clone(), client.clone());
+                tauri::async_runtime::spawn(forward(app.clone(), client, notes));
                 Ok(RestartOutcome::Restarted { daemon: info })
             }
             Err((_, e)) => {
@@ -1691,6 +1768,7 @@ impl DaemonLink {
                             .map(|f| ipc::redact_home(&f, home.as_deref()));
                     }
                 }
+                Self::emit_restart_disconnected(app, &g);
                 Err(err("DAEMON.RESTART_FAILED", msg))
             }
         }
@@ -1706,36 +1784,33 @@ impl DaemonLink {
         let link = self.clone();
         tauri::async_runtime::spawn(async move {
             client.closed().await;
-            let (restarting, owned_lost, generation) = {
+            let (owned_lost, generation) = {
                 let mut g = link.inner.lock().await;
                 // The generation this loss belongs to: a takeover after it drops the restart.
                 let generation = link.recovery().generation;
-                let r = g.restarting;
                 let current = g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client));
-                if !r && current {
-                    g.client = None;
-                    g.notes = None;
-                    g.last_error = Some("Tamma closed the connection".into());
-                    g.last_error_code = Some(start_code::CONNECTION_LOST);
-                    g.last_error_folder = None;
+                if g.restarting || !current {
+                    return;
                 }
-                (r, !r && current && g.owned_instance.is_some(), generation)
+                g.client = None;
+                g.notes = None;
+                g.last_error = Some("Tamma closed the connection".into());
+                g.last_error_code = Some(start_code::CONNECTION_LOST);
+                g.last_error_folder = None;
+                if let Some(state) = app.try_state::<BridgeState>() {
+                    let _ = state.apply(&app, LifecycleEvent::DaemonLost);
+                }
+                emit_bridge(
+                    &app,
+                    &BridgeEvent::Connection {
+                        state: ConnectionState::Disconnected,
+                        daemon: None,
+                        reason: Some("Tamma closed the connection".into()),
+                        code: Some(start_code::CONNECTION_LOST),
+                    },
+                );
+                (g.owned_instance.is_some(), generation)
             };
-            if restarting {
-                return;
-            }
-            if let Some(state) = app.try_state::<BridgeState>() {
-                let _ = state.apply(&app, LifecycleEvent::DaemonLost);
-            }
-            emit_bridge(
-                &app,
-                &BridgeEvent::Connection {
-                    state: ConnectionState::Disconnected,
-                    daemon: None,
-                    reason: Some("Tamma closed the connection".into()),
-                    code: Some(start_code::CONNECTION_LOST),
-                },
-            );
             // Only a service this app launched is started again; one started from the command
             // line is the person's to restart.
             if owned_lost && link.autospawn_allowed() {
@@ -1982,8 +2057,23 @@ fn disconnected_event(e: &ClientError) -> BridgeEvent {
     }
 }
 
+fn hydrate_page_event(
+    events: Vec<Value>,
+    high_water: u64,
+    reset: bool,
+    first: bool,
+) -> BridgeEvent {
+    BridgeEvent::Events {
+        events,
+        high_water,
+        reset: reset && first,
+        replay: reset,
+    }
+}
+
 /// Page `(from, head]` through `events.replay`, emitting one UI batch per page.
-/// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset`.
+/// `from = None` hydrates the most recent [`HYDRATE_CAP`] events with `reset` on
+/// page 1 and `replay = true` on every page.
 /// Returns the cursor (last seq seen).
 async fn hydrate<R: Runtime>(
     app: &AppHandle<R>,
@@ -2010,14 +2100,7 @@ async fn hydrate<R: Runtime>(
         let advanced = page.next_after_seq > cursor;
         cursor = cursor.max(page.next_after_seq);
         if first || !page.events.is_empty() {
-            emit_bridge(
-                app,
-                &BridgeEvent::Events {
-                    events: page.events,
-                    high_water: cursor,
-                    reset: reset && first,
-                },
-            );
+            emit_bridge(app, &hydrate_page_event(page.events, cursor, reset, first));
         }
         first = false;
         if !page.has_more || !advanced {
@@ -2112,6 +2195,7 @@ async fn apply_sync<R: Runtime>(
                         events,
                         high_water,
                         reset: false,
+                        replay: false,
                     },
                 );
             }
@@ -2289,11 +2373,13 @@ mod tests {
             events: vec![json!({"seq": 1})],
             high_water: 1,
             reset: true,
+            replay: true,
         })
         .unwrap();
         assert_eq!(v["kind"], "tammad.events");
         assert_eq!(v["highWater"], "1");
         assert_eq!(v["reset"], true);
+        assert_eq!(v["replay"], true);
         let v = serde_json::to_value(BridgeEvent::Connection {
             state: ConnectionState::Draining,
             daemon: None,
@@ -2304,6 +2390,27 @@ mod tests {
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
         let v = serde_json::to_value(disconnected_event(&ClientError::Closed)).unwrap();
         assert_eq!(v["code"], "START.CONNECTION_LOST");
+    }
+
+    #[test]
+    fn hydrate_page_event_marks_all_full_replay_pages_as_replay() {
+        let page1 =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 1})], 1, true, true))
+                .unwrap();
+        assert_eq!(page1["reset"], true);
+        assert_eq!(page1["replay"], true);
+
+        let page2 =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 2})], 2, true, false))
+                .unwrap();
+        assert_eq!(page2["reset"], false);
+        assert_eq!(page2["replay"], true);
+
+        let incremental =
+            serde_json::to_value(hydrate_page_event(vec![json!({"seq": 3})], 3, false, true))
+                .unwrap();
+        assert_eq!(incremental["reset"], false);
+        assert_eq!(incremental["replay"], false);
     }
 
     /// A fake `tammad` that is refused its data folder and exits before writing anything.
@@ -3597,6 +3704,242 @@ exit 0
         let g = link.inner.lock().await;
         assert_eq!(g.last_error_code, Some(start_code::RESTART_FAILED));
         assert!(!g.restarting);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn replaced_connection_watchdog_does_not_broadcast_connection_lost() {
+        use crate::lifecycle::LifecycleState;
+        use tauri::{Listener, Manager};
+
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::default());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::BeginConnect)
+            .is_some());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::DaemonAttached)
+            .is_some());
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Ready
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        app.listen(EVENT_CHANNEL, move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                let _ = tx.send(v);
+            }
+        });
+
+        let link = Arc::new(DaemonLink::default());
+        let (old, old_server) = tokio::io::duplex(1024);
+        let (new, new_server) = tokio::io::duplex(1024);
+        let old = DaemonClient::over(old).0;
+        let new = DaemonClient::over(new).0;
+
+        link.inner.lock().await.client = Some(old.clone());
+        let old_watcher = link.spawn_watchdog(app.handle().clone(), old);
+
+        link.inner.lock().await.client = Some(new.clone());
+        let new_watcher = link.spawn_watchdog(app.handle().clone(), new);
+
+        // Closing the superseded connection must leave the replacement live and emit nothing.
+        drop(old_server);
+        tokio::time::timeout(Duration::from_secs(5), old_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = link.current().await;
+        assert!(status.connected);
+        assert_eq!(status.error_code, None);
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Ready
+        );
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), Vec::<Value>::new());
+
+        // Closing the active replacement connection still reports loss honestly.
+        drop(new_server);
+        tokio::time::timeout(Duration::from_secs(5), new_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = link.current().await;
+        assert!(!status.connected);
+        assert_eq!(status.error_code, Some(start_code::CONNECTION_LOST));
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Detached
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| {
+                e["kind"] == "tammad.connection"
+                    && e["state"] == "disconnected"
+                    && e["code"] == start_code::CONNECTION_LOST
+            }),
+            "expected START.CONNECTION_LOST event, got {emitted:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_restart_reports_disconnected_and_preserves_restart_error() {
+        use crate::lifecycle::LifecycleState;
+        use rustix::fs::{flock, FlockOperation};
+        use tauri::{Listener, Manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, bin) = fake_service(dir.path());
+        let service = daemon_client::tests::mock::spawn("failed-restart").await;
+        let lock = std::fs::File::create(service.root.join("daemon.lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::default());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::BeginConnect)
+            .is_some());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::DaemonAttached)
+            .is_some());
+
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        app.listen(EVENT_CHANNEL, move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                let _ = tx.send(v);
+            }
+        });
+
+        let secret = UserSessionSecret::generate();
+        let (_, old, _) =
+            DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, Some(secret.as_str()))
+                .await
+                .unwrap();
+        let link = test_link(&service.root, &bin);
+        {
+            let mut g = link.inner.lock().await;
+            g.client = Some(old.clone());
+            g.owned_instance = Some("owned".into());
+            g.user_session_secret = Some(secret);
+        }
+        let old_watcher = link.spawn_watchdog(app.handle().clone(), old);
+
+        let outcome = link.restart_owned(&app.handle().clone(), true).await;
+        assert_eq!(outcome.unwrap_err().code, "DAEMON.RESTART_FAILED");
+        tokio::time::timeout(Duration::from_secs(5), old_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let status = link.current().await;
+        assert!(!status.connected);
+        assert_eq!(status.error_code, Some(start_code::RESTART_FAILED));
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Detached
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| {
+                e["kind"] == "tammad.connection"
+                    && e["state"] == "disconnected"
+                    && e["code"] == start_code::RESTART_FAILED
+            }),
+            "expected START.RESTART_FAILED disconnected event, got {emitted:?}"
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| e["code"] == start_code::CONNECTION_LOST),
+            "stale watchdog must not emit START.CONNECTION_LOST after failed restart: {emitted:?}"
+        );
+        let _ = std::fs::remove_dir_all(&service.root);
+    }
+
+    #[test]
+    fn find_tammad_in_skips_debug_metadata_and_non_executable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let path_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "tammad.exe"
+        } else {
+            "tammad"
+        };
+        let path_daemon = path_dir.join(exe_name);
+        std::fs::write(&path_daemon, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path_daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Bundled debug metadata (`tammad-*.d`) must never shadow the executable daemon on PATH.
+        let metadata = bundle.join("tammad-fixture-target.d");
+        std::fs::write(&metadata, b"build dependency metadata").unwrap();
+        assert_eq!(
+            find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+            Some(path_daemon.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Even if a permissive filesystem marks `.d` executable, metadata is still skipped.
+            std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(path_daemon.clone())
+            );
+
+            // A non-executable sidecar without an extension also falls back to PATH.
+            let sidecar = bundle.join("tammad-fixture-target");
+            std::fs::write(&sidecar, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(path_daemon.clone())
+            );
+
+            // Once executable, the bundled target-triple sidecar takes precedence over PATH.
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(sidecar)
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let sidecar = bundle.join("tammad-fixture-target.exe");
+            std::fs::write(&sidecar, b"mz").unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(sidecar)
+            );
+        }
+
+        // An executable direct bundled binary takes precedence over the sidecar and PATH.
+        let direct = bundle.join(exe_name);
+        std::fs::write(&direct, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&direct, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+            Some(direct)
+        );
     }
 
     /// Smoke test against a REAL running `tammad`:

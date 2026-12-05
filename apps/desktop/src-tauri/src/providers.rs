@@ -700,7 +700,7 @@ pub fn detect_driver_in_env(
     };
 
     let path_str = resolved_path.to_string_lossy().into_owned();
-    let (installed, version, version_err) =
+    let (version, version_err) =
         match run_probe(&resolved_path, &["--version"], env, VERSION_TIMEOUT) {
             Ok(out) => {
                 let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
@@ -711,38 +711,32 @@ pub fn detect_driver_in_env(
                 } else {
                     None
                 };
-                (true, v, err)
+                (v, err)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                false,
-                None,
-                Some(format!(
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let auth_detail = format!(
                     "`{binary_name}` was found but could not be started: it is no longer there."
-                )),
-            ),
+                );
+                return ProviderDetection {
+                    driver: driver.to_owned(),
+                    binary_name,
+                    binary_path: None,
+                    installed: false,
+                    version: None,
+                    auth_state: AuthState::Unknown,
+                    auth_method: None,
+                    auth_email: None,
+                    auth_detail,
+                    login_command,
+                    searched: Vec::new(),
+                    checked_at_ms,
+                };
+            }
             Err(e) => (
-                true,
                 None,
                 Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
             ),
         };
-
-    if !installed {
-        return ProviderDetection {
-            driver: driver.to_owned(),
-            binary_name,
-            binary_path: None,
-            installed: false,
-            version: None,
-            auth_state: AuthState::Unknown,
-            auth_method: None,
-            auth_email: None,
-            auth_detail: version_err.unwrap_or_else(|| "CLI not found.".into()),
-            login_command,
-            searched: Vec::new(),
-            checked_at_ms,
-        };
-    }
 
     let (auth_state, auth_method, auth_email, auth_detail) = if let Some(err) = version_err {
         (AuthState::Unknown, None, None, err)
@@ -772,7 +766,7 @@ pub fn detect_driver_in_env(
         driver: driver.to_owned(),
         binary_name,
         binary_path: Some(path_str),
-        installed,
+        installed: true,
         version,
         auth_state,
         auth_method,

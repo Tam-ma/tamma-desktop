@@ -397,6 +397,33 @@ export function limitsWaitNow(
   };
 }
 
+const ACCOUNT_PREFIX_SEPARATORS = new Set(["-", "_", " ", ":", "/", "("]);
+
+/**
+ * Formats a provider + account display name without repeating the provider
+ * prefix when `account` already equals `provider` (case-insensitive) or starts
+ * with `provider` followed by a separator (`-`, `_`, ` `, `:`, `/`, `(`).
+ */
+export function formatAccountDisplayName(
+  provider: string | null | undefined,
+  account: string | null | undefined,
+): string {
+  const p = provider?.trim() ?? "";
+  const a = account?.trim() ?? "";
+  if (!p) return a;
+  if (!a) return p;
+  const pLower = p.toLowerCase();
+  const aLower = a.toLowerCase();
+  if (aLower === pLower) return a;
+  if (aLower.startsWith(pLower)) {
+    const nextChar = aLower[pLower.length];
+    if (nextChar !== undefined && ACCOUNT_PREFIX_SEPARATORS.has(nextChar)) {
+      return a;
+    }
+  }
+  return `${p} ${a}`;
+}
+
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
 export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
@@ -1384,7 +1411,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
         if (isDifferentCompanySwitch(from, id, state.accounts)) {
-          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${acct.provider} ${acct.account}` });
+          const target = formatAccountDisplayName(acct.provider, acct.account);
+          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${target}` });
         }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
@@ -1393,25 +1421,45 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "PROVIDER.LIMIT.NOTICE": {
-      // The hub posts each "out" / "back" once per account and window.
+      // The hub posts each "out" / "back" once per account and window; deduplicate
+      // in the UI projection too so re-delivered or replayed events never re-pop.
+      // Matches hub.rs: remember every seen window key until "back", and treat
+      // unnamed ("any") <-> named transitions as the same outage.
       const acct = upsertAccount(state, p);
       if (!acct) return;
-      const name = [acct.provider, acct.account].filter(Boolean).join(" ");
+      const acctKey = acct.id.toLowerCase();
+      const name = formatAccountDisplayName(acct.provider, acct.account);
       const resetsAt = num(p, "resetsAt");
+      const windowName = str(p, "windowId") ?? str(p, "window") ?? "any";
+      const windowKey = `${windowName}:${resetsAt ?? ""}`;
       if (p["notice"] === "out") {
         acct.status = "exhausted";
-        effects.push({
-          type: "notice",
-          level: "error",
-          message: resetsAt !== null
-            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
-              (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
-            : obj(p["limits"])["can_auto_check"] === false
-              ? i18n.t("limits.noticeCantTell", { account: name })
-              : i18n.t("limits.noticeOutUnknown", { account: name }),
-        });
+        const seen = (state.seenLimitNotices[acctKey] ??= []);
+        const unnamedIdx = seen.findIndex((k) => k.startsWith("any:"));
+        const alreadySeen =
+          seen.includes(windowKey) ||
+          unnamedIdx >= 0 ||
+          (windowName === "any" && seen.length > 0);
+        if (unnamedIdx >= 0 && windowName !== "any") {
+          seen[unnamedIdx] = windowKey;
+        } else if (!seen.includes(windowKey) && (windowName !== "any" || seen.length === 0)) {
+          seen.push(windowKey);
+        }
+        if (!alreadySeen) {
+          effects.push({
+            type: "notice",
+            level: "error",
+            message: resetsAt !== null
+              ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
+                (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
+              : obj(p["limits"])["can_auto_check"] === false
+                ? i18n.t("limits.noticeCantTell", { account: name })
+                : i18n.t("limits.noticeOutUnknown", { account: name }),
+          });
+        }
       } else if (p["notice"] === "back") {
         if (acct.status === "exhausted") acct.status = "standby";
+        delete state.seenLimitNotices[acctKey];
         effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
       }
       syncQuotaPill(state);
@@ -2257,18 +2305,26 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 }
 
 /** Apply a `tammad.events` batch: dedupe by seq, keep a bounded raw log. */
-export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
+export function applyStoredEvents(
+  state: DaemonState,
+  events: readonly StoredEvent[],
+  reset: boolean,
+  effects: Effect[],
+  replay = reset,
+): void {
   if (reset) resetLiveProjection(state);
+  const suppressTransients = reset || replay;
   const testCommandCards = new Set<string>();
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
-    projectStoredEvent(state, ev, effects);
+    projectStoredEvent(state, ev, eventEffects);
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -2284,16 +2340,24 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
         if (id) hookCards.add(id);
       }
     }
-    if (!reset && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
+    if (!suppressTransients && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
       effects.push({ type: "roles.appended" });
     }
-    if (!reset && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
+    if (!suppressTransients && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
       const id = str(ev.payload as Payload, "accountId");
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
     // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
     const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
-    if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+    if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  if (suppressTransients) {
+    // Replayed history hydrates state and background fetches, never transient toast notifications.
+    for (const effect of eventEffects) {
+      if (effect.type !== "notice" && effect.type !== "policy" && effect.type !== "announce") {
+        effects.push(effect);
+      }
+    }
   }
   // A test command card's commands never ride in events (they stay on this computer): a card
   // still waiting after this batch reads them from the task inbox, once per batch. A replayed
@@ -2341,6 +2405,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];
+  state.seenLimitNotices = {};
   state.completions = {};
   state.actionCatalog = [];
   state.unreadAgentMessages = {};

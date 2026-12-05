@@ -89,7 +89,7 @@ pub struct Selection {
 }
 
 /// Route manager with generation fencing.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RouteManager {
     routes: Vec<RouteState>,
     active: Option<RouteKind>,

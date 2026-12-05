@@ -21,6 +21,7 @@
   let error = $state<string | null>(null);
   let detail = $state<DocumentLineage | null>(null);
   let detailError = $state<string | null>(null);
+  let selectSeq = 0;
 
   const cols = $derived(docs ? generations(docs) : []);
   const coverage = $derived(docs ? typeCoverage(docs) : []);
@@ -31,18 +32,31 @@
       const raw = await daemon.request("daemon_call", { op: { op: "document_lineage", issue_id: issueId.trim() } });
       docs = normalizeDocuments(raw);
       if (ui.lineageDocument && !docs.some((d) => d.id === ui.lineageDocument)) ui.lineageDocument = null;
-      if (ui.lineageDocument) void select(ui.lineageDocument);
+      if (ui.lineageDocument) {
+        void select(ui.lineageDocument);
+      } else {
+        selectSeq += 1;
+        detail = null;
+        detailError = null;
+      }
     } catch (e) {
+      selectSeq += 1;
       docs = [];
+      detail = null;
+      detailError = null;
       error = e instanceof Error ? e.message : String(e);
     }
   }
   async function select(id: string): Promise<void> {
+    const gen = ++selectSeq;
     ui.lineageDocument = id;
     detailError = null;
     try {
-      detail = normalizeLineage(await daemon.request("daemon_call", { op: { op: "document_lineage", document_id: id } }));
+      const loaded = normalizeLineage(await daemon.request("daemon_call", { op: { op: "document_lineage", document_id: id } }));
+      if (gen !== selectSeq) return;
+      detail = loaded;
     } catch (e) {
+      if (gen !== selectSeq) return;
       detail = null;
       detailError = e instanceof Error ? e.message : String(e);
     }
