@@ -84,7 +84,6 @@ fn malformed_rows_do_not_convert_to_append_requests() {
 }
 
 #[test]
-#[ignore = "BUG: error details can replace the stable machine code"]
 fn detail_preserves_the_code_consumed_by_rpc_clients() {
     let err = tamma_threads::ThreadsError::conflict("THREAD.TERMINAL", "already ended")
         .with_detail(json!({"code":"nested", "generation":2}));

@@ -31,7 +31,6 @@ fn interrupted_writes_and_unpublished_files_stay_out_of_the_digest_listing() {
 }
 
 #[test]
-#[ignore = "BUG: writing original bytes reports success but leaves a same-length corrupt blob unreadable"]
 fn successful_rewrite_restores_verified_content() {
     let tmp = tempfile::tempdir().unwrap();
     let files = BlobFiles::new(tmp.path()).unwrap();
