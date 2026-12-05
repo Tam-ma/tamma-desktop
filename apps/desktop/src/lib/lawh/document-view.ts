@@ -36,7 +36,7 @@ export interface DecisionDetailRow {
   value: string;
 }
 
-const RAW_ID_RE = /^(?:task|wt|doc|wf|bm|pg|dc|lawh)-[a-z0-9-]+$/i;
+const RAW_ID_RE = /^(?:task|wt|doc|wf|bm|pg|dc|lawh|local)-[a-z0-9-]+$/i;
 const HEX_OR_UUID_RE = /^(?:[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 const STEP_FIELD_TEMPLATES: readonly (readonly [string, string])[] = [

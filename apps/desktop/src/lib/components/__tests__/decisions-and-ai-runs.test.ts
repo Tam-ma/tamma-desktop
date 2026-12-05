@@ -112,7 +112,7 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
     await waitFor(() => expect(screen.queryByRole("menu", { hidden: true })).not.toBeInTheDocument());
     expect(more).toHaveAttribute("aria-expanded", "false");
     await user.click(checkAgain);
-    expect(screen.getByRole("textbox", { name: "What should change?" })).toBeEnabled();
+    expect(screen.getByRole("textbox", { name: "Optional note before checking again" })).toBeEnabled();
   });
 
   it("lets Escape dismiss the quit dialog while More actions is open", async () => {

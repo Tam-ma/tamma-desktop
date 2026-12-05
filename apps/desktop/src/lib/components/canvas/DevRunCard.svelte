@@ -124,6 +124,11 @@
     return i18n.t(v ? "devruns.yes" : "devruns.no");
   }
 
+  function lintStatus(v: boolean | null): string {
+    if (v === null && !active && run.status === "completed") return i18n.t("devruns.notConfigured");
+    return yesNo(v);
+  }
+
   function hypothesisStatus(status: string): string {
     return i18n.t(`devruns.hypothesis.${status === "confirmed" || status === "ruled_out" || status === "inconclusive" ? status : "untested"}` as MessageKey);
   }
@@ -195,7 +200,7 @@
       <dt class="text-muted">{i18n.t("devruns.coding.testsPassed")}</dt>
       <dd data-testid="devrun-tests-passed">{yesNo(run.coding.testsPassed)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
-      <dd>{yesNo(run.coding.lintPassed)}</dd>
+      <dd data-testid="devrun-lint-passed">{lintStatus(run.coding.lintPassed)}</dd>
     </dl>
   {/if}
 

@@ -48,13 +48,21 @@
   const answerKey = (id: string): string => `q:${id}`;
 
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
-  const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
+  const locked = $derived(decision.status === "decided" || decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
   const isTask = $derived(decision.source === "task" || decision.id.startsWith("task-"));
   const quorum = $derived(decision.quorum ?? 1);
   const isMultiVoter = $derived(!isTask && quorum > 1);
   const selected = $derived(draft ?? decision.myVote);
   // A clarity check's questions are answered one by one; "Accept" alone has no answers to send.
-  const questions = $derived(isTask && decision.taskKind === "clarification" ? (decision.questions ?? []) : []);
+  const isClarification = $derived(isTask && decision.taskKind === "clarification");
+  const questions = $derived(isClarification ? (decision.questions ?? []) : []);
+  let clarificationFetch = $state<{ id: string; status: "loading" | "loaded" | "failed" } | null>(null);
+  const clarificationLoading = $derived(
+    isClarification &&
+      !locked &&
+      questions.length === 0 &&
+      (clarificationFetch === null || clarificationFetch.id !== decision.id || clarificationFetch.status === "loading"),
+  );
   const answered = $derived(
     questions.flatMap((q) => {
       const answer = (answers[answerKey(q.id)] ?? "").trim();
@@ -76,9 +84,11 @@
   const visibleOptions = $derived(
     isTestCommand
       ? decision.options.filter((o) => o.id === "reject")
-      : questions.length
-        ? decision.options.filter((o) => o.id !== "accept")
-        : decision.options,
+      : clarificationLoading
+        ? []
+        : isClarification
+          ? decision.options.filter((o) => o.id !== "accept")
+          : decision.options,
   );
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
@@ -92,12 +102,33 @@
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
-  const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary));
+  const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary, decision));
   const reason = $derived(escalation ? escalationReason(escalation) : "");
   const question = $derived(escalation?.question ? escalationText(escalation.question) : "");
   const replying = $derived(Boolean(escalation?.question) && pendingOption === "request_revision");
   let showHygiene = $state(false);
-  const verdict = $derived(typeof decision.documentBody?.["verdict"] === "string" ? decision.documentBody["verdict"].trim().replaceAll("_", " ") : "");
+  const rawVerdict = $derived(typeof decision.documentBody?.["verdict"] === "string" ? decision.documentBody["verdict"].trim().toLowerCase() : "");
+  const verdict = $derived(rawVerdict.replaceAll("_", " "));
+  const isRequestChangesReview = $derived(rawVerdict === "request_changes");
+  const reviewIssueCount = $derived(Array.isArray(decision.documentBody?.["issues"]) ? decision.documentBody["issues"].length : 0);
+  const hasRecommendedNonAccept = $derived(decision.options.some((o) => o.id !== "accept" && o.recommended === true));
+  const acceptOption = $derived(decision.options.find((o) => o.id === "accept") ?? null);
+  const UNRESOLVED_ESCALATION_CODES = new Set([
+    "ReviewUndecidable",
+    "RoundsExhausted",
+    "ValidationExhausted",
+    "BudgetExhausted",
+    "AmbiguityAboveThreshold",
+  ]);
+  const escalationDisallowsAcceptPrimary = $derived(
+    Boolean(decision.escalated || decision.taskKind === "escalation" || escalation) &&
+      !decision.notDone &&
+      (hasRecommendedNonAccept ||
+        acceptOption?.recommended === false ||
+        (escalation?.reasonCode !== null && escalation?.reasonCode !== undefined && UNRESOLVED_ESCALATION_CODES.has(escalation.reasonCode)) ||
+        (escalation?.issues.length ?? 0) > 0 ||
+        /\brequest a revision or reject\b/i.test(`${decision.summary} ${displaySummary}`)),
+  );
   const detailRows = $derived(decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
@@ -132,8 +163,55 @@
   }
 
   function needsTwoStep(o: DecisionOption): boolean {
+    if (o.id === "accept" && isRequestChangesReview) return true;
     return o.id === "request_revision" || isDestructiveOption(o);
   }
+
+  let lastClarificationFetchId: string | null = null;
+  let lastClarificationFetchLive: typeof daemon.state.live = null;
+  $effect(() => {
+    if (!isClarification || locked || questions.length > 0) return;
+    const id = decision.id;
+    const phase = daemon.connection.phase;
+    const live = daemon.state.live;
+    const liveState = live?.state ?? null;
+    if (phase === "connecting") return;
+    if (phase !== "connected" || (liveState !== null && liveState !== "connected")) {
+      if (lastClarificationFetchId === id) {
+        lastClarificationFetchId = null;
+        lastClarificationFetchLive = null;
+      }
+      clarificationFetch = { id, status: "failed" };
+      return;
+    }
+    if (lastClarificationFetchId === id && lastClarificationFetchLive === live) return;
+    lastClarificationFetchId = id;
+    lastClarificationFetchLive = live;
+    clarificationFetch = { id, status: "loading" };
+    let cancelled = false;
+    let settled = false;
+    void daemon
+      .refreshTasks(decision.workflowId ? { state: "pending", workflowId: decision.workflowId } : { state: "pending" })
+      .then(() => {
+        settled = true;
+        if (!cancelled) {
+          clarificationFetch = { id, status: "loaded" };
+        }
+      })
+      .catch(() => {
+        settled = true;
+        if (!cancelled) {
+          clarificationFetch = { id, status: "failed" };
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (!settled && lastClarificationFetchId === id) {
+        lastClarificationFetchId = null;
+        lastClarificationFetchLive = null;
+      }
+    };
+  });
 
   $effect(() => {
     // A replaced or newly locked decision should never carry over an open menu.
@@ -191,6 +269,7 @@
       return;
     }
     pendingOption = null;
+    feedback = "";
     void submit(option.id);
   }
 
@@ -200,11 +279,29 @@
     error = null;
     conflict = null;
     try {
-      const notes = isTestCommand && optionId === "accept" ? commandValue.trim() : feedback.trim();
-      const withAnswers = optionId === "accept" && answered.length ? { answers: answered } : {};
+      const trimmedFeedback = feedback.trim();
+      const soleClarificationReply =
+        isClarification &&
+        decision.subjectKind === "requirements" &&
+        optionId === "request_revision" &&
+        questions.length === 1 &&
+        trimmedFeedback.length > 0;
+      const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
+      const notes = soleClarificationReply
+        ? ""
+        : isTestCommand && optionId === "accept"
+          ? commandValue.trim()
+          : optionId === "request_revision" || optionId === "escalate"
+            ? trimmedFeedback
+            : "";
+      const withAnswers = soleClarificationReply
+        ? { answers: [{ questionId: questions[0]!.id, answer: trimmedFeedback }] }
+        : optionId === "accept" && answered.length
+          ? { answers: answered }
+          : {};
       const r = decision.escalated
-        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}), ...withAnswers })
-        : await daemon.answerDecision(decision.id, optionId, { ...(notes ? { notes } : {}), ...withAnswers });
+        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId: effectiveOptionId, ...(notes ? { notes } : {}), ...withAnswers })
+        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers });
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
@@ -481,7 +578,12 @@
             {i18n.t("decision.ack")}
           </label>
         {/if}
-        {#if questions.length}
+        {#if clarificationLoading}
+          <p class="mb-2 flex items-center gap-2 text-xs text-muted" role="status" aria-live="polite" data-testid="clarification-loading">
+            <Icon name="clock" size={13} class="shrink-0 text-faint" />
+            {i18n.t("decision.clarifyLoading")}
+          </p>
+        {:else if questions.length}
           <form
             class="mb-2.5 flex flex-col gap-2"
             data-testid="clarification-answers"
@@ -579,42 +681,59 @@
             </div>
           </form>
         {/if}
-        <div class="flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
-          {#each visibleOptions as o (o.id)}
-            {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
-            {@const activePending = pendingOption === o.id}
-            <button
-              type="button"
-              class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
-              disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading}
-              title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
-              data-testid="decision-option-{o.id}"
-              onclick={() => clickSingleOption(o)}
-            >
-              {busy && submittingId === o.id
-                ? i18n.t("decision.recording")
-                : escalation?.question && o.id === "request_revision"
-                  ? i18n.t("decision.escalation.reply")
-                : questions.length && o.id === "request_revision"
-                  ? i18n.t("decision.clarifyReply")
-                  : o.label}
-            </button>
-          {/each}
-        </div>
+        {#if visibleOptions.length}
+          <div class="flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
+            {#each visibleOptions as o (o.id)}
+              {@const primary = isRequestChangesReview
+                ? o.id === "request_revision"
+                : (Boolean(decision.notDone) && o.recommended === true && !isDestructiveOption(o)) ||
+                  (!needsTwoStep(o) &&
+                    (o.recommended || (o.id === "accept" && !hasRecommendedNonAccept)) &&
+                    !(o.id === "accept" && escalationDisallowsAcceptPrimary))}
+              {@const activePending = pendingOption === o.id}
+              <button
+                type="button"
+                class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
+                disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading}
+                title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
+                data-testid="decision-option-{o.id}"
+                onclick={() => clickSingleOption(o)}
+              >
+                {busy && submittingId === o.id
+                  ? i18n.t("decision.recording")
+                  : isRequestChangesReview && o.id === "accept"
+                    ? i18n.t(reviewKind === "plan" ? "decision.acceptAnywayPlan" : "decision.acceptAnyway")
+                  : escalation?.question && o.id === "request_revision"
+                    ? i18n.t("decision.escalation.reply")
+                  : questions.length && o.id === "request_revision"
+                    ? i18n.t("decision.clarifyReply")
+                    : o.label}
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if pendingChoice}
           <div class="mt-2.5 rounded-lg border border-line bg-surface-2 p-2.5" data-testid="decision-confirm">
             {#if needsFeedback}
               <label class="flex flex-col gap-1 text-2xs text-muted">
-                <span>{i18n.t(replying ? "decision.escalation.answer" : "decision.feedbackLabel")}</span>
+                <span>{i18n.t(replying ? "decision.escalation.answer" : decision.notDone ? "decision.notDoneNoteLabel" : "decision.feedbackLabel")}</span>
                 <textarea
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
-                  placeholder={replying ? undefined : i18n.t("decision.feedbackPlaceholder")}
+                  placeholder={replying ? undefined : i18n.t(decision.notDone ? "decision.notDoneNotePlaceholder" : "decision.feedbackPlaceholder")}
                   bind:value={feedback}
                   disabled={busy}
                   data-testid="decision-feedback"
                 ></textarea>
               </label>
+            {:else if pendingChoice.id === "accept" && isRequestChangesReview}
+              <p class="text-xs text-warn" data-testid="decision-request-changes-warning">
+                {reviewIssueCount === 1
+                  ? i18n.t("decision.acceptAnywayWarningOne")
+                  : reviewIssueCount > 1
+                    ? i18n.t("decision.acceptAnywayWarningCount", { count: reviewIssueCount })
+                    : i18n.t("decision.acceptAnywayWarning")}
+              </p>
             {:else}
               <p class="text-xs text-muted">{i18n.t("decision.confirmDestructive", { label: pendingChoice.label })}</p>
             {/if}
@@ -633,7 +752,7 @@
               </button>
               <button
                 type="button"
-                class="btn btn-sm {isDestructiveOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
+                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) ? 'btn-danger' : 'btn-primary'}"
                 disabled={!canConfirmPending}
                 data-testid="decision-confirm-submit"
                 onclick={() => void submit(pendingChoice.id)}

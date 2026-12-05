@@ -83,6 +83,27 @@
         ui.openRight("lawh");
         return;
       }
+      if (step.action === "address_review" || step.action === "continue") {
+        const pendingNotDone = daemon.pendingDecisions.find(
+          (d) =>
+            d.notDone &&
+            d.workflowId === completion.workflowId &&
+            (!completion.projectId || d.projectId === completion.projectId) &&
+            d.lawhStatus !== "withdrawn",
+        );
+        if (pendingNotDone) {
+          if (pendingNotDone.severity === "always_escalate") {
+            ui.focusDecision = pendingNotDone.id;
+            ui.openRight("lawh");
+            return;
+          }
+          const result = await daemon.answerDecision(pendingNotDone.id, "request_revision");
+          if (result.state !== "committed") {
+            actionError = result.reason ?? i18n.t("completion.nextStepError");
+          }
+          return;
+        }
+      }
       if (completion.projectId && daemon.state.activeProjectId !== completion.projectId) {
         daemon.selectProject(completion.projectId);
       }

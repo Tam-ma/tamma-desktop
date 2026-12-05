@@ -25,8 +25,7 @@ it("blocks both responses at the deadline while keeping the proposed command rea
   expect(screen.getByTestId("approval-detail")).toHaveTextContent("pnpm test");
 });
 
-// BUG: optional chaining resolves successfully when the clipboard API is absent and the card reports Copied.
-it.fails("only confirms copying the tool input if a clipboard actually received it", async () => {
+it("only confirms copying the tool input if a clipboard actually received it", async () => {
   vi.stubGlobal("navigator", Object.create(navigator, { clipboard: { value: undefined } }));
   render(ApprovalCard, { approval, now: 0 });
   const button = screen.getByTestId("approval-copy");

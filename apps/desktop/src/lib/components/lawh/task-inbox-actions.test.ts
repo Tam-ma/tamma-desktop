@@ -21,6 +21,7 @@ const subjects = {
   clarification: { kind: "requirements", questions },
   escalation: { kind: "not_done", needs_confirmation: false },
   governance_change: {},
+  peer_message: { kind: "peer_message" },
   reviewer: {},
   help: { options: [{ id: "option_1", label: "Use metric", recommended: true }] },
   test_command: { candidates: ["pnpm test"] },
@@ -71,6 +72,7 @@ const standard = ["accept", "request_revision", "reject", "escalate"];
 const buttons = {
   acceptance: standard, action: standard, clarification: ["answers", "request_revision", "reject", "escalate"],
   escalation: ["request_revision", "reject"], governance_change: ["accept", "reject"],
+  peer_message: ["accept", "reject"],
   reviewer: ["accept", "retry", "reject"], help: ["option_1", "request_revision", "reject"],
   test_command: ["command", "reject"],
 } satisfies Record<Kind, string[]>;
@@ -116,8 +118,7 @@ for (const kind of Object.keys(buttons) as Kind[]) {
   });
 }
 
-// BUG: the recommended Check again loses its primary styling because its option id is request_revision.
-it.fails("emphasizes Check again when the done gate recommends it", async () => {
+it("emphasizes Check again when the done gate recommends it", async () => {
   const { decisions } = await load(task("escalation"));
   render(DecisionCard, { decision: decisions[0]! });
   expect(screen.getByRole("button", { name: "Check again" })).toHaveClass("btn-primary");
@@ -146,16 +147,14 @@ it("updates all three pending lists after answering from another project's card"
   expect(room.getByTestId("reading-empty")).toBeVisible();
 });
 
-// BUG: cold inbox normalization substitutes generic choices for peer_message's Allow/Deny controls.
-it.fails("offers only the peer-message responses the daemon accepts after reopening the inbox", async () => {
+it("offers only the peer-message responses the daemon accepts after reopening the inbox", async () => {
   const { decisions } = await load({ ...task("action"), kind: "peer_message", subject: { kind: "peer_message" } });
   render(DecisionCard, { decision: decisions[0]! });
   expect(within(screen.getByTestId("decision-actions")).getAllByRole("button").map(b => b.textContent?.trim()))
     .toEqual(["Allow", "Deny"]);
 });
 
-// BUG: reopening an ordinary escalation without its publication event drops Approve and continue.
-it.fails("preserves an escalation's offered approval on a cold inbox read", async () => {
+it("preserves an escalation's offered approval on a cold inbox read", async () => {
   const { decisions } = await load({ ...task("escalation"), subject: { stage_id: "plan" } });
   render(DecisionCard, { decision: decisions[0]! });
   expect(screen.queryByRole("button", { name: "Approve and continue" })).toBeInTheDocument();
@@ -176,15 +175,13 @@ it("sends the explicit confirmation of changed run commands through the not-done
   expect(responses).toEqual([{ op: "task_respond", task_id: "task-escalation", expected_revision: 7, response: "accept" }]);
 });
 
-// BUG: a cancelled inbox row has no locked option, so DecisionCard renders it as actionable.
-it.fails("shows no response controls for a task the daemon cancelled without a decision", async () => {
+it("shows no response controls for a task the daemon cancelled without a decision", async () => {
   const { decisions } = await load({ ...task("acceptance"), state: "cancelled", response: null });
   render(DecisionCard, { decision: decisions[0]! });
   expect(screen.queryByTestId("decision-actions")).toBeNull();
 });
 
-// BUG: switching straight from a revision draft to Accept attaches the discarded feedback.
-it.fails("accepts the plan without sending text from an unsubmitted revision", async () => {
+it("accepts the plan without sending text from an unsubmitted revision", async () => {
   const { decisions, responses } = await load(task("acceptance"));
   render(DecisionCard, { decision: decisions[0]! });
   await fireEvent.click(screen.getByTestId("decision-option-request_revision"));
@@ -193,8 +190,7 @@ it.fails("accepts the plan without sending text from an unsubmitted revision", a
   expect(responses).toEqual([{ op: "task_respond", expected_revision: 7, task_id: "task-acceptance", response: "accept" }]);
 });
 
-// BUG: the open-points gate consumes accept/answers; the offered free-text reply goes to request_revision/feedback.
-it.fails("delivers a free-text reply to the only remaining open point as that point's answer", async () => {
+it("delivers a free-text reply to the only remaining open point as that point's answer", async () => {
   const { decisions, responses } = await load({ ...task("clarification"), subject: {
     kind: "requirements", questions: [questions[1]],
   } });

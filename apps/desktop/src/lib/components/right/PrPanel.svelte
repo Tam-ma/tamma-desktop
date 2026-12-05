@@ -76,17 +76,20 @@
 
   async function post(): Promise<void> {
     if (!repo || !confirm || ready.length === 0) return;
+    const batch = ready.slice();
+    const batchSha = headSha;
+    const submittedSummary = summary;
+    const sent = new Set(batch.map((c) => c.id));
     posting = true;
     postMsg = null;
     try {
       await daemon.request("daemon_call", {
-        op: { op: "pr_review", repo, number, commit_sha: headSha, body: summary.trim(), comments: ready.map((c) => ({ path: c.path, line: c.line, body: c.body })), confirmed: true },
+        op: { op: "pr_review", repo, number, commit_sha: batchSha, body: submittedSummary.trim(), comments: batch.map((c) => ({ path: c.path, line: c.line, body: c.body })), confirmed: true },
       });
-      const sent = new Set(ready.map((c) => c.id));
       comments = comments.filter((c) => !sent.has(c.id));
-      postMsg = { ok: true, text: `Posted ${sent.size} comment${sent.size === 1 ? "" : "s"} on ${headSha.slice(0, 7)}.` };
+      postMsg = { ok: true, text: `Posted ${sent.size} comment${sent.size === 1 ? "" : "s"} on ${batchSha.slice(0, 7)}.` };
       confirm = false;
-      summary = "";
+      if (summary === submittedSummary) summary = "";
     } catch (e) {
       postMsg = { ok: false, text: e instanceof Error ? e.message : String(e) };
     } finally {
