@@ -958,7 +958,6 @@ async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: a workflow approval is consumed before its completion input is durable"]
 async fn an_approval_can_be_retried_after_the_completion_store_recovers() {
     approval_reaches_completion(true).await;
 }
