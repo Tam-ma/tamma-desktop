@@ -191,3 +191,16 @@ mod tests {
         assert!(attach_argv("wf-1", None, Some("$(x)")).is_err());
     }
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn explorer_receives_the_encoded_workflow_as_one_argument() {
+    use std::ffi::OsStr;
+    let url = route(Some("two words")).unwrap();
+    let cmd = opener(&url);
+    assert_eq!(cmd.get_program(), OsStr::new("explorer.exe"));
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        [OsStr::new("tamma://workflow/two%20words")]
+    );
+}

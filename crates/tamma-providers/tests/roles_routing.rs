@@ -961,3 +961,6 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
     pick["target_instance_id"] = json!("acct-a");
     hub.select(spec(pick)).unwrap();
 }
+
+#[path = "roles_routing/remove_chain.rs"]
+mod remove_chain;

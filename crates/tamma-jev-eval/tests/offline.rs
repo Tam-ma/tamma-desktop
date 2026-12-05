@@ -533,6 +533,9 @@ fn max_cost_stops_the_run() {
     assert_eq!(out.calls, 3);
     assert_eq!(fake.calls(), 3);
     assert_eq!(out.stopped.as_deref(), Some("max_cost"));
+    assert_eq!(format!("{fake:?}"), "FakeJev { calls: 3 }");
+    let report = metrics::report(&cases, &out, cfg.shuffles);
+    assert!(metrics::summary(&report).contains("stopped: max_cost"));
 }
 
 #[test]
@@ -1653,6 +1656,11 @@ fn replies_are_checked_with_productions_checker() {
     let both = json!({"severity_0": choice, "severity_1": choice});
     let reply = live(both.clone(), tamma_decide::MODEL).expect("valid");
     assert_eq!(reply.extra.len(), 1);
+    let asked = p5.asked(ContextMode::Abstract).expect("P5 questions");
+    assert_eq!(
+        serde_json::to_value(reply.raw_answers(&asked)).unwrap(),
+        both
+    );
     assert_eq!(
         live(both.clone(), "jev-0.9.0").expect_err("model"),
         "model_mismatch"
