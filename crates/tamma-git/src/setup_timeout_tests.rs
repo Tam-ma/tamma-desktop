@@ -48,6 +48,27 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
             start_from_origin: false,
         })
         .unwrap();
+    std::fs::write(rec.worktree_path.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        rec.worktree_path.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    )
+    .unwrap();
+    let mut plan = deps::plan_install(
+        ws.git(),
+        &rec.worktree_path,
+        Some(&rec.resolved_base_oid),
+        false,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .unwrap();
+    plan.argv.clear();
+    let failure = ws
+        .spawn_deps_install(&rec, &rec.worktree_path, &plan)
+        .unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(ws.running_deps_installs().is_empty());
     let id = &rec.worktree_id;
     let log = ws.setup_log_path(id);
     append_log(&log, "start\n", true).unwrap();
@@ -56,6 +77,14 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
         Arc::new(|_| SetupPlan::NoScript),
         Arc::new(move |r, status| tx.send((r.worktree_id.clone(), status)).unwrap()),
     );
+    assert_eq!(format!("{:?}", ws.setup.get().unwrap()), "SetupHooks");
+    let hooks = DepsHooks {
+        policy_allows: Some(Arc::new(|_| false)),
+        ..Default::default()
+    };
+    let diagnostic = format!("{hooks:?}");
+    assert!(diagnostic.contains("has_policy_allows: true"));
+    assert!(diagnostic.contains("sandbox_write_confined: false"));
     ws.running_setups()
         .insert(id.clone(), blocked_child(&rec.worktree_path));
     watch(Arc::downgrade(&ws), id.clone(), Duration::ZERO);
@@ -70,6 +99,11 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
         .register_deps_install(id, blocked_child(&rec.worktree_path), &mut pending)
         .unwrap()
         .unwrap();
+    // Recover both the initial wait lock and the guard returned by the condvar.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ws.deps_done.0.lock().unwrap();
+        panic!("interrupted wait owner");
+    }));
     assert_eq!(
         ws.wait_for_pending_deps_install(id, Duration::from_millis(1))
             .unwrap(),

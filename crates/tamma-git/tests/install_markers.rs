@@ -383,3 +383,20 @@ fn scratch_replaces_inherited_temp_paths_when_only_a_user_profile_is_set() {
         assert_eq!(outgoing.get(key).unwrap(), scratch.as_os_str());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn incomplete_dependency_entry_names_leave_neighboring_files_untouched() {
+    use tamma_git::deps::remove_worktree_dep_entry;
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "vendor/pkg", "keep");
+    for path in ["vendor/pkg\0", "vendor\0/pkg"] {
+        assert_eq!(
+            remove_worktree_dep_entry(root.path(), path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(root.path().join("vendor/pkg")).unwrap(), b"keep");
+    }
+}

@@ -202,3 +202,24 @@ fn older_workspaces_without_dependency_state_rebuild_pending_plans_from_the_chec
         );
     }
 }
+
+#[test]
+fn a_managed_branch_that_lost_its_tip_cannot_sync_or_materialize() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "unborn", "main");
+    let head = rec.head.unwrap();
+    let tree = git(&rec.worktree_path, &["rev-parse", "HEAD^{tree}"]);
+    git(
+        &fx.repo,
+        &["update-ref", "-d", rec.branch.as_deref().unwrap()],
+    );
+    for err in [
+        ws.sync_branch(&rec.worktree_id).unwrap_err(),
+        ws.materialize_commit(&rec.worktree_id, &head, &tree)
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, GitError::Conflict(reason) if reason.contains("no HEAD")));
+    }
+    assert_eq!(git(&rec.worktree_path, &["ls-files"]), "README.md");
+}

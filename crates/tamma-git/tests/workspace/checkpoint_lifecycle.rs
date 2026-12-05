@@ -129,3 +129,28 @@ fn normal_removal_releases_checkpoint_refs_and_rolled_forward_failure_history() 
     .is_empty());
     assert!(fx.workspace().checkpoints(&rec.worktree_id).is_empty());
 }
+
+#[test]
+fn pruning_recognizes_a_reviewed_pin_that_differs_from_the_snapshot_commit() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "reviewed", "main");
+    let id = &rec.worktree_id;
+    let opened = ws.checkpoint_begin(id, "reviewed", "implement-g1").unwrap();
+    let sealed = ws.checkpoint_end(&opened.checkpoint_id).unwrap();
+    let head = rec.head.as_deref().unwrap();
+    assert_ne!(sealed.after.as_ref().unwrap().commit, head);
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(rec.worktree_path.is_dir());
+    ws.pin_reviewed(&sealed, head).unwrap();
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(!rec.worktree_path.exists());
+    assert_eq!(
+        fx.workspace()
+            .checkpoint(&opened.checkpoint_id)
+            .unwrap()
+            .reviewed_commit
+            .as_deref(),
+        Some(head)
+    );
+}

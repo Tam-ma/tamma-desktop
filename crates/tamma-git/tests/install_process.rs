@@ -50,6 +50,8 @@ esac
             "--nocapture",
         ])
         .env(ROOT, &root)
+        .env_remove("HOME")
+        .env("USERPROFILE", &root)
         .env("PATH", &bin)
         .output()
         .unwrap();
@@ -165,4 +167,26 @@ fn check_results(root: &Path) {
             assert_eq!(fs::read_to_string(args).unwrap(), "ci\n--ignore-scripts\n");
         }
     }
+}
+
+#[test]
+fn missing_system_git_is_reported_before_opening_a_repository() {
+    const CHILD: &str = "TAMMA_TEST_GIT_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(
+            matches!(Git::system(), Err(tamma_git::GitError::GitUnavailable(reason)) if reason.contains("not found on PATH"))
+        );
+        return;
+    }
+    let empty = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "missing_system_git_is_reported_before_opening_a_repository",
+        ])
+        .env("PATH", empty.path())
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
