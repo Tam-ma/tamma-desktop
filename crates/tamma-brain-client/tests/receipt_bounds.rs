@@ -150,3 +150,44 @@ fn missing_executor_creates_a_blocked_receipt_and_never_claims_child_completion(
         .unwrap();
     assert_eq!(err.stable_code(), "BRAIN.PROTOCOL");
 }
+
+#[test]
+fn sign_in_and_answer_diagnostics_hide_the_input_while_reporting_public_state() {
+    use tamma_brain_client::auth_flow::{DeviceStartResponse, RefreshedSeat};
+    use tamma_brain_client::{IssuerVault, MemoryVault, RunRespondParams, SetSessionParams};
+    const PRIVATE: &str = "private-fixture-value";
+    let session: SetSessionParams =
+        serde_json::from_value(json!({"seat_jwt":PRIVATE,"seat_tier":"free"})).unwrap();
+    let answer: RunRespondParams =
+        serde_json::from_value(json!({"run_id":"r","wait_id":"w","choice":"yes","answer":PRIVATE}))
+            .unwrap();
+    let seat: RefreshedSeat = serde_json::from_value(json!({
+        "seat_jwt":PRIVATE,"refresh_token":PRIVATE,"email":PRIVATE,
+        "expires_at_ms":77,"seat_tier":"team","tamma_ai_enabled":true
+    }))
+    .unwrap();
+    let start: DeviceStartResponse = serde_json::from_value(json!({
+        "device_code":PRIVATE,"user_code":"ABCD","verification_uri":"https://local.invalid/",
+        "verification_uri_complete":PRIVATE,"expires_in":60,"interval":5
+    }))
+    .unwrap();
+    let vault = MemoryVault::default();
+    vault.set("fixture", PRIVATE).unwrap();
+    for (object, public_field) in [
+        (&session as &dyn std::fmt::Debug, "seat_tier"),
+        (&answer, "has_answer: true"),
+        (&seat, "expires_at_ms: 77"),
+        (&start, "ABCD"),
+        (&vault, "MemoryVault"),
+    ] {
+        let representation = format!("{object:?}");
+        assert!(
+            representation.contains(public_field),
+            "public metadata missing"
+        );
+        assert!(
+            !representation.contains(PRIVATE),
+            "private input reached diagnostics"
+        );
+    }
+}

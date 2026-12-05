@@ -138,3 +138,43 @@ async fn unusable_refresh_responses_distinguish_reauthentication_from_retry() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn the_portal_distinguishes_no_issuer_from_a_malformed_configuration() {
+    use tamma_brain_client::DeviceAuthClient;
+    for (status, body, expected) in [
+        (404, Value::Null, "absent"),
+        (200, Value::Null, "protocol"),
+        (503, json!({}), "http"),
+    ] {
+        let (client, _, server) = issuer(status, |_| body).await;
+        let portal = DeviceAuthClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            client.issuer().into(),
+        );
+        let result = portal.sign_in_config().await;
+        match (result, expected) {
+            (Ok(config), "absent") => assert!(config.oidc.is_none()),
+            (Err(BrainClientError::Protocol(_)), "protocol") => {}
+            (Err(BrainClientError::Api { status, .. }), "http") => assert_eq!(status, 503),
+            _ => panic!("incorrect portal configuration decision"),
+        }
+        server.await.unwrap();
+    }
+}
+
+#[test]
+fn invalid_service_locations_are_rejected_before_any_request() {
+    use tamma_brain_client::{
+        oidc::validate_issuer, validate_brain_url, validate_verification_uri,
+    };
+    for input in ["a relative path", "file:///"] {
+        for result in [
+            validate_brain_url(input, false),
+            validate_issuer(input, false),
+            validate_verification_uri(input, false, ""),
+        ] {
+            assert!(matches!(result, Err(BrainClientError::InvalidUrl(_))));
+        }
+    }
+}
