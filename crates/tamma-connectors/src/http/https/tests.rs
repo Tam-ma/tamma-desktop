@@ -55,12 +55,22 @@ fn replay(exchanges: Vec<Exchange>) -> (HttpsTransport, JoinHandle<()>) {
             )
             .unwrap(),
     );
-    let mut client = builder()
-        .no_proxy()
-        .add_root_certificate(reqwest::Certificate::from_der(root.der()).unwrap());
-    for host in hosts {
-        client = client.resolve(&host, listener.local_addr().unwrap());
-    }
+    let single_host = hosts
+        .first()
+        .filter(|first| hosts.iter().all(|host| host == *first));
+    let transport = if let Some(host) = single_host {
+        HttpsTransport::loopback_fixture(host, listener.local_addr().unwrap(), root.der()).unwrap()
+    } else {
+        let mut client = builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_der(root.der()).unwrap());
+        for host in hosts {
+            client = client.resolve(&host, listener.local_addr().unwrap());
+        }
+        HttpsTransport {
+            client: OnceLock::from(Ok(client.build().unwrap())),
+        }
+    };
     let server = thread::spawn(move || {
         for ex in exchanges {
             let (socket, _) = listener.accept().unwrap();
@@ -105,12 +115,7 @@ fn replay(exchanges: Vec<Exchange>) -> (HttpsTransport, JoinHandle<()>) {
             tls.flush().unwrap();
         }
     });
-    (
-        HttpsTransport {
-            client: OnceLock::from(Ok(client.build().unwrap())),
-        },
-        server,
-    )
+    (transport, server)
 }
 
 #[test]
@@ -313,7 +318,9 @@ fn redirect_and_cooldown_stop_at_the_origin() {
         body: None,
     };
     assert_eq!(transport.send(&req).unwrap().status, 307);
-    let resp = transport.send(&req).unwrap();
+    let resp = transport
+        .send_with_timeout(&req, Duration::from_secs(5))
+        .unwrap();
     let budgets = Budgets::new();
     budgets.observe("account", &resp);
     assert!(budgets.admit("account").is_err());

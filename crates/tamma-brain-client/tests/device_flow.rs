@@ -681,6 +681,7 @@ async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_fi
     let before = seat_files(&brain_dir);
     let svc = reopen(&r, true);
     let status = svc.status().unwrap();
+    assert!(svc.borrowed_seat());
     assert_eq!(status["borrowed_seat"], true);
     assert_eq!(status["signed_in"], true);
     assert_eq!(status["device_registered"], true);
