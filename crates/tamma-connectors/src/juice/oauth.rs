@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::outcome::is_juice_https;
 use crate::http::{HttpRequest, HttpTransport};
 
 /// Why a sign-in, or saving a key, did not finish. Closed codes only: never a token.
@@ -213,10 +214,12 @@ pub(crate) fn discover(
     {
         return Err(SignInError::NotSupported);
     }
+    // Only Juice's own host gets the sign-in: the refresh token later goes to the token
+    // endpoint, so an endpoint elsewhere is never taken from the metadata.
     let endpoint = |key: &str| {
         meta[key]
             .as_str()
-            .filter(|raw| https_url(raw).is_some())
+            .filter(|raw| is_juice_https(raw))
             .map(str::to_owned)
     };
     let pkce = meta["code_challenge_methods_supported"]
@@ -336,7 +339,7 @@ fn token_request(
     token_endpoint: &str,
     pairs: &[(&str, &str)],
 ) -> TokenReply {
-    if https_url(token_endpoint).is_none() {
+    if !is_juice_https(token_endpoint) {
         return TokenReply::Failed;
     }
     let request = HttpRequest {
@@ -772,6 +775,78 @@ mod tests {
         // A plain-http registration endpoint is dropped, not used.
         let found = broken(&|m| m["registration_endpoint"] = json!("http://a/register")).unwrap();
         assert_eq!(found.registration_endpoint, None);
+    }
+
+    #[test]
+    fn every_endpoint_must_be_on_juices_own_host() {
+        let prm = "GET https://api.tryjuice.ai/.well-known/oauth-protected-resource/mcp";
+        let asm = "GET https://auth.tryjuice.ai/.well-known/oauth-authorization-server";
+        let servers = json!({"authorization_servers": ["https://auth.tryjuice.ai"]});
+        let with = |key: &str, url: &str| {
+            let mut meta = metadata();
+            meta[key] = json!(url);
+            discover(
+                &Routes::default().json(prm, servers.clone()).json(asm, meta),
+                MCP,
+            )
+        };
+        // Juice itself and any of its subdomains are accepted.
+        for url in [
+            "https://tryjuice.ai/oauth",
+            "https://auth.tryjuice.ai/oauth",
+            "https://a.b.tryjuice.ai/oauth",
+            "https://AUTH.TRYJUICE.AI/oauth",
+        ] {
+            for key in ["authorization_endpoint", "token_endpoint"] {
+                let found = with(key, url).unwrap_or_else(|e| panic!("{key} {url}: {e:?}"));
+                let kept = match key {
+                    "authorization_endpoint" => found.authorization_endpoint,
+                    _ => found.token_endpoint,
+                };
+                assert_eq!(kept, url);
+            }
+            let found = with("registration_endpoint", url).unwrap();
+            assert!(found.registration_endpoint.is_some(), "{url}");
+        }
+        // Any other host is refused, including look-alikes a suffix match would let through.
+        for url in [
+            "https://id.example.com/token",
+            "https://eviltryjuice.ai/token",
+            "https://tryjuice.ai.evil.com/token",
+            "https://tryjuice.ai@evil.com/token",
+            "https://evil.com/tryjuice.ai",
+            "https://evil.com/?h=.tryjuice.ai",
+            "https://xn--tryjuice-ai.com/token",
+        ] {
+            for key in ["authorization_endpoint", "token_endpoint"] {
+                assert_eq!(with(key, url), Err(SignInError::NotSupported), "{key} {url}");
+            }
+            // A registration endpoint elsewhere is never used.
+            assert_eq!(
+                with("registration_endpoint", url).unwrap().registration_endpoint,
+                None,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_token_endpoint_off_juice_is_never_sent_the_refresh_token() {
+        let routes = Routes::default().json(
+            "POST https://evil.example/token",
+            json!({"access_token": "a", "token_type": "Bearer"}),
+        );
+        assert_eq!(
+            refresh(
+                &routes,
+                "https://evil.example/token",
+                "client-1",
+                "secret-refresh",
+                MCP
+            ),
+            TokenReply::Failed
+        );
+        assert!(routes.seen.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     #[test]
