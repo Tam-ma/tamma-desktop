@@ -935,3 +935,6 @@ fn a_device_cannot_pair_under_this_computers_own_id() {
 
 #[path = "lifecycle/event_updates.rs"]
 mod event_updates;
+
+#[path = "lifecycle/recovery_and_relay.rs"]
+mod recovery_and_relay;

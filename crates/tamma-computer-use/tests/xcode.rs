@@ -134,3 +134,36 @@ fn typed_build_diagnostics_and_signing_escalation() {
         json!(["simctl", "openurl", "booted", "myapp://x"])
     );
 }
+
+#[test]
+fn xcode_bridge_discovery_reports_the_reason_tool_listing_is_unavailable() {
+    use tamma_computer_use::xcode::{discover_mcp, McpPolicy, XcrunMcpProbe};
+    let runner = Arc::new(ScriptedRunner::new(&["xcrun"]));
+    let probe = XcrunMcpProbe {
+        runner: runner.clone(),
+    };
+    let policy = McpPolicy::default();
+    #[cfg(target_os = "macos")]
+    {
+        runner.on(&["xcrun", "--find", "mcpbridge"], 1, "");
+        runner.on(&["xcrun", "--find", "mcpbridge"], 0, "fixture/mcpbridge");
+        let absent = discover_mcp(&probe, &policy);
+        assert_eq!(absent["available"], false);
+        assert_eq!(absent["code"], codes::PLATFORM_UNAVAILABLE);
+        let found = discover_mcp(&probe, &policy);
+        assert_eq!(found["available"], false);
+        assert_eq!(found["code"], codes::UNSUPPORTED);
+        assert!(found["reason"]
+            .as_str()
+            .unwrap()
+            .contains("governed MCP client"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            discover_mcp(&probe, &policy)["code"],
+            codes::PLATFORM_UNAVAILABLE
+        );
+        assert!(runner.calls().is_empty());
+    }
+}
