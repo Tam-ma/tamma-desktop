@@ -138,6 +138,16 @@ async fn desktop_answers_debug_questions_and_other_clients_cannot() {
         Some(CODE_USER_SESSION_REQUIRED),
         "{err:?}"
     );
+    // Nor run a held step again (benchmark v0.1.40 roombook n=209): only the person does.
+    let err = raw
+        .call("devruns.retry", json!({"run_id": run_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error_code(&err),
+        Some(CODE_USER_SESSION_REQUIRED),
+        "{err:?}"
+    );
     raw.call("devruns.list", json!({})).await.unwrap();
 
     // Read the next intake prompt: a successful RPC alone does not show the agent got the answer.

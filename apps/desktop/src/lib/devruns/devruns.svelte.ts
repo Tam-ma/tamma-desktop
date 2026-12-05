@@ -128,6 +128,8 @@ export interface DevRun {
   wait: DevWait | null;
   outcomeCode: string | null;
   lastError: string | null;
+  /** The closed code of the last error, e.g. `DEVRUN.AGENT.RECONCILE_REQUIRED`. */
+  lastErrorCode: string | null;
   answeredBy: string | null;
   title: string | null;
   debug: DebugSummary | null;
@@ -295,6 +297,10 @@ export function normalizeRun(v: unknown): DevRun | null {
     wait: o["wait"] ? normalizeWait(o["wait"]) : null,
     outcomeCode: outcome && ID_RE.test(outcome) ? outcome : null,
     lastError: sOrNull(o["last_error"]),
+    lastErrorCode: (() => {
+      const code = sOrNull(o["last_error_code"]);
+      return code && ID_RE.test(code) ? code : null;
+    })(),
     answeredBy: sOrNull(o["answered_by"]),
     title: title ? title.slice(0, 200) : null,
     debug: kind === "debug" ? normalizeDebugSummary(o["summary"]) : null,
@@ -540,6 +546,20 @@ class DevRunsStore {
     } catch (e) {
       this.error = toTransportError(e).message;
       // The run may have moved on (an expired wait, an answer from elsewhere): show where it is.
+      await this.refresh();
+      return false;
+    }
+  }
+
+  /** Runs a held step again, once the person has checked the workspace. */
+  async retry(runId: string): Promise<boolean> {
+    try {
+      await this.call({ op: "devruns_retry", run_id: runId, command_id: crypto.randomUUID() });
+      this.error = null;
+      await this.refresh();
+      return true;
+    } catch (e) {
+      this.error = toTransportError(e).message;
       await this.refresh();
       return false;
     }

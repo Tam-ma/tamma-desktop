@@ -239,6 +239,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // only the person answers them or stops the run; an agent never answers its own wait.
         "devruns.respond" => Some("answer Tamma's debugging questions"),
         "devruns.cancel" => Some("cancel a debugging or coding run"),
+        // A held step (its last turn may have changed the workspace) runs again only once the
+        // person has checked the workspace.
+        "devruns.retry" => Some("run a held debugging or coding step again"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.start" => Some("start device pairing"),

@@ -190,6 +190,13 @@ export class DemoDevruns {
         this.debug = { ...row, phase: "step", stage: "root_cause_review", waiting_for: "step", wait: null, answered_by: "person", updated_at_ms: this.now() };
         return this.view(this.debug);
       }
+      case "devruns_retry": {
+        const row = this.row(op.run_id);
+        const held = { ...row, last_error: null, last_error_code: null, updated_at_ms: this.now() };
+        if (row === this.debug) this.debug = held;
+        else this.coding = held;
+        return this.view(held);
+      }
       case "devruns_cancel": {
         const row = this.row(op.run_id);
         if (row.status !== "active") return this.view(row);

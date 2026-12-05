@@ -320,6 +320,7 @@ cases! {
     DevrunsResume "devruns_resume" => "devruns.resume", r#"{"project_id":"p1","thread_id":"orc:p1"}"#;
     DevrunsRespond "devruns_respond" => "devruns.respond", r#"{"run_id":"dev","wait_id":"w","choice":"answer","answers":[{"question_id":"q","answer":"Intermittent"}]}"#;
     DevrunsCancel "devruns_cancel" => "devruns.cancel", r#"{"run_id":"dbg-1"}"#;
+    DevrunsRetry "devruns_retry" => "devruns.retry", r#"{"run_id":"dbg-1","command_id":"c1"}"#;
     BrainLoginStart "brain_login_start" => "brain.login.start", "{}";
     BrainLoginStatus "brain_login_status" => "brain.login.status", "{}";
     BrainLoginCancel "brain_login_cancel" => "brain.login.cancel", r#"{"login_id":"login-1"}"#;

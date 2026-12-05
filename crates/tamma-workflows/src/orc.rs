@@ -600,7 +600,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.resume",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Resume a paused or stalled workflow. Optional context: summary, conversation, documents, findings, work_state.",
+        "Resume a paused or stalled workflow. Args: workflow_id; optional reason (a short note), feedback (what to change), context (summary, conversation, documents, findings, work_state). It never answers a card waiting for the person, such as a plan or review decision. The person answers that card in Tamma.",
     ),
     (
         "workflow.cancel",
@@ -2957,5 +2957,27 @@ mod submitted_message_regression {
         assert!(message.contains("Use UTC for dates."));
         assert!(!message.contains("sam@example.com"));
         assert!(submitted_message_text(&"é".repeat(MAX_TEXT_CHARS)).len() <= MAX_TEXT_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod resume_tool_tests {
+    use super::TOOLS;
+
+    /// Benchmark v0.1.39 roombook n=198: the Orchestrator sent `decision`, `task_id` and
+    /// `note` to `workflow.resume`, because the tool's description named no arguments, and
+    /// expected it to settle the person's plan card. The description names the arguments the
+    /// tool takes and says a card waiting for the person is theirs to answer.
+    #[test]
+    fn workflow_resume_names_its_arguments_and_what_it_cannot_do() {
+        let (_, _, _, description) = TOOLS
+            .iter()
+            .find(|(name, ..)| *name == "workflow.resume")
+            .expect("workflow.resume is an Orchestrator tool");
+        for arg in ["workflow_id", "reason", "feedback", "context"] {
+            assert!(description.contains(arg), "{arg}: {description}");
+        }
+        assert!(description.contains("person"), "{description}");
+        assert!(!description.contains("decision:"), "{description}");
     }
 }

@@ -518,6 +518,7 @@ export class DemoOps {
       case "devruns_resume":
       case "devruns_respond":
       case "devruns_cancel":
+      case "devruns_retry":
         return this.devruns.handle(op);
       case "lawh_decisions":
         return this.lawhDecisions(op);
