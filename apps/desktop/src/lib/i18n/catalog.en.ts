@@ -1871,6 +1871,8 @@ export const en = {
   "requirements.route.answerLabel": "Use this message as an answer: {message}",
   "requirements.route.newRequest": "It's a new request",
   "requirements.route.newRequestLabel": "Treat this message as a new request: {message}",
+  "requirements.route.dismiss": "Dismiss",
+  "requirements.route.dismissLabel": "Dismiss this saved message: {message}",
   "requirements.waitingForYou": "Waiting for you",
   "requirements.ongoing": "Ongoing",
   "requirements.ongoingCount": "Ongoing workflows: {count}",

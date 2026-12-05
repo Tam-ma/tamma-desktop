@@ -10,7 +10,7 @@
   import { fmtTokens, fmtUsd } from "../../usage/model";
   import { hasUnreported, reportedTokens, roleLabel, type TotalsResult } from "../../usage/turn-costs";
 
-  let { runId, compact = false }: { runId: string; compact?: boolean } = $props();
+  let { runId }: { runId: string } = $props();
 
   let result = $state<TotalsResult | null>(null);
   let failed = $state(false);
@@ -42,7 +42,7 @@
     {#if result.total.turns === 0}
       <p class="text-2xs text-faint">{i18n.t("runCost.none")}</p>
     {:else}
-      <p class="{compact ? 'text-2xs' : 'text-xs'} tabular-nums" data-testid="run-cost-summary">
+      <p class="text-xs tabular-nums" data-testid="run-cost-summary">
         {i18n.t("runCost.summary", { tokens: fmtTokens(reportedTokens(result.total)), cost: fmtUsd(result.total.costUsd) })}
         · {i18n.t("runCost.turns", { count: result.total.turns })}
       </p>

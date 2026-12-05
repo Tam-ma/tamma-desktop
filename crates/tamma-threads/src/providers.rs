@@ -175,9 +175,10 @@ impl ProviderPort for HubProviders {
     }
 
     fn ranking(&self, role: &str, project_id: &str) -> Result<Vec<(String, String)>> {
+        // Two strings for two string fields; every other field has a default.
         let spec: tamma_providers::hub::RouteSpec =
             serde_json::from_value(json!({"role": role, "project_id": project_id}))
-                .map_err(|e| ThreadsError::invalid(format!("route spec: {e}")))?;
+                .expect("a route spec of role and project deserializes");
         let effective = self.hub.effective_chain(spec);
         if effective["automatic"] == json!(true) {
             return Ok(Vec::new());
@@ -206,7 +207,8 @@ impl ProviderPort for HubProviders {
             // An agent's task is long work: avoid an account that is nearly used up.
             "long_task": true,
         }))
-        .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
+        // Built only from values of the fields' own types; omitted fields have defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
         spec.start_at =
             req.start_at

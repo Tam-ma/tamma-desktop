@@ -23,7 +23,9 @@ use crate::governance::Decision;
 use crate::lifecycle::{settle, Settle, StageCtx, StageOutcome, StageSpec};
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
-use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
+use crate::tasks::{
+    cancel_tasks, create_task, get_bookmark, open_bookmark, require_bookmark, Gate, NewTask,
+};
 
 /// The review could not find a signed-in account other than the author's.
 /// Bookmark gate of the "No independent reviewer" question.
@@ -144,15 +146,13 @@ fn workflow_checkout(
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
     let remediation = wf.outputs.get("completion_remediation");
     if let Some(record) = existing_checkout(ws, wf)? {
-        let previous = remediation.and_then(|r| r["previous_worktree_id"].as_str());
-        if previous != Some(record.worktree_id.as_str()) {
+        let Some(remediation) = remediation
+            .filter(|r| r["previous_worktree_id"].as_str() == Some(record.worktree_id.as_str()))
+        else {
             return Ok(record);
-        }
+        };
         // A local merge performed by the person can still have its checkout. Remove only the
         // verified, unchanged merged branch. The normal merge path has already removed it.
-        let remediation = remediation.ok_or_else(|| {
-            tamma_git::GitError::Conflict("Missing completion remediation state".into())
-        })?;
         let head = |key: &str| {
             remediation[key].as_str().ok_or_else(|| {
                 tamma_git::GitError::Conflict(
@@ -1535,22 +1535,93 @@ fn sub_thread(
     status: &str,
     failure: Option<&Value>,
 ) -> Result<()> {
+    sub_thread_waiting_on(conn, wf, stage, ty, status, failure, None)
+}
+
+/// [`sub_thread`], saying too what a waiting stage waits on (see [`waiting_on`]): readers
+/// take its `status` as given then, even while they think its coding run busy on its own (a
+/// tool approval of that run waits on the person).
+fn sub_thread_waiting_on(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    stage: &StageDef,
+    ty: &'static str,
+    status: &str,
+    failure: Option<&Value>,
+    waiting_on: Option<&str>,
+) -> Result<()> {
     let id = format!("{}:{}", wf.workflow_id, stage.id());
-    ev(
-        ty,
-        json!({
-            "subThreadId": id,
-            "projectId": wf.project_id,
-            "agent": stage.agent(),
-            "title": stage_title(stage.id()),
-            "failure": failure,
-            "status": status,
-            "workflowId": wf.workflow_id,
-        }),
+    let mut payload = json!({
+        "subThreadId": id,
+        "projectId": wf.project_id,
+        "agent": stage.agent(),
+        "title": stage_title(stage.id()),
+        "failure": failure,
+        "status": status,
+        "workflowId": wf.workflow_id,
+    });
+    if let Some(on) = waiting_on {
+        payload["waitingOn"] = json!(on);
+    }
+    ev(ty, payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("projectId", &wf.project_id)
+        .emit(conn)
+}
+
+/// What a waiting stage's sub-thread says: `waiting` (Desktop: "Waiting on you") only when
+/// the wait may be on the person. A stage waiting on its own coding run while that run works
+/// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
+fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
+    match (gate, waiting_on) {
+        ("devrun", Some("coding")) | ("cloud_backoff", _) => "running",
+        _ => "waiting",
+    }
+}
+
+/// Says again on the work run's stage sub-thread whether the person is needed, as its coding
+/// (or debug) run's own wait opens, is answered or is cancelled, and as a turn of those runs
+/// raises or resolves a tool approval: `waiting` while the run waits on the person (a
+/// question, a tool approval, a task card) or stalled, `running` while it waits only on its
+/// coding run working on its own. Reads the same [`coding_view`] and [`waiting_on`] as
+/// `workflow.status`, so the two cannot drift apart. Nothing for a work run that is not
+/// waiting on an open coding run.
+pub(crate) fn sync_coding_sub_thread(
+    conn: &Connection,
+    workflow_id: &str,
+    live: &CodingLive,
+) -> Result<()> {
+    let Some(wf) = conn
+        .query_row(
+            &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+            [workflow_id],
+            row_to_workflow,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if wf.status != "waiting" {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    let Some(coding) = coding_view(conn, &wf, live)? else {
+        return Ok(());
+    };
+    let tasks = !pending_tasks(conn, &wf)?.is_empty();
+    let on = waiting_on(&wf, tasks, Some(&coding));
+    let status = sub_thread_wait_status("devrun", on);
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        status,
+        None,
+        on,
     )
-    .tag("workflowId", &wf.workflow_id)
-    .tag("projectId", &wf.project_id)
-    .emit(conn)
 }
 
 fn wf_event(
@@ -2101,6 +2172,25 @@ impl Workflows {
             approvals: self.coding_approvals(workflow_id),
             driving: self.devruns_driving(),
         }
+    }
+
+    /// Says again on work run `workflow_id`'s stage sub-thread whether the person is needed
+    /// (see [`sync_coding_sub_thread`]). Reads the live approvals inside the caller's
+    /// transaction, so of two syncs racing the later commit reads the later count.
+    pub(crate) fn sync_coding_sub_thread(
+        &self,
+        conn: &Connection,
+        workflow_id: &str,
+    ) -> Result<()> {
+        sync_coding_sub_thread(conn, workflow_id, &self.coding_live(workflow_id))
+    }
+
+    /// A turn of work run `workflow_id` raised or resolved a tool approval: its stage
+    /// sub-thread says again whether the person is needed (a pending approval is a wait on
+    /// the person, as a coding run's question is). The host calls this from the turns'
+    /// approval listener (see [`crate::devruns::stages::DevAgent::watch_approvals`]).
+    pub fn coding_approvals_changed(&self, workflow_id: &str) -> Result<()> {
+        self.tx(|tx| self.sync_coding_sub_thread(tx, workflow_id))
     }
 
     /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
@@ -3912,9 +4002,8 @@ impl Workflows {
             if bm.is_open() && !self.close_reviewer_question(&bm.bookmark_id)? {
                 return Ok(Some("waiting".into()));
             }
-            let bm = self
-                .read(|c| get_bookmark(c, id))?
-                .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
+            // Closing the question updates this same row in place; it is never deleted.
+            let bm = self.read(|c| require_bookmark(c, id))?;
             let decision = bm.response.as_ref().and_then(|v| v["decision"].as_str());
             if decision == Some("reject") {
                 let by = bm.consumed_by.clone().unwrap_or_else(|| "local".into());
@@ -4325,8 +4414,10 @@ impl Workflows {
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
                         }
+                        let on = payload["waiting_on"].as_str().map(str::to_owned);
+                        let sub_status = sub_thread_wait_status(&kind, on.as_deref());
                         wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
-                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+                        sub_thread_waiting_on(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", sub_status, None, on.as_deref())?;
                     }
                     Ok(retry_after_ms)
                 })?;
@@ -5921,15 +6012,12 @@ impl Workflows {
             .checkpoint_for_turn(&rec.worktree_id, turn)
             .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
             .map_err(git_err)?;
-        let cp = if cp.after.is_none() {
-            ws.checkpoint_end(&cp.checkpoint_id).map_err(git_err)?
-        } else {
-            cp
+        let (cp, snap) = match cp.after.clone() {
+            Some(after) => (cp, after),
+            None => ws
+                .checkpoint_end_with_after(&cp.checkpoint_id)
+                .map_err(git_err)?,
         };
-        let snap = cp
-            .after
-            .as_ref()
-            .ok_or_else(|| WorkflowError::conflict("Missing checkpoint"))?;
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
         }
@@ -7031,20 +7119,17 @@ impl Workflows {
             .and_then(|rec| ws.guarded_git(&rec))
             .map_err(WorkflowError::from_git)?;
         // 5. Seal the checkpoint: the exact diff becomes the review subject.
-        let sealed = match ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)? {
-            cp if cp.after.is_some() => cp,
-            _ => ws
-                .checkpoint_end(&checkpoint.checkpoint_id)
+        let current = ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)?;
+        let (sealed, sealed_after) = match current.after.clone() {
+            Some(after) => (current, after),
+            None => ws
+                .checkpoint_end_with_after(&checkpoint.checkpoint_id)
                 .map_err(git_err)?,
         };
         // Who wrote the change, and with which model: the reviewer is chosen against both.
         let (authors, author_models): (Vec<_>, Vec<_>) =
             implementation_authors(&state).into_iter().unzip();
-        let tree = &sealed
-            .after
-            .as_ref()
-            .ok_or_else(|| WorkflowError::conflict("Missing reviewed tree"))?
-            .tree;
+        let tree = &sealed_after.tree;
         let title = [&wf.params["title"], &plan["summary"], &wf.params["brief"]]
             .into_iter()
             .filter_map(Value::as_str)

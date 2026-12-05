@@ -65,8 +65,11 @@ const FILE_EXTENSIONS: &[&str] = &[
     "ico", "woff", "woff2", "pdf", "lock", "map",
 ];
 
+/// Compiles one of this module's patterns, all built from constant expressions. A broken pattern
+/// panics (and every home-scrubbing test with it) rather than falling back to one that matches
+/// nothing and silently leaves home folders unscrubbed.
 fn compile(pattern: &str) -> Regex {
-    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    Regex::new(pattern).expect("home folder patterns are valid")
 }
 
 /// The root of a home folder, up to where the user name starts:

@@ -122,12 +122,6 @@
   function watchScrollToSettle(targetIndex: number): void {
     clearScrollToWatch();
     scrollToTargetIndex = targetIndex;
-    if (typeof requestAnimationFrame !== "function") {
-      queueMicrotask(() => {
-        if (scrollToTargetIndex === targetIndex) scrollToTargetIndex = null;
-      });
-      return;
-    }
     const startedAt = Date.now();
     let lastOffset = scrollEl?.scrollTop ?? -1;
     let stableFrames = 0;

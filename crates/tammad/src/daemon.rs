@@ -1256,6 +1256,23 @@ async fn open_workflows(
                 });
             }));
             wf.set_delayed_kicker(delayed_kicker(&wf));
+            // A coding or debug turn's tool approval raised or resolved: the implement
+            // sub-thread says again whether the person is needed, off the turn's thread.
+            if let Some(agent) = wf.config().ports.dev_agent.clone() {
+                let handle = tokio::runtime::Handle::current();
+                let weak = Arc::downgrade(&wf);
+                agent.watch_approvals(Arc::new(move |workflow_id: &str| {
+                    let weak = weak.clone();
+                    let workflow_id = workflow_id.to_owned();
+                    handle.spawn_blocking(move || {
+                        if let Some(wf) = weak.upgrade() {
+                            if let Err(e) = wf.coding_approvals_changed(&workflow_id) {
+                                tracing::warn!(workflow_id, error = %e, "sub-thread approval sync failed");
+                            }
+                        }
+                    });
+                }));
+            }
             // Built-in issue tools reach GitHub and Linear through the connector runtime. The
             // local tracker has no store yet, so it serves no project.
             wf.set_issue_sources(crate::workflow_issues::issue_sources(

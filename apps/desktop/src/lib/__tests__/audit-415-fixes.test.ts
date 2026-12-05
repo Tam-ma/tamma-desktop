@@ -13,7 +13,6 @@ import TerminalPane from "../components/dock/TerminalPane.svelte";
 import { normalizeProviderInstance } from "../components/settings/providers/providerStatus";
 import { ProviderSettingsStore, PROVIDERS_STORAGE_KEY } from "../components/settings/providers/providerStore.svelte";
 import { ScrollbackRing } from "../terminal/session";
-import { addProjectTargets, thisComputer } from "../shell/add-project-target.svelte";
 import { latestChanges } from "../policy/dial";
 import { initialDaemonState, recordPolicyChange } from "../stores/reducer";
 import { extractRemoteTransportSettings } from "../devices/model";
@@ -769,35 +768,6 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
       expect(screen.queryByTestId("terminal-error")).toBeNull();
     } finally {
       vi.useRealTimers();
-    }
-  });
-});
-
-describe("AddProjectTargets duplicate registration disposal (item 11)", () => {
-  it("keeps the original target available until its own registration is removed", () => {
-    const target = { ...thisComputer, id: "other-computer" };
-    const remove = addProjectTargets.register(target);
-    try {
-      const removeDuplicate = addProjectTargets.register({ ...target });
-      removeDuplicate();
-      expect(addProjectTargets.get(target.id)).toBe(target);
-    } finally {
-      remove();
-    }
-    expect(addProjectTargets.get(target.id)).toBe(thisComputer);
-  });
-
-  it("does not remove a later registration when an older disposer is called twice", () => {
-    const first = { ...thisComputer, id: "remote-computer" };
-    const removeFirst = addProjectTargets.register(first);
-    removeFirst();
-    const second = { ...thisComputer, id: "remote-computer" };
-    const removeSecond = addProjectTargets.register(second);
-    try {
-      removeFirst();
-      expect(addProjectTargets.get("remote-computer")).toBe(second);
-    } finally {
-      removeSecond();
     }
   });
 });

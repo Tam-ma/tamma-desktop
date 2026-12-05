@@ -215,13 +215,19 @@
     try { await daemon.checkRepository(projectId, "chat-request"); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
 
-  async function chooseModel(projectId: string, key: string) {
+  async function chooseModel(projectId: string, select: HTMLSelectElement) {
     error = "";
+    const key = select.value;
     const choice = choices.find((c) => keyOf(c) === key);
     try {
       await daemon.setProjectTammaModel(projectId, choice ? {instance_id: choice.instance_id, model: choice.model} : null);
       chosen[projectId] = key;
-    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      // The daemon kept the previous model; `chosen` did not change, so Svelte will not
+      // rewrite the select on its own; put the confirmed choice back.
+      select.value = chosen[projectId] ?? "";
+    }
   }
 </script>
 
@@ -259,7 +265,7 @@
             <span class="min-w-0 flex-1 truncate font-medium">{project.name}</span>
             {#if project.registered && choices.length}
               <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
-                value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget.value)}>
+                value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget)}>
                 <option value="">Same as {i18n.t("roles.chat")} in Agents → Roles</option>
                 {#each choices as c (c.key)}
                   <option value={keyOf(c)}>{c.accountLabel} · {c.model || "Default model"}</option>

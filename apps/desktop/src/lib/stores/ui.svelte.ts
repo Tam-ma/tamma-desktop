@@ -79,11 +79,6 @@ export function isRightTabEnabled(tab: RightTab, experimental: readonly string[]
   return experimental.some((f) => f.trim().toLowerCase() === flag);
 }
 
-/** Visible right-pane tabs in display order for the active host experimental flags. */
-export function visibleRightTabs(experimental: readonly string[] = i18n.experimental): RightTab[] {
-  return RIGHT_TABS.filter((tab) => isRightTabEnabled(tab, experimental));
-}
-
 /** Resolve a requested or persisted right-pane tab to a visible tab. */
 export function resolveRightTab(tab: RightTab, experimental: readonly string[] = i18n.experimental): RightTab {
   return isRightTabEnabled(tab, experimental) ? tab : "lawh";

@@ -256,6 +256,15 @@ impl Workspace {
     /// Ends a turn: captures the `after` snapshot, checks for unobserved base transitions and
     /// seals the checkpoint.
     pub fn checkpoint_end(&self, checkpoint_id: &str) -> Result<TurnCheckpoint> {
+        self.checkpoint_end_with_after(checkpoint_id)
+            .map(|(cp, _)| cp)
+    }
+
+    /// [`Self::checkpoint_end`], also returning the `after` snapshot it captured and stored.
+    pub fn checkpoint_end_with_after(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<(TurnCheckpoint, Snapshot)> {
         let cp = self.checkpoint(checkpoint_id)?;
         let rec = self.active(&cp.worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -299,7 +308,7 @@ impl Workspace {
             }
             Ok(())
         })?;
-        self.checkpoint(checkpoint_id)
+        Ok((self.checkpoint(checkpoint_id)?, after))
     }
 
     /// Runs a managed incoming integration (merge or fast-forward of `target_ref`) inside an

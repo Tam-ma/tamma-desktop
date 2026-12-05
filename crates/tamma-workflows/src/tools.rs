@@ -920,13 +920,12 @@ impl Workflows {
         Ok(row)
     }
 
-    fn switch_spec(&self, project: &str, args: &ProviderSwitchArgs) -> Result<SwitchRouteSpec> {
-        let hub = self
-            .cfg
-            .ports
-            .hub
-            .as_ref()
-            .ok_or_else(|| WorkflowError::invalid("No provider hub is available."))?;
+    fn switch_spec(
+        &self,
+        hub: &tamma_providers::ProviderHub,
+        project: &str,
+        args: &ProviderSwitchArgs,
+    ) -> Result<SwitchRouteSpec> {
         if (args.stage_id.is_some() && !matches!(args.target_kind, SwitchTarget::Workflow))
             || (args.thread_id.is_some() && !matches!(args.target_kind, SwitchTarget::Thread))
         {
@@ -1175,13 +1174,13 @@ impl Workflows {
         }
         let mut governed_tool = *tool;
         let switch = if let Planned::Switch(args) = &planned {
-            let mut spec = self.switch_spec(&project_id, args)?;
             let hub = self
                 .cfg
                 .ports
                 .hub
                 .as_ref()
                 .ok_or_else(|| WorkflowError::invalid("No provider hub is available."))?;
+            let mut spec = self.switch_spec(hub, &project_id, args)?;
             let preview = hub.preview_switch(&spec).map_err(switch_error)?;
             governed_tool.action_id = match preview.kind {
                 SwitchKind::InFallback => SWITCH_IN_FALLBACK,
@@ -1191,7 +1190,7 @@ impl Workflows {
             spec.target_instance_id = Some(preview.selection.instance_id);
             spec.target_model = Some(preview.selection.model);
             spec.authorized_kind = Some(preview.kind);
-            Some(spec)
+            Some((spec, hub))
         } else {
             None
         };
@@ -1259,15 +1258,11 @@ impl Workflows {
             }
             v
         };
-        let result = if let (Planned::Switch(args), Some(mut spec)) = (&planned, switch) {
+        let result = if let (Planned::Switch(args), Some((mut spec, hub))) = (&planned, switch) {
             spec.context = self.switch_context(&project_id, (**args).clone())?;
             let result = match args.target_kind {
                 SwitchTarget::Thread => self.thread_switch_source()?.switch(spec)?,
                 SwitchTarget::Workflow | SwitchTarget::SelfChat => {
-                    let hub =
-                        self.cfg.ports.hub.as_ref().ok_or_else(|| {
-                            WorkflowError::invalid("No provider hub is available.")
-                        })?;
                     let result = hub.switch_route(spec).map_err(switch_error)?;
                     if matches!(args.target_kind, SwitchTarget::Workflow) {
                         self.resume_limits_wait_for_stage(

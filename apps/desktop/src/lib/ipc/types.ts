@@ -198,58 +198,6 @@ export const DEFAULT_AGENT_MESSAGING_SETTINGS: AgentMessagingSettings = {
   crossProject: false,
 };
 
-const SENDER_KINDS: readonly SenderKind[] = ["user", "agent", "system"];
-
-/** Parse a `ThreadMessage` from either snake_case daemon JSON or camelCase event payloads. */
-export function normalizeThreadMessage(raw: unknown): ThreadMessage | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const o = raw as Record<string, unknown>;
-  const strField = (...keys: string[]): string | null => {
-    for (const k of keys) {
-      const v = o[k];
-      if (typeof v === "string" && v.length > 0) return v;
-    }
-    return null;
-  };
-  const id = strField("id", "message_id", "messageId");
-  const threadId = strField("threadId", "thread_id");
-  const text = typeof o["text"] === "string" ? o["text"] : typeof o["body"] === "string" ? o["body"] : null;
-  if (!id || !threadId || text === null) return null;
-
-  const rawKind = o["senderKind"] ?? o["sender_kind"];
-  const senderKind: SenderKind =
-    typeof rawKind === "string" && (SENDER_KINDS as readonly string[]).includes(rawKind) ? (rawKind as SenderKind) : "user";
-  const senderThreadId = strField("senderThreadId", "sender_thread_id");
-  const senderAttemptId = strField("senderAttemptId", "sender_attempt_id");
-  const senderThreadTitle = strField("senderThreadTitle", "sender_thread_title");
-  const rawHop = o["hop"];
-  const hop = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop >= 0 ? Math.trunc(rawHop) : 0;
-  const rawOrdinal = o["ordinal"];
-  const ordinal = typeof rawOrdinal === "number" && Number.isFinite(rawOrdinal) ? rawOrdinal : undefined;
-  const mode = strField("mode") ?? undefined;
-  const rawAt = o["at"] ?? o["created_at"] ?? o["createdAt"];
-  let at = 0;
-  if (typeof rawAt === "number" && Number.isFinite(rawAt)) at = rawAt;
-  else if (typeof rawAt === "string") {
-    const parsed = Date.parse(rawAt);
-    at = Number.isNaN(parsed) ? 0 : parsed;
-  }
-
-  return {
-    id,
-    threadId,
-    text,
-    at,
-    ...(ordinal !== undefined ? { ordinal } : {}),
-    ...(mode !== undefined ? { mode } : {}),
-    senderKind,
-    senderThreadId,
-    senderAttemptId,
-    senderThreadTitle,
-    hop,
-  };
-}
-
 /** Tamma's chat ran out of usage: the account, when it resets, and the account it may switch
  *  to (`provider.routing.switch.accept`). Account ids only; labels come from the usage store. */
 export interface ChatQuotaOffer {
@@ -1058,12 +1006,6 @@ export const SHELL_COMMANDS = [
   "daemon_restart",
   "daemon_service_info",
 ] as const satisfies readonly CommandName[];
-
-export type ShellCommand = (typeof SHELL_COMMANDS)[number];
-
-export function isShellCommand(name: CommandName): name is ShellCommand {
-  return (SHELL_COMMANDS as readonly string[]).includes(name);
-}
 
 /** Daemon-backed commands; routed to tammad when connected. */
 export const DAEMON_COMMANDS = [
