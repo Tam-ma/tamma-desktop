@@ -181,6 +181,10 @@ pub struct StepReceipt {
     pub debug: Option<DebugReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding: Option<CodingReceipt>,
+    /// The turn was stopped before it finished (past the driver's free re-runs): the failed
+    /// status is not the agent's answer. Set by the driver only; never sent to the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_stopped: bool,
 }
 
 impl StepReceipt {
@@ -194,6 +198,15 @@ impl StepReceipt {
             action_outcome: None,
             debug: None,
             coding: None,
+            turn_stopped: false,
+        }
+    }
+
+    /// The receipt of a turn stopped before it finished.
+    pub fn stopped() -> Self {
+        StepReceipt {
+            turn_stopped: true,
+            ..Self::with_status(Status::Failed)
         }
     }
 

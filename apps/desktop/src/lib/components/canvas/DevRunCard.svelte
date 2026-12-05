@@ -98,6 +98,7 @@
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
+      if (reason === "repeating" || reason === "cannot_run_commands") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
       return i18n.t("devruns.status.questions", { name });
     }
     return i18n.t("devruns.status.working", { name, stage: stageName(run.stage) });
@@ -124,9 +125,15 @@
     return i18n.t(v ? "devruns.yes" : "devruns.no");
   }
 
-  function lintStatus(v: boolean | null): string {
-    if (v === null && !active && run.status === "completed") return i18n.t("devruns.notConfigured");
+  /** A pass or a failure only for a run Tamma saw end; otherwise that the tests did not run. */
+  function testsStatus(v: boolean | null, ran: boolean | null): string {
+    if (ran === false) return i18n.t("devruns.didNotRun");
     return yesNo(v);
+  }
+
+  function lintStatus(v: boolean | null, ran: boolean | null): string {
+    if (v === null && !active && run.status === "completed") return i18n.t("devruns.notConfigured");
+    return testsStatus(v, ran);
   }
 
   function hypothesisStatus(status: string): string {
@@ -138,6 +145,7 @@
     more_info: "devruns.choice.more_info",
     no_repro: "devruns.choice.no_repro",
     escalate: "devruns.choice.escalate",
+    retry: "devruns.choice.retry",
     abort: "devruns.choice.abort",
   };
   const extraChoices = $derived((Object.keys(CHOICE_KEYS) as Exclude<DevChoice, "answer">[]).filter((c) => offers.has(c)));
@@ -198,9 +206,9 @@
       <dt class="text-muted">{i18n.t("devruns.coding.testsFailed")}</dt>
       <dd class="tabular-nums" data-testid="devrun-tests-failed">{run.coding.testsFailed ?? "—"}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.testsPassed")}</dt>
-      <dd data-testid="devrun-tests-passed">{yesNo(run.coding.testsPassed)}</dd>
+      <dd data-testid="devrun-tests-passed">{testsStatus(run.coding.testsPassed, run.coding.testsRan)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
-      <dd data-testid="devrun-lint-passed">{lintStatus(run.coding.lintPassed)}</dd>
+      <dd data-testid="devrun-lint-passed">{lintStatus(run.coding.lintPassed, run.coding.lintRan)}</dd>
     </dl>
   {/if}
 
@@ -289,6 +297,9 @@
   {#if wait}
     {#if expired}
       <p class="mt-2 text-2xs text-warn" role="status" data-testid="devrun-expired">{i18n.t("devruns.expired")}</p>
+    {/if}
+    {#if !wait.questions.length && wait.question}
+      <p class="mt-2 whitespace-pre-wrap break-words text-fg" data-testid="devrun-wait-question">{wait.question}</p>
     {/if}
     {#if wait.questions.length}
       <h3 class="mt-2 font-medium">{i18n.t("devruns.questions.title")}</h3>
