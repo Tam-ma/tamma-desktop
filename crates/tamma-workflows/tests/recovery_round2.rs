@@ -639,3 +639,42 @@ fn replaying_a_debug_answer_returns_the_run_state_shown_for_the_first_answer() {
         assert_eq!(replay[field], first[field], "{field}: {replay}");
     }
 }
+
+#[test]
+fn cancelling_a_coding_run_retires_its_open_debug_child_and_keeps_finished_siblings() {
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for id in [
+        "coding-parent",
+        "debug-active",
+        "debug-complete",
+        "debug-independent",
+    ] {
+        seed_debug_wait(&db, id, "owner", "invoice");
+    }
+    db.execute("UPDATE dev_runs SET kind='coding',workflow_id='adl.coding',work_workflow_id=NULL WHERE run_id='coding-parent'",[]).unwrap();
+    db.execute("UPDATE dev_runs SET parent_run_id='coding-parent',work_workflow_id=NULL WHERE run_id IN ('debug-active','debug-complete')",[]).unwrap();
+    db.execute("UPDATE dev_runs SET status='completed',phase='done',wait=NULL,waiting_for='none',outcome_code='fixed' WHERE run_id='debug-complete'",[]).unwrap();
+    let request = json!({"run_id":"coding-parent", "reason":"Changed scope"});
+    let first = wf.devruns_cancel(request.clone(), "local:test").unwrap();
+    let reopened = h.open();
+    assert_eq!(
+        reopened.devruns_cancel(request, "local:test").unwrap(),
+        first
+    );
+    for id in ["coding-parent", "debug-active"] {
+        let run = reopened.devruns_get(json!({"run_id":id})).unwrap();
+        assert_eq!(run["status"], "cancelled");
+        assert_eq!(run["waiting_for_you"], false);
+        assert_eq!(run["phase"], "done");
+    }
+    let sibling = reopened
+        .devruns_get(json!({"run_id":"debug-complete"}))
+        .unwrap();
+    assert_eq!(sibling["status"], "completed");
+    let active = reopened.devruns_list(json!({"project_id":"shop"})).unwrap();
+    assert_eq!(active["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(active["runs"][0]["run_id"], "debug-independent");
+    assert_eq!(active["runs"][0]["waiting_for_you"], true);
+}

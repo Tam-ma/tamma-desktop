@@ -68,3 +68,45 @@ fn resuming_a_failed_implementation_restores_the_archived_files_and_checkpoint_i
     assert!(!repo.join("progress.txt").exists());
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn an_unconfigured_planner_or_implementer_reports_the_missing_role_and_delivers_nothing() {
+    use tamma_workflows::ports::{UnavailableAgent, UnavailableImplementer};
+    for (definition, expected) in [
+        (
+            "adl.plan",
+            "no provider account is available for workflow agents",
+        ),
+        (
+            "adl.issue-to-pr",
+            "no coding agent is bound to worktree implementation stages",
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let mut cfg = h.config();
+        if definition == "adl.plan" {
+            cfg.ports.agent = Arc::new(UnavailableAgent);
+        } else {
+            cfg.ports.implementer = Arc::new(UnavailableImplementer);
+        }
+        let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+        wf.governance_dial_set(json!({"value":100}), "local:test")
+            .unwrap();
+        wf.set_project_config(Arc::new(|_| {
+            Ok(json!({"test_command":["cargo","test"],"confirmed_commands":[["cargo","test"]]}))
+        }));
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let run = wf.workflow_start(json!({"definition_id":definition,"project_id":"shop","repo_path":repo,"brief":"Update the greeting."}),"local:test").unwrap();
+        let saved = common::status(&h.open(), run["workflow_id"].as_str().unwrap());
+        assert_eq!(saved["status"], "failed", "{saved}");
+        assert!(
+            saved["escalation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{saved}"
+        );
+        assert!(saved["outputs"].get("pr").is_none());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    }
+}

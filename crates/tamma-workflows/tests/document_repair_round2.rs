@@ -104,3 +104,53 @@ fn dangling_document_references_report_the_editable_entry_and_clear_after_repair
         assert!(validate_body(key, &body, &ReferenceSets::default()).ok);
     }
 }
+
+mod common;
+
+#[test]
+fn an_import_without_an_issue_keeps_its_original_id_and_gains_a_queryable_local_issue() {
+    let source = common::Harness::new();
+    let minted = source
+        .open()
+        .document_register(json!({
+            "document_type":"plan","body":valid_example(K::Plan)
+        }))
+        .unwrap();
+    let mut envelope = minted["document"]["envelope"].clone();
+    envelope.as_object_mut().unwrap().remove("issueId");
+    let dest = common::Harness::new();
+    let wf = dest.open();
+    let request = json!({"envelope":envelope});
+    let first = wf.document_register(request.clone()).unwrap();
+    let stored = &first["document"];
+    let issue_id = stored["issue_id"].as_str().unwrap();
+    assert!(issue_id.starts_with("local-"));
+    assert_eq!(stored["import_source_id"], envelope["documentId"]);
+    let reopened = dest.open();
+    let replay = reopened.document_register(request).unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["document"], *stored);
+    assert_eq!(
+        reopened
+            .document_list(json!({"issue_id":issue_id}))
+            .unwrap()["documents"],
+        json!([stored])
+    );
+    assert!(reopened
+        .document_list(json!({"state":"unrecognized"}))
+        .unwrap_err()
+        .message
+        .contains("unknown state"));
+
+    let db = rusqlite::Connection::open(dest.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE documents SET state='retired-state' WHERE document_id=?1",
+        [envelope["documentId"].as_str().unwrap()],
+    )
+    .unwrap();
+    let error = reopened
+        .document_get(json!({"document_id":envelope["documentId"]}))
+        .unwrap_err();
+    assert_eq!(error.code, tamma_core::ErrorCode::Internal);
+    assert!(error.message.contains("corrupt document state"));
+}
