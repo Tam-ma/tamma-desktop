@@ -908,7 +908,7 @@ export type DaemonEvent =
       at?: number;
     }
   | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string; code?: string }
-  | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean }
+  | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean; replay?: boolean }
   | { kind: "shell.lifecycle"; state: LifecycleState }
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
