@@ -4071,7 +4071,9 @@ impl ProviderHub {
             .filter(|inst| matches(inst))
             .filter_map(|inst| {
                 let in_fallback_list = account_visibility(inst, &ranked, project)?;
-                let refresh_failed = failed.get(&inst.instance_id) == Some(&inst.instance_nonce);
+                let refresh_failed = inst.enabled
+                    && inst.state == InstanceState::Active
+                    && failed.get(&inst.instance_id) == Some(&inst.instance_nonce);
                 let mut models: Vec<_> = inst
                     .models
                     .iter()
@@ -4083,9 +4085,15 @@ impl ProviderHub {
                     models.extend_from_slice(known_models(&inst.driver));
                 }
                 let discovery_error = if refresh_failed {
-                    Some("the models could not be refreshed")
+                    Some("the models could not be refreshed".to_owned())
                 } else {
-                    inst.discovery_error.as_deref()
+                    inst.discovery_error.as_deref().map(|detail| {
+                        if contains_location(detail) {
+                            "the models could not be refreshed".to_owned()
+                        } else {
+                            tamma_core::redact::sanitize(detail, 128)
+                        }
+                    })
                 };
                 Some(json!({
                     "accountId": inst.instance_id,
@@ -7593,6 +7601,7 @@ impl ProviderHub {
             if i.instance_nonce != inst.instance_nonce
                 || i.credential_generation != inst.credential_generation
                 || i.config != inst.config
+                || (scope.is_some() && (!i.enabled || i.state != InstanceState::Active))
             {
                 return Err(HubError::conflict(
                     "the account changed during the refresh; refresh again",
@@ -7618,7 +7627,9 @@ impl ProviderHub {
             }
             i.catalog_builtin = !keep_cached && (error.is_some() || driver.catalog_is_builtin());
             i.discovery_error = error;
-            i.discovered_at_ms = Some(now);
+            if !keep_cached {
+                i.discovered_at_ms = Some(now);
+            }
             if let Some(default) = &i.default_model {
                 if !models.contains(default) {
                     models.push(default.clone());
@@ -8202,24 +8213,55 @@ fn account_label(inst: &ProviderInstance) -> String {
     } else {
         &inst.account_label
     };
-    if label.split_whitespace().any(looks_like_location) {
+    if contains_location(label) {
         return inst.instance_id.to_string();
     }
     tamma_core::redact::redact(label)
 }
 
-fn looks_like_location(text: &str) -> bool {
-    (text.len() > 1 && text.starts_with('/'))
-        || ["./", "../", "~/"].iter().any(|p| text.starts_with(p))
-        || text.contains('\\')
-        || text.contains("://")
-        || text.as_bytes().get(1..3) == Some(b":/")
+fn contains_location(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "=()[]{}\"',;".contains(c))
+        .any(|part| {
+            (part.len() > 1 && part.starts_with('/'))
+                || [":/", "~/", "./", "/..", "\\"]
+                    .iter()
+                    .any(|marker| part.contains(marker))
+        })
 }
 
 fn safe_model_metadata(model: &str) -> bool {
     crate::probers::valid_model_id(model)
-        && !model.split_whitespace().any(looks_like_location)
+        && !contains_location(model)
         && tamma_core::redact::redact(model) == model
+}
+
+#[cfg(test)]
+mod model_metadata_tests {
+    use super::{contains_location, safe_model_metadata};
+
+    #[test]
+    fn wrapped_or_prefixed_paths_are_filtered_from_account_metadata() {
+        for text in [
+            "Work (/example/alice/.claude)",
+            "home=/example/alice",
+            "dir=~/creds",
+            "\"/example/alice\"",
+            "path=C:/Example/alice",
+            "diskC:/Example/alice",
+            "foo/../../etc/passwd",
+            "vendor/..",
+            "file:/etc/passwd",
+            "folder=[{('/example/alice')}],",
+            "path=foo/./creds",
+        ] {
+            assert!(contains_location(text), "{text}");
+            assert!(!safe_model_metadata(text), "{text}");
+        }
+        assert!(!contains_location("Work / Personal"));
+        for model in ["vendor/model", "vendor/model:tag", "vendor/model:v1.2"] {
+            assert!(safe_model_metadata(model), "{model}");
+        }
+    }
 }
 
 /// Bounded, deduplicated, order-preserving catalog.
@@ -8576,6 +8618,32 @@ mod account_reuse_tests {
             new.credential_generation,
             &new.instance_nonce
         ));
+    }
+
+    #[test]
+    fn model_view_scrubs_saved_discovery_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory);
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        for (detail, hidden) in [
+            (
+                "catalog unavailable (file:/private/credentials)",
+                "/private/credentials",
+            ),
+            ("denied: token=test-canary", "test-canary"),
+        ] {
+            hub.lock()
+                .state
+                .registry
+                .live_mut("claude")
+                .unwrap()
+                .discovery_error = Some(detail.into());
+            let view = hub.models_view_for(Some("shop"), Some("claude"), None, false);
+            let error = view["accounts"][0]["discoveryError"].as_str().unwrap();
+            assert!(!error.contains(hidden), "{error}");
+        }
     }
 
     #[test]

@@ -743,6 +743,7 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
         .models_view_for(Some("other"), Some("private"), None, false);
     assert_eq!(other["accounts"][0]["inFallbackList"], true);
 
+    rig.clock.advance(24 * HOUR);
     api.set_models(Err(ProviderError::unsupported("catalog unavailable")));
     let cached_fallback = rig
         .hub
@@ -753,6 +754,14 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
     );
     assert_eq!(cached_fallback["accounts"][0]["catalogBuiltin"], false);
     assert!(cached_fallback["accounts"][0]["discoveryError"].is_string());
+    assert_eq!(
+        cached_fallback["accounts"][0]["discoveredAt"],
+        accounts[0]["discoveredAt"]
+    );
+    assert_ne!(
+        cached_fallback["now"],
+        cached_fallback["accounts"][0]["discoveredAt"]
+    );
     let calls_before_disable = api.counters().discoveries;
     rig.hub
         .update(spec(json!({"instance_id": "api", "enabled": false})))
@@ -778,6 +787,37 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
         .hub
         .models_view_for(Some("shop"), Some("unranked"), None, true);
     assert_eq!(changed_scope["accounts"], json!([]));
+}
+
+#[test]
+fn disabling_an_account_during_discovery_preserves_its_catalog() {
+    let rig = Rig::new(&["a"]);
+    wait_for_catalog(&rig, "a");
+    let account = rig.factory.account("a");
+    account.set_models(Ok(vec!["vendor/model:tag".into()]));
+    let before = rig.hub.models_view_for(Some("shop"), Some("a"), None, true);
+    assert_eq!(before["accounts"][0]["discoveryError"], Value::Null);
+    assert_eq!(
+        before["accounts"][0]["models"],
+        json!(["vendor/model:tag", "m"])
+    );
+    rig.clock.advance(MIN);
+    account.set_models(Err(ProviderError::unsupported("catalog unavailable")));
+    let hub = Arc::downgrade(&rig.hub);
+    account.during_next_call(move || {
+        hub.upgrade()
+            .unwrap()
+            .update(spec(json!({"instance_id": "a", "enabled": false})))
+            .unwrap();
+    });
+    let after = rig.hub.models_view_for(Some("shop"), Some("a"), None, true);
+    assert_eq!(after["accounts"][0]["canRun"], false);
+    for key in ["models", "discoveredAt", "discoveryError"] {
+        assert_eq!(
+            after["accounts"][0][key], before["accounts"][0][key],
+            "{key}"
+        );
+    }
 }
 
 /// Out with no quiet usage read and no reset time.

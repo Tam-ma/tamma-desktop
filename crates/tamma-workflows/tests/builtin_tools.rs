@@ -1468,7 +1468,7 @@ fn providers_models_uses_the_callers_project_and_defaults_to_live_discovery() {
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "providers.models".into(),
-            args: json!({"account_id": "acct", "provider": "kimi-code", "refresh": false}),
+            args: json!({"account_id": " acct ", "provider": " kimi-code ", "refresh": false}),
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 1,
@@ -1505,6 +1505,29 @@ fn providers_models_uses_the_callers_project_and_defaults_to_live_discovery() {
         .unwrap()
         .to_string()
         .contains("catalog-model"));
+}
+
+#[test]
+fn providers_models_rejects_invalid_filters_before_discovery() {
+    let h = Harness::new();
+    let wf = h.open();
+    let source = Arc::new(RecordingModels::default());
+    wf.set_models_source(source.clone());
+    for name in ["account_id", "provider"] {
+        for value in [
+            String::new(),
+            "   ".into(),
+            "é".repeat(65),
+            "with\nnewline".into(),
+            "trailing tab\t".into(),
+        ] {
+            let err = wf
+                .builtin_tool_call(&agent("proj-a"), "providers.models", json!({(name): value}))
+                .unwrap_err();
+            assert!(err.message.contains(name), "{err:?}");
+        }
+    }
+    assert!(source.0.lock().unwrap().is_empty());
 }
 
 #[test]

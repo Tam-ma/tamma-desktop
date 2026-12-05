@@ -687,7 +687,29 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
             let _: NoArgs = parse(args)?;
             Planned::Limits
         }
-        "providers.models" => Planned::Models(parse(args)?),
+        "providers.models" => {
+            let mut a: ModelsArgs = parse(args)?;
+            for (name, filter) in [
+                ("account_id", &mut a.account_id),
+                ("provider", &mut a.provider),
+            ] {
+                if let Some(value) = filter {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty()
+                        || value.len() > 128
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(WorkflowError::invalid(format!(
+                            "`{name}` must be nonblank, at most 128 bytes, and contain no control characters"
+                        )));
+                    }
+                    if trimmed.len() != value.len() {
+                        *value = trimmed.to_owned();
+                    }
+                }
+            }
+            Planned::Models(a)
+        }
         "watch.cancel" => {
             let a: CancelArgs = parse(args)?;
             Planned::Cancel(a.watch_id)
