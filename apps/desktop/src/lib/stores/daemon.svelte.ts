@@ -38,7 +38,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
+import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
@@ -156,7 +156,9 @@ export class DaemonStore {
   liveChildren = $state<string[]>([]);
   lastSteerIds = $state<Record<string, string>>({});
   projectSubThreads = $derived(this.state.subThreads.filter(s => s.projectId === this.state.activeProjectId).map(sub => {
-    if (this.approvals.some(a => a.subThreadId === sub.id && a.projectId === sub.projectId)) return { ...sub, status: "waiting" as const };
+    // A tool approval of the sub-thread's own turn, or of a turn its run's current stage waits
+    // on (its coding or debug run's, under `{workflow}:coding` / `{workflow}:debug`), waits on you.
+    if (subThreadWaitsOnApproval(sub, this.state.workflowRuns, this.approvals)) return { ...sub, status: "waiting" as const };
     if (this.liveChildren.includes(sub.id)) return { ...sub, status: "running" as const };
     return sub;
   }));
@@ -204,6 +206,8 @@ export class DaemonStore {
   /** Set while `retryConnection` tears down and restarts, so its own `stop()` keeps the running state. */
   private retryingNow = false;
   private retrySeq = 0;
+  /** Latest loadChatProvider request; an older reply (e.g. for the previous project) is dropped. */
+  private chatProviderSeq = 0;
   private fastDecisionWriteQueue: Promise<unknown> = Promise.resolve();
   private batcher: EventBatcher<DaemonEvent>;
   private listeners = new Set<EffectListener>();
@@ -1218,11 +1222,14 @@ export class DaemonStore {
    */
   async loadChatProvider(): Promise<string | null> {
     const project_id = this.chatProjectId;
+    const seq = ++this.chatProviderSeq;
     const [accountsRaw, orderRaw, simulated] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
       this.call({ op: "routing_order_get", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
       this.call({ op: "routing_simulate", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
     ]);
+    // A newer request (another project, or a fresher read) has started: its reply owns the composer.
+    if (seq !== this.chatProviderSeq) return this.chatProvider;
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
     // The message box picks from the same discovered accounts: one group per account and model.

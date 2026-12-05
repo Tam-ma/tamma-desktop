@@ -278,7 +278,7 @@ export type DaemonOp =
       change?: string;
       command_id?: string;
     }
-  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" }
+  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" | "dismiss" }
   | { op: "requirements_cancel"; run_id: string }
   | { op: "devruns_list"; project_id?: string; thread_id?: string; open_only?: boolean; limit?: number }
   | { op: "devruns_get"; run_id: string }

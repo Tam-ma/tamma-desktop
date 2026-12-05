@@ -83,4 +83,44 @@ describe("RequirementsCard", () => {
     finish({ route: "new_request" });
     expect(sent.filter((o) => o.op === "requirements_route")).toHaveLength(1);
   });
+
+  it("drops a held message once its answer is taken, before any reload", async () => {
+    const gets: ((v: unknown) => void)[] = [];
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      if (args.op.op === "requirements_get") {
+        if (gets.length === 0) {
+          gets.push(() => {});
+          return { ...raw("req-a", "ask", "wait-ask-1"), held_messages: [{ message_id: "m-1", text: "Only admins" }] };
+        }
+        // Later reloads never answer: the card must not depend on them.
+        return new Promise((resolve) => gets.push(resolve));
+      }
+      if (args.op.op === "requirements_route") return { route: "answer" };
+      return { runs: [] };
+    }) as never);
+    render(RequirementsCard, { props: { run: normalizeRun(raw("req-a", "ask", "wait-ask-1"))! } });
+    await userEvent.click(await screen.findByTestId("requirements-route-answer"));
+    await waitFor(() => expect(screen.queryByTestId("requirements-route")).toBeNull());
+  });
+
+  it("lets the person dismiss a held message of an ended run", async () => {
+    const sent: DaemonOp[] = [];
+    let held = [{ message_id: "m-1", text: "Also dark mode" }];
+    const ended = { ...raw("req-a", "ask", "wait-ask-1"), status: "completed", waiting_for_you: false, wait: null, held_count: 1 };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      sent.push(args.op);
+      if (args.op.op === "requirements_get") return { ...ended, held_count: held.length, held_messages: held };
+      if (args.op.op === "requirements_route") {
+        held = [];
+        return { route: "dismiss" };
+      }
+      return { runs: [] };
+    }) as never);
+    render(RequirementsCard, { props: { run: normalizeRun(ended)! } });
+    expect(await screen.findByTestId("requirements-route-new")).toBeInTheDocument();
+    expect(screen.queryByTestId("requirements-route-answer")).toBeNull();
+    await userEvent.click(screen.getByTestId("requirements-route-dismiss"));
+    await waitFor(() => expect(screen.queryByTestId("requirements-route")).toBeNull());
+    expect(sent).toContainEqual({ op: "requirements_route", run_id: "req-a", message_id: "m-1", route: "dismiss" });
+  });
 });
