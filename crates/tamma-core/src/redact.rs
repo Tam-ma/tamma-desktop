@@ -680,7 +680,7 @@ fn http_url_pattern() -> &'static Regex {
 fn unix_local_path_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        compile(r#"(?:file://)?/[^\s"'`<>()\[\]{},;:/]+(?:/[^\s"'`<>()\[\]{},;/]+)+"#)
+        compile(r#"(?:file://)?/[^\s"'`<>()\[\]{},;:=/?]+(?:/[^\s"'`<>()\[\]{},;=/]+)+"#)
     })
 }
 
@@ -1202,6 +1202,7 @@ mod tests {
     fn history_sanitization_scrubs_local_paths_and_json_keys() {
         let input = "cfg=/etc/secret.conf sock=/var/run/daemon.sock tmp=/tmp/work/out \
              unicode=/tmp/資料 \
+             rel_eq=src/lib.rs=/tmp/private \
              opt=/opt/tools/bin/run priv=/private/var/db/x custom=/data/team/repo \
              win=D:\\Secrets\\creds.txt unc=\\\\fileserver\\share\\doc \
              keep_rel=src/lib.rs keep_pair=vendor/model \
@@ -1215,6 +1216,7 @@ mod tests {
             "/var/run/daemon.sock",
             "/tmp/work/out",
             "/tmp/資料",
+            "/tmp/private",
             "/opt/tools/bin/run",
             "/private/var/db/x",
             "custom=/data/team/repo",
