@@ -46,6 +46,26 @@ async fn hello_ping_status_round_trip() {
 }
 
 #[tokio::test]
+async fn ping_echoes_a_null_id_and_ignores_an_omitted_id() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for request in [
+        br#"{"jsonrpc":"2.0","method":"daemon.ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":null}"#,
+        br#"{"jsonrpc":"2.0","method":"daemon.ping","id":"next"}"#,
+    ] {
+        c.send_raw(&encode_json(request).unwrap()).await.unwrap();
+    }
+    for id in [Value::Null, json!("next")] {
+        let response = c.read_response().await.unwrap();
+        assert_eq!(response.id, id);
+        assert_eq!(response.result.unwrap()["pong"], true);
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_access_policy_unix_modes() {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let home = Home::new();
