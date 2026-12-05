@@ -360,13 +360,18 @@ exec "$7" --exact daemon_link::stream_tests::restart_replaces_the_owned_process_
         .await
         .unwrap();
     assert_eq!(before.state, ReceiptState::Committed);
+    // The first dial can land between the sidecar binding its socket and publishing
+    // `daemon.pid`, so its `DaemonInfo.pid` may be empty. Read the published pid instead:
+    // the event above committed, so the sidecar is past `publish`.
+    let first_pid = tammad::lock::read_pid_info(&tamma_core::StateRoot::open(&root).unwrap())
+        .expect("the first daemon published its pid")
+        .pid;
     let restarted = link.restart_owned(app.handle(), true).await.unwrap();
     let RestartOutcome::Restarted { daemon: second } = restarted else {
         panic!("confirmed restart asked again")
     };
     assert!(second.user_session_verified);
-    assert!(first.pid.is_some());
-    assert_ne!(first.pid, second.pid);
+    assert_ne!(Some(first_pid), second.pid);
     assert_eq!(first.store_id, second.store_id);
     let client = link.client().await.unwrap();
     let events = client
