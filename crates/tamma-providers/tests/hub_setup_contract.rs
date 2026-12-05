@@ -8,7 +8,16 @@ use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 
 fn setup() -> (tempfile::TempDir, Arc<ProviderHub>) {
     let dir = tempfile::tempdir().unwrap();
-    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let hub = setup_for_home(dir.path(), dir.path(), Arc::new(|_| {}));
+    (dir, hub)
+}
+
+fn setup_for_home(
+    state: &std::path::Path,
+    home: &std::path::Path,
+    events: tamma_providers::EventSink,
+) -> Arc<ProviderHub> {
+    let root = tamma_core::StateRoot::open(state).unwrap();
     let mut config =
         HubConfig::for_state_root(&root).with_default_mcp_servers(vec![McpServerSpec::new(
             "test-server",
@@ -16,15 +25,18 @@ fn setup() -> (tempfile::TempDir, Arc<ProviderHub>) {
         )
         .arg("--test")
         .env("MODE", "test")]);
-    config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), dir.path().display().to_string())]);
+    config.ambient = AmbientEnv::Fixed(vec![
+        ("HOME".into(), home.display().to_string()),
+        ("USERPROFILE".into(), home.display().to_string()),
+    ]);
     config.factory = ScriptedFactory::new();
     let hub = ProviderHub::open(
         config,
-        Arc::new(|_| {}),
+        events,
         tamma_core::agent_pids::AgentPidRegistry::new(),
     )
     .unwrap();
-    (dir, Arc::new(hub))
+    Arc::new(hub)
 }
 
 #[test]
@@ -241,5 +253,123 @@ fn invalid_plan_endpoints_return_a_local_diagnostic() {
         ("file:///fixture", ErrorKind::Unsupported),
     ] {
         assert_eq!(https_get(input, "fixture").unwrap_err().kind, expected);
+    }
+}
+
+#[test]
+fn credential_changes_reactivate_the_account_and_fence_older_settings_edits() {
+    use tamma_providers::hub::CredentialSpec;
+    let dir = tempfile::tempdir().unwrap();
+    let (refreshed, ready) = std::sync::mpsc::channel();
+    let hub = setup_for_home(
+        dir.path(),
+        dir.path(),
+        Arc::new(move |event| {
+            if event.event_type == tamma_providers::events::ACCOUNT_MODELS_REFRESHED {
+                let _ = refreshed.send(());
+            }
+        }),
+    );
+    hub.register(
+        serde_json::from_value(
+            json!({"instance_id":"test","driver":"openaiApi","models":["fixture"]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    ready
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    hub.sign_out("test").unwrap();
+    let current = || hub.list(false)["accounts"][0].clone();
+    let signed_out = current();
+    let generation = signed_out["config_generation"].as_u64().unwrap();
+    let credential_generation = signed_out["credential_generation"].as_u64().unwrap();
+    for invalid in [
+        CredentialSpec::Inline {
+            value: String::new(),
+        },
+        CredentialSpec::Env { var: "".into() },
+        CredentialSpec::Env {
+            var: "A".repeat(129),
+        },
+        CredentialSpec::Env {
+            var: "NOT A NAME".into(),
+        },
+    ] {
+        assert_eq!(
+            hub.set_credential("test", Some(generation), invalid)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(current(), signed_out);
+    }
+    hub.set_credential(
+        "test",
+        Some(generation),
+        CredentialSpec::Inline {
+            value: "fixture-value".into(),
+        },
+    )
+    .unwrap();
+    let rebound = current();
+    assert_eq!(rebound["state"], "active");
+    assert_eq!(rebound["credential"]["source"], "vault");
+    assert_eq!(rebound["credential_generation"], credential_generation + 1);
+    let rotated = || CredentialSpec::Env {
+        var: "TEST_ACCOUNT_KEY".into(),
+    };
+    assert!(hub
+        .set_credential("test", Some(generation), rotated())
+        .is_err());
+    assert_eq!(current(), rebound);
+    hub.set_credential("test", rebound["config_generation"].as_u64(), rotated())
+        .unwrap();
+    let final_view = current();
+    assert_eq!(
+        final_view["credential"],
+        json!({"source":"env","var":"TEST_ACCOUNT_KEY"})
+    );
+    assert_eq!(
+        final_view["credential_generation"],
+        credential_generation + 2
+    );
+}
+
+#[test]
+fn discovered_fixture_sign_ins_name_the_account_already_using_each_folder() {
+    use std::fs;
+    let state = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_for_home(state.path(), dir.path(), Arc::new(|_| {}));
+    for (id, mode) in [
+        ("normal", json!("system")),
+        ("separate", json!({"custom":"~/.codex-second"})),
+    ] {
+        hub.register(
+            serde_json::from_value(
+                json!({"driver":"codex","instance_id":id,"display_name":id,"account_home":mode}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    for name in [".codex", ".codex-second", ".codex-spare"] {
+        let folder = dir.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("auth.json"), b"fixture marker").unwrap();
+    }
+    let view = hub.detect_sign_ins(&[]).unwrap();
+    let rows = view["sign_ins"].as_array().unwrap();
+    for (folder, user) in [
+        ("~/.codex", Some("normal")),
+        ("~/.codex-second", Some("separate")),
+        ("~/.codex-spare", None),
+    ] {
+        let row = rows.iter().find(|row| row["folder"] == folder).unwrap();
+        assert_eq!(row["variable"], "CODEX_HOME");
+        assert_eq!(row["used_by"]["instance_id"].as_str(), user);
+        assert_eq!(row["used_by"]["display_name"].as_str(), user);
     }
 }

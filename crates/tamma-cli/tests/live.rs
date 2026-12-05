@@ -743,7 +743,6 @@ async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "BUG: the CLI advertises terminal lease handoff but its session cannot acquire a lease"]
 async fn releasing_the_terminal_handoff_lets_the_next_holder_acquire_it() {
     use tamma_cli::{commands::Ctx, handoff::PtyLease};
     let repo = tempfile::tempdir().unwrap();
