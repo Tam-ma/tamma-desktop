@@ -257,7 +257,6 @@ async fn attaching_and_reloading_replay_the_store_then_service_loss_updates_stat
 }
 
 #[tokio::test]
-#[ignore = "BUG: an obsolete daemon connection broadcasts disconnected after its replacement is live"]
 async fn a_replaced_connections_watchdog_keeps_the_new_connection_visible() {
     let app = tauri::test::mock_app();
     let events = listen(app.handle());
@@ -421,7 +420,6 @@ fn sidecar_discovery_and_launch_errors_select_the_settings_repair_message() {
 }
 
 #[test]
-#[ignore = "BUG: a non-executable sidecar file hides a usable daemon on PATH"]
 fn discovery_falls_back_to_the_executable_daemon_if_the_bundle_contains_only_debug_metadata() {
     use std::os::unix::fs::PermissionsExt;
     let test = "daemon_link::stream_tests::discovery_falls_back_to_the_executable_daemon_if_the_bundle_contains_only_debug_metadata";
