@@ -47,7 +47,6 @@ fn invalid_events_are_skipped_before_the_next_valid_event_is_appended() {
 }
 
 #[test]
-#[ignore = "BUG: a malformed saved outbox key gets a new command ID on each delivery and duplicates a committed event"]
 fn retrying_a_legacy_outbox_key_replays_the_first_store_append() {
     let h = common::Harness::new();
     let _wf = h.open();

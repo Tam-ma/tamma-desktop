@@ -169,7 +169,10 @@ pub fn pending(conn: &Connection, limit: usize) -> Result<Vec<(i64, WorkflowEven
         out.push((
             id,
             WorkflowEvent {
-                key: Uuid::parse_str(&key).unwrap_or_else(|_| Uuid::now_v7()),
+                // A malformed saved key still needs one identity across retries, or each
+                // redelivery would append the committed event again under a new command id.
+                key: Uuid::parse_str(&key)
+                    .unwrap_or_else(|_| derived_uuid(&["workflow_outbox", &id.to_string(), &key])),
                 event_type: ty,
                 payload: serde_json::from_str(&payload)?,
                 tags: serde_json::from_str(&tags)?,
@@ -177,6 +180,24 @@ pub fn pending(conn: &Connection, limit: usize) -> Result<Vec<(i64, WorkflowEven
         ));
     }
     Ok(out)
+}
+
+/// A deterministic UUID derived from `parts`. It carries the version-7 / RFC 4122 variant
+/// bits the store requires of a `command_id`; the remaining bits are a SHA-256 prefix of the
+/// length-prefixed parts.
+fn derived_uuid(parts: &[&str]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    let d = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&d[..16]);
+    bytes[6] = (bytes[6] & 0x0F) | 0x70;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 /// Marks one outbox row delivered.
