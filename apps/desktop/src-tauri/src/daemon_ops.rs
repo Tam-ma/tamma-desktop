@@ -3562,7 +3562,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "tracker.linear.doc.reconcile"
         }
         DaemonOp::LawhPublishDocument { document, project } => {
-            let body = serde_json::to_string(&document.body).map_err(|e| bad(e.to_string()))?;
+            let body = document.body.to_string();
             if body.len() > MAX_CONFIG || !document.body.is_object() {
                 return Err(bad(format!(
                     "document body must be a JSON object of at most {MAX_CONFIG} bytes"

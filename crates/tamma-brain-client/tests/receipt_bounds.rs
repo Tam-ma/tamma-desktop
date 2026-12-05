@@ -59,7 +59,6 @@ fn coding_receipt_reads_digest_references_and_preserves_count_limits() {
 }
 
 #[test]
-#[ignore = "BUG: debug receipts accept h0 although hypothesis IDs start at h1"]
 fn zero_is_not_a_valid_experiment_hypothesis() {
     let receipt: DebugReceipt =
         serde_json::from_value(json!({"results":[{"id":"h0","result":"confirmed"}]})).unwrap();

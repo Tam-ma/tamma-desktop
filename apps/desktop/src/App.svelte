@@ -98,7 +98,8 @@
   // Nothing runs by itself until the automation tutorial is finished. On connecting, read
   // whether it is, and open it once if it is not and nothing else is open.
   $effect(() => {
-    if (daemon.isLive) untrack(() => void tutorial.refresh().then(() => tutorial.autoOpen()));
+    const instance = daemonInstance;
+    if (instance) untrack(() => void tutorial.refresh().then(() => tutorial.autoOpen()));
   });
 
   // The macOS traffic lights are native; name them in the UI's language (#240).
