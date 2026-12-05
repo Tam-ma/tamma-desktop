@@ -70,7 +70,15 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn pending_approvals(&self, _workflow_id: &str) -> usize {
         0
     }
+    /// Installs who is told (with the work run's id) each time one of those turns raises a
+    /// tool approval or one is resolved, so the work run's stage sub-thread can say whether
+    /// the person is needed. An agent whose approvals never change ignores it.
+    fn watch_approvals(&self, _listener: ApprovalsListener) {}
 }
+
+/// Told the work run's id when its turns' pending tool approvals change (see
+/// [`DevAgent::watch_approvals`]).
+pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// No agent is bound: debug and coding runs do not start (the implement stage keeps its
 /// built-in loop).
@@ -94,6 +102,16 @@ pub struct ScriptedTurn {
     pub error: Option<PortError>,
 }
 
+/// The scripted agent's approvals listener (a closure has no `Debug`).
+#[derive(Default)]
+struct ListenerSlot(Mutex<Option<ApprovalsListener>>);
+
+impl std::fmt::Debug for ListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListenerSlot")
+    }
+}
+
 /// A test agent: replies queued per (kind, stage), in order. Files are written in the turn's
 /// folder before the reply (a stage's edits).
 #[derive(Debug, Default)]
@@ -107,6 +125,9 @@ pub struct ScriptedDevAgent {
     released: std::sync::Condvar,
     /// The tool approvals a person is asked for now (see [`DevAgent::pending_approvals`]).
     approvals: std::sync::atomic::AtomicUsize,
+    /// Told the work run's id by `raise_pending_approvals`, as a real turn raising or
+    /// resolving an approval tells it.
+    approvals_listener: ListenerSlot,
 }
 
 impl ScriptedDevAgent {
@@ -134,6 +155,16 @@ impl ScriptedDevAgent {
     /// The turns now wait on `n` tool approvals for a person.
     pub fn set_pending_approvals(&self, n: usize) {
         self.approvals.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The turns of work run `work` now wait on `n` tool approvals for a person, and the
+    /// approvals listener is told, as a real turn raising or resolving one tells it.
+    pub fn raise_pending_approvals(&self, work: &str, n: usize) {
+        self.set_pending_approvals(n);
+        let listener = lock(&self.approvals_listener.0).clone();
+        if let Some(l) = listener {
+            l(work);
+        }
     }
 
     /// Lets held turns go on.
@@ -189,6 +220,10 @@ impl DevAgent for ScriptedDevAgent {
 
     fn pending_approvals(&self, _workflow_id: &str) -> usize {
         self.approvals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn watch_approvals(&self, listener: ApprovalsListener) {
+        *lock(&self.approvals_listener.0) = Some(listener);
     }
 
     fn cancel_turns(&self, workflow_id: &str, kind: Kind) {

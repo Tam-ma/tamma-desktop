@@ -1849,6 +1849,8 @@ export const ar: Record<MessageKey, string> = {
   "requirements.route.answerLabel": "استخدم هذه الرسالة كإجابة: {message}",
   "requirements.route.newRequest": "إنه طلب جديد",
   "requirements.route.newRequestLabel": "تعامل مع هذه الرسالة كطلب جديد: {message}",
+  "requirements.route.dismiss": "تجاهل",
+  "requirements.route.dismissLabel": "تجاهل هذه الرسالة المحفوظة: {message}",
   "requirements.waitingForYou": "بانتظارك",
   "requirements.ongoing": "الجاري",
   "requirements.ongoingCount": "سير العمل الجاري: {count}",
