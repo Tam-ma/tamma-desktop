@@ -12,10 +12,23 @@ import type { CommandArgs, CommandName, CommandResult, DaemonEvent } from "./typ
 /** Must match `ipc::EVENT_CHANNEL` in src-tauri/src/ipc.rs. */
 export const EVENT_CHANNEL = "tammad:events";
 
+const UPDATE_REQUEST_EVENT: DaemonEvent = { kind: "shell.menu", action: "check_updates" };
+
+// Process-wide handoff for a single-shot native `take_update_request` that resolves `true`
+// after its subscribing shell closed (e.g. during `daemon.reconnect(selectTransport())`),
+// so the user's Check for Updates click is never lost across reconnect.
+let deferredUpdateRequest = false;
+let activeAppSink: EventSink | null = null;
+
 export class TauriShell {
   readonly name = "tauri";
   private unlisten: Unsubscribe | null = null;
   private activeToken: symbol | null = null;
+  private sink: EventSink | null = null;
+
+  get subscribed(): boolean {
+    return this.unlisten !== null;
+  }
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
     if (this.activeToken !== null) {
@@ -35,14 +48,30 @@ export class TauriShell {
       if (this.activeToken === token) {
         this.activeToken = null;
         this.unlisten = null;
+        if (activeAppSink === this.sink) activeAppSink = null;
+        this.sink = null;
       }
     };
 
     // Consume a native menu click exactly once, including clicks that opened
     // this window while its event listener was still starting.
     const deliverUpdateRequest = async () => {
-      if (await invoke<boolean>("take_update_request") && isActive()) {
-        sink({ kind: "shell.menu", action: "check_updates" });
+      if (!isActive()) return;
+      const hadDeferred = deferredUpdateRequest;
+      deferredUpdateRequest = false;
+      try {
+        const pending = (await invoke<boolean>("take_update_request")) || hadDeferred;
+        if (!pending) return;
+        if (isActive()) {
+          sink(UPDATE_REQUEST_EVENT);
+        } else if (activeAppSink) {
+          activeAppSink(UPDATE_REQUEST_EVENT);
+        } else {
+          deferredUpdateRequest = true;
+        }
+      } catch (err) {
+        if (hadDeferred) deferredUpdateRequest = true;
+        throw err;
       }
     };
 
@@ -50,7 +79,7 @@ export class TauriShell {
       un = await listen<DaemonEvent>(EVENT_CHANNEL, (e) => {
         if (!isActive()) return;
         if (e.payload.kind === "shell.menu" && e.payload.action === "check_updates") {
-          void deliverUpdateRequest();
+          void deliverUpdateRequest().catch(() => {});
         } else {
           sink(e.payload);
         }
@@ -60,6 +89,8 @@ export class TauriShell {
         return () => {};
       }
       this.unlisten = detach;
+      this.sink = sink;
+      activeAppSink = sink;
       await deliverUpdateRequest();
       if (!isActive()) {
         detach();
@@ -84,6 +115,8 @@ export class TauriShell {
     this.activeToken = null;
     const fn = this.unlisten;
     this.unlisten = null;
+    if (activeAppSink === this.sink) activeAppSink = null;
+    this.sink = null;
     fn?.();
   }
 }

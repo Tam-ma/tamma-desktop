@@ -63,8 +63,7 @@ it("displays the selected role's dry-run result or its error", async () => {
   expect(screen.queryByTestId("chain-step")).toBeNull();
 });
 
-// BUG: an earlier request can overwrite the selected role's rows after it finishes.
-it.fails("keeps reviewer results when the initial coder simulation arrives last", async () => {
+it("keeps reviewer results when the initial coder simulation arrives last", async () => {
   let finishCoder!: (raw: unknown) => void;
   const pending = new Promise((resolve) => { finishCoder = resolve; });
   vi.spyOn(daemon, "request").mockImplementation((_cmd, args) => {

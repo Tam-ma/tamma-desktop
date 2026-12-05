@@ -2,12 +2,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EVENT_CHANNEL, TauriShell } from "../ipc/tauri-transport";
-import type { DaemonEvent } from "../ipc/types";
+import { NativeTransport } from "../ipc/select";
+import type { DaemonEvent, DaemonInfo } from "../ipc/types";
 import type { DaemonOp } from "../ipc/daemon-ops";
-import { obj, s } from "../ipc/daemon-ops";
+import { encodeB64, obj, s } from "../ipc/daemon-ops";
 import { daemon } from "../stores/daemon.svelte";
 import FailoverChain from "../components/usage/FailoverChain.svelte";
 import ProjectsRootSetting from "../components/settings/ProjectsRootSetting.svelte";
+import TerminalPane from "../components/dock/TerminalPane.svelte";
 import { normalizeProviderInstance } from "../components/settings/providers/providerStatus";
 import { ProviderSettingsStore, PROVIDERS_STORAGE_KEY } from "../components/settings/providers/providerStore.svelte";
 import { ScrollbackRing } from "../terminal/session";
@@ -22,7 +24,9 @@ const host = vi.hoisted(() => ({
   pending: false,
   unavailable: false,
   deferListen: null as null | (() => Promise<void>),
-  deferInvoke: null as null | (() => Promise<void>),
+  deferInvoke: null as null | ((command: string) => Promise<void>),
+  invokedCommands: [] as string[],
+  daemonStatus: null as unknown,
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -37,11 +41,24 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => false,
   async invoke(command: string) {
-    if (host.deferInvoke) await host.deferInvoke();
-    if (command !== "take_update_request" || host.unavailable) throw new Error("host unavailable");
-    const pending = host.pending;
-    host.pending = false;
-    return pending;
+    host.invokedCommands.push(command);
+    if (command === "take_update_request") {
+      if (host.unavailable) {
+        if (host.deferInvoke) await host.deferInvoke(command);
+        throw new Error("host unavailable");
+      }
+      // Rust atomically swaps check_requested -> false before returning the IPC reply.
+      const pending = host.pending;
+      host.pending = false;
+      if (host.deferInvoke) await host.deferInvoke(command);
+      return pending;
+    }
+    if (host.deferInvoke) await host.deferInvoke(command);
+    if (host.unavailable) throw new Error("host unavailable");
+    if (command === "daemon_status" && host.daemonStatus !== null) return host.daemonStatus;
+    if (command === "shell_info") return { experimental: [], platform: "macos" };
+    if (command === "daemon_attach") return { attached: true };
+    throw new Error("host unavailable");
   },
 }));
 
@@ -55,6 +72,8 @@ beforeEach(() => {
   host.unavailable = false;
   host.deferListen = null;
   host.deferInvoke = null;
+  host.invokedCommands = [];
+  host.daemonStatus = null;
 });
 
 afterEach(() => {
@@ -98,19 +117,106 @@ describe("TauriShell subscription lifecycle (items 1-3)", () => {
     expect(events).toEqual([]);
   });
 
-  it("suppresses pending update delivery when closed while take_update_request is in flight", async () => {
-    let releaseInvoke!: () => void;
+  it("preserves a pending update click when reconnect closes the old subscription mid-invoke", async () => {
+    let releaseFirstInvoke!: () => void;
+    let invokeCount = 0;
     host.pending = true;
-    host.deferInvoke = () => new Promise<void>((resolve) => { releaseInvoke = resolve; });
-    const events: DaemonEvent[] = [];
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request") return Promise.resolve();
+      invokeCount += 1;
+      if (invokeCount === 1) {
+        // Native side already swapped check_requested true -> false before awaiting reply.
+        return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
+      }
+      return Promise.resolve();
+    };
+    const oldEvents: DaemonEvent[] = [];
+    const newEvents: DaemonEvent[] = [];
     const shell = new TauriShell();
-    const pending = shell.subscribe((event) => events.push(event));
+    const first = shell.subscribe((event) => oldEvents.push(event));
     await Promise.resolve();
     await Promise.resolve();
+    // Simulate reconnect: close old listener while its take_update_request reply is pending,
+    // and subscribe a replacement listener while native check_requested is now false.
+    expect(host.pending).toBe(false);
     shell.close();
-    releaseInvoke();
+    const second = shell.subscribe((event) => newEvents.push(event));
+    await second;
+    expect(newEvents).toEqual([]);
+    releaseFirstInvoke();
+    await first;
+    expect(oldEvents).toEqual([]);
+    expect(newEvents).toEqual([{ kind: "shell.menu", action: "check_updates" }]);
+    shell.close();
+  });
+
+  it("hands off a consumed update click to a replacement TauriShell created on reconnect", async () => {
+    let releaseFirstInvoke!: () => void;
+    let firstCall = true;
+    host.pending = true;
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request" || !firstCall) return Promise.resolve();
+      firstCall = false;
+      return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
+    };
+    const oldEvents: DaemonEvent[] = [];
+    const shell1 = new TauriShell();
+    const pending = shell1.subscribe((event) => oldEvents.push(event));
+    await Promise.resolve();
+    await Promise.resolve();
+    shell1.close();
+    releaseFirstInvoke();
     await pending;
+    expect(oldEvents).toEqual([]);
+
+    // Reconnect instantiates a new TauriShell after the old invoke already cleared host.pending.
+    const newEvents: DaemonEvent[] = [];
+    const shell2 = new TauriShell();
+    await shell2.subscribe((event) => newEvents.push(event));
+    expect(newEvents).toEqual([{ kind: "shell.menu", action: "check_updates" }]);
+    shell2.close();
+  });
+
+  it("does not consume take_update_request when closed before listen resolves", async () => {
+    let releaseListen!: () => void;
+    host.pending = true;
+    host.deferListen = () => new Promise<void>((resolve) => { releaseListen = resolve; });
+    const shell = new TauriShell();
+    const pending = shell.subscribe(() => {});
+    shell.close();
+    releaseListen();
+    await pending;
+    expect(host.pending).toBe(true);
+    expect(host.invokedCommands).not.toContain("take_update_request");
+  });
+
+  it("never calls daemon_attach when NativeTransport closes during listener registration", async () => {
+    const liveDaemon: DaemonInfo = {
+      name: "tammad",
+      version: "0.1.40",
+      protocol: "1.0",
+      storeId: "store-1",
+      head: "1",
+      endpointSource: "pid_file",
+      pid: 42,
+      features: ["daemon.status", "events.subscribe"],
+    };
+    host.daemonStatus = { connected: true, endpoint: "/tmp/daemon.sock", reason: null, daemon: liveDaemon };
+    const transport = new NativeTransport(new TauriShell());
+    await transport.connect();
+    expect(transport.isLive).toBe(true);
+
+    let releaseListen!: () => void;
+    host.deferListen = () => new Promise<void>((resolve) => { releaseListen = resolve; });
+    const events: DaemonEvent[] = [];
+    const pending = transport.subscribe((e) => events.push(e));
+    transport.close();
+    releaseListen();
+    await pending;
+
     expect(host.listeners.size).toBe(0);
+    expect(host.invokedCommands).not.toContain("daemon_attach");
+    deliverNative({ kind: "shell.menu", action: "settings" });
     expect(events).toEqual([]);
   });
 });
@@ -243,6 +349,59 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
     ring.append("[32m!\x1b]0;title\x1b");
     ring.append("\\done\n");
     expect(ring.view()[0]?.text).toBe("ok!done");
+  });
+
+  it("discards split OSC sequences longer than 4096 characters without leaking payload", () => {
+    const ringBel = new ScrollbackRing();
+    ringBel.append("\x1b]52;c;" + "A".repeat(5000));
+    ringBel.append("B".repeat(500) + "\x07visible\n");
+    expect(ringBel.view().map((l) => l.text)).toEqual(["visible"]);
+
+    const ringSt = new ScrollbackRing();
+    ringSt.append("before\x1b]0;" + "X".repeat(5000) + "\x1b");
+    ringSt.append("\\after\n");
+    expect(ringSt.view().map((l) => l.text)).toEqual(["beforeafter"]);
+  });
+
+  it("renders TerminalPane output cleanly when an ANSI colour sequence spans two pty_read pages", async () => {
+    let readCount = 0;
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const op = (args as { op: DaemonOp }).op;
+      if (op.op === "pty_list") {
+        return {
+          terminals: [{
+            terminal_id: "term-1",
+            epoch: "ep-1",
+            program: "zsh",
+            cwd: "/workspace/repo",
+            size: { rows: 24, cols: 80 },
+            head: 20,
+            retained_from: 0,
+            lease_holder: null,
+            lease_fence: null,
+            exit: null,
+          }],
+        };
+      }
+      if (op.op === "pty_read") {
+        readCount += 1;
+        if (readCount === 1) {
+          return { epoch: "ep-1", from: 0, next: 3, head: 16, retained_from: 0, data: encodeB64("\x1b[3"), more: true, reset: null };
+        }
+        if (readCount === 2) {
+          return { epoch: "ep-1", from: 3, next: 16, head: 16, retained_from: 0, data: encodeB64("1mfailed\x1b[0m\n"), more: false, reset: null };
+        }
+        return { epoch: "ep-1", from: 16, next: 16, head: 16, retained_from: 0, data: "", more: false, reset: null };
+      }
+      throw new Error(`unexpected op: ${op.op}`);
+    });
+    render(TerminalPane);
+    const out = await screen.findByTestId("terminal-output");
+    await vi.waitFor(() => {
+      expect(out.textContent).toContain("failed");
+    });
+    expect(out.textContent).not.toContain("[3");
+    expect(out.textContent).not.toContain("[31m");
   });
 });
 

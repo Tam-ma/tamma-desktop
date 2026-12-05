@@ -18,13 +18,15 @@ export const DEFAULT_MAX_BYTES = 1_000_000;
 // never interpreted, so output cannot spoof UI chrome.
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-// Trailing incomplete escape sequence buffered across output pages (bare ESC, partial CSI, or partial OSC).
-// eslint-disable-next-line no-control-regex
-const TRAILING_ANSI = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?)?$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const MAX_PENDING_ESCAPE_CHARS = 4096;
 const UTF8 = new TextEncoder();
+
+type EscapeState = "normal" | "esc" | "csi_param" | "csi_inter" | "osc" | "osc_esc";
+
+function isStrippedControl(code: number): boolean {
+  return code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f) || code === 0x7f;
+}
 
 function utf8ByteLength(text: string): number {
   return UTF8.encode(text).byteLength;
@@ -78,7 +80,7 @@ export interface RingLine {
 export class ScrollbackRing {
   private lines: RingLine[] = [];
   private partial = "";
-  private pendingEscape = "";
+  private escapeState: EscapeState = "normal";
   private bytes = 0;
   private nextId = 1;
   /** Lines evicted to honour the caps (shown as a "trimmed" marker). */
@@ -89,15 +91,95 @@ export class ScrollbackRing {
     readonly maxBytes = DEFAULT_MAX_BYTES,
   ) {}
 
-  append(chunk: string): void {
-    let combined = (this.pendingEscape + chunk).replace(/\r\n/g, "\n");
-    this.pendingEscape = "";
-    const trailing = TRAILING_ANSI.exec(combined);
-    if (trailing && trailing[0].length <= MAX_PENDING_ESCAPE_CHARS) {
-      this.pendingEscape = trailing[0];
-      combined = combined.slice(0, trailing.index);
+  private consumeEscapes(chunk: string): string {
+    let out = "";
+    let i = 0;
+    const len = chunk.length;
+    while (i < len) {
+      if (this.escapeState === "normal") {
+        const start = i;
+        while (i < len) {
+          const code = chunk.charCodeAt(i);
+          if (code === 0x1b || isStrippedControl(code)) break;
+          i += 1;
+        }
+        if (i > start) out += chunk.slice(start, i);
+        if (i >= len) break;
+        const code = chunk.charCodeAt(i);
+        i += 1;
+        if (code === 0x1b) this.escapeState = "esc";
+        continue;
+      }
+
+      const code = chunk.charCodeAt(i);
+      switch (this.escapeState) {
+        case "esc":
+          i += 1;
+          if (code === 0x5b) {
+            this.escapeState = "csi_param";
+          } else if (code === 0x5d) {
+            this.escapeState = "osc";
+          } else if ((code >= 0x40 && code <= 0x5a) || code === 0x5c || code === 0x5e || code === 0x5f) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "csi_param":
+          i += 1;
+          if (code >= 0x30 && code <= 0x3f) {
+            // Parameter byte; stay in csi_param.
+          } else if (code >= 0x20 && code <= 0x2f) {
+            this.escapeState = "csi_inter";
+          } else if (code >= 0x40 && code <= 0x7e) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "csi_inter":
+          i += 1;
+          if (code >= 0x20 && code <= 0x2f) {
+            // Intermediate byte; stay in csi_inter.
+          } else if (code >= 0x40 && code <= 0x7e) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "normal";
+            i -= 1;
+          }
+          break;
+        case "osc":
+          while (i < len) {
+            const c = chunk.charCodeAt(i);
+            i += 1;
+            if (c === 0x07) {
+              this.escapeState = "normal";
+              break;
+            }
+            if (c === 0x1b) {
+              this.escapeState = "osc_esc";
+              break;
+            }
+          }
+          break;
+        case "osc_esc":
+          i += 1;
+          if (code === 0x5c) {
+            this.escapeState = "normal";
+          } else {
+            this.escapeState = "esc";
+            i -= 1;
+          }
+          break;
+      }
     }
-    const text = stripAnsi(combined);
+    return out;
+  }
+
+  append(chunk: string): void {
+    const text = this.consumeEscapes(chunk).replace(/\r\n/g, "\n");
     const parts = (this.partial + text).split("\n");
     this.partial = collapseCarriageReturns(parts.pop() ?? "");
     for (const raw of parts) {
@@ -136,7 +218,7 @@ export class ScrollbackRing {
   clear(): void {
     this.lines = [];
     this.partial = "";
-    this.pendingEscape = "";
+    this.escapeState = "normal";
     this.bytes = 0;
   }
 }

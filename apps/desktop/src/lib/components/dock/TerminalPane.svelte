@@ -10,7 +10,7 @@
   import { untrack } from "svelte";
   import { decodeB64 } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
-  import { heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, stripAnsi, type LeaseGrant, type RingLine, type TerminalInfo } from "../../terminal/session";
+  import { heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, type LeaseGrant, type RingLine, type TerminalInfo } from "../../terminal/session";
   import Icon from "../primitives/Icon.svelte";
 
   const POLL_MS = 500;
@@ -60,7 +60,7 @@
         const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
         const page = normalizeOutput(raw, decodeB64);
         if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
-        if (page.data) r.ring.append(stripAnsi(page.data));
+        if (page.data) r.ring.append(page.data);
         r.cursor = { epoch: page.epoch, offset: page.next };
         if (!page.more) break;
       }

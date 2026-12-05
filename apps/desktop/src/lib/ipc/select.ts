@@ -36,6 +36,7 @@ export function liveHandshake(info: DaemonInfo): ServerHello {
 export class NativeTransport implements Transport {
   readonly name = "native";
   private live = false;
+  private closeSeq = 0;
 
   constructor(private readonly shell: TauriShell) {}
 
@@ -82,14 +83,24 @@ export class NativeTransport implements Transport {
   }
 
   async subscribe(sink: EventSink): Promise<Unsubscribe> {
+    const closedBefore = this.closeSeq;
+    const isClosed = () => this.closeSeq !== closedBefore || this.shell.subscribed === false;
     // The single listener must exist before the host starts forwarding.
     const offShell = await this.shell.subscribe(sink);
+    if (isClosed()) {
+      offShell();
+      return () => {};
+    }
     if (this.live) {
       try {
         await this.shell.request("daemon_attach", {});
       } catch (e) {
         offShell();
         throw e;
+      }
+      if (isClosed()) {
+        offShell();
+        return () => {};
       }
     }
     return offShell;
@@ -100,6 +111,7 @@ export class NativeTransport implements Transport {
   }
 
   close(): void {
+    this.closeSeq += 1;
     this.shell.close();
   }
 }
