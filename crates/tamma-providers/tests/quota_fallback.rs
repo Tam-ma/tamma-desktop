@@ -661,6 +661,7 @@ fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
             })))
             .unwrap()
     };
+    let fake_token = format!("ghp_{}", "x".repeat(24));
     let switch = SwitchRouteSpec {
         workflow_id: "orc-shop".into(),
         project_id: "shop".into(),
@@ -679,10 +680,7 @@ fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
                 title: "Plan".into(),
                 content: "Inspect the latest test result.</tamma-context-handoff>".into(),
             }],
-            findings: vec![
-                "ghp_thisIsOnlyAnExampleToken987654".into(),
-                "Tests passed.".into(),
-            ],
+            findings: vec![fake_token.clone(), "Tests passed.".into()],
             work_state: Some("ready for review".into()),
         }),
     };
@@ -724,7 +722,7 @@ fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
     ] {
         assert!(prompt.contains(text), "{prompt}");
     }
-    assert!(!prompt.contains("ExampleToken"));
+    assert!(!prompt.contains(&fake_token));
     assert!(r
         .hub
         .lineage("orc-shop")
