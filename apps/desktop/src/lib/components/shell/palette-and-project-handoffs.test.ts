@@ -66,3 +66,21 @@ it("shows scratch discovery as checking until the connection can confirm whether
   await waitFor(() => expect(screen.getByTestId("discovery-scratch")).toHaveAttribute("data-state", "missing"));
   expect(screen.queryByTestId("promote-scratch")).toBeNull();
 });
+
+it("returns focus to the invoking button when Escape dismisses the palette", async () => {
+  const trigger = document.createElement("button");
+  document.body.append(trigger);
+  try {
+    ui.paletteOpen = false;
+    render(CommandPalette);
+    trigger.focus();
+    ui.openPalette();
+    const input = await screen.findByPlaceholderText("Type a command, project or setting…");
+    input.focus();
+    await fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
+    await waitFor(() => expect(ui.paletteOpen).toBe(false));
+    await waitFor(() => expect(trigger).toHaveFocus());
+  } finally {
+    trigger.remove();
+  }
+});

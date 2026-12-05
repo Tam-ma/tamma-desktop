@@ -59,3 +59,32 @@ it("shows an already installed additional driver even if its selected-driver pro
   await fireEvent.click(screen.getByTestId("wizard-next-btn"));
   expect(await screen.findByText("Pi detected")).toBeVisible();
 });
+
+it("keeps the binary override available when neither discovery nor the selected-driver probe can provide a result", async () => {
+  vi.spyOn(daemon, "request").mockRejectedValue(new Error("Discovery unavailable"));
+  render(AddProviderInstanceDialog, { open: true, initialDriver: "pi", existingIds: new Set<string>(), onCreated: () => {} });
+  await fireEvent.click(screen.getByTestId("wizard-next-btn"));
+  expect(await screen.findByText("Pi CLI")).toBeVisible();
+  expect(screen.getByPlaceholderText("pi")).toBeEnabled();
+  expect(screen.getByTestId("wizard-detect-btn")).toBeEnabled();
+});
+
+it.each(["npm", "uv"] as const)("keeps the registry install instruction readable after a failed %s prerequisite check", async tool => {
+  const install = tool === "npm" ? "npm install guide-agent" : "uv tool install guide-agent";
+  const prerequisite = vi.fn(async () => { throw new Error("Cannot check local tools"); });
+  vi.spyOn(daemon, "request").mockImplementation(async (cmd, args) => {
+    if (cmd === "detect_system_tools") return prerequisite();
+    if (!("op" in args)) return [];
+    if (args.op.op === "provider_acp_agents") return [{ id: "guide", name: "Guide", binary: "guide-agent", install }];
+    if (args.op.op === "provider_detect") return { driver: args.op.driver, binary_name: "guide-agent", installed: false };
+    return [];
+  });
+  render(AddProviderInstanceDialog, { open: true, existingIds: new Set<string>(), onCreated: () => {} });
+  await screen.findByRole("option", { name: "Guide" });
+  await fireEvent.change(screen.getByTestId("add-provider-registry-select"), { target: { value: "acpRegistry:guide" } });
+  await fireEvent.click(screen.getByTestId("wizard-next-btn"));
+  await waitFor(() => expect(prerequisite).toHaveBeenCalled());
+  expect(screen.getByText(install)).toBeVisible();
+  expect(screen.queryByTestId("wizard-missing-prereq")).toBeNull();
+  expect(screen.getByTestId("wizard-create-btn")).toBeEnabled();
+});

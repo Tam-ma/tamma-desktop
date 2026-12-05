@@ -37,3 +37,18 @@ it("groups additional account variables separately from the driver's built-in fi
   expect(extras).toContainElement(screen.getByTestId("account-env-input-LOCAL_FLAGS"));
   expect(extras).not.toContainElement(screen.getByTestId("account-env-input-ACP_GLM_BASE_URL"));
 });
+
+it("discards the replacement for a masked custom variable when its owner cancels editing", async () => {
+  const name = "LOCAL_SESSION";
+  const instance = normalizeProviderInstance({ instance_id: "office", driver: "codex", environment: [{ name, secret: true }] })!;
+  render(ProviderEnvironmentSection, { instance });
+  await fireEvent.click(screen.getByTestId(`account-env-replace-${name}`));
+  const field = screen.getByLabelText(new RegExp(name));
+  expect(field).toHaveAttribute("type", "password");
+  await fireEvent.input(field, { target: { value: "fixture" } });
+  await fireEvent.click(screen.getByTestId(`account-env-cancel-${name}`));
+  expect(screen.getByTestId(`account-env-set-${name}`)).toBeVisible();
+  await fireEvent.click(screen.getByTestId(`account-env-replace-${name}`));
+  expect(screen.getByLabelText(new RegExp(name))).toHaveValue("");
+  expect(screen.getByTestId(`account-env-save-${name}`)).toBeDisabled();
+});
