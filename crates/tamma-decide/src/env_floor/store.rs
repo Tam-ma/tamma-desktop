@@ -90,7 +90,7 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
         .ok_or_else(|| "the labels file has no folder".to_owned())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{LABELS_FILE}.{}.tmp", uuid::Uuid::now_v7()));
-    {
+    let write_and_rename = || -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -98,11 +98,16 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = write_and_rename() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(clean)
 }
 
