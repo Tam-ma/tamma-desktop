@@ -196,3 +196,7 @@ mod tests {
         assert_eq!(folder_name("///"), "project");
     }
 }
+
+#[cfg(test)]
+#[path = "handoff_host/tests/project_lifecycle.rs"]
+mod project_lifecycle;
