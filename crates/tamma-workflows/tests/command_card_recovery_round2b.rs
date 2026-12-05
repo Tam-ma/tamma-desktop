@@ -150,3 +150,75 @@ fn status_lists_both_a_run_decision_and_its_project_card_exactly_once() {
         assert_eq!(common::status(&h.open(), id)["pending_tasks"], expected);
     }
 }
+
+#[test]
+fn a_legacy_completion_card_derives_its_confirmation_option_from_the_saved_commands() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":40}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","brief":"Plan invoices."}),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    let task = common::pending_task(&wf, id);
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE tasks SET kind='escalation',subject='{\"kind\":\"not_done\"}' WHERE task_id=?1",
+        [task["task_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    for (commands, action, label) in [
+        (json!([]), "request_revision", "Check again"),
+        (json!([["cargo", "test"]]), "accept", "Confirm and re-check"),
+    ] {
+        db.execute("UPDATE bookmarks SET request=json_set(request,'$.needs_confirmation',json(?2)) WHERE bookmark_id=?1",params![task["bookmark_id"].as_str(),commands.to_string()]).unwrap();
+        let card = common::pending_task(&h.open(), id);
+        assert_eq!(card["task_id"], task["task_id"]);
+        assert_eq!(card["subject"]["needs_confirmation"], action == "accept");
+        let selected = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["recommended"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["id"], action);
+        assert_eq!(selected[0]["label"], label);
+    }
+}
+
+#[test]
+fn a_restarted_intake_follows_its_resumed_workflow_only_once() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(Arc::new(|_| {}));
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    for state in ["stopped", "not_done"] {
+        let run = wf
+            .workflow_start(
+                json!({"definition_id":"adl.plan","wait":false}),
+                "local:test",
+            )
+            .unwrap();
+        db.execute("INSERT INTO intakes(intake_id,project_id,issue,tracker,verdict,state,workflow_id,last_status,done,progress_seq,origin,created_at,updated_at)
+            VALUES(?1,'shop',?1,'github','can_do',?1,?2,'failed',1,3,'chat','yesterday','yesterday')",params![state,run["workflow_id"].as_str()]).unwrap();
+    }
+    let restored = h.open();
+    for _ in 0..2 {
+        restored.intake_tick().unwrap();
+        for id in ["stopped", "not_done"] {
+            let actual: (String, String, bool, i64) = db
+                .query_row(
+                    "SELECT state,last_status,done,progress_seq FROM intakes WHERE intake_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(actual, ("running".into(), "running".into(), false, 4));
+        }
+    }
+}

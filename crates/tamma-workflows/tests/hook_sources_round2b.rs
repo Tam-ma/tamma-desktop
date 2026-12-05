@@ -62,3 +62,48 @@ fn configured_hook_helper_determines_the_commands_disclosed_for_approval() {
         );
     }
 }
+
+#[test]
+fn a_generated_pre_commit_hook_discloses_its_command_and_classifies_the_configured_python() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("project");
+    let hooks = top.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(top.join(".pre-commit-config.yaml"),"repos:\n  - repo: local\n    hooks:\n      - id: invoices\n        name: Invoices\n        entry: echo invoice-check\n        language: system\n        pass_filenames: false\n").unwrap();
+    let outside = temp.path().join("runtime/python3");
+    let inside = top.join("venv/python3");
+    for python in [&outside, &inside] {
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(python, "fixture pathname").unwrap();
+        let path = tamma_core::paths::canonicalize(python).unwrap();
+        let generated = include_str!("fixtures/pre-commit.generated")
+            .replace("@INSTALL_PYTHON@", path.to_str().unwrap());
+        std::fs::write(hooks.join("pre-commit"), generated).unwrap();
+        let report = resolve_with_cli(
+            &HookInput {
+                top: &top,
+                hooks_dir: &hooks,
+                git_dirs: &[top.join(".git")],
+                op: HookOp::Commit,
+                staged: &[],
+                home: Some(temp.path().join("home")),
+                xdg_config: None,
+                sandbox_verified: false,
+            },
+            None,
+        );
+        assert_eq!(
+            report.summary()["opaque_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "unsupported"),
+            python == &inside
+        );
+        assert!(report.card()["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["command"] == "echo invoice-check"));
+    }
+}

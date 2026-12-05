@@ -396,3 +396,134 @@ fn resuming_a_thread_only_schedules_its_own_open_runs() {
         "ask-debug"
     );
 }
+
+#[test]
+fn missing_run_data_leaves_a_debug_wait_answerable_after_the_data_is_restored() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait(&db, "dbg-restore", "parent", "billing");
+    db.execute("DELETE FROM dev_run_data WHERE run_id='dbg-restore'", [])
+        .unwrap();
+    let answer = json!({"run_id":"dbg-restore","wait_id":"ask-debug","choice":"answer","note":"Only on invoices.","command_id":"billing-answer"});
+    assert_eq!(
+        wf.devruns_respond(answer.clone(), "local:test")
+            .unwrap_err()
+            .message,
+        "No debugging or coding run with that id."
+    );
+    db.execute(
+        "INSERT INTO dev_run_data(run_id,request) VALUES ('dbg-restore','Check invoice totals')",
+        [],
+    )
+    .unwrap();
+    let waiting = wf.devruns_get(json!({"run_id":"dbg-restore"})).unwrap();
+    assert_eq!(waiting["wait"]["wait_id"], "ask-debug");
+    let saved = wf.devruns_respond(answer, "local:test").unwrap();
+    assert_eq!(saved["phase"], "respond");
+    let answers: String = db
+        .query_row(
+            "SELECT json_extract(facts,'$.answers') FROM dev_run_data WHERE run_id='dbg-restore'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&answers).unwrap(),
+        json!(["Only on invoices."])
+    );
+}
+
+#[test]
+fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_question() {
+    use std::sync::{Arc, Mutex};
+    use tamma_workflows::devruns::{
+        debug, receipt::StepReceipt, stages::ScriptedDevAgent, DevAdvance, DevBackend, DevDecision,
+        Kind, StartSpec,
+    };
+    use tamma_workflows::requirements::RunContext;
+    use tamma_workflows::Result;
+    #[derive(Debug, Default)]
+    struct Waiting(Mutex<Vec<(String, u32, String, StepReceipt)>>);
+    impl DevBackend for Waiting {
+        fn kind(&self) -> Kind {
+            Kind::Debug
+        }
+        fn workflow_id(&self) -> &'static str {
+            Kind::Debug.brain_workflow_id()
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(&self, _: &str, _: &RunContext, _: &StartSpec, _: i64) -> Result<DevAdvance> {
+            panic!("the remote run already exists")
+        }
+        fn next_step(
+            &self,
+            token: &str,
+            seq: u32,
+            stage: &str,
+            receipt: &StepReceipt,
+            _: i64,
+        ) -> Result<DevAdvance> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((token.into(), seq, stage.into(), receipt.clone()));
+            Ok(DevAdvance{token:"new-token".into(),remote_run_id:None,stale:false,
+                decision:DevDecision::Await(serde_json::from_value(json!({"wait_id":"ask-debug","stage_id":"intake","kind":"question","question":"Which project?",
+                    "questions":[{"id":"q1","text":"Server wording"}],"options":[{"id":"answer","label":"Answer"}]})).unwrap())})
+        }
+        fn respond(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<DevAdvance> {
+            panic!("no person has answered")
+        }
+        fn cancel(&self, _: &str) -> Result<DevAdvance> {
+            panic!("the debug step is active")
+        }
+    }
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    h.dev_agent = Some(agent.clone());
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait(&db, "saved-debug", "invoice-work", "billing");
+    db.execute("UPDATE dev_runs SET engine='brain',phase='step',step_seq=7,bookmark_token='old-token' WHERE run_id='saved-debug'",[]).unwrap();
+    db.execute(
+        "UPDATE dev_run_data SET worktree=?1 WHERE run_id='saved-debug'",
+        [repo.to_str()],
+    )
+    .unwrap();
+    drop(wf);
+    let wf = h.open();
+    let backend = Arc::new(Waiting::default());
+    wf.set_dev_brain(backend.clone());
+    agent.on(Kind::Debug,debug::INTAKE,json!({"status":"succeeded","document":"Totals fail on the invoice screen.","environment":"local","verdict":"clarify","questions":[{"text":"Which invoice?","options":["Paid","Pending"]}]}));
+    wf.devrun_drive("saved-debug").unwrap();
+    let turns = agent.calls();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].action, "triage-intake");
+    assert!(turns[0]
+        .prompt
+        .contains("Write the bug report from the user's request"));
+    assert!(turns[0].prompt.contains("Reproduce display issue"));
+    let receipts = backend.0.lock().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let (token, seq, stage, receipt) = &receipts[0];
+    assert_eq!(
+        (token.as_str(), *seq, stage.as_str()),
+        ("old-token", 7, "intake")
+    );
+    assert!(!receipt.documents.is_empty());
+    let state = wf.devruns_get(json!({"run_id":"saved-debug"})).unwrap();
+    assert_eq!(state["wait"]["wait_id"], "ask-debug");
+    assert_eq!(state["waiting_for_you"], true);
+    assert!(h.events_of("DEVRUN.RUN.WAITING").is_empty());
+}

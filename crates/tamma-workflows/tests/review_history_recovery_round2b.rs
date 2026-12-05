@@ -131,3 +131,180 @@ fn accepting_a_card_with_a_missing_document_records_the_failure_before_the_next_
     assert!(saved["accepted"].get("plan").is_none());
     assert_eq!(saved["completion_check"]["verdict"], "not_finished");
 }
+
+#[test]
+fn a_restarted_plan_revision_receives_the_saved_review_notes_without_a_review_id() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":40}), "local:test")
+        .unwrap();
+    let start = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","brief":"Plan the invoice export."}),
+            "local:test",
+        )
+        .unwrap();
+    let id = start["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        common::pending_task(&wf, id)["action_key"],
+        "document-type:plan"
+    );
+    let note = "currency-policy [major] Keep cent precision in the export";
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    assert_eq!(db.execute("UPDATE lifecycle_runs SET phase='produce',current_document_id=NULL,
+        last_review_id=NULL,round=2,repair_attempt=0,context=?2 WHERE workflow_id=?1 AND stage_id='plan'",
+        params![id,json!({"notes":[note]}).to_string()]).unwrap(),1);
+    let next = h.open();
+    next.drive(id).unwrap();
+    let calls = h.agent.calls();
+    let revision = calls
+        .iter()
+        .find(|c| c.document_type == K::Plan && c.round == 2)
+        .unwrap();
+    assert_eq!(revision.review_notes, [note]);
+    assert_eq!(revision.workflow_id, id);
+    assert_eq!(
+        common::pending_task(&next, id)["action_key"],
+        "document-type:plan"
+    );
+}
+
+#[derive(Debug, Default)]
+struct ObservePlanIssues(std::sync::Mutex<Vec<uuid::Uuid>>);
+
+impl tamma_decide::DecisionEngine for ObservePlanIssues {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        if point.id == "P5" {
+            point.mode = tamma_decide::DecisionMode::Observe;
+        }
+    }
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        if let tamma_decide::DecisionState::ReviewTriage(tags) = state {
+            assert_eq!(tags.should_fix_count, 1);
+            self.0.lock().unwrap().push(point.correlation_id.unwrap());
+        }
+        tamma_decide::RulesEngine.evaluate(point, state)
+    }
+}
+
+#[test]
+fn a_plan_revision_links_the_observed_triage_operation_to_its_review() {
+    use std::sync::Arc;
+    use tamma_workflows::ports::Scripted;
+    let h = common::Harness::new();
+    let decisions = Arc::new(ObservePlanIssues::default());
+    let mut cfg = h.config();
+    cfg.ports.decisions = decisions.clone();
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+        "id":"cent-precision","severity":"major","category":"correctness",
+        "description":"Use minor currency units.","proposedAction":"Keep cents in the total."})],
+        },
+    );
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","brief":"Plan the invoice export."}),
+            "local:test",
+        )
+        .unwrap();
+    let seen = decisions.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let reviews = h.events_of("DOCUMENT.REVIEW.RECORDED");
+    let event = reviews
+        .iter()
+        .find(|e| e["triage_operation_ids"] == json!([seen[0]]))
+        .unwrap();
+    assert_eq!(event["verdict"], "request_changes");
+    let stored = wf
+        .document_get(json!({"document_id":event["document_id"]}))
+        .unwrap();
+    assert_eq!(stored["envelope"]["workflowId"], run["workflow_id"]);
+    assert_eq!(
+        stored["envelope"]["body"]["issues"][0]["id"],
+        "cent-precision"
+    );
+    assert!(h.agent.calls().iter().any(|c| c.document_type == K::Plan
+        && c.review_notes
+            .iter()
+            .any(|n| n.contains("Use minor currency units."))));
+}
+
+#[test]
+fn a_partial_review_panel_preserves_its_valid_verdict_and_identifies_the_missing_review() {
+    use tamma_workflows::{
+        engine::{definition, StageDef},
+        ports::Scripted,
+    };
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":40}), "local:test")
+        .unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","wait":false,"brief":"Plan invoice export."}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let mut graph = definition("adl.plan").unwrap().stages;
+    for stage in &mut graph {
+        if let StageDef::Lifecycle { spec, .. } = stage {
+            if spec.document_type == K::Plan {
+                spec.reviewers = 2;
+                spec.settle = None;
+            }
+        }
+    }
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET graph=?2 WHERE workflow_id=?1",
+        params![id, json!(graph).to_string()],
+    )
+    .unwrap();
+    h.agent.push(
+        K::Review,
+        Scripted::ReviewPatch(json!({"verdict":"approve","summary":"Verified invoice totals."})),
+    );
+    for _ in 0..3 {
+        h.agent
+            .push(K::Review, Scripted::Raw("No structured review".into()));
+    }
+    assert_eq!(wf.drive(id).unwrap(), "waiting");
+    let history = common::status(&h.open(), id);
+    let plan = history["review_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "plan")
+        .unwrap();
+    let doc = wf
+        .document_get(json!({"document_id":plan["document_id"]}))
+        .unwrap();
+    let body = &doc["envelope"]["body"];
+    assert_eq!(body["verdict"], "approve");
+    let summary = body["summary"].as_str().unwrap();
+    assert!(summary.contains("Verified invoice totals."), "{summary}");
+    assert!(summary.contains("Only 1 of 2 reviewer(s)"), "{summary}");
+    assert_eq!(body["issues"][0]["id"], "review-incomplete");
+    assert_eq!(
+        common::pending_task(&wf, id)["action_key"],
+        "document-type:plan"
+    );
+}
