@@ -191,7 +191,6 @@ async fn confident_run_cannot_approve_hostile_command() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: workflow completion input records 'recorded' instead of the operator's approval choice"]
 async fn completion_checker_reads_the_persons_tool_decision() {
     let input = scenario("git status | wc -l", true).await;
     assert_eq!(input, "Tool approval: allow_once");

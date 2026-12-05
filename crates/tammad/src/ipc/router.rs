@@ -445,7 +445,7 @@ impl Conn {
                 .await;
             return Flow::Close;
         }
-        let request: Request = match serde_json::from_slice(&frame.payload) {
+        let mut request: Request = match serde_json::from_slice(&frame.payload) {
             Ok(r) => r,
             Err(e) => {
                 let value: Result<Value, _> = serde_json::from_slice(&frame.payload);
@@ -479,7 +479,7 @@ impl Conn {
                 Flow::Close
             };
         }
-        let Some(id) = request.id.clone() else {
+        let Some(id) = request.id.take() else {
             // Client notifications carry no reply; none are defined yet.
             return Flow::Continue;
         };

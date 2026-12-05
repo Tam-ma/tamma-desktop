@@ -169,9 +169,11 @@ fn every_document_revision_transition_returns_the_state_or_a_structured_conflict
             Draft => &[Validated, Rejected, Escalated],
             Validated => &[Reviewed, Accepted, Rejected, Escalated],
             Reviewed => &[Accepted, Rejected, Escalated],
-            Accepted | Rejected | Escalated => &[],
+            Accepted | Rejected => &[],
+            Escalated => &[Accepted],
         };
-        assert_eq!(from.is_terminal(), legal.is_empty());
+        // An escalation stops automatic progress. A person's approval can still settle it.
+        assert_eq!(from.is_terminal(), legal.is_empty() || from == Escalated);
         for &to in DocumentState::ALL {
             let transition = from.transition(to);
             if legal.contains(&to) {
@@ -295,7 +297,6 @@ fn debug_receipts_progress_from_thin_evidence_to_a_reviewed_fix() {
 }
 
 #[test]
-#[ignore = "BUG: the debug receipt validator accepts h0 outside the h1 through h99 range"]
 fn debug_wire_rejects_a_zero_hypothesis_id() {
     use tamma_workflows::devruns::receipt::{DebugReceipt, HypothesisRef};
     let mut receipt = StepReceipt::succeeded();
