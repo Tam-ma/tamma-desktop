@@ -1211,6 +1211,7 @@ impl Saqr {
         let now = self.now();
         let conn = self.db()?;
         let mut mem = self.mem()?;
+        let mut staged = mem.routes.clone();
         for c in p
             .get("configure")
             .and_then(Value::as_array)
@@ -1222,7 +1223,7 @@ impl Saqr {
             if address.is_empty() || address.len() > 256 {
                 return Err(bad_params("`address` must be 1..256 characters"));
             }
-            mem.routes.configure(kind, address);
+            staged.configure(kind, address);
         }
         for r in p
             .get("reports")
@@ -1235,30 +1236,47 @@ impl Saqr {
                 .get("latencyMs")
                 .and_then(Value::as_u64)
                 .and_then(|l| u32::try_from(l).ok());
-            mem.routes
-                .report(kind, bool_param(r, "healthy"), latency, now)?;
+            staged.report(kind, bool_param(r, "healthy"), latency, now)?;
         }
         match p.get("pin") {
-            Some(Value::String(k)) => mem.routes.pin(Some(RouteKind::parse(k)?))?,
-            Some(Value::Null) => mem.routes.pin(None)?,
+            Some(Value::String(k)) => staged.pin(Some(RouteKind::parse(k)?))?,
+            Some(Value::Null) => staged.pin(None)?,
             _ => {}
         }
-        let before = mem.routes.generation();
-        let selection = mem.routes.select();
-        let mut sessions_closed = 0;
-        if mem.routes.generation() != before {
-            // A route change means new physical connections: fresh handshakes, fresh keys.
-            sessions_closed = mem.sessions.len();
-            mem.sessions.clear();
-        }
-        let selection = selection?;
-        if selection.switched_from.is_some() || sessions_closed > 0 || before == 0 {
+        let before = staged.generation();
+        let selection = match staged.select() {
+            Ok(selection) => selection,
+            Err(err) => {
+                // Input validation passed and the route table legitimately transitioned to no
+                // healthy route (e.g. reporting the sole active route unhealthy). Commit the
+                // updated route state, fence the lost active route's generation, and close
+                // sessions bound to the dead transport.
+                let generation_changed = staged.generation() != before;
+                mem.routes = staged;
+                if generation_changed {
+                    mem.sessions.clear();
+                }
+                return Err(err);
+            }
+        };
+        let generation_changed = staged.generation() != before;
+        let sessions_closed = if generation_changed {
+            mem.sessions.len()
+        } else {
+            0
+        };
+        if generation_changed {
             emit(
                 &conn,
                 "REMOTE.ROUTE.SELECTED",
                 json!({"kind": selection.kind, "generation": selection.generation, "from": selection.switched_from}),
                 None,
             )?;
+        }
+        mem.routes = staged;
+        if generation_changed {
+            // A route change means new physical connections: fresh handshakes, fresh keys.
+            mem.sessions.clear();
         }
         Ok(json!({
             "selected": selection,
@@ -2968,3 +2986,285 @@ fn restrict_dir(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn restrict_dir(_path: &std::path::Path) {}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::client::{open_session, PairingClient};
+    use crate::keys::{DeviceKeys, HostKeyBundle};
+    use crate::null_sink;
+    use crate::qr::PairingQr;
+
+    fn pair_and_open_session(host: &Saqr) -> DeviceKeys {
+        let now = host.now();
+        let phone = DeviceKeys::generate();
+        let started = host.call("device.pair.start", json!({})).unwrap();
+        let qr = PairingQr::parse(started["uri"].as_str().unwrap(), now).unwrap();
+        let bundle: HostKeyBundle = serde_json::from_value(started["bundle"].clone()).unwrap();
+        let client = PairingClient::new(&phone, qr, &bundle, "Test Phone", "ios").unwrap();
+        let (m1, init) = client.request(now).unwrap();
+        let req = host
+            .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+            .unwrap();
+        let reply = PairingClient::read_response(
+            init,
+            &b64url_decode(req["message"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["t"], "pair.pending");
+        host.call(
+            "device.pair.approve",
+            json!({"requestId": req["requestId"], "sas": client.sas()}),
+        )
+        .unwrap();
+        let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (s1, pending) = open_session(&phone, &bundle.host_id, noise, now, None).unwrap();
+        let opened = host
+            .call("remote.session.open", json!({"message": b64url(&s1)}))
+            .unwrap();
+        pending
+            .finish(&b64url_decode(opened["message"].as_str().unwrap()).unwrap())
+            .unwrap();
+        phone
+    }
+
+    #[test]
+    fn rejected_route_configure_batch_leaves_previous_routes_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+        let routes = || host.call("remote.status", json!({})).unwrap()["routes"].clone();
+
+        let initial = routes();
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "fixture.invalid"},
+                        {"kind": "lan", "address": ""}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), initial);
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [{"kind": "lan", "address": "192.168.1.5:7443"}],
+                "reports": [{"kind": "lan", "healthy": true, "latencyMs": 3}]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        let status_before = host.call("remote.status", json!({})).unwrap();
+        let established = status_before["routes"].clone();
+        assert_eq!(status_before["sessions"], 1);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [
+                        {"kind": "relay", "address": "wss://relay.invalid"},
+                        {"kind": "tunnel", "address": "x".repeat(257)}
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "reports": [{"kind": "tunnel", "healthy": true}]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert_eq!(routes(), established);
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({
+                    "configure": [{"kind": "relay", "address": "wss://relay.invalid"}],
+                    "pin": "tunnel"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        let status_after = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(status_after["routes"], established);
+        assert_eq!(status_after["activeRoute"], status_before["activeRoute"]);
+        assert_eq!(
+            status_after["routeGeneration"],
+            status_before["routeGeneration"]
+        );
+        assert_eq!(status_after["sessions"], 1);
+    }
+
+    #[test]
+    fn route_select_outbox_failure_leaves_routes_and_sessions_intact_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
+        let sink_events = events.clone();
+        let host = Saqr::open(
+            SaqrConfig::new(dir.path()),
+            Arc::new(move |ev| {
+                sink_events.lock().unwrap().push(ev.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [
+                    {"kind": "lan", "address": "192.168.1.5:7443"},
+                    {"kind": "relay", "address": "wss://relay.invalid"}
+                ],
+                "reports": [
+                    {"kind": "lan", "healthy": true, "latencyMs": 2},
+                    {"kind": "relay", "healthy": true, "latencyMs": 15}
+                ]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        let before = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(before["activeRoute"], "lan");
+        assert_eq!(before["routeGeneration"], 1);
+        assert_eq!(before["sessions"], 1);
+        events.lock().unwrap().clear();
+
+        // Inject a SQLite outbox insert failure for `REMOTE.ROUTE.SELECTED`.
+        host.db()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_route_selected \
+                 BEFORE INSERT ON outbox \
+                 WHEN NEW.event_type = 'REMOTE.ROUTE.SELECTED' \
+                 BEGIN SELECT RAISE(ABORT, 'injected outbox failure'); END;",
+            )
+            .unwrap();
+
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+
+        // Live routes, generation, and sessions must remain untouched when persistence fails.
+        let during = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(during["routes"], before["routes"]);
+        assert_eq!(during["activeRoute"], "lan");
+        assert_eq!(during["routeGeneration"], 1);
+        assert_eq!(during["sessions"], 1);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Clear the injected failure and retry: the switch commits and emits cleanly.
+        host.db()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_route_selected;")
+            .unwrap();
+
+        let retried = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap();
+        assert_eq!(retried["selected"]["kind"], "relay");
+        assert_eq!(retried["selected"]["generation"], 2);
+        assert_eq!(retried["selected"]["switchedFrom"], "lan");
+        assert_eq!(retried["sessionsClosed"], 1);
+
+        let after = host.call("remote.status", json!({})).unwrap();
+        assert_eq!(after["activeRoute"], "relay");
+        assert_eq!(after["routeGeneration"], 2);
+        assert_eq!(after["sessions"], 0);
+
+        let delivered = events.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].event_type, "REMOTE.ROUTE.SELECTED");
+        assert_eq!(
+            delivered[0].payload,
+            json!({"kind": "relay", "generation": 2, "from": "lan"})
+        );
+    }
+
+    #[test]
+    fn route_unavailable_commits_route_loss_fences_sessions_and_recovers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<SaqrEvent>::new()));
+        let sink_events = events.clone();
+        let host = Saqr::open(
+            SaqrConfig::new(dir.path()),
+            Arc::new(move |ev| {
+                sink_events.lock().unwrap().push(ev.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        host.call(
+            "remote.route.select",
+            json!({
+                "configure": [{"kind": "lan", "address": "192.168.1.5:7443"}],
+                "reports": [{"kind": "lan", "healthy": true, "latencyMs": 3}]
+            }),
+        )
+        .unwrap();
+        let _phone = pair_and_open_session(&host);
+        events.lock().unwrap().clear();
+
+        // Reporting the sole active route unhealthy returns ROUTE_UNAVAILABLE while committing
+        // the route loss, advancing the generation fence, and closing live sessions.
+        let err = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": false}]}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, codes::ROUTE_UNAVAILABLE);
+        assert_eq!(err.kind, ErrorKind::Conflict);
+
+        let lost = host.call("remote.status", json!({})).unwrap();
+        assert!(lost["activeRoute"].is_null());
+        assert_eq!(lost["routeGeneration"], 2);
+        assert_eq!(lost["sessions"], 0);
+        assert_eq!(lost["routes"][0]["healthy"], false);
+        assert!(events.lock().unwrap().is_empty());
+
+        // When the route recovers, selection advances generation again and emits SELECTED.
+        let recovered = host
+            .call(
+                "remote.route.select",
+                json!({"reports": [{"kind": "lan", "healthy": true, "latencyMs": 4}]}),
+            )
+            .unwrap();
+        assert_eq!(recovered["selected"]["kind"], "lan");
+        assert_eq!(recovered["selected"]["generation"], 3);
+        assert!(recovered["selected"]["switchedFrom"].is_null());
+
+        let delivered = events.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].event_type, "REMOTE.ROUTE.SELECTED");
+        assert_eq!(
+            delivered[0].payload,
+            json!({"kind": "lan", "generation": 3, "from": null})
+        );
+    }
+}

@@ -21,7 +21,7 @@
   }
 </script>
 
-<ul class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs {className}" aria-label={i18n.t("legal.links")} data-testid="legal-links-{place}">
+<ul class={`flex flex-wrap items-center gap-x-3 gap-y-1 text-xs ${className}`} aria-label={i18n.t("legal.links")} data-testid={`legal-links-${place}`}>
   {#each links as id (id)}
     {@const link = LEGAL_LINKS[id]}
     <li>
@@ -32,7 +32,7 @@
         rel="noopener noreferrer"
         title={i18n.t("legal.opensInBrowser")}
         onclick={(e) => open(e, link.url)}
-        data-testid="legal-{id}-{place}"
+        data-testid={`legal-${id}-${place}`}
       >
         {i18n.t(link.label)}<Icon name="external" size={11} class="shrink-0" />
       </a>

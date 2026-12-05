@@ -773,22 +773,14 @@ fn pin_fallback_note(
         .as_array()
         .map(|xs| xs.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
-    if !dropped.is_empty() {
-        let list = match dropped.as_slice() {
-            [one] => (*one).to_owned(),
-            [first, last] => format!("{first} and {last}"),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-            [] => String::new(),
-        };
-        note.push_str(&format!(
-            "; {} {} available there",
-            list,
-            if dropped.len() == 1 {
-                "isn't"
-            } else {
-                "aren't"
-            }
-        ));
+    match dropped.as_slice() {
+        [] => {}
+        [one] => note.push_str(&format!("; {one} isn't available there")),
+        [first, last] => note.push_str(&format!("; {first} and {last} aren't available there")),
+        [rest @ .., last] => note.push_str(&format!(
+            "; {} and {last} aren't available there",
+            rest.join(", ")
+        )),
     }
     note.push('.');
     note
@@ -1430,10 +1422,14 @@ fn exclusion_label(e: &Exclusion) -> String {
         } => {
             format!("{used_pct:.0}% used (threshold {threshold_pct:.0}%)")
         }
-        other => serde_json::to_value(other)
-            .ok()
-            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "unavailable".into()),
+        Exclusion::UnknownInstance => "unknown_instance".into(),
+        Exclusion::Removed => "removed".into(),
+        Exclusion::Disabled => "disabled".into(),
+        Exclusion::SignOutPending => "sign_out_pending".into(),
+        Exclusion::AuthRequired => "auth_required".into(),
+        Exclusion::UnknownDriver => "unknown_driver".into(),
+        Exclusion::ModelNotServed => "model_not_served".into(),
+        Exclusion::CannotRun { .. } => "cannot_run".into(),
     }
 }
 
@@ -6306,10 +6302,13 @@ impl ProviderHub {
             (Some(pin), true) => Some(ProviderChain {
                 id: "try-again".into(),
                 scope: Default::default(),
-                entries: vec![serde_json::from_value(
-                    json!({"instance_id": pin.instance_id, "model": pin.model}),
-                )
-                .map_err(|e| HubError::internal(format!("try again chain: {e}")))?],
+                entries: vec![ChainEntry {
+                    instance_id: pin.instance_id.clone(),
+                    model: pin.model.clone(),
+                    tier: None,
+                    allow_roles: Vec::new(),
+                    deny_roles: Vec::new(),
+                }],
                 policy: Default::default(),
             }),
             _ if ranking_error.is_none() => self.default_chain(&req),
@@ -9733,6 +9732,71 @@ mod own_sign_in_tests {
             .unwrap()
             .lines()
             .any(|l| l == "unset update"));
+    }
+
+    #[test]
+    fn exclusion_label_matches_serialized_reason_for_all_default_variants() {
+        let cases = [
+            Exclusion::UnknownInstance,
+            Exclusion::Removed,
+            Exclusion::Disabled,
+            Exclusion::SignOutPending,
+            Exclusion::AuthRequired,
+            Exclusion::UnknownDriver,
+            Exclusion::ModelNotServed,
+            Exclusion::CannotRun {
+                code: "missing".into(),
+            },
+        ];
+        for exclusion in &cases {
+            let expected = serde_json::to_value(exclusion)
+                .unwrap()
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned();
+            assert_eq!(exclusion_label(exclusion), expected);
+        }
+    }
+
+    #[test]
+    fn pin_fallback_note_formats_dropped_options_for_all_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = ProviderHub::open(
+            HubConfig::new(dir.path().to_path_buf()),
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap();
+        let inner = hub.lock();
+        let make = |dropped: Value| {
+            pin_fallback_note(
+                &inner,
+                &json!({
+                    "instance_id": "a",
+                    "reason": "quota_exhausted",
+                    "dropped_options": dropped,
+                }),
+                "b",
+                "m1",
+            )
+        };
+        assert_eq!(
+            make(json!([])),
+            "Your chosen account a is out of quota; used b m1 instead."
+        );
+        assert_eq!(
+            make(json!(["Fast mode"])),
+            "Your chosen account a is out of quota; used b m1 instead; Fast mode isn't available there."
+        );
+        assert_eq!(
+            make(json!(["Fast mode", "Reasoning effort"])),
+            "Your chosen account a is out of quota; used b m1 instead; Fast mode and Reasoning effort aren't available there."
+        );
+        assert_eq!(
+            make(json!(["Fast mode", "Reasoning effort", "Extra"])),
+            "Your chosen account a is out of quota; used b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
+        );
     }
 }
 

@@ -11,13 +11,13 @@
   let { place }: { place: string } = $props();
 </script>
 
-<div class="flex flex-col gap-1" data-testid="tamma-ai-sent-{place}">
+<div class="flex flex-col gap-1" data-testid={`tamma-ai-sent-${place}`}>
   <p>{i18n.t("tammaAi.sent.intro")}</p>
-  <ul class="list-disc ps-5" data-testid="tamma-ai-sent-list-{place}">
+  <ul class="list-disc ps-5" data-testid={`tamma-ai-sent-list-${place}`}>
     {#each TAMMA_AI_SENT_ITEMS as item (item)}
       <li>{i18n.t(item)}</li>
     {/each}
   </ul>
-  <p data-testid="tamma-ai-sent-never-{place}">{i18n.t("tammaAi.sent.never")}</p>
+  <p data-testid={`tamma-ai-sent-never-${place}`}>{i18n.t("tammaAi.sent.never")}</p>
   <LegalLinks links={["privacy"]} {place} />
 </div>

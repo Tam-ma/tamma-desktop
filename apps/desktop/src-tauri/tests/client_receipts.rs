@@ -54,6 +54,7 @@ fn replay_cursor_retains_full_precision_on_the_ui_channel() {
         events: vec![],
         high_water: u64::MAX,
         reset: true,
+        replay: true,
     };
     let wire = serde_json::to_value(event).unwrap();
     assert_eq!(wire["highWater"], json!("18446744073709551615"));

@@ -56,7 +56,6 @@ fn replay_keeps_one_lawh_answer_and_omits_malformed_records() {
 }
 
 #[test]
-#[ignore = "BUG: Lawh acknowledges an uncommitted answer when the store writer closes"]
 fn lawh_retains_an_answer_for_redelivery_if_its_writer_closes() {
     let (_dir, store) = fixture();
     let sink = lawh::store_sink(store.clone());
