@@ -36,14 +36,12 @@ describe("Power mode validation", () => {
     });
   });
 
-  // BUG: Power mode accepts adjacent array elements without the TOML comma separator.
-  it.fails("reports a missing separator at the model chain before it can be saved", () => {
+  it("reports a missing separator at the model chain before it can be saved", () => {
     const source = '[roles.coder]\nallow = ["anthropic" "openai"]';
     expect(fromToml(source)).toMatchObject({ config: null, issues: [expect.objectContaining({ line: 2, path: "roles.coder.allow" })] });
   });
 
-  // BUG: assigning a scalar to a recognized table silently selects the defaults.
-  it.fails.each(["review", "roles", "switching", "tasks"])("rejects a scalar %s table", name => {
+  it.each(["review", "roles", "switching", "tasks"])("rejects a scalar %s table", name => {
     expect(fromToml(name + " = false")).toMatchObject({ config: null, issues: [expect.objectContaining({ path: name, line: 1 })] });
   });
 

@@ -40,8 +40,7 @@ it("keeps an active turn for an unrelated commit and settles matching prose acro
   expect(settled.preserve).toMatchObject([{ text: "Looking", at: 5 }, { label: "Tool", at: 5 }]);
 });
 
-// BUG: a completion with an unknown call ID marks the most recent unrelated tool as finished.
-it.fails("leaves the active tool running when a completion names a different tool call", () => {
+it("leaves the active tool running when a completion names a different tool call", () => {
   const stream = appendChatTurnEvents(undefined, "turn", 2, [
     { type: "tool_call_started", seq: 1, callId: "active", toolName: "List", text: null },
     { type: "tool_call_completed", seq: 2, callId: "unrelated", text: null },
