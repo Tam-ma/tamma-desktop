@@ -472,3 +472,60 @@ fn release_builds_have_no_test_keys_and_no_default_test_fixtures() {
         }
     }
 }
+
+#[test]
+fn damaged_envelopes_identify_the_unreadable_field() {
+    let signing = test_signing_key(14);
+    let keys = [trusted_from("sample", &signing)];
+    let policy = EnvelopePolicy {
+        domain: COMMAND_MAP_DOMAIN,
+        expected_kind: COMMAND_MAP_KIND,
+        expected_schema_version: 1,
+        max_envelope_bytes: 4096,
+        max_payload_bytes: 256,
+        trusted_keys: &keys,
+        min_accepted_version: 1,
+    };
+    let bytes = sign_envelope_for_tests(
+        &signing,
+        policy.domain,
+        policy.expected_kind,
+        "sample",
+        1,
+        1,
+        "2026-01-01T00:00:00Z",
+        b"sample",
+    )
+    .expect("fixture");
+    assert!(matches!(
+        verify_signed_envelope(b"{", &policy),
+        Err(EnvelopeError::MalformedJson(_))
+    ));
+    for (field, encoded) in [
+        ("signature_b64", "%"),
+        ("payload_b64", "%"),
+        ("signature_b64", "AA"),
+    ] {
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).expect("fixture json");
+        wire[field] = serde_json::json!(encoded);
+        let wire = serde_json::to_vec(&wire).expect("fixture bytes");
+        let err = verify_signed_envelope(&wire, &policy).expect_err("damaged field");
+        match err {
+            EnvelopeError::InvalidBase64 { field: label } => {
+                assert_eq!(label, field);
+                assert_eq!(encoded, "%");
+            }
+            EnvelopeError::InvalidSignatureLength { actual } => {
+                assert_eq!(actual, 1);
+                assert_eq!(encoded, "AA");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(
+        verify_signed_envelope(&bytes, &policy)
+            .expect("original envelope")
+            .payload_bytes,
+        b"sample"
+    );
+}

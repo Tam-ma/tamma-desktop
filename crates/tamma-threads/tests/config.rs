@@ -890,3 +890,73 @@ fn a_folder_without_git_is_added_and_left_alone() {
         "PROJECT.NOT_REPO_ROOT"
     );
 }
+
+#[test]
+fn saving_a_decision_cleans_retired_runtime_rows_and_local_keys() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    for (key, value) in [
+        ("decisions.retired_point", "false"),
+        ("decisions", r#"{"retired_point":false,"act_enabled":true}"#),
+    ] {
+        db.execute("INSERT INTO config_runtime (project_key,path,value,updated_at) VALUES ('global',?1,?2,'2026-01-01T00:00:00Z')",rusqlite::params![key,value]).unwrap();
+    }
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope":"runtime","path":"decisions.context_mode","value":"full"}),
+    );
+    let saved = ok(
+        &fx.threads(),
+        "config.resolve",
+        json!({"section":"decisions"}),
+    );
+    assert_eq!(saved["value"]["act_enabled"], true);
+    assert_eq!(saved["value"]["context_mode"], "full");
+    assert!(saved["value"].get("retired_point").is_none());
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM config_runtime WHERE path='decisions.retired_point'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
+    let local = fx.repo.join(".tamma/local.toml");
+    std::fs::write(
+        &local,
+        "[decisions]\nretired_point = true\nact_enabled = false\n",
+    )
+    .unwrap();
+    ok(
+        &t,
+        "config.set_local",
+        json!({"repo_path":fx.repo_str(),"scope":"local","path":"config.max_depth","value":5}),
+    );
+    let doc: toml::Table = std::fs::read_to_string(local).unwrap().parse().unwrap();
+    assert_eq!(doc["decisions"]["act_enabled"].as_bool(), Some(false));
+    assert!(doc["decisions"].get("retired_point").is_none());
+}
+
+#[test]
+fn standalone_validation_reports_candidate_errors_without_changing_effective_settings() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let before = ok(&t, "config.resolve", json!({"section":"config"}));
+    let result = ok(
+        &t,
+        "config.validate",
+        json!({"format":"json","content":r#"{"config":{"max_depth":99}}"#}),
+    );
+    assert_eq!(result["valid"], false);
+    assert!(result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["path"] == "config.max_depth"));
+    let after = ok(&t, "config.resolve", json!({"section":"config"}));
+    assert_eq!(before["value"], after["value"]);
+    assert_eq!(before["generation"], after["generation"]);
+}

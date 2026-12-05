@@ -152,3 +152,17 @@ fn an_idle_thread_can_be_driven_again_after_driver_registry_interruption() {
         assert_eq!(detail["thread"]["work_state"], "idle");
     }
 }
+
+#[test]
+fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let input = json!({"role":"tester","action":"write-tests","body":"Review samples"});
+    let err = threads.config_prompt_set(input).unwrap_err();
+    assert!(err.message.contains("user config folder"), "{err}");
+    assert!(!threads
+        .role_prompt(None, "tester", "write-tests")
+        .unwrap()
+        .contains("Review samples"));
+}

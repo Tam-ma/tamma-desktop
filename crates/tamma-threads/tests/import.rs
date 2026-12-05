@@ -293,3 +293,104 @@ fn raw_tar_gz(entries: &[(String, Vec<u8>)], evil: &str) -> Vec<u8> {
     gz.write_all(&tar).unwrap();
     gz.finish().unwrap()
 }
+
+#[test]
+fn missing_export_files_and_invalid_manifests_leave_the_import_ledger_empty() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let cases = [
+        ("empty", pack(&[]), "IMPORT.UNSUPPORTED_FORMAT"),
+        (
+            "invalid-json",
+            pack(&[("manifest.json".into(), b"{".to_vec())]),
+            "IMPORT.UNSUPPORTED_FORMAT",
+        ),
+        (
+            "missing-id",
+            sample("").build(&signing_key(), "legacy-exporter-test"),
+            "IMPORT.SCHEMA_INVALID",
+        ),
+        (
+            "missing-component",
+            tampered(|entries| {
+                entries.pop();
+            }),
+            "IMPORT.CHECKSUM_MISMATCH",
+        ),
+        (
+            "missing-field",
+            sample("sample")
+                .component("roles", vec![json!({"display_name":"Sample"})])
+                .build(&signing_key(), "legacy-exporter-test"),
+            "IMPORT.SCHEMA_INVALID",
+        ),
+        (
+            "empty-signature",
+            tampered(|entries| {
+                let mut manifest: Value = serde_json::from_slice(&entries[0].1).unwrap();
+                manifest["signature"]["value"] = json!("");
+                entries[0].1 = serde_json::to_vec(&manifest).unwrap();
+            }),
+            "IMPORT.SIGNATURE_INVALID",
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let file = write_archive(&fx, name, &bytes);
+        assert_eq!(
+            err_code(&t, "import.legacy_v1", json!({"archive_path":file})),
+            expected,
+            "{name}"
+        );
+        assert_eq!(&table_counts(&fx)[..5], &[0, 0, 0, 0, 0]);
+    }
+    let missing = fx.base.join("missing-export.tar.gz");
+    let err = t
+        .call("import.legacy_v1", "test", json!({"archive_path":missing}))
+        .unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+}
+
+#[test]
+fn signed_components_with_schema_errors_identify_the_field_before_any_commit() {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    use tamma_threads::import::{archive::signing_payload, builder::ExportBuilder};
+    let fx = Fx::new();
+    let t = fx.threads();
+    for (defect, detail) in [
+        ("list", "components must be a list"),
+        ("json", "not valid JSON"),
+        ("items", "no items list"),
+    ] {
+        let key = signing_key();
+        let mut entries = ExportBuilder::new("sample")
+            .component("roles", vec![])
+            .entries(&key, "legacy-exporter-test");
+        let mut manifest: Value = serde_json::from_slice(&entries[0].1).unwrap();
+        if defect == "list" {
+            manifest["components"] = Value::Null;
+        } else {
+            entries[1].1 = if defect == "json" {
+                b"{".to_vec()
+            } else {
+                b"{}".to_vec()
+            };
+            manifest["components"][0]["bytes"] = json!(entries[1].1.len());
+            manifest["components"][0]["sha256"] = json!(hex::encode(Sha256::digest(&entries[1].1)));
+        }
+        let payload = signing_payload(&manifest);
+        manifest["signature"]["canonical_digest"] =
+            json!(format!("sha256:{}", hex::encode(Sha256::digest(&payload))));
+        manifest["signature"]["value"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(key.sign(&payload).to_bytes()));
+        entries[0].1 = serde_json::to_vec(&manifest).unwrap();
+        let file = write_archive(&fx, defect, &pack(&entries));
+        let err = t
+            .call("import.legacy_v1", "test", json!({"archive_path":file}))
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some("IMPORT.SCHEMA_INVALID"));
+        assert!(err.to_string().contains(detail), "{err}");
+        assert_eq!(table_counts(&fx)[0], 0);
+    }
+}

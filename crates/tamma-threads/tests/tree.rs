@@ -1749,3 +1749,6 @@ fn delegation_messages_and_governed_thread_switch_carry_framed_context() {
     assert!(handoff.contains("One changed line."));
     assert!(handoff.contains("<tamma-context-handoff untrusted=\"true\">"));
 }
+
+#[path = "unit/panel_receipts.rs"]
+mod panel_receipts;

@@ -3391,3 +3391,7 @@ mod windows_safety_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tool_cache_recovery.rs"]
+mod tool_cache_recovery;

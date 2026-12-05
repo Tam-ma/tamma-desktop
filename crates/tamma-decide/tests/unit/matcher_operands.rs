@@ -371,3 +371,402 @@ fn platform_command_reading_preserves_a_native_folder_separator_for_the_parser()
     #[cfg(not(windows))]
     assert_eq!(alternative, None);
 }
+
+#[test]
+fn file_and_git_state_changes_are_distinguished_from_queries() {
+    use super::{classify_s1_segment_state_role, SegmentStateRole};
+    use SegmentStateRole::*;
+    for role in [None, GitAddOrCommit, Mutates] {
+        let commands: &[&str] = match role {
+            None => &[
+                "",
+                "echo notes",
+                "git show HEAD",
+                "git branch --list",
+                "git hash-object notes",
+                "git config --get core.editor",
+            ],
+            GitAddOrCommit => &["git add notes", "git commit -m notes"],
+            Mutates => &[
+                "echo notes > draft",
+                "git hash-object -w notes",
+                "git branch draft",
+                "git config core.editor nano",
+                "mkdir draft",
+            ],
+        };
+        for command in commands {
+            assert_eq!(
+                classify_s1_segment_state_role(crate::matrix::shipped_matrix(), command),
+                role,
+                "{command}"
+            );
+        }
+    }
+}
+
+#[test]
+fn git_query_flags_are_distinguished_from_changes_with_the_same_subcommand() {
+    for (arg, expected) in [
+        ("reflog show", true),
+        ("reflog expire", false),
+        ("branch --remotes -vv", true),
+        ("branch --list", true),
+        ("branch draft", false),
+        ("tag --list v1", true),
+        ("tag v1", false),
+        ("remote --verbose", true),
+        ("remote show origin", true),
+        ("remote rename old new", false),
+    ] {
+        let argv: Vec<_> = std::iter::once("git")
+            .chain(arg.split_whitespace())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(super::is_git_readonly_subcommand(&argv), expected, "{arg}");
+    }
+}
+
+#[test]
+fn git_outputs_keep_only_explicit_file_destinations_before_the_path_separator() {
+    for sub in ["log", "archive", "format-patch", "diff"] {
+        for (args, short, expected) in [
+            ("--output notes", false, Some("notes")),
+            ("--output=notes", false, Some("notes")),
+            ("-o notes", true, Some("notes")),
+            ("-onotes", true, Some("notes")),
+            ("-- --output notes", false, None),
+            ("--output -", false, None),
+            ("--output /dev/null", false, None),
+            ("--output", false, None),
+        ] {
+            let argv: Vec<_> = ["git", sub]
+                .into_iter()
+                .chain(args.split_whitespace())
+                .map(str::to_owned)
+                .collect();
+            let paths = super::extract_git_output_paths(&argv);
+            let expected = expected.filter(|_| !short || sub != "diff");
+            assert!(
+                paths.iter().map(String::as_str).eq(expected),
+                "{argv:?}: {paths:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stream_redirects_and_regular_file_redirects_have_distinct_effects() {
+    let matrix = crate::matrix::shipped_matrix();
+    for (segment, has_file, reads_no_files) in [
+        ("printf notes", false, true),
+        ("printf notes > /dev/stdout", false, true),
+        ("printf notes > output", true, false),
+        ("cat < input", true, false),
+        ("cat < /dev/stdin", false, false),
+    ] {
+        assert_eq!(
+            super::segment_has_file_redirect(segment),
+            has_file,
+            "{segment}"
+        );
+        assert_eq!(
+            super::segment_reads_no_files(matrix, segment),
+            reads_no_files,
+            "{segment}"
+        );
+    }
+}
+
+#[test]
+fn xargs_options_preserve_the_command_and_its_replacement_token() {
+    for (opts, replacement, ambiguous) in [
+        ("--replace=ITEM", Some("ITEM"), false),
+        ("--replace", Some("{}"), false),
+        ("-I ITEM", Some("ITEM"), false),
+        ("-JITEM", Some("ITEM"), false),
+        ("--max-args=2 --max-procs 3 --", None, false),
+        ("-l 2", None, true),
+        ("--null --no-run-if-empty --verbose", None, false),
+    ] {
+        let argv: Vec<_> = std::iter::once("xargs")
+            .chain(opts.split_whitespace())
+            .chain(["echo", "item"])
+            .map(str::to_owned)
+            .collect();
+        let parsed = super::xargs_template(&argv).unwrap();
+        assert_eq!(parsed.argv, ["echo", "item"], "{opts}");
+        assert_eq!(parsed.replacement, replacement, "{opts}");
+        assert_eq!(parsed.ambiguous_operand, ambiguous, "{opts}");
+    }
+}
+
+#[test]
+fn a_shell_comment_ends_before_the_next_line_or_at_end_of_input() {
+    for (text, expected) in [
+        ("# notes\nwc notes", "\nwc notes"),
+        ("# notes", ""),
+        ("#\r\n", "\n"),
+    ] {
+        assert_eq!(
+            &text[super::skip_shell_comment(text.as_bytes(), 0)..],
+            expected
+        );
+    }
+}
+
+#[test]
+fn git_environment_booleans_handle_the_spellings_used_in_local_config() {
+    for (v, expected) in [
+        ("", false),
+        ("  ", false),
+        (" FALSE ", false),
+        ("nO", false),
+        ("off", false),
+        ("0", false),
+        ("1", true),
+        ("yes", true),
+        ("on", true),
+    ] {
+        assert_eq!(super::git_env_bool_is_true(v), expected, "{v:?}");
+    }
+}
+
+#[test]
+fn descriptor_redirects_keep_only_named_files_as_targets() {
+    for (cmd, inputs, outputs) in [
+        ("echo hello >&1", vec![], vec![]),
+        ("echo hello >& 1", vec![], vec![]),
+        ("echo hello >& out.txt", vec![], vec!["out.txt"]),
+        ("echo hello >&1 3<>notes", vec!["notes"], vec!["notes"]),
+        ("echo hello <&0 >notes", vec![], vec!["notes"]),
+    ] {
+        let parsed = super::parse_segment_redirects(cmd);
+        assert_eq!(parsed.argv, ["echo", "hello"], "{cmd}");
+        assert_eq!(parsed.output_targets, outputs, "{cmd}");
+        assert_eq!(parsed.input_targets, inputs, "{cmd}");
+    }
+}
+
+#[test]
+fn worktree_metadata_resolves_a_missing_or_shared_git_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    let metadata = root.join("metadata");
+    std::fs::write(root.join(".git"), "gitdir: metadata\n").unwrap();
+    for common in [None, Some(""), Some("../shared")] {
+        if let Some(path) = common {
+            std::fs::create_dir_all(&metadata).unwrap();
+            std::fs::write(metadata.join("commondir"), path).unwrap();
+        }
+        let info = super::resolve_git_repo_for_dir(
+            &root.join("future/file"),
+            &super::MatchContext::default(),
+        )
+        .unwrap();
+        assert_eq!(info.git_dir, metadata);
+        let expected = if common == Some("../shared") {
+            root.join("shared")
+        } else {
+            metadata.clone()
+        };
+        assert_eq!(info.common_dir, expected);
+    }
+}
+
+#[test]
+fn interrupted_git_metadata_cache_still_reads_refs_remotes_and_the_index() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = super::MatchContext::default()
+        .with_home_dir(dir.path())
+        .with_walk_budget(std::time::Duration::from_secs(30));
+    let stop = catch_unwind(AssertUnwindSafe(|| {
+        let _locked = ctx.eval_state.lock().unwrap();
+        panic!("interrupted metadata cache update");
+    }));
+    assert!(stop.is_err());
+    let git_dir = dir.path().join(".git");
+    std::fs::create_dir(&git_dir).unwrap();
+    std::fs::write(
+        git_dir.join("config"),
+        "[remote \"origin\"]\nurl = https://example.invalid/sample\n",
+    )
+    .unwrap();
+    std::fs::write(
+        git_dir.join("packed-refs"),
+        "1234567890123456789012345678901234567890 refs/heads/topic\n",
+    )
+    .unwrap();
+    let info = super::resolve_git_repo_for_dir(dir.path(), &ctx).unwrap();
+    let refs = super::load_repo_packed_refs(&info, &ctx).unwrap();
+    assert!(refs.contains("topic") && refs.contains("refs/heads/topic"));
+    let remotes = super::load_repo_git_config_remotes(&info, &ctx);
+    assert_eq!(
+        remotes.remotes["origin"].0,
+        ["https://example.invalid/sample"]
+    );
+    assert_eq!(
+        super::repo_index_check_sensitive(&info, &ctx),
+        super::IndexCheckOutcome::Clean
+    );
+    let global = dir.path().join("xdg/git");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("config"),
+        "[url \"https://example.invalid/team/\"]\ninsteadOf = team:\n",
+    )
+    .unwrap();
+    let env = [
+        ("GIT_CONFIG_NOSYSTEM".into(), "true".into()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            dir.path().join("xdg").to_string_lossy().into_owned(),
+        ),
+    ];
+    let rules = super::load_global_git_url_rules(&env, &ctx);
+    assert!(!rules.failed_closed);
+    assert_eq!(
+        rules.instead_of,
+        [("team:".into(), "https://example.invalid/team/".into())]
+    );
+}
+
+#[test]
+fn legacy_tar_operation_letters_and_awk_module_names_keep_their_meaning() {
+    for (command, expected) in [
+        ("tar tf notes.tar", true),
+        ("tar cf notes.tar note", false),
+        ("tar file.name", false),
+        ("tar --list", true),
+    ] {
+        let args: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(super::is_tar_list("tar", &args), expected, "{command}");
+    }
+    for (module, expected) in [
+        ("-linplace", true),
+        ("-lother", false),
+        ("-linplace.awk", true),
+    ] {
+        assert_eq!(
+            super::awk_is_in_place(&["awk".into(), module.into()]),
+            expected,
+            "{module}"
+        );
+    }
+}
+
+#[test]
+fn tool_options_forward_the_named_viewer_compressor_or_comparison_program() {
+    for (args, expected) in [
+        (
+            vec!["git", "difftool", "-xsample-diff"],
+            vec!["sample-diff"],
+        ),
+        (
+            vec!["git", "grep", "-Osample-viewer", "keyword"],
+            vec!["sample-viewer"],
+        ),
+        (
+            vec!["git", "rebase", "-xsample-check"],
+            vec!["sample-check"],
+        ),
+        (
+            vec!["git", "fetch", "-usample-transport", "-usample-transport"],
+            vec!["sample-transport"],
+        ),
+        (vec!["git", "grep", "--", "-Osample-viewer"], vec![]),
+    ] {
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            super::extract_git_embedded_commands(&args),
+            expected,
+            "{args:?}"
+        );
+    }
+    let archive = ["tar", "-Igzip", "-tf", "notes.tar.gz"].map(str::to_owned);
+    assert_eq!(
+        super::extract_archive_and_split_exec_commands("tar", &archive),
+        ["gzip"]
+    );
+    let text = ["osascript", "-edisplay dialog \"hello\""].map(str::to_owned);
+    assert!(super::extract_osascript_shell_scripts(&text).is_empty());
+}
+
+#[test]
+fn shell_separator_variants_preserve_pipeline_and_background_semantics() {
+    use super::SegmentSep::{self, And, Or, Pipe, Semi, Start};
+    fn spellings(kind: SegmentSep) -> &'static [(&'static str, bool)] {
+        match kind {
+            Start => &[],
+            And => &[("&&", false)],
+            Or => &[("||", false)],
+            Pipe => &[("|", false), ("|&", false)],
+            Semi => &[(";", false), ("\n", false), ("&", true)],
+        }
+    }
+    for kind in [Start, And, Or, Semi, Pipe] {
+        for (sep, background) in spellings(kind) {
+            let (parts, ran_in_background) =
+                super::split_shell_segments(&format!("echo 'a;b' {sep} echo b"));
+            assert_eq!(parts.len(), 2, "{sep:?}");
+            assert_eq!(
+                (parts[0].text.as_str(), parts[0].sep_before),
+                ("echo 'a;b'", Start)
+            );
+            assert_eq!(
+                (parts[1].text.as_str(), parts[1].sep_before),
+                ("echo b", kind)
+            );
+            assert_eq!(parts[1].is_pipe_rhs(), kind == Pipe);
+            assert_eq!(ran_in_background, *background);
+        }
+    }
+}
+
+#[test]
+fn tar_sources_and_destination_are_independent_of_option_spelling() {
+    for (command, archive, files) in [
+        ("tar cf output.tar notes", Some("output.tar"), vec!["notes"]),
+        (
+            "tar -c --file=output.tar notes",
+            Some("output.tar"),
+            vec!["notes"],
+        ),
+        (
+            "tar -cfoutput.tar -- -draft",
+            Some("output.tar"),
+            vec!["-draft"],
+        ),
+        ("tar -cf - notes", None, vec!["notes"]),
+        ("tar cf /dev/null notes", None, vec!["notes"]),
+        ("tar -c --file", None, vec![]),
+    ] {
+        let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        let (output, sources) = super::parse_tar_file_and_sources(&argv);
+        assert_eq!(output.as_deref(), archive, "{command}");
+        assert_eq!(sources, files, "{command}");
+    }
+}
+
+#[test]
+fn sed_review_reports_named_inputs_and_outputs_separately() {
+    for (script, allowed, inputs, outputs) in [
+        ("# heading\n1,3{p; q 2;}", true, vec![], vec![]),
+        ("1r appendix", false, vec!["appendix"], vec![]),
+        ("2w excerpt", false, vec![], vec!["excerpt"]),
+        ("p unexpected", false, vec![], vec![]),
+        ("q 2 invalid", false, vec![], vec![]),
+        ("}", false, vec![], vec![]),
+    ] {
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        assert_eq!(
+            super::parse_sed_script_allowlist(script, &mut writes, &mut reads),
+            allowed,
+            "{script}"
+        );
+        assert_eq!(reads, inputs, "{script}");
+        assert_eq!(writes, outputs, "{script}");
+    }
+}
