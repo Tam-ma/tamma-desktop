@@ -768,10 +768,9 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
                 next.usage.cache_write_input_tokens,
             ),
         },
-        reported_cost_micros: match (prev.reported_cost_micros, next.reported_cost_micros) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (a, b) => a.or(b),
-        },
+        // Each result carries its own usage, but the cost is the running session total.
+        // https://code.claude.com/docs/en/agent-sdk/cost-tracking#track-costs-in-streaming-input-mode
+        reported_cost_micros: next.reported_cost_micros,
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
         model: next.model.or(prev.model),
@@ -809,11 +808,15 @@ pub(crate) fn drive_session_restricted(
 ) -> Result<TurnOutcome, ProviderError> {
     let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
     let saw_tools = exec.saw_tool_activity();
-    if let Ok(o) = &mut result {
-        o.tool_activity |= saw_tools;
-    }
-    match &result {
-        Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
+    match &mut result {
+        Ok(o) => {
+            o.tool_activity |= saw_tools;
+            // The returned outcome carries the session total for the hub to settle.
+            exec.sink.on_event(TurnEvent::TurnCompleted(TurnOutcome {
+                reported_cost_micros: None,
+                ..o.clone()
+            }));
+        }
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
     }
     result
