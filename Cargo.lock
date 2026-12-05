@@ -3362,6 +3362,7 @@ name = "tamma-agy-usage"
 version = "0.1.40"
 dependencies = [
  "rusqlite",
+ "sha2",
  "tempfile",
 ]
 

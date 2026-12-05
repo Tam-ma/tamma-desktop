@@ -188,7 +188,6 @@ fn removal_checks_share_the_same_generation_as_the_account_folder() {
 }
 
 #[test]
-#[ignore = "BUG: a rejected budget update changes the live price book"]
 fn rejected_budget_edits_leave_the_active_price_book_intact() {
     let (_dir, hub) = setup();
     let before = hub.budget_status(None).unwrap();
