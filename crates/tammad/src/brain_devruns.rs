@@ -633,7 +633,7 @@ mod tests {
         (seen, exec.mock.clone())
     }
 
-    /// A one-step `desktop-coding` policy for the mock: `design`, then `complete`.
+    /// A design receipt finishes the mock run unless the stage requested an approval.
     #[derive(Debug)]
     struct ChildPolicy;
 
@@ -650,9 +650,18 @@ mod tests {
             _: &str,
             _: u32,
             _: &str,
-            _: &serde_json::Value,
-            _: u64,
+            receipt: &serde_json::Value,
+            now_ms: u64,
         ) -> Option<(String, serde_json::Value)> {
+            if receipt["action_outcome"] == "needs_approval" {
+                return Some((
+                    "approval".into(),
+                    json!({"kind":"await_human","body":{
+                    "wait_id":"design-review","step_seq":1,"stage_id":"design","kind":"action_approval",
+                    "question":"Continue with the design?","options":[{"id":"approve","label":"Continue"},{"id":"deny","label":"Stop"}],
+                    "expires_at_ms":now_ms+60000}}),
+                ));
+            }
             Some((
                 "done".into(),
                 json!({"kind": "complete", "body": {"stage_id": "complete", "assumed": false,
@@ -663,15 +672,82 @@ mod tests {
             &self,
             _: &str,
             state: &str,
-            _: &str,
-            _: &str,
+            wait: &str,
+            choice: &str,
             _: Option<&str>,
             _: u64,
         ) -> (String, serde_json::Value) {
-            (state.into(), json!({}))
+            assert_eq!((state, wait), ("approval", "design-review"));
+            match choice {
+                "approve" => (
+                    "implement".into(),
+                    json!({"kind":"execute","stage_id":"implement","step_seq":2,"brief":"Implement the reviewed design."}),
+                ),
+                "deny" => (
+                    "stopped".into(),
+                    json!({"kind":"halt","body":{"code":"cancelled","message":"The person declined the design."}}),
+                ),
+                _ => panic!("unoffered approval choice"),
+            }
         }
         fn active(&self, _: &str, state: &str) -> serde_json::Value {
             json!({"stage_id": state, "round": 0})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_coding_cell_reads_the_persons_choice_at_the_same_open_wait() {
+        use tamma_workflows::devruns::receipt::ActionOutcome;
+        let (_dir, _exec, service) = connected(End::Cancel).await;
+        let backend = BrainDev {
+            kind: Kind::Coding,
+            service,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        for choice in ["approve", "deny"] {
+            let ctx = RunContext {
+                device_id: String::new(),
+                thread_id: format!("thread-{choice}"),
+                project_id: Some("billing".into()),
+                request_id: None,
+                origin: "chat".into(),
+            };
+            let run = backend
+                .start(
+                    &format!("run-{choice}"),
+                    &ctx,
+                    &StartSpec { labels: vec![] },
+                    0,
+                )
+                .unwrap();
+            let mut receipt = StepReceipt::succeeded();
+            receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
+            let next = backend
+                .next_step(&run.token, 1, "design", &receipt, 0)
+                .unwrap();
+            let DevDecision::Await(wait) = next.decision else {
+                panic!("expected design approval")
+            };
+            let offered = wait
+                .options
+                .iter()
+                .find(|option| option.id == choice)
+                .unwrap();
+            let result = backend
+                .respond(&next.token, &wait.wait_id, &offered.id, None, 0)
+                .unwrap();
+            let active = backend.active(Some(&ctx.thread_id)).unwrap().unwrap();
+            if choice == "approve" {
+                assert!(
+                    matches!(result.decision, DevDecision::Execute {ref stage_id,..} if stage_id=="implement")
+                );
+                assert_eq!(active[0].stage_id, "implement");
+            } else {
+                assert!(
+                    matches!(result.decision, DevDecision::Halt {ref code,..} if code=="cancelled")
+                );
+                assert!(active.is_empty());
+            }
         }
     }
 
