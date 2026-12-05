@@ -332,3 +332,90 @@ fn malformed_studio_settings_still_publish_the_default_form_with_effective_auton
     assert_eq!(candidate.studio(), defaults.studio());
     assert_eq!(candidate.studio()["autonomy"], candidate.autonomy());
 }
+
+#[test]
+fn the_editor_names_missing_document_templates_and_each_section_with_invalid_placeholders() {
+    let mut value = resolve(&Inputs::default()).value;
+    let names: Vec<_> = value["documents"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    value["documents"] = json!({});
+    for section in ["prompts", "documents", "forge"] {
+        value[section]["draft"] = json!({"body":"{{ unclosed"});
+    }
+    let diagnostics = validate(&value);
+    let missing: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == "CONFIG.MISSING_TEMPLATE")
+        .map(|d| d.path.as_str())
+        .collect();
+    assert!(!names.is_empty());
+    for name in names {
+        assert!(
+            missing.contains(&format!("documents.{name}").as_str()),
+            "{missing:?}"
+        );
+    }
+    for section in ["prompts", "documents", "forge"] {
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.code == "CONFIG.TEMPLATE_SYNTAX" && d.path == format!("{section}.draft")));
+    }
+}
+
+#[test]
+fn local_parse_errors_name_the_source_line_and_keep_the_repository_convention_body_out_of_the_view()
+{
+    use tamma_threads::config::local_path;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".tamma")).unwrap();
+    std::fs::write(root.path().join("AGENTS.md"), "Team notes").unwrap();
+    std::fs::write(local_path(root.path()), "[config]\nmax_depth = ?\n").unwrap();
+    let r = resolve(&Inputs {
+        repo_root: Some(root.path().to_owned()),
+        ..Default::default()
+    });
+    let error = r
+        .errors()
+        .into_iter()
+        .find(|d| d.code == "CONFIG.PARSE_ERROR")
+        .unwrap();
+    assert_eq!(error.layer, Some("local"));
+    assert_eq!(error.file.as_deref(), Some(".tamma/local.toml"));
+    assert_eq!(error.line, Some(2));
+    let provenance = r.provenance_of("conventions.adapter/AGENTS");
+    assert_eq!(provenance["winning_layer"], "repo");
+    assert_eq!(provenance["value"]["bytes"], 10);
+    assert!(!provenance.to_string().contains("Team notes"));
+}
+
+#[test]
+fn role_discovery_reports_unconfigured_required_mounts_and_omits_servers_for_other_roles() {
+    let r = resolve(&Inputs {
+        runtime: vec![
+            (
+                "roles.planner.mcp_mounts".into(),
+                json!(["missing", "notes"]),
+            ),
+            ("mcp.servers.notes.roles".into(), json!(["planner"])),
+            ("mcp.servers.other.roles".into(), json!(["reviewer"])),
+            ("mcp.servers.shared.roles".into(), json!(["*"])),
+        ],
+        ..Default::default()
+    });
+    let view = context_mounts(&r, true, Some("planner"));
+    assert_eq!(view["role"], "planner");
+    assert_eq!(view["runnable"], false);
+    assert_eq!(view["blocked_required_mounts"], json!(["missing"]));
+    let servers = view["mcp_servers"].as_array().unwrap();
+    assert!(!servers.iter().any(|s| s["name"] == "other"));
+    assert!(servers
+        .iter()
+        .any(|s| s["name"] == "notes" && s["required"] == true && s["status"] == "available"));
+    assert!(servers
+        .iter()
+        .any(|s| s["name"] == "shared" && s["required"] == false));
+}
