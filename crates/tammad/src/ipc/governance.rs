@@ -3,7 +3,7 @@
 //!
 //! Governance mutations (autonomy dial, policy overrides, approval decisions, config/consent
 //! writes, Fast-decisions credentials, `brain.configure`, `confirmed: true` human-gate overrides,
-//! all `pty.*` terminal control methods, and `provider.account.login.terminal`) are accepted
+//! terminal control methods, and `provider.account.login.terminal`) are accepted
 //! **ONLY** from a verified **Desktop capability session** holding the per-launch 256-bit secret
 //! that Tamma Desktop delivered at daemon startup via `--user-session-stdin` (never written to
 //! disk and never placed in any child-process environment).
@@ -12,6 +12,8 @@
 //! `tamma dial <n>`) call `governance.dial.request` to open a pending approval card in Tamma
 //! Desktop (`Allow` / `Deny`) that only the Desktop capability session can approve via
 //! `task.respond`.
+//! CLI terminal handoff can claim an unheld workflow terminal lease, with the same peer
+//! ancestry check. Terminal input and takeover require a Desktop capability session.
 //!
 //! As defence in depth, every gated call (including `governance.dial.request`) ALSO checks the
 //! caller's peer PID (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID`/`LOCAL_PEERPID` on macOS,
@@ -43,10 +45,10 @@ pub const CODE_AGENT_FORBIDDEN: &str = "GOVERNANCE.AGENT_FORBIDDEN";
 /// Verified user-session state attached to one IPC connection.
 ///
 /// Only [`UserSessionKind::DesktopCapability`] grants authority for governance, approval,
-/// terminal, or trust-configuration mutations.
+/// terminal I/O, or trust-configuration mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UserSessionKind {
-    /// Ordinary local IPC peer (read-only governance/status and pending change requests only).
+    /// Ordinary local IPC peer without the Desktop capability.
     #[default]
     None,
     /// Tamma Desktop verified via the daemon's per-launch 256-bit capability secret.
@@ -308,6 +310,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("choose the account or model for a turn")
         }
         "thread.switch_provider" => Some("choose which account does a thread's next turn"),
+        "pty.lease.handoff" => None,
         m if m.starts_with("pty.") => Some("control daemon terminals"),
         "command.submit" if submit_contains_governance_event(raw) => {
             Some("submit governance or approval events")
@@ -331,6 +334,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
 pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
     match method {
         "governance.dial.request" => Some("request automation level changes"),
+        "pty.lease.handoff" => Some("claim or release a workflow terminal handoff lease"),
         "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
         // Signing in spends the sign-in service's refresh token in the keychain; signing out
         // deletes it. Devices are the person's to link and unlink.
@@ -1536,6 +1540,7 @@ mod tests {
             "governance.dial.request",
             "governance.environments.set",
             "pty.spawn",
+            "pty.lease.handoff",
         ] {
             let err = enforce_if_required(&state, &peer_without_pid, method, None)
                 .await
