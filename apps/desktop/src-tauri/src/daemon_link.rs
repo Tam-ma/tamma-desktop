@@ -536,48 +536,93 @@ pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-/// Locate the bundled `tammad` sidecar (next to the desktop executable) or fall
-/// back to `tammad` on `PATH`.
-pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
+/// Returns whether `path` is a regular executable file that can be launched as `tammad`.
+fn is_executable_binary(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+/// Returns whether a bundled entry in the desktop executable's directory is a launchable
+/// `tammad-<triple>` sidecar binary (skipping build/debug metadata such as `tammad-*.d`).
+fn is_bundled_sidecar(path: &std::path::Path) -> bool {
+    if !is_executable_binary(path) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !stem.strip_prefix("tammad-").is_some_and(|t| !t.is_empty()) {
+        return false;
+    }
+    // On Windows, `is_executable_binary` already requires a `.exe` extension.
+    // On Unix, bundled sidecars have no extension (`tammad-<target-triple>`), so any
+    // extension (such as Cargo's `.d` dep-info metadata) is not a sidecar binary.
+    cfg!(windows) || path.extension().is_none()
+}
+
+fn find_tammad_in(
+    bundle_dir: Option<&std::path::Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         "tammad.exe"
     } else {
         "tammad"
     };
 
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent() {
-            let direct = dir.join(exe_name);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            // Also check sidecar target-triple naming (e.g. `tammad-x86_64-pc-windows-msvc.exe`).
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if name.starts_with("tammad-") && (!cfg!(windows) || name.ends_with(".exe")) {
-                        return Some(path);
-                    }
+    if let Some(dir) = bundle_dir {
+        let direct = dir.join(exe_name);
+        if is_executable_binary(&direct) {
+            return Some(direct);
+        }
+        // Also check sidecar target-triple naming (e.g. `tammad-x86_64-pc-windows-msvc.exe`).
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if is_bundled_sidecar(&path) {
+                    return Some(path);
                 }
             }
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() {
+            if is_executable_binary(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Locate the bundled `tammad` sidecar (next to the desktop executable) or fall
+/// back to `tammad` on `PATH`.
+pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok();
+    let bundle_dir = current.as_deref().and_then(std::path::Path::parent);
+    let path_var = std::env::var_os("PATH");
+    find_tammad_in(bundle_dir, path_var.as_deref())
 }
 
 /// Spawn `tammad` detached against `root` (with no console window on Windows).
@@ -1202,8 +1247,6 @@ impl DaemonLink {
                 g.last_error_code = None;
                 g.last_error_folder = None;
                 let info = info_for(&client, g.endpoint.as_ref());
-                drop(g);
-                self.spawn_watchdog(app.clone(), client);
                 emit_bridge(
                     app,
                     &BridgeEvent::Connection {
@@ -1213,6 +1256,8 @@ impl DaemonLink {
                         code: None,
                     },
                 );
+                drop(g);
+                self.spawn_watchdog(app.clone(), client);
             }
             Err((endpoint, e)) => {
                 match endpoint {
@@ -1649,12 +1694,9 @@ impl DaemonLink {
                 let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
                     err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
                 })?;
-                drop(g);
                 if let Some(state) = app.try_state::<BridgeState>() {
                     let _ = state.apply(app, LifecycleEvent::DaemonAttached);
                 }
-                self.spawn_watchdog(app.clone(), client.clone());
-                tauri::async_runtime::spawn(forward(app.clone(), client, notes));
                 emit_bridge(
                     app,
                     &BridgeEvent::Connection {
@@ -1664,6 +1706,9 @@ impl DaemonLink {
                         code: None,
                     },
                 );
+                drop(g);
+                self.spawn_watchdog(app.clone(), client.clone());
+                tauri::async_runtime::spawn(forward(app.clone(), client, notes));
                 Ok(RestartOutcome::Restarted { daemon: info })
             }
             Err((_, e)) => {
@@ -1689,46 +1734,47 @@ impl DaemonLink {
 
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
     /// lifecycle honestly.
-    fn spawn_watchdog<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>, client: Arc<DaemonClient>) {
+    fn spawn_watchdog<R: Runtime>(
+        self: &Arc<Self>,
+        app: AppHandle<R>,
+        client: Arc<DaemonClient>,
+    ) -> tauri::async_runtime::JoinHandle<()> {
         let link = self.clone();
         tauri::async_runtime::spawn(async move {
             client.closed().await;
-            let (restarting, owned_lost, generation) = {
+            let (owned_lost, generation) = {
                 let mut g = link.inner.lock().await;
                 // The generation this loss belongs to: a takeover after it drops the restart.
                 let generation = link.recovery().generation;
-                let r = g.restarting;
                 let current = g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client));
-                if !r && current {
-                    g.client = None;
-                    g.notes = None;
-                    g.last_error = Some("Tamma closed the connection".into());
-                    g.last_error_code = Some(start_code::CONNECTION_LOST);
-                    g.last_error_folder = None;
+                if g.restarting || !current {
+                    return;
                 }
-                (r, !r && current && g.owned_instance.is_some(), generation)
+                g.client = None;
+                g.notes = None;
+                g.last_error = Some("Tamma closed the connection".into());
+                g.last_error_code = Some(start_code::CONNECTION_LOST);
+                g.last_error_folder = None;
+                if let Some(state) = app.try_state::<BridgeState>() {
+                    let _ = state.apply(&app, LifecycleEvent::DaemonLost);
+                }
+                emit_bridge(
+                    &app,
+                    &BridgeEvent::Connection {
+                        state: ConnectionState::Disconnected,
+                        daemon: None,
+                        reason: Some("Tamma closed the connection".into()),
+                        code: Some(start_code::CONNECTION_LOST),
+                    },
+                );
+                (g.owned_instance.is_some(), generation)
             };
-            if restarting {
-                return;
-            }
-            if let Some(state) = app.try_state::<BridgeState>() {
-                let _ = state.apply(&app, LifecycleEvent::DaemonLost);
-            }
-            emit_bridge(
-                &app,
-                &BridgeEvent::Connection {
-                    state: ConnectionState::Disconnected,
-                    daemon: None,
-                    reason: Some("Tamma closed the connection".into()),
-                    code: Some(start_code::CONNECTION_LOST),
-                },
-            );
             // Only a service this app launched is started again; one started from the command
             // line is the person's to restart.
             if owned_lost && link.autospawn_allowed() {
                 link.recover(app, generation).await;
             }
-        });
+        })
     }
 
     /// Decide what follows the loss of this app's service at `now`, for the recovery started in
@@ -3583,6 +3629,165 @@ exit 0
         let g = link.inner.lock().await;
         assert_eq!(g.last_error_code, Some(start_code::RESTART_FAILED));
         assert!(!g.restarting);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn replaced_connection_watchdog_does_not_broadcast_connection_lost() {
+        use crate::lifecycle::LifecycleState;
+        use tauri::{Listener, Manager};
+
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::default());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::BeginConnect)
+            .is_some());
+        assert!(app
+            .state::<BridgeState>()
+            .apply(app.handle(), LifecycleEvent::DaemonAttached)
+            .is_some());
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Ready
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        app.listen(EVENT_CHANNEL, move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                let _ = tx.send(v);
+            }
+        });
+
+        let link = Arc::new(DaemonLink::default());
+        let (old, old_server) = tokio::io::duplex(1024);
+        let (new, new_server) = tokio::io::duplex(1024);
+        let old = DaemonClient::over(old).0;
+        let new = DaemonClient::over(new).0;
+
+        link.inner.lock().await.client = Some(old.clone());
+        let old_watcher = link.spawn_watchdog(app.handle().clone(), old);
+
+        link.inner.lock().await.client = Some(new.clone());
+        let new_watcher = link.spawn_watchdog(app.handle().clone(), new);
+
+        // Closing the superseded connection must leave the replacement live and emit nothing.
+        drop(old_server);
+        tokio::time::timeout(Duration::from_secs(5), old_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = link.current().await;
+        assert!(status.connected);
+        assert_eq!(status.error_code, None);
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Ready
+        );
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), Vec::<Value>::new());
+
+        // Closing the active replacement connection still reports loss honestly.
+        drop(new_server);
+        tokio::time::timeout(Duration::from_secs(5), new_watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = link.current().await;
+        assert!(!status.connected);
+        assert_eq!(status.error_code, Some(start_code::CONNECTION_LOST));
+        assert_eq!(
+            app.state::<BridgeState>().lifecycle(),
+            LifecycleState::Detached
+        );
+        let emitted: Vec<_> = rx.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| {
+                e["kind"] == "tammad.connection"
+                    && e["state"] == "disconnected"
+                    && e["code"] == start_code::CONNECTION_LOST
+            }),
+            "expected START.CONNECTION_LOST event, got {emitted:?}"
+        );
+    }
+
+    #[test]
+    fn find_tammad_in_skips_debug_metadata_and_non_executable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let path_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "tammad.exe"
+        } else {
+            "tammad"
+        };
+        let path_daemon = path_dir.join(exe_name);
+        std::fs::write(&path_daemon, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path_daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Bundled debug metadata (`tammad-*.d`) must never shadow the executable daemon on PATH.
+        let metadata = bundle.join("tammad-fixture-target.d");
+        std::fs::write(&metadata, b"build dependency metadata").unwrap();
+        assert_eq!(
+            find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+            Some(path_daemon.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Even if a permissive filesystem marks `.d` executable, metadata is still skipped.
+            std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(path_daemon.clone())
+            );
+
+            // A non-executable sidecar without an extension also falls back to PATH.
+            let sidecar = bundle.join("tammad-fixture-target");
+            std::fs::write(&sidecar, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(path_daemon.clone())
+            );
+
+            // Once executable, the bundled target-triple sidecar takes precedence over PATH.
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(sidecar)
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let sidecar = bundle.join("tammad-fixture-target.exe");
+            std::fs::write(&sidecar, b"mz").unwrap();
+            assert_eq!(
+                find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+                Some(sidecar)
+            );
+        }
+
+        // An executable direct bundled binary takes precedence over the sidecar and PATH.
+        let direct = bundle.join(exe_name);
+        std::fs::write(&direct, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&direct, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            find_tammad_in(Some(&bundle), Some(path_dir.as_os_str())),
+            Some(direct)
+        );
     }
 
     /// Smoke test against a REAL running `tammad`:
