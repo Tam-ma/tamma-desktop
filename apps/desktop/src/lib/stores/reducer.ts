@@ -143,6 +143,8 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
+  /** Seen `PROVIDER.LIMIT.NOTICE` `"out"` window keys per account (lowercased id), cleared on `"back"`. */
+  seenLimitNotices: Record<string, string[]>;
   /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
   completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
@@ -210,6 +212,7 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
+    seenLimitNotices: {},
     completions: {},
     unreadAgentMessages: {},
     threadTitles: {},
@@ -256,7 +259,9 @@ export function recordPolicyChange(state: DaemonState, change: PolicyChange, eff
   state.policyHistory.push(change);
   capTail(state.policyHistory, MAX_POLICY_HISTORY);
   state.autonomy = change.new;
-  effects.push({ type: "policy", change });
+  if (change.old === null || change.old !== change.new) {
+    effects.push({ type: "policy", change });
+  }
 }
 
 /**
@@ -808,7 +813,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       effects.push({ type: "announce", family: "transport", params: { state: event.state } });
       return;
     case "tammad.events":
-      applyStoredEvents(state, event.events, event.reset, effects);
+      applyStoredEvents(state, event.events, event.reset, effects, event.replay ?? event.reset);
       return;
     case "shell.lifecycle":
       state.lifecycle = event.state;

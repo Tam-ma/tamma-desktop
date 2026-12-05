@@ -76,7 +76,6 @@ fn a_registered_project_owns_its_new_thread_in_the_reopened_catalog() {
 }
 
 #[test]
-#[ignore = "BUG: a root-folder handoff on a Git project requests the default worktree instead"]
 fn root_handoff_uses_the_project_folder_even_without_a_worktree_service() {
     let tmp = tempfile::Builder::new()
         .prefix("handoff")

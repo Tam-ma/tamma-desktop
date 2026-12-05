@@ -7,6 +7,8 @@ mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use tamma_providers::clock::{Clock, ManualClock};
 use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::usage::WindowKind;
 
@@ -842,6 +844,11 @@ fn limits_tick(fx: &Fx, t: &tamma_threads::Threads) -> Vec<String> {
         .unwrap()
 }
 
+fn quota_fixture() -> (Fx, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now_ms()));
+    (Fx::with_clock(clock.clone()), clock)
+}
+
 /// A planner child (its ranking lists one account) that has run once.
 fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
     let parent = root(fx, t, false);
@@ -878,10 +885,10 @@ fn out_until(fx: &Fx, t: &tamma_threads::Threads, child: &str, resets: i64) {
 
 #[test]
 fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + 1_500;
+    let resets = clock.now_ms() + 1_500;
     out_until(&fx, &t, &child, resets);
     assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
 
@@ -892,7 +899,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
 
     // After the reset the thread resumes by itself and the queued work runs.
-    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    clock.set(resets);
     assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
     ok(&t, "thread.drive", json!({"thread_id": child}));
     let g = get(&t, &child);
@@ -927,32 +934,32 @@ fn only_waits_on_limits_resume_by_themselves() {
     let turns = fx.factory.account("claude-work").counters().turns;
 
     // Cancelled while waiting on limits: never resumed.
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
     ok(
         &t,
         "thread.cancel",
         json!({"thread_id": child, "reason": "not needed"}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    clock.advance(400);
     assert!(limits_tick(&fx, &t).is_empty());
     assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
 }
 
 #[test]
 fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
-    let fx = Fx::new();
+    let (fx, clock) = quota_fixture();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    out_until(&fx, &t, &child, clock.now_ms() + 300);
     ok(
         &t,
         "config.set_local",
         json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    clock.advance(400);
     assert!(limits_tick(&fx, &t).is_empty());
     assert!(limits_tick(&fx, &t).is_empty());
     let blocked = fx.events_of("THREAD.RESUME.BLOCKED");

@@ -142,3 +142,7 @@ impl StatsState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/rolling_stats.rs"]
+mod rolling_stats;
