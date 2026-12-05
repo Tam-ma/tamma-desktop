@@ -228,7 +228,9 @@ impl std::fmt::Debug for Juice {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|p| p.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A Juice API key: `ms_live_` and its URL-safe body.

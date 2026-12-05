@@ -405,6 +405,19 @@ async fn the_designer_makes_a_design_and_another_role_cannot() {
         "{}",
         error.message
     );
+    // Nor is a turn credential that no running turn holds.
+    let error = call_err(
+        &mut mcp,
+        "orc.tool.juice.get_account",
+        json!({"turn_id": "turn-made-up", "turn_token": format!("tamma_turn_{}", "0".repeat(64))}),
+    )
+    .await;
+    assert!(
+        error.message.contains("only a running turn can use Juice"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fx.fake.juice().calls().len(), before);
     daemon.shutdown().await;
 }
 

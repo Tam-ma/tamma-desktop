@@ -823,6 +823,8 @@ fn a_project_without_juice_designs_as_before_and_sees_only_its_own_pages() {
     std::fs::write(dir.join("bad name.html"), "BAD NAME PAGE").unwrap();
     std::fs::create_dir(dir.join("gen_dir.html")).unwrap();
     for (n, body) in [
+        // Saved in the same instant as page 1: the id settles the order.
+        (0, "<p>SAME INSTANT PAGE</p>".to_owned()),
         (1, "<p>OLDEST PAGE</p>".to_owned()),
         (
             2,
@@ -833,8 +835,8 @@ fn a_project_without_juice_designs_as_before_and_sees_only_its_own_pages() {
     ] {
         let path = dir.join(format!("gen_{n}.html"));
         std::fs::write(&path, body).unwrap();
-        let when =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n);
+        let when = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000 + n.max(1));
         std::fs::File::options()
             .write(true)
             .open(&path)
