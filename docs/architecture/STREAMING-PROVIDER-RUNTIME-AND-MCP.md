@@ -61,19 +61,21 @@ A pure-Rust MCP stdio server: JSON-RPC 2.0, one message per line, with `initiali
 | `tamma_thread_wait` | `thread.wait` | Agent long-poll; `readOnlyHint: true` |
 | `tamma_document_list` | `document.list` | Read |
 | `tamma_provider_status` | `provider.account.status` (with `instance_id`) / `provider.account.list` | Read |
+| `tamma_providers_models` | `orc.tool.providers.models` | Project-scoped read with an agent token |
+| `tamma_providers_limits` | `orc.tool.providers.limits` | Project-scoped read with an agent token |
 | `tamma_connector_list` | `connector.account.list` | Read |
 
 ### Tool profiles and turn injection
 
-`ToolPolicy::read_only()` exposes the seven tools that do not need an agent token, including `tamma_thread_messages`. `ToolPolicy::agent()` adds `tamma_thread_send` and `tamma_thread_wait`. Send has `readOnlyHint: false`; wait is a read-only long-poll with `readOnlyHint: true`. Every tool has `destructiveHint: false` and `openWorldHint: false`.
+`ToolPolicy::read_only()` exposes tools that do not need an agent token, including `tamma_thread_messages`. `ToolPolicy::agent()` also exposes agent-token tools, including `tamma_thread_send`, `tamma_thread_wait`, and the project-scoped model and limit tools. Every tool has `destructiveHint: false` and `openWorldHint: false`.
 
-The credential is a second gate. Even with the `agent` policy, `McpServer` narrows the effective set to `read_only` when no nonempty agent token is available. Send and wait are then neither listed nor callable. When present, the token is added only to those two daemon calls as `agent_token`; it is not an MCP argument exposed to the model.
+Even with the `agent` policy, `McpServer` narrows the effective set to `read_only` when no nonempty agent token is available. For tools that require it, the server adds the token as `agent_token` when it calls the daemon.
 
 For a thread attempt, `begin_attempt` mints a token only when `agents.messaging.enabled` is true. The thread provider clones the default `tamma` server and adds that token when present. If the server has no explicit `--tools`, it adds `--tools agent` with a token and `--tools read_only` without one. A configured explicit tool list is preserved.
 
 `--tools` accepts `read_only`, `agent`, or a comma-separated tool allowlist. `all` is an alias for `read_only`. With no flag, `TAMMA_MCP_TOOLS` selects the policy and otherwise defaults to `read_only`. When both the flag and environment variable are present, their policies are intersected. Disabled tools are neither listed nor callable, and every argument is validated against a per-tool allowlist before the daemon call.
 
-Normal daemon calls have a 30-second IPC deadline. `tamma_thread_wait` uses its requested `timeout_ms` (default 120,000, capped at 600,000) plus 10 seconds. Send and wait are not retried after a dropped connection, because delivery or the wait may already have started.
+Normal daemon calls have a 30-second IPC deadline. Live model discovery has a 120-second deadline because it can probe multiple accounts. `tamma_thread_wait` uses its requested `timeout_ms` (default 120,000, capped at 600,000) plus 10 seconds. Send and wait are not retried after a dropped connection, because delivery or the wait may already have started.
 
 ### Private agent-token transport
 
@@ -106,7 +108,11 @@ See the [agent thread messaging guide](../guides/AGENT-THREAD-MESSAGING.md) for 
 
 ### Tier-1 probes and model discovery (`crates/tamma-providers/src/probers.rs`)
 
-Each probe is a single read-only request, made only when someone explicitly runs `provider.quota.probe` or `provider.account.models.refresh`. Background checks never start a probe or a sign-in.
+The governed `providers.models` and `providers.limits` tools use the caller's project and the `data.read` action at level 1. Both include accounts in the project's or global chains and enabled unranked accounts. Accounts ranked exclusively for other projects are hidden. Each result includes the account's driver and `inFallbackList`.
+
+`providers.models` accepts case-insensitive `account_id` and `provider` filters. The provider filter matches the provider label or driver key. By default the tool calls the hub's catalog discovery for each matching active, enabled account. `refresh: false` reads the saved catalog. A failed probe returns the affected account's fallback catalog and a normalized `discoveryError`.
+
+`providers.limits` reads the hub's recorded limit status across drivers, including Antigravity and ACP registry agents such as Kimi Code and GLM. It reports the binding window, usage percentage, reset time and confidence, staleness, and whether Tamma can check for recovery. The hub combines quiet usage reads, observations from turns, and local plan caps. Accounts without a reading or cap can report `unknown`.
 
 | Driver | Probe (`probe_usage`) | Discovery (`discover_models`) |
 |---|---|---|

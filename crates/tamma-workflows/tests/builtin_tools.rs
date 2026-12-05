@@ -111,7 +111,7 @@ fn args_for(tool: &str) -> Value {
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
-        "providers.limits" => json!({}),
+        "providers.limits" | "providers.models" => json!({}),
         other => panic!("{other}"),
     }
 }
@@ -140,7 +140,7 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     let asking = || {
         BUILTIN_TOOLS
             .iter()
-            .filter(|t| t.name != "providers.limits")
+            .filter(|t| !matches!(t.name, "providers.limits" | "providers.models"))
     };
     for t in asking() {
         // Agents may not take on, file or look for issues at all (see below); Tamma may,
@@ -1411,4 +1411,156 @@ fn providers_limits_runs_at_the_default_level_and_returns_metadata_only() {
         .builtin_tool_preview("proj-a", "providers.limits")
         .unwrap();
     assert_eq!(format!("{:?}", outcome.outcome), "Proceed");
+}
+
+#[derive(Default)]
+struct RecordingModels(Mutex<Vec<Value>>);
+
+impl tamma_workflows::tools::ModelsSource for RecordingModels {
+    fn models(
+        &self,
+        project_id: &str,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value {
+        self.0.lock().unwrap().push(json!({
+            "project": project_id, "account_id": account_id, "provider": provider, "refresh": refresh,
+        }));
+        json!({"refreshed": refresh, "accounts": [{"accountId": "acct", "models": ["catalog-model"]}]})
+    }
+}
+
+#[test]
+fn providers_models_uses_the_callers_project_and_defaults_to_live_discovery() {
+    let h = Harness::new();
+    let wf = h.open();
+    let empty = wf
+        .builtin_tool_call(&agent("proj-a"), "providers.models", json!({}))
+        .unwrap();
+    assert_eq!(empty["result"]["accounts"], json!([]));
+    assert_eq!(empty["result"]["refreshed"], true);
+
+    let source = Arc::new(RecordingModels::default());
+    wf.set_models_source(source.clone());
+    for args in [json!({"project_id": "other"}), json!({"refresh": "false"})] {
+        assert!(wf
+            .builtin_tool_call(&agent("proj-a"), "providers.models", args)
+            .is_err());
+    }
+    assert!(source.0.lock().unwrap().is_empty());
+    dial(&wf, 0);
+    let guarded = wf
+        .builtin_tool_call(&agent("proj-a"), "providers.models", json!({}))
+        .unwrap();
+    assert_eq!(guarded["status"], "needs_you");
+    assert!(source.0.lock().unwrap().is_empty());
+    dial(&wf, 1);
+    let out = wf
+        .builtin_tool_call(&agent("proj-a"), "providers.models", json!({}))
+        .unwrap();
+    assert_eq!(out["status"], "completed");
+    assert_eq!(out["action_id"], "tool:providers.models");
+    assert_eq!(out["result"]["refreshed"], true);
+
+    h.chat.push(ChatReply {
+        model: None,
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            tool: "providers.models".into(),
+            args: json!({"account_id": " acct ", "provider": " kimi-code ", "refresh": false}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    let out = wf
+        .orc_chat(
+            json!({"text": "List models", "project_id": "proj-b"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_eq!(result["status"], "completed", "{out}");
+    assert_eq!(
+        result["result"]["accounts"][0]["models"],
+        json!(["catalog-model"])
+    );
+    assert_eq!(
+        *source.0.lock().unwrap(),
+        vec![
+            json!({"project": "proj-a", "account_id": null, "provider": null, "refresh": true}),
+            json!({"project": "proj-b", "account_id": "acct", "provider": "kimi-code", "refresh": false}),
+        ]
+    );
+    let tools = wf.orc_tools().unwrap();
+    assert!(tools["tools"].as_array().unwrap().iter().any(|t| {
+        t["name"] == "providers.models"
+            && t["action_key"] == "tool:providers.models"
+            && t["kind"] == "read"
+    }));
+    let completed = h.events_of("ORC.BUILTIN_TOOL.COMPLETED");
+    assert_eq!(completed.last().unwrap()["detail"], json!({"accounts": 1}));
+    assert!(!completed
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("catalog-model"));
+}
+
+#[test]
+fn providers_models_rejects_invalid_filters_before_discovery() {
+    let h = Harness::new();
+    let wf = h.open();
+    let source = Arc::new(RecordingModels::default());
+    wf.set_models_source(source.clone());
+    for name in ["account_id", "provider"] {
+        for value in [
+            String::new(),
+            "   ".into(),
+            "é".repeat(65),
+            "with\nnewline".into(),
+            "trailing tab\t".into(),
+        ] {
+            let err = wf
+                .builtin_tool_call(&agent("proj-a"), "providers.models", json!({(name): value}))
+                .unwrap_err();
+            assert!(err.message.contains(name), "{err:?}");
+        }
+    }
+    assert!(source.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn providers_models_uses_the_configured_hub_without_an_override() {
+    use tamma_providers::{drivers::ScriptedFactory, AmbientEnv, HubConfig, ProviderHub};
+
+    let h = Harness::new();
+    let mut cfg = h.config();
+    let mut hub_cfg = HubConfig::new(h.base.join("providers"));
+    hub_cfg.factory = ScriptedFactory::new();
+    hub_cfg.ambient = AmbientEnv::Fixed(Vec::new());
+    let hub = Arc::new(
+        ProviderHub::open(hub_cfg, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
+    );
+    hub.register(
+        serde_json::from_value(json!({
+            "instance_id": "kimi-work", "driver": "acpRegistry:kimi-code",
+            "models": ["my-model"], "account_home": "isolated",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.ports.hub = Some(hub);
+    let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+    h.seed_finished_tutorial();
+    let out = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "providers.models",
+            json!({"refresh": false}),
+        )
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["result"]["accounts"][0]["models"], json!(["my-model"]));
+    assert_eq!(out["result"]["accounts"][0]["inFallbackList"], false);
 }
