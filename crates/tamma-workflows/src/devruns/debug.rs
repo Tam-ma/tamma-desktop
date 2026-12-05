@@ -100,8 +100,10 @@ pub const EVIDENCE_STAGES: &[&str] = &[
 
 /// Whether a hypothesis id is the cell's opaque `h1`…`h99`.
 pub fn is_hypothesis_id(id: &str) -> bool {
-    id.strip_prefix('h')
-        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    matches!(
+        id.as_bytes(),
+        [b'h', b'1'..=b'9'] | [b'h', b'1'..=b'9', b'0'..=b'9']
+    )
 }
 
 /// Whether a receipt is inside the cell's limits (`DesktopDebugPolicy.ReceiptJsonFor`: the
@@ -1209,6 +1211,27 @@ mod tests {
             result: result.into(),
             predicted: true,
             variables: 1,
+        }
+    }
+
+    #[test]
+    fn hypothesis_receipts_reject_zero_and_noncanonical_ids() {
+        for (id, valid) in [
+            ("h0", false),
+            ("h01", false),
+            ("h1", true),
+            ("h99", true),
+            ("h100", false),
+        ] {
+            let mut receipt = StepReceipt::succeeded();
+            receipt.debug = Some(super::super::receipt::DebugReceipt {
+                hypotheses: Some(vec![super::super::receipt::HypothesisRef {
+                    id: id.into(),
+                    rank: 1,
+                }]),
+                ..Default::default()
+            });
+            assert_eq!(receipt_valid(&receipt), valid, "{id}");
         }
     }
 

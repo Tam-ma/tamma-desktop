@@ -41,7 +41,7 @@ use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
 use crate::events::{self as ev, EventSink, ProviderEvent};
 use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, Lineage, SuppliedContext};
-use crate::ids::{Billing, ProviderInstanceId};
+use crate::ids::{Billing, DriverKind, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
 use crate::profiles::ProfileLayout;
@@ -250,6 +250,9 @@ struct HubState {
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
     lineages: BTreeMap<String, Lineage>,
+    /// Last Claude cost totals by account and native session, stored alongside the ledger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claude_cost_totals: BTreeMap<String, BTreeMap<String, Micros>>,
     #[serde(default)]
     pending_switches: BTreeMap<String, PendingSwitch>,
     credits: CreditLedger,
@@ -1578,6 +1581,87 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    fn take_claude_watermark(&mut self, account: &str, session: &str) -> Option<Micros> {
+        let sessions = self.claude_cost_totals.get_mut(account)?;
+        let total = sessions.remove(session);
+        if sessions.is_empty() {
+            self.claude_cost_totals.remove(account);
+        }
+        total
+    }
+
+    fn prune_claude_watermarks(&mut self, inst: &ProviderInstance, latest: Option<&str>) {
+        const MAX_SESSIONS_PER_ACCOUNT: usize = 256;
+        let account = inst.instance_id.fold_key();
+        let Some(sessions) = self.claude_cost_totals.get_mut(&account) else {
+            return;
+        };
+        let live: std::collections::BTreeSet<_> = self
+            .lineages
+            .values()
+            .filter_map(|lineage| {
+                lineage.compatible_thread(inst.instance_id.as_str(), inst.credential_generation)
+            })
+            .map(|thread| thread.native_thread_id.as_str())
+            .collect();
+        sessions.retain(|session, _| !session.is_empty() && live.contains(session.as_str()));
+        // Keep the just-completed session when the account has more resumable threads
+        // than the cache can hold. Evicted sessions use an estimate on their next turn.
+        if sessions.len() > MAX_SESSIONS_PER_ACCOUNT {
+            let latest = latest.and_then(|session| sessions.remove_entry(session));
+            let limit = MAX_SESSIONS_PER_ACCOUNT - usize::from(latest.is_some());
+            while sessions.len() > limit {
+                sessions.pop_first();
+            }
+            sessions.extend(latest);
+        }
+        if sessions.is_empty() {
+            self.claude_cost_totals.remove(&account);
+        }
+    }
+
+    fn claude_turn_cost(
+        &mut self,
+        dispatch: &Dispatch,
+        outcome: &TurnOutcome,
+        resumable: bool,
+    ) -> Option<Micros> {
+        let inst = &dispatch.ctx.instance;
+        let resumed_session = dispatch
+            .request
+            .native_thread_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        let result_session = outcome
+            .native_thread_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        let total = outcome.reported_cost_micros;
+        let Some(session) = result_session.or(resumed_session) else {
+            return total;
+        };
+        let account = inst.instance_id.fold_key();
+        if let Some(total) = total.filter(|_| resumable) {
+            self.claude_cost_totals
+                .entry(account)
+                .or_default()
+                .insert(session.to_owned(), total);
+        } else {
+            // A later delta would include a turn whose total we could not retain.
+            self.take_claude_watermark(&account, session);
+        }
+        self.prune_claude_watermarks(inst, Some(session));
+        match resumed_session {
+            None => total,
+            Some(resumed) if resumed == session => total
+                .zip(dispatch.prior_watermark)
+                .and_then(|(total, prev)| total.checked_sub(prev))
+                .filter(|delta| *delta >= 0),
+            // Claude can report a different session after a reset. Seed its baseline.
+            Some(_) => None,
+        }
+    }
+
     /// Map each ranked account to whether any of its chains is usable by this project.
     fn account_rankings(&self, project: Option<&str>) -> BTreeMap<String, bool> {
         let mut ranked = BTreeMap::new();
@@ -1612,6 +1696,7 @@ impl HubState {
         let fold = inst.instance_id.fold_key();
         let is = |other: &str| other.eq_ignore_ascii_case(id);
         self.usage.remove(&fold);
+        self.claude_cost_totals.remove(&fold);
         self.verified_acp_logins.remove(&fold);
         self.credits.by_command.retain(|_, r| !is(&r.instance_id));
 
@@ -2800,6 +2885,8 @@ struct Dispatch {
     model_explanation: Option<Value>,
     selection: Selection,
     credential_generation: u64,
+    /// Taken from durable state before a Claude resume and used only on verified success.
+    prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
     /// For a review: how independent the selected reviewer is from the authors.
@@ -2876,6 +2963,17 @@ impl ProviderHub {
         };
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
+        let accounts: Vec<_> = state.claude_cost_totals.keys().cloned().collect();
+        for account in accounts {
+            match state.registry.live(&account).cloned() {
+                Ok(inst) if inst.driver == DriverKind::ClaudeAgent => {
+                    state.prune_claude_watermarks(&inst, None);
+                }
+                _ => {
+                    state.claude_cost_totals.remove(&account);
+                }
+            }
+        }
         let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
         let pricing = crate::pricing::Pricing::load(&config.providers_dir).unwrap_or_else(|e| {
             tracing::warn!(error = %e.message, "ignoring the price override file");
@@ -3838,6 +3936,10 @@ impl ProviderHub {
         if key_changed {
             inner.state.history.record_key(&updated, now);
         }
+        inner
+            .state
+            .claude_cost_totals
+            .remove(&updated.instance_id.fold_key());
         inner.state.usage_mut(&updated).reauth(next_gen);
         let keep = match binding {
             CredentialBinding::Vault { reference } => Some(reference.generation),
@@ -3998,18 +4100,8 @@ impl ProviderHub {
             i.config_generation += 1;
             i.clone()
         };
-        inner
-            .state
-            .pending_secret_deletes
-            .extend(replaced.iter().cloned());
-        if let Err(e) = self.save(&inner) {
+        if let Err(e) = self.save_or_roll_back(&mut inner, old, &updated, &replaced) {
             // Nothing points at the new value: take it back out and keep the old settings.
-            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
-                *i = old;
-            }
-            for key in &replaced {
-                inner.state.pending_secret_deletes.remove(key);
-            }
             if let Some(key) = &staged {
                 if self.env_secrets.delete(key).is_err() {
                     inner.state.pending_secret_deletes.insert(key.clone());
@@ -4063,7 +4155,7 @@ impl ProviderHub {
         };
         // Saved (with the entries to delete queued) before anything is deleted: if saving
         // fails, the account keeps its value and the keychain entry is untouched.
-        self.save_or_roll_back(&mut inner, old, &replaced)?;
+        self.save_or_roll_back(&mut inner, old, &updated, &replaced)?;
         self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
     }
 
@@ -4073,13 +4165,22 @@ impl ProviderHub {
         &self,
         inner: &mut MutexGuard<'_, Inner>,
         old: ProviderInstance,
+        updated: &ProviderInstance,
         replaced: &[crate::env_secrets::EnvSecretKey],
     ) -> Result<(), HubError> {
+        // Invalidate the old credentials' baselines in the same write as the generation.
+        let account = old.instance_id.fold_key();
+        let watermarks = (old.credential_generation != updated.credential_generation)
+            .then(|| inner.state.claude_cost_totals.remove(&account))
+            .flatten();
         inner
             .state
             .pending_secret_deletes
             .extend(replaced.iter().cloned());
         if let Err(e) = self.save(inner) {
+            if let Some(watermarks) = watermarks {
+                inner.state.claude_cost_totals.insert(account, watermarks);
+            }
             if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
                 *i = old;
             }
@@ -4165,6 +4266,10 @@ impl ProviderHub {
         };
         let fenced = Self::fence_instance(&mut inner, id);
         let inst = inner.state.registry.live(id)?.clone();
+        inner
+            .state
+            .claude_cost_totals
+            .remove(&inst.instance_id.fold_key());
         inner.state.usage_mut(&inst).reauth(gen);
         let cleaned = self.layout.purge(&inst.instance_id).and_then(|()| {
             self.layout
@@ -6702,7 +6807,24 @@ impl ProviderHub {
                         },
                     )
                 });
+                // A dispatched resume may advance Claude's total even if no result reaches
+                // settlement. Persist the invalidation before giving the driver the turn.
+                let account = inst.instance_id.fold_key();
+                let resumed_session = request
+                    .native_thread_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && inst.driver == DriverKind::ClaudeAgent);
+                let prior_watermark = resumed_session
+                    .and_then(|session| inner.state.take_claude_watermark(&account, session));
                 if let Err(error) = self.save(inner) {
+                    if let Some((session, total)) = resumed_session.zip(prior_watermark) {
+                        inner
+                            .state
+                            .claude_cost_totals
+                            .entry(account)
+                            .or_default()
+                            .insert(session.to_owned(), total);
+                    }
                     if let Some(previous) = route_before {
                         inner.state.routes.remove(&spec.workflow_id);
                         if let Some(route) = previous {
@@ -6721,6 +6843,7 @@ impl ProviderHub {
                     fence,
                     selection,
                     credential_generation: inst.credential_generation,
+                    prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
                     reviewer_independence,
@@ -7038,7 +7161,7 @@ impl ProviderHub {
         inner: &mut Inner,
         spec: &TurnSpec,
         d: &Dispatch,
-        outcome: TurnOutcome,
+        mut outcome: TurnOutcome,
         now: i64,
     ) -> Result<Value, HubError> {
         let inst = inner
@@ -7047,6 +7170,46 @@ impl ProviderHub {
             .get(&d.selection.instance_id)
             .cloned()
             .ok_or_else(|| HubError::internal("instance vanished"))?;
+        if inst.driver == DriverKind::ClaudeAgent {
+            outcome.native_thread_id = outcome.native_thread_id.take().filter(|s| !s.is_empty());
+        }
+        // Record lineage before pruning watermarks so the new session is eligible to resume.
+        let run = CanonicalRun {
+            ordinal: 0,
+            instance_id: inst.instance_id.to_string(),
+            model: d.selection.model.clone(),
+            native_thread_id: outcome.native_thread_id.clone(),
+            input: if spec.ephemeral {
+                String::new()
+            } else {
+                spec.input.clone()
+            },
+            output: if spec.ephemeral {
+                String::new()
+            } else {
+                outcome.output.clone()
+            },
+            checkpoint_id: spec.checkpoint_id.clone(),
+            at_ms: now,
+            handoff_id: None,
+        };
+        // Reviews have their own lineage and always start a fresh session.
+        let review = is_review(spec);
+        let lineage_key = if review {
+            format!("{}#review", spec.workflow_id)
+        } else {
+            spec.workflow_id.clone()
+        };
+        let ordinal = inner
+            .state
+            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?
+            .record_run(run, d.credential_generation, d.request.handoff.as_ref());
+        if inst.driver == DriverKind::ClaudeAgent {
+            outcome.reported_cost_micros =
+                inner
+                    .state
+                    .claude_turn_cost(d, &outcome, !review && !spec.ephemeral);
+        }
         let mut events = Vec::new();
         // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
         // successful bounded recovery trial is verified recovery.
@@ -7089,37 +7252,6 @@ impl ProviderHub {
                 .state
                 .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
         let recovered = recovered.is_some();
-        // Lineage: verified consumption advances coverage.
-        let run = CanonicalRun {
-            ordinal: 0,
-            instance_id: inst.instance_id.to_string(),
-            model: d.selection.model.clone(),
-            native_thread_id: outcome.native_thread_id.clone(),
-            input: if spec.ephemeral {
-                String::new()
-            } else {
-                spec.input.clone()
-            },
-            output: if spec.ephemeral {
-                String::new()
-            } else {
-                outcome.output.clone()
-            },
-            checkpoint_id: spec.checkpoint_id.clone(),
-            at_ms: now,
-            handoff_id: None,
-        };
-        // A review's session is kept apart from the author's lineage so neither resumes the
-        // other's conversation.
-        let lineage_key = if !is_review(spec) {
-            spec.workflow_id.clone()
-        } else {
-            format!("{}#review", spec.workflow_id)
-        };
-        let ordinal = inner
-            .state
-            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?
-            .record_run(run, d.credential_generation, d.request.handoff.as_ref());
         // Cost ledger.
         let usage_id = outcome
             .usage_id
@@ -8359,10 +8491,12 @@ impl ProviderHub {
         inner.state.registry = registry;
         if old_generation != inst.credential_generation {
             Self::fence_instance(&mut inner, inst.instance_id.as_str());
-            inner.state.usage.insert(
-                inst.instance_id.fold_key(),
-                UsageState::new(inst.credential_generation),
-            );
+            let account = inst.instance_id.fold_key();
+            inner.state.claude_cost_totals.remove(&account);
+            inner
+                .state
+                .usage
+                .insert(account, UsageState::new(inst.credential_generation));
         } else if previous_binary.as_ref() != inst.config.get("binary") {
             inner.state.usage_mut(&inst).probe_supported = None;
         }
@@ -8947,6 +9081,7 @@ mod turn_directory_tests {
 
 #[cfg(test)]
 mod account_reuse_tests {
+    mod login_result_tests;
     use super::*;
     use crate::setup::{AuthState, AuthStatus};
 
@@ -9600,3 +9735,6 @@ mod own_sign_in_tests {
             .any(|l| l == "unset update"));
     }
 }
+
+#[cfg(test)]
+mod routing_view_tests;

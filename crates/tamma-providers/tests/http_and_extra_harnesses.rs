@@ -1832,3 +1832,6 @@ fn extra_harnesses_fail_closed_on_restricted_turns_before_connecting() {
 #[cfg(unix)]
 #[path = "http_and_extra_harnesses/local_catalog_tests.rs"]
 mod local_catalog_tests;
+
+#[path = "http_and_extra_harnesses/completed_responses.rs"]
+mod completed_responses;

@@ -41,6 +41,14 @@ impl Forge for LocalMergeForge {
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
         let repo = req.repo_path.as_deref().unwrap();
         let head = req.head.as_deref().unwrap();
+        // Match the real forge: materialize the sealed commit on the managed branch
+        // before merging so the next generation can safely retire that checkout.
+        let state = repo.parent().unwrap().join("state").join("worktrees");
+        let workspace = tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(state)).unwrap();
+        let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
+        workspace
+            .materialize_commit(req.worktree_id.as_deref().unwrap(), head, &tree)
+            .unwrap();
         git(repo, &["merge", "--ff-only", head]);
         Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
     }

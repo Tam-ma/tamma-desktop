@@ -2438,4 +2438,5 @@ mod tests {
         assert!(note.contains(&real_ev.display().to_string()));
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
+    mod check_results;
 }
