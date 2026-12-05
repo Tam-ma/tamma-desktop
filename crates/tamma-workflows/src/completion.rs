@@ -71,6 +71,11 @@ pub(crate) struct Check {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The work a failing check measured as still open: the unfinished plan tasks, the items
+    /// still requested, or the criteria without evidence. Empty when the check failed without
+    /// measuring the work (a test command failed, a reply could not be read).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
 }
 
 impl Check {
@@ -79,7 +84,16 @@ impl Check {
             id: id.id().to_owned(),
             ok: result.is_ok(),
             reason: result.err().map(|r| tamma_core::redact::sanitize(&r, 512)),
+            open: Vec::new(),
         }
+    }
+
+    /// The same check, naming the work it found still open when it failed.
+    pub(crate) fn with_open(mut self, open: Vec<String>) -> Self {
+        if !self.ok {
+            self.open = open;
+        }
+        self
     }
 }
 
@@ -109,9 +123,15 @@ fn plan_task_names(plan: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A request as a person reads it: its first line, quoted, or the name of the approved
-/// requirements.
+/// A request as a person reads it: its first line, quoted, the name of the approved
+/// requirements, or the step whose answer it is (answers are stored as JSON).
 fn source_label(source: &str) -> String {
+    if let Ok(Value::Object(answer)) = serde_json::from_str::<Value>(source) {
+        return match answer.get("gate").and_then(Value::as_str) {
+            Some(gate) => format!("Your {} answer", gate.replace('_', " ")),
+            None => "A recorded answer".to_owned(),
+        };
+    }
     let line = source
         .lines()
         .map(str::trim)
@@ -120,6 +140,17 @@ fn source_label(source: &str) -> String {
     match line.strip_suffix(':') {
         Some(heading) if source.starts_with("Approved requirements:") => heading.to_owned(),
         _ => format!("\"{}\"", tamma_core::redact::sanitize(line, 80)),
+    }
+}
+
+/// The plan tasks' verdict until Tamma's reply settles it. A plan document always has tasks, so
+/// no tasks means no plan is on record (a cloud run whose plan was not saved): the tasks then
+/// stay unverified, whatever the reply says.
+fn unverified_tasks(plan_tasks: &[String]) -> std::result::Result<(), String> {
+    if plan_tasks.is_empty() {
+        Err("No plan is on record for this run, so its tasks cannot be verified.".to_owned())
+    } else {
+        Err(not_verified("Tamma has not checked them yet.", plan_tasks))
     }
 }
 
@@ -166,18 +197,21 @@ fn ask_verdict(
         })
         .map(|(_, label)| label.clone())
         .collect();
-    if !unanswered.is_empty() || groups.len() != asked.len() {
+    if groups.len() != asked.len() {
         let cause = format!(
             "Tamma's completion check answered {} item lists for {} requests.",
             groups.len(),
             asked.len()
         );
-        let what = if unanswered.is_empty() {
-            asked
-        } else {
-            &unanswered
-        };
-        return (Vec::new(), Err(not_verified(&cause, what)));
+        return (Vec::new(), Err(not_verified(&cause, asked)));
+    }
+    if !unanswered.is_empty() {
+        let cause = format!(
+            "Tamma's completion check gave an empty or blank item list for {} of {} requests.",
+            unanswered.len(),
+            asked.len()
+        );
+        return (Vec::new(), Err(not_verified(&cause, &unanswered)));
     }
     let items: Vec<Item> = groups
         .into_iter()
@@ -1287,12 +1321,7 @@ impl Workflows {
             run_commands: evidence.run_commands.clone(),
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
-        checks.extend(
-            outcome
-                .checks
-                .into_iter()
-                .map(|(id, result)| Check::new(id, result)),
-        );
+        checks.extend(outcome.completion_checks());
         let mut local = outcome.evidence;
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
@@ -2326,19 +2355,18 @@ impl Workflows {
         let mut items = Vec::new();
         // Tamma's item check verifies the plan tasks and the ask. It runs only once the cheap
         // checks pass, so until then both say they were skipped, not that they failed.
-        // A failure names each task and request left unverified; a plan with no tasks has
-        // nothing to verify.
+        // A failure names each task and request left unverified.
         let skipped = || Err("Skipped until earlier checks pass.".to_owned());
         let plan_tasks = plan_task_names(&plan);
         let asked: Vec<String> = sources.iter().map(|s| source_label(s)).collect();
         let not_checked = "Tamma has not checked them yet.";
-        let mut tasks = if !cheap_checks_ok {
-            skipped()
-        } else if plan_tasks.is_empty() {
-            Ok(())
+        let mut tasks = if cheap_checks_ok {
+            unverified_tasks(&plan_tasks)
         } else {
-            Err(not_verified(not_checked, &plan_tasks))
+            skipped()
         };
+        // The plan tasks Tamma's reply said are unfinished.
+        let mut tasks_open: Vec<String> = Vec::new();
         let mut ask = if cheap_checks_ok {
             Err(not_verified(not_checked, &asked))
         } else {
@@ -2619,16 +2647,19 @@ impl Workflows {
                                     &plan_tasks,
                                 ))
                             } else {
-                                let open: Vec<&str> = plan_tasks
+                                tasks_open = plan_tasks
                                     .iter()
                                     .zip(&a.tasks)
                                     .filter(|(_, done)| !**done)
-                                    .map(|(name, _)| name.as_str())
+                                    .map(|(name, _)| name.clone())
                                     .collect();
-                                if open.is_empty() {
+                                if tasks_open.is_empty() {
                                     Ok(())
                                 } else {
-                                    Err(format!("Plan tasks not finished: {}.", open.join("; ")))
+                                    Err(format!(
+                                        "Plan tasks not finished: {}.",
+                                        tasks_open.join("; ")
+                                    ))
                                 }
                             };
                         }
@@ -2673,9 +2704,7 @@ impl Workflows {
                 answers: answers.clone(),
                 run_commands: base.run_commands.clone(),
             });
-            for (id, result) in outcome.checks {
-                gate_checks.push(Check::new(id, result));
-            }
+            gate_checks.extend(outcome.completion_checks());
             let mut local = outcome.evidence;
             local["revision"] = json!(base.revision);
             local["needs_confirmation"] = json!(base.needs_confirmation);
@@ -2701,7 +2730,7 @@ impl Workflows {
                 DoneGate::EndState,
                 check(end, "A stage was skipped or still has active work."),
             ),
-            Check::new(DoneGate::Tasks, tasks),
+            Check::new(DoneGate::Tasks, tasks).with_open(tasks_open),
             Check::new(DoneGate::Review, review),
             Check::new(DoneGate::TestsOnBase, tests),
             Check::new(DoneGate::Landed, check(landed, &landed_reason)),
@@ -2709,7 +2738,13 @@ impl Workflows {
                 DoneGate::NothingWaiting,
                 check(nothing_waiting_ok, "A user decision is still pending."),
             ),
-            Check::new(DoneGate::AskCompleted, ask),
+            Check::new(DoneGate::AskCompleted, ask).with_open(
+                items
+                    .iter()
+                    .filter(|i| !i.done)
+                    .map(|i| i.text.clone())
+                    .collect(),
+            ),
         ];
         if include_visual_verify {
             checks.push(Check::new(DoneGate::VisualVerify, visual_verify));
@@ -2773,11 +2808,67 @@ mod tests {
             "Approved requirements"
         );
         assert_eq!(source_label("Note:"), "\"Note:\"");
+        let answer =
+            json!({"gate": "user_escalation", "question": {}, "answer": {"feedback": "Keep it."}});
+        assert_eq!(
+            source_label(&answer.to_string()),
+            "Your user escalation answer"
+        );
+        assert_eq!(
+            source_label("{\"feedback\": \"Keep it.\"}"),
+            "A recorded answer"
+        );
+        assert_eq!(source_label("[1, 2]"), "\"[1, 2]\"");
         assert_eq!(not_verified("No request.", &[]), "No request.");
         assert_eq!(
             not_verified("Why.", &["A".into(), "B".into()]),
             "Why. Not verified: A; B."
         );
+    }
+
+    /// No plan on record (a cloud run whose plan was not saved) leaves the tasks unverified;
+    /// it never passes them.
+    #[test]
+    fn a_run_with_no_plan_on_record_does_not_pass_its_tasks() {
+        assert_eq!(
+            unverified_tasks(&[]),
+            Err("No plan is on record for this run, so its tasks cannot be verified.".into())
+        );
+        assert_eq!(
+            unverified_tasks(&["P1 Mutex".into()]),
+            Err("Tamma has not checked them yet. Not verified: P1 Mutex.".into())
+        );
+    }
+
+    /// Tamma's items are read only when there is one non-blank list per request; otherwise the
+    /// cause says which of the two went wrong.
+    #[test]
+    fn an_item_reply_that_does_not_fit_the_requests_says_why() {
+        let item = |text: &str, done| Item {
+            text: text.into(),
+            done,
+        };
+        let asked = ["\"A\"".to_owned(), "\"B\"".to_owned()];
+        let (items, verdict) = ask_verdict(vec![vec![item("a", true)], vec![]], &asked);
+        assert!(items.is_empty());
+        assert_eq!(
+            verdict.unwrap_err(),
+            "Tamma's completion check gave an empty or blank item list for 1 of 2 requests. Not verified: \"B\"."
+        );
+        let (_, verdict) = ask_verdict(vec![vec![item(" ", true)], vec![item("b", true)]], &asked);
+        assert_eq!(
+            verdict.unwrap_err(),
+            "Tamma's completion check gave an empty or blank item list for 1 of 2 requests. Not verified: \"A\"."
+        );
+        let (_, verdict) = ask_verdict(vec![vec![item("a", true)]], &asked);
+        assert_eq!(
+            verdict.unwrap_err(),
+            "Tamma's completion check answered 1 item lists for 2 requests. Not verified: \"A\"; \"B\"."
+        );
+        let (items, verdict) =
+            ask_verdict(vec![vec![item("a", true)], vec![item("b", false)]], &asked);
+        assert_eq!(items.len(), 2);
+        assert_eq!(verdict.unwrap_err(), "Still requested: b");
     }
 
     #[test]

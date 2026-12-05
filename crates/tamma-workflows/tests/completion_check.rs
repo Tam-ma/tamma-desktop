@@ -2644,6 +2644,167 @@ fn a_repair_round_that_changed_nothing_is_not_started_again() {
     assert_eq!(fixes(&h), 2);
 }
 
+/// Tamma's completion replies in turn, each an all-done reply with one part changed; the last
+/// one repeats.
+#[derive(Debug)]
+struct ScriptedChat {
+    edits: Vec<ReplyEdit>,
+    calls: Mutex<usize>,
+}
+
+impl ChatModel for ScriptedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut calls = self.calls.lock().unwrap();
+        let edit = self.edits[(*calls).min(self.edits.len() - 1)];
+        *calls += 1;
+        EditedChat(edit).reply(req)
+    }
+}
+
+/// A repair round that changed the open work (fewer tasks open, another task open, or another
+/// check failing) is not held as having changed nothing: "Check again" starts another round.
+#[test]
+fn a_repair_round_that_changed_the_open_work_is_not_held() {
+    let both_open: ReplyEdit = |b| b["tasks"] = json!([false, false]);
+    let p1_open: ReplyEdit = |b| b["tasks"] = json!([false, true]);
+    let p2_open: ReplyEdit = |b| b["tasks"] = json!([true, false]);
+    let item_open: ReplyEdit = |b| {
+        b["sources"][0]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"text": "Keep the RangeError", "done": false}));
+    };
+    for (change, first, second, failed, open) in [
+        (
+            "fewer tasks open",
+            both_open,
+            p2_open,
+            "tasks",
+            "P2 Backoff",
+        ),
+        ("another task open", p2_open, p1_open, "tasks", "P1 Mutex"),
+        (
+            "another check failing",
+            p2_open,
+            item_open,
+            "ask_completed",
+            "Keep the RangeError",
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(ScriptedChat {
+            edits: vec![first, second],
+            calls: Mutex::new(0),
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.implementer.on(
+            ImplementPhase::Fix,
+            &[("src/backoff.rs", "pub fn backoff() {}\n")],
+        );
+        h.runner.outcomes(&[true; 40]);
+        let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        let id = first["workflow_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            first["escalation"]["failed_checks"],
+            json!(["tasks"]),
+            "{change}: {first}"
+        );
+        let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+
+        // "Check again" starts a repair round; it ends with different work open.
+        let card = common::pending_task(&wf, &id);
+        common::respond(&wf, &card, "request_revision", json!({}));
+        let after = common::status(&wf, &id);
+        assert_eq!(fixing(&h), 1, "{change}");
+        assert_eq!(after["status"], "escalated", "{change}: {after}");
+        assert_eq!(
+            after["escalation"]["message"],
+            format!("Not done: {failed}"),
+            "{change}"
+        );
+        let card = common::pending_task(&wf, &id);
+        let summary = card["summary"].as_str().unwrap();
+        assert!(!summary.contains("changed nothing"), "{change}: {summary}");
+        assert!(summary.contains(open), "{change}: {summary}");
+
+        // So "Check again" starts another round.
+        common::respond(&wf, &card, "request_revision", json!({}));
+        assert_eq!(fixing(&h), 2, "{change}: no second repair round");
+    }
+}
+
+/// The v0.1.42 gridcalc-sort run's shape: approved requirements with an acceptance criterion,
+/// a test named for it, a plan of two tasks, and every completion reply in a ```json fence.
+/// The landed run is verified and finishes.
+#[test]
+fn a_landed_run_with_evidenced_criteria_and_fenced_replies_reaches_completed() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(FencedChat {
+        inner: CompletionChat::all_done(),
+        preamble: "Here is the completion check:\n",
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/sort.rs",
+            "#[test]\nfn ac1_sort_labels() { assert_eq!(true, true); }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Add sort controls.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, max_rounds,
+            started_at_ms, updated_at_ms)
+         VALUES ('req-sort', 'adl.requirements', 'local', 'shop', 'orc:shop', 't', 'chat',
+            'completed', 'done', 'approve', 'none', 3, 0, 0);
+         INSERT INTO requirements_data (run_id, request, document)
+         VALUES ('req-sort', 'sort', '## Acceptance criteria
+
+         - AC-1: The Sort A to Z button has data-testid=sort-a-to-z.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, json!({"state": "accepted", "run_id": "req-sort", "engine": "local"}).to_string()],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for _ in 0..8 {
+        let task = common::pending_task(&wf, id);
+        if task.is_null() || task["subject"]["kind"] == "not_done" {
+            break;
+        }
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let after = common::status(&wf, id);
+    let check = &after["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(after["status"], "completed", "{after}");
+    for id in ["tasks", "ask_completed", "acceptance"] {
+        let c = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("no {id} check: {check}"));
+        assert_eq!(c["ok"], true, "{c}");
+    }
+    let evidence = &after["outputs"]["done_evidence"];
+    assert_eq!(evidence["criteria"][0]["id"], "AC-1", "{evidence}");
+    assert_eq!(evidence["criteria"][0]["evidence"], "test", "{evidence}");
+}
+
 /// Tamma's all-done reply with one part changed.
 #[derive(Debug)]
 struct EditedChat(fn(&mut Value));
@@ -2674,7 +2835,7 @@ fn a_reply_short_of_tasks_or_requests_names_what_it_left_out() {
         (
             |b| b["sources"][0] = json!([]),
             "ask_completed",
-            "Tamma's completion check answered 1 item lists for 1 requests. Not verified: \"Fix pageCount.\".",
+            "Tamma's completion check gave an empty or blank item list for 1 of 1 requests. Not verified: \"Fix pageCount.\".",
         ),
         (
             |b| {
