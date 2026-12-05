@@ -1539,7 +1539,14 @@ export class DaemonStore {
     }
     const docId = current?.documentId;
     if (!current || !docId) return null;
+    const epoch = this.epoch;
+    const live = this.state.live;
     const raw = await this.request("daemon_call", { op: { op: "document_get", document_id: docId } });
+    if (epoch !== this.epoch || live !== this.state.live) return null;
+    // The decision may have been answered or revised while the document was loading.
+    current = this.state.decisions.find((d) => d.id === decisionId);
+    if (!current || current.documentId !== docId) return null;
+    if (current.documentBody) return current.documentBody;
     const env = obj(obj(raw)["envelope"]);
     const body = env["body"];
     if (!body || typeof body !== "object" || Array.isArray(body)) return null;

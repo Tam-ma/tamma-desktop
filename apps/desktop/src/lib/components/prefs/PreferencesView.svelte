@@ -18,12 +18,15 @@
       loaded = true;
     }).catch(() => {});
   });
-  async function setBackground(value: boolean): Promise<void> {
+  async function setBackground(checkbox: HTMLInputElement): Promise<void> {
     loaded = false;
     try {
-      keepRunning = await daemon.request("set_close_behavior", {behavior: value ? "background" : "quit"}) === "background";
+      keepRunning = await daemon.request("set_close_behavior", {behavior: checkbox.checked ? "background" : "quit"}) === "background";
     } catch { ui.notice = {level: "error", message: i18n.t("app.settingError")}; }
-    finally { loaded = true; }
+    finally {
+      checkbox.checked = keepRunning;
+      loaded = true;
+    }
   }
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
@@ -72,7 +75,7 @@
   {#if !showNotifications}
   {#if showWindow && daemon.connection.native}
     <label class="card flex cursor-pointer items-center gap-3 p-4 text-[13px] font-medium">
-      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget)} />
       {i18n.t("app.keepOnClose")}
     </label>
   {/if}
