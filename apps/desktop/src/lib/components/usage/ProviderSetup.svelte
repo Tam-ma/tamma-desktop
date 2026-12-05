@@ -31,11 +31,17 @@
 
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+  // Set once the view is gone: a reply still in flight must not start another poll.
+  let destroyed = false;
+
   function stopPolling(): void {
     if (timer !== null) clearTimeout(timer);
     timer = null;
   }
-  onDestroy(stopPolling);
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
+  });
   onMount(() => { if (initialLogin) void signIn(); });
 
   async function check(): Promise<void> {
@@ -59,12 +65,13 @@
       openedFor = view.loginId;
       void openGooglePage(view.verificationUri);
     }
-    if (view?.status === "pending") timer = setTimeout(() => void poll(view.loginId), pollMs);
+    if (view?.status === "pending" && !destroyed) timer = setTimeout(() => void poll(view.loginId), pollMs);
   }
 
   async function poll(loginId: string): Promise<void> {
     try {
       const raw = await daemon.request("daemon_call", { op: { op: "provider_login_status", login_id: loginId } });
+      if (destroyed) return;
       const view = normalizeLogin((raw as Record<string, unknown>)["login"]);
       track(view);
       if (view && view.status !== "pending") await check();
