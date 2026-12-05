@@ -285,14 +285,47 @@ async fn restart_replaces_the_owned_process_and_keeps_its_committed_events() {
         let mut raw = String::new();
         std::io::stdin().take(512).read_to_string(&mut raw).unwrap();
         let secret = tammad::UserSessionSecret::from_raw(&raw).unwrap();
-        let mut config = tammad::DaemonConfig::new(tamma_core::StateRoot::open(&home).unwrap())
-            .with_user_session_secret(Some(secret))
-            .with_desktop_child(true);
-        config.inject_tamma_mcp = false;
-        let daemon = tammad::start(config).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(60), daemon.wait())
-            .await
-            .expect("test sidecar was not drained");
+        // Serve the real store and protocol as soon as the endpoint is published.
+        // Full daemon startup also initializes provider discovery and OS integrations.
+        use tammad::ipc::router::{serve_connection, ServerState};
+        use tammad::ipc::transport::Listener;
+        use tammad::lock::{InstanceLock, PidInfo};
+        let root = tamma_core::StateRoot::open(&home).unwrap();
+        let mut lock = InstanceLock::acquire(&root).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut listener = Listener::bind(&root).unwrap();
+        let mut state = ServerState::new(store, root, Default::default(), Duration::from_secs(5));
+        state.user_session_secret = secret;
+        state.desktop_child = true;
+        let state = Arc::new(state);
+        let info = PidInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol: tamma_core::PROTOCOL_VERSION,
+            endpoint: listener.endpoint().to_owned(),
+            store_id: state.store.store_id().to_owned(),
+            started_at: tamma_core::now_rfc3339(),
+        };
+        lock.publish(&info).unwrap();
+        let mut connections = tokio::task::JoinSet::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(60));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("test sidecar was not drained"),
+                _ = state.shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (stream, peer) = accepted.unwrap();
+                    connections.spawn(serve_connection(state.clone(), stream, peer));
+                }
+            }
+        }
+        while let Some(done) = connections.join_next().await {
+            done.unwrap();
+        }
+        state.store.shutdown();
+        listener.cleanup();
+        lock.release();
         return;
     }
     let temp = tempfile::tempdir_in("/tmp").unwrap();

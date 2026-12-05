@@ -5219,6 +5219,7 @@ dependencies = [
  "tamma-core",
  "tamma-decide",
  "tamma-providers",
+ "tamma-store",
  "tamma-workflows",
  "tammad",
  "tauri",

@@ -84,8 +84,8 @@ fn program_files_tools_reach_settings_when_windows_path_is_empty() {
         assert_eq!(row.id, *id);
         assert!(row.installed);
         assert_eq!(
-            row.binary_path.unwrap(),
-            base.join(rel).display().to_string()
+            std::path::PathBuf::from(row.binary_path.unwrap()),
+            base.join(rel)
         );
         assert!(row.searched.is_empty());
     }
