@@ -131,6 +131,7 @@ pub struct ScriptedAccount {
     instance_id: String,
     script: Mutex<Script>,
     during_call: DuringCall,
+    during_auth: DuringCall,
 }
 
 fn default_caps() -> Capabilities {
@@ -160,6 +161,7 @@ impl ScriptedAccount {
         ScriptedAccount {
             instance_id: instance_id.to_owned(),
             during_call: DuringCall::default(),
+            during_auth: DuringCall::default(),
             script: Mutex::new(Script {
                 capabilities: default_caps(),
                 turn_queue: VecDeque::new(),
@@ -193,6 +195,11 @@ impl ScriptedAccount {
     /// (before it answers).
     pub fn during_next_call(&self, f: impl FnOnce() + Send + 'static) {
         *self.during_call.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
+    }
+
+    /// Runs `f` while the next sign-in check is out (before it answers).
+    pub fn during_next_auth_check(&self, f: impl FnOnce() + Send + 'static) {
+        *self.during_auth.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
     }
 
     /// Queues an error for the next turn.
@@ -390,6 +397,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn auth_status(&self, _ctx: &DriverContext) -> AuthStatus {
+        self.account.during_auth.run();
         self.account
             .lock()
             .auth
