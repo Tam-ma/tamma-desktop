@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use std::path::Path;
 use tamma_sensitive_paths::{classify, collapse_root, gitignore_rules, Category, Match, ENTRIES};
 

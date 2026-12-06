@@ -15,6 +15,7 @@
 //! * **Never bootstraps.** The server attaches to a running daemon only; it never spawns one.
 //!
 //! [Model Context Protocol]: https://modelcontextprotocol.io
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};

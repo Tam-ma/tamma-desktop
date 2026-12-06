@@ -1,4 +1,5 @@
 //! Restart and settings failures are visible to the callers that can correct them.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

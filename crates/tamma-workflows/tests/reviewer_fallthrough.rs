@@ -1,6 +1,7 @@
 //! A plan review whose first ranked reviewer fails (the upstream says the model is
 //! unavailable) goes on with the next reviewer, through the workflow's own agent port; the
 //! review fails only when no reviewer is left, and then says so.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

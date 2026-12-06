@@ -2,6 +2,7 @@
 //! project is added and when the daemon opens its projects, removed with the project, and
 //! switched off or on (globally or per project) only by the person. Answers, events and logs
 //! never carry a path or a file name.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

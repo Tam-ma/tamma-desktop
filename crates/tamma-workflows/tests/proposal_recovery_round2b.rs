@@ -1,4 +1,5 @@
 //! A saved proposal may be opened, approved, or corrected after restart.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use rusqlite::{params, Connection};

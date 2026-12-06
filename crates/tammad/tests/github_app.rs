@@ -2,6 +2,7 @@
 //! code, the project's repository id read with the user's GitHub sign-in (fake GitHub), the
 //! repository bound and unbound as the project is added and removed, events acknowledged,
 //! and only numbers ever reaching the gateway.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

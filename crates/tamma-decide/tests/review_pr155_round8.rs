@@ -3,6 +3,7 @@
 //! `xcrun simctl` path/setting checks (H5), `kubectl` secret reads (H6), recursive search over
 //! secret files (M1), `ls -LR` symlink walk (M2), `PWD`/`HOME`/`CDPATH` taint (LOW), and
 //! over-raise asserts.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

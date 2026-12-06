@@ -1,4 +1,5 @@
 //! Per-project worktree setup: runs once on create, in the background, with a clean env.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};

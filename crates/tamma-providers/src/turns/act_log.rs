@@ -334,7 +334,7 @@ impl LiveTurn {
             body.insert("dropped".into(), json!(dropped));
         }
         // What a reader fills back in ([`act::envelope`]) isn't stored.
-        act::slim(event_type, &mut body, self.act_thread());
+        act::slim(event_type, &mut body, Some(self.act_thread()));
         let event = ProviderEvent::new(event_type, Value::Object(body))
             .tag(act::TAG_THREAD, self.act_thread());
         (self.store)(event);
@@ -943,8 +943,9 @@ fn change_event(
             m.insert("from".into(), optional_name(&from));
             m.insert("to".into(), optional_name(&to));
             m.insert("sha".into(), json!(sha));
-            // No action id names a switch to an existing branch: the tool call's own stands.
-            (act::GIT_BRANCH_SWITCHED, None)
+            // HEAD moved to another branch or commit (`git.switch.ref`). A branch made in the
+            // same call is its own `ACT.GIT.BRANCH_CREATED`.
+            (act::GIT_BRANCH_SWITCHED, Some("git.switch.ref"))
         }
         RepoChange::Merged {
             branch,

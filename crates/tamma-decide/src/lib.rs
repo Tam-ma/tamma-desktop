@@ -1,5 +1,6 @@
 //! Typed, batched orchestration decisions. Call synchronous engines on a blocking worker.
 //! Governance and the interpretation of answers belong to the decision point's caller.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Debug, time::Duration};

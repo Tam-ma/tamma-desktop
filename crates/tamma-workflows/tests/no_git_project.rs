@@ -1,6 +1,7 @@
 //! A project folder without Git has no Git features: Tamma never makes a repository in it,
 //! chat with it needs no Git identity, and a coding run (which needs Git) is refused plainly
 //! up front instead of failing halfway.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

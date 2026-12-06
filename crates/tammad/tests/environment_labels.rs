@@ -1,4 +1,5 @@
 //! Environment labels written by Desktop feed the daemon's access-floor resolver.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 
