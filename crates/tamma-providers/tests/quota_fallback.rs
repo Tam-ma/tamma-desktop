@@ -1194,6 +1194,44 @@ fn the_first_quota_error_marks_the_account_out_even_on_an_uncertain_turn() {
     assert_eq!(rig.turns("a"), 1, "the used-up account got no second turn");
 }
 
+/// With no tools allowed, output tokens and no text is a silent reply, not a tool call: the
+/// model spent its budget on hidden reasoning, or the reply was cut off or filtered. The turn
+/// fails over like any other empty reply.
+#[test]
+fn a_silent_reply_with_no_tools_allowed_fails_over() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(
+            json!({"instance_id": "codex-b", "driver": "codex", "models": ["m"]}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"},
+            "entries": [{"instance_id": "a", "model": "m"}, {"instance_id": "codex-b", "model": "m"}],
+        }})))
+        .unwrap();
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "usage": {"input_tokens": 120, "output_tokens": 500, "reasoning_tokens": 500}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({"role": "reviewer", "workflow_id": "wf-silent",
+                              "input": "Review this.", "allowed_tools": []})))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "codex-b", "{r}");
+    assert_eq!(r["attempts"][0]["outcome"], "failed", "{r}");
+    assert_eq!(
+        r["attempts"][0]["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+}
+
 /// A reply that is only a tool call never fails: a turn that ran tools and then said nothing,
 /// or one whose model spent output tokens on a reply with no text (its tool calls), completes
 /// on the account it ran on.

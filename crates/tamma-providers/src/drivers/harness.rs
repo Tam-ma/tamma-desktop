@@ -172,6 +172,18 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// Whether lowercase `t` names a quota as a word ("quota", "quotas", "insufficient_quota"), not
+/// inside another word ("quotation", a `quotaincrease` link).
+fn names_quota(t: &str) -> bool {
+    t.match_indices("quota").any(|(i, _)| {
+        let before = t[..i].chars().next_back();
+        let rest = &t[i + "quota".len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        !before.is_some_and(char::is_alphanumeric)
+            && !rest.chars().next().is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
@@ -187,12 +199,12 @@ pub fn classify_text(text: &str) -> ProviderError {
             "session limit",
             "hour limit",
             "credit",
-            "quota",
             "out of usage",
             "out of extra usage",
         ]
         .iter()
-        .any(|plan| t.contains(plan));
+        .any(|plan| t.contains(plan))
+        && !names_quota(&t);
     // Context overflow first: "You've hit your context limit" is not a plan limit.
     let kind = if t.contains("prompt is too long")
         || t.contains("context length")
@@ -211,7 +223,7 @@ pub fn classify_text(text: &str) -> ProviderError {
         || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
         || t.contains("out of extra usage")
         || t.contains("out of usage")
-        || t.contains("quota")
+        || names_quota(&t)
         || t.contains("out of credits")
         || t.contains("credit balance")
     {
@@ -847,6 +859,52 @@ mod tests {
                 "{rate_limited}"
             );
         }
+        // Each plan term alone turns "Rate limit reached for …" into a used-up plan.
+        for term in [
+            "usage limit",
+            "daily limit",
+            "weekly limit",
+            "monthly",
+            "session limit",
+            "hour limit",
+            "credit",
+            "quota",
+            "out of usage",
+            "out of extra usage",
+        ] {
+            let text = format!("Rate limit reached for gpt-x in organization org-1: {term}");
+            assert_eq!(
+                classify_text(&text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+        // "quota" counts only as a word.
+        for rate_limited in [
+            "Rate limit reached for gpt-x; see https://platform.example/quotaincrease",
+            "Rate limit reached for gpt-x while drafting the quotation",
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
+        for used_up in [
+            "You exceeded your current quota",
+            "insufficient_quota",
+            "All quotas used",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
+        assert_ne!(
+            classify_text("The quotation service failed").kind,
+            ErrorKind::QuotaExhausted
+        );
         for used_up in [
             "Rate limit reached for gpt-x: weekly limit reached",
             "ERROR: Rate limit reached for org-1: monthly credit limit reached",

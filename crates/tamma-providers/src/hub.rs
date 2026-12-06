@@ -1598,7 +1598,8 @@ fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// A reply with no content, as an out-of-quota agent may return in place of an error: once
-/// invisible characters (zero-width, direction marks, soft hyphens), bare code-fence lines
+/// invisible characters (zero-width, direction marks and isolates, soft hyphens, invisible
+/// operators, Hangul and Braille blanks), bare code-fence lines
 /// (a fence marker with at most a language tag) and empty `<think>`/`<thinking>` blocks are
 /// taken out, nothing but whitespace, or a JSON value with nothing to read ([`blank`]). A
 /// fenced block holding only whitespace is empty too: the fences are all it says.
@@ -1608,14 +1609,20 @@ fn contentless(output: &str) -> bool {
         .filter(|c| {
             !matches!(
                 c,
-                '\u{200B}'
-                    | '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{200E}'
-                    | '\u{2060}'
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
                     | '\u{FEFF}'
                     | '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
                     | '\u{180E}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{FFA0}'
             )
         })
         .collect();
@@ -1666,30 +1673,36 @@ fn bare_fence(line: &str) -> bool {
 }
 
 /// A JSON value with nothing to read: null, a blank string, or a list of such, in any
-/// nesting. An object has nothing to read only when it is `{}` or a text holder whose text is
-/// blank (`{"text": ""}`, `{"result": ""}`, `[{"type": "text", "text": ""}]`): a field set to
-/// `null` or `[]` is a structured answer of "none" (a review's `{"verdict": null, "findings":
-/// []}`), and any other field (`{"type": "bug"}`) says something, so the caller reads it.
+/// nesting. A bare `null` or `[]` reply says nothing (no question was named), unlike a field
+/// set to them. An object has nothing to read only when it is `{}` or a text holder whose
+/// text is blank (`{"text": ""}`, `{"result": null}`, `{"content": []}`, `[{"type": "text",
+/// "text": ""}]`): any other field set to `null` or `[]` is a structured answer of "none" (a
+/// review's `{"verdict": null, "findings": []}`), and any other field (`{"type": "bug"}`)
+/// says something, so the caller reads it.
 fn blank(v: &Value) -> bool {
     match v {
         Value::Null => true,
         Value::String(t) => t.trim().is_empty(),
         Value::Array(a) => a.iter().all(blank),
         Value::Object(m) => {
-            let part = m.contains_key("text") || m.contains_key("content");
+            let part = m.contains_key("text")
+                || m.contains_key("content")
+                || m.get("type").is_some_and(|t| t == "text");
             m.iter()
-                .all(|(k, v)| (part && k == "type") || blank_field(v))
+                .all(|(k, v)| (part && k == "type") || blank_field(k, v))
         }
         Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
-/// An object's field with nothing to read: a blank string, or a non-empty list or an object
-/// of nothing to read. `null` and `[]` are an answer of "none".
-fn blank_field(v: &Value) -> bool {
+/// An object's field `key` with nothing to read: a blank string, or a list or an object of
+/// nothing to read. `null` and `[]` are an answer of "none", except in a text holder (`text`,
+/// `content`, `result`), where they are text that is not there.
+fn blank_field(key: &str, v: &Value) -> bool {
+    let holder = matches!(key, "text" | "content" | "result");
     match v {
-        Value::Array(a) => !a.is_empty() && a.iter().all(blank),
-        Value::Null => false,
+        Value::Array(a) if a.is_empty() => holder,
+        Value::Null => holder,
         other => blank(other),
     }
 }
@@ -7634,12 +7647,16 @@ impl ProviderHub {
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
-            // A reply that is only a tool call never fails: the turn ran tools, or the model
-            // spent output tokens on a reply with no text (its tool calls), so its work is in
-            // the files or the calls.
+            // A reply that is only a tool call never fails: the turn ran tools, or, on a turn
+            // that may use tools, the model spent output tokens on a reply with no text (its
+            // tool calls). With no tools allowed, output tokens and no text is a silent reply
+            // (the budget went to hidden reasoning, or the reply was cut off or filtered).
+            let tools_allowed = spec.allowed_tools.as_deref() != Some(&[]);
             let empty_reply = !tool_activity
                 && matches!(&result, Ok(outcome) if contentless(&outcome.output)
-                    && !(outcome.output.trim().is_empty() && outcome.usage.output_tokens > 0));
+                    && !(tools_allowed
+                        && outcome.output.trim().is_empty()
+                        && outcome.usage.output_tokens > 0));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(

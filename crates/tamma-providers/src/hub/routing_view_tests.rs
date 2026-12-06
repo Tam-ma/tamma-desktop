@@ -325,6 +325,17 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "<thinking>\n</thinking>",
         "<Thinking> </Thinking><think></think>",
         "\u{200E}\u{00AD}\u{180E}",
+        "\u{200F}\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2066}\u{2067}\u{2068}\u{2069}\u{2061}\u{2062}\u{2063}\u{2064}",
+        "\u{034F}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}",
+        // Text holders with no text in them.
+        "{\"content\":[]}",
+        "[{\"content\":[]}]",
+        "{\"result\":{\"content\":[]}}",
+        "{\"text\":null}",
+        "{\"result\":null}",
+        "{\"content\":null,\"type\":\"text\"}",
+        "{\"type\":\"text\"}",
         "{\"result\":{\"text\":\" \"}}",
     ] {
         assert!(contentless(empty), "{empty:?} has nothing to read");
