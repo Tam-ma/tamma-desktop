@@ -524,3 +524,24 @@ fn performance_stress_generators_finish_quickly() {
         });
     }
 }
+
+#[test]
+fn a_glob_that_matches_nothing_in_a_big_directory_exhausts_the_path_evaluation_budget() {
+    // Each non-matching entry costs one evaluation, no expanded path: only the 2,048-evaluation
+    // budget can stop this (the glob bomb above stops at the 512-path one first).
+    let decide = |entries: usize| {
+        let tmp = Tmp::new("eval-budget");
+        let run = tmp.p().join("run");
+        std::fs::create_dir_all(run.join("big")).unwrap();
+        for i in 0..entries {
+            std::fs::write(run.join(format!("big/f{i}")), "x").unwrap();
+        }
+        let c = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir(&tmp.p().join("home"))
+            .with_log_fallbacks(false);
+        bash_with(&c, "cat big/z*")
+    };
+    assert_eq!(decide(100), ("fs.read".to_owned(), 1));
+    assert_eq!(decide(1_000), ("unknown".to_owned(), 101));
+}

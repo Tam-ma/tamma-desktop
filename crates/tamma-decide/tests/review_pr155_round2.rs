@@ -545,12 +545,15 @@ fn sibling_parts(n: usize) -> usize {
 #[test]
 fn the_large_sibling_size_still_does_per_sibling_work() {
     let large = SIBLINGS * scaling::GROWTH;
-    assert!(
-        sibling_parts(large) > sibling_parts(SIBLINGS),
-        "{large} siblings decided {} parts, {SIBLINGS} decided {}: the larger size is past a cap",
-        sibling_parts(large),
-        sibling_parts(SIBLINGS)
-    );
+    // Every sibling is decided, plus the command around them: a cap that cut the larger
+    // size short would decide fewer.
+    for n in [SIBLINGS, large] {
+        assert_eq!(
+            sibling_parts(n),
+            n + 1,
+            "{n} siblings: a cap cut the decided parts short"
+        );
+    }
 }
 
 #[test]
