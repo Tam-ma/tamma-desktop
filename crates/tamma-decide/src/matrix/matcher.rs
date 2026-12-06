@@ -193,6 +193,9 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier segment in the same compound command set `npm_config_global` (or
+    /// `npm_config_location=global`), so a later `npm i x` installs for the whole computer.
+    npm_global_env: bool,
     /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
     /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
     /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
@@ -243,6 +246,7 @@ impl Default for MatchContext {
             net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
+            npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
@@ -8071,6 +8075,31 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     else {
         return;
     };
+    // `export npm_config_global=true; npm i x` (or a bare assignment, or `&&`): every later npm
+    // install in this command installs for the whole computer.
+    let declares = matches!(
+        cmd0,
+        "export" | "declare" | "typeset" | "local" | "readonly"
+    );
+    let assigned = stripped
+        .env_assignments
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            stripped
+                .argv
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    (*i == 0 && stripped.argv.len() == 1)
+                        || (*i > 0 && declares && !a.starts_with('-'))
+                })
+                .filter_map(|(_, a)| split_env_assignment(a)),
+        )
+        .any(|(k, v)| npm_env_global(k, v));
+    if assigned {
+        current_ctx.npm_global_env = true;
+    }
     // LOW: Any assignment to `PWD`, `OLDPWD`, `HOME`, or `CDPATH` (bare `PWD=...`, `export`,
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
@@ -14270,7 +14299,7 @@ fn classify_bash_segment(
     //   anywhere or in a cluster, `--global`, `--location=global`, `npm -g install`,
     //   `npm_config_global=true npm i`, `pnpm add -g`, `bun add -g`, `yarn global add`)
     //   -> `system.package.install` (90), never the run folder's `deps.add`.
-    if installs_globally(cmd0, argv, &stripped.env_assignments) {
+    if installs_globally(cmd0, argv, &stripped.env_assignments, ctx.npm_global_env) {
         if let Some(act) = matrix.action_by_id("system.package.install") {
             let level = matrix
                 .effective_level_with(&act.id, resolver)
@@ -14587,45 +14616,77 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
 }
 
 /// Whether a JavaScript package manager installs packages for the whole computer:
-/// - `npm` with an install subcommand (or one of npm's spellings of it) and `-g` (alone or in a
-///   short-flag cluster such as `-gD`), `--global`, `--location=global` anywhere, or with
-///   `npm_config_global` / `npm_config_location=global` set in its environment;
-/// - `pnpm` / `bun` `add`, `install` or `i` with `-g` (or a cluster with it) or `--global`, and
-///   `pnpm` with that same environment (it reads `npm_config_*` as npm does);
+/// - `npm` with an install subcommand (or one of npm's spellings of it, `update`/`up` and
+///   `install-test`/`it` included) and `-g` (alone, as `-g=true`, or in a short-flag cluster
+///   such as `-gD`), `--global`, `--location=global` anywhere, or with `npm_config_global` /
+///   `npm_config_location=global` set in its environment or by an earlier part of the command
+///   (`earlier_global_env`);
+/// - `pnpm` / `bun` `add`, `install` or `i` with the same flags, and `pnpm` with that same
+///   environment (it reads `npm_config_*` as npm does);
 /// - `yarn global add`.
-fn installs_globally(cmd0: &str, argv: &[String], env: &[(String, String)]) -> bool {
+fn installs_globally(
+    cmd0: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    earlier_global_env: bool,
+) -> bool {
     const NPM_INSTALL: &[&str] = &[
-        "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal",
-        "isntall", "add",
+        "install",
+        "i",
+        "in",
+        "ins",
+        "inst",
+        "insta",
+        "instal",
+        "isnt",
+        "isnta",
+        "isntal",
+        "isntall",
+        "add",
+        "update",
+        "up",
+        "upgrade",
+        "udpate",
+        "install-test",
+        "it",
     ];
     let args = argv.get(1..).unwrap_or_default();
     let has = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
-    let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "0");
     let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
         "--global" | "--location=global" => true,
         "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
-        a => match a.strip_prefix("--global=") {
-            Some(v) => !off(v),
+        a => match a
+            .strip_prefix("--global=")
+            .or_else(|| a.strip_prefix("-g="))
+        {
+            // nopt reads `-g=true` as `-g true`.
+            Some(v) => !npm_value_off(v),
             // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
             None => a.strip_prefix('-').is_some_and(|c| {
                 !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
             }),
         },
     });
-    let env_global = || {
-        env.iter()
-            .any(|(k, v)| match k.to_ascii_lowercase().as_str() {
-                "npm_config_global" => !off(v),
-                "npm_config_location" => v.eq_ignore_ascii_case("global"),
-                _ => false,
-            })
-    };
+    let env_global = || earlier_global_env || env.iter().any(|(k, v)| npm_env_global(k, v));
     match cmd0 {
         "npm" => has(NPM_INSTALL) && (flag || env_global()),
-        // pnpm reads `npm_config_*` from its environment as npm does.
         "pnpm" => has(&["add", "install", "i"]) && (flag || env_global()),
         "bun" => has(&["add", "install", "i"]) && flag,
         "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
+        _ => false,
+    }
+}
+
+/// An npm setting value that turns a flag off (`""`, `false`, `0`).
+fn npm_value_off(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "0")
+}
+
+/// Whether an environment assignment makes npm install for the whole computer.
+fn npm_env_global(key: &str, value: &str) -> bool {
+    match key.to_ascii_lowercase().as_str() {
+        "npm_config_global" => !npm_value_off(value),
+        "npm_config_location" => value.eq_ignore_ascii_case("global"),
         _ => false,
     }
 }

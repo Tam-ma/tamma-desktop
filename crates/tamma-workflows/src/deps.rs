@@ -31,6 +31,22 @@ pub enum StepClass {
     TestOrRun,
 }
 
+/// The gate once an install the policy allowed (or the person approved) has run: the step
+/// proceeds when there is nothing left to install (installed, not needed, no lockfile to install
+/// from, or no dependencies at all), stops as declined when it was skipped, and fails otherwise.
+fn gate_after_install(outcome: DepsOutcome) -> DepsGate {
+    match outcome {
+        DepsOutcome::Ready
+        | DepsOutcome::NotNeeded
+        | DepsOutcome::NoLockfile
+        | DepsOutcome::None => DepsGate::Proceed,
+        DepsOutcome::Skipped => DepsGate::Declined,
+        DepsOutcome::Failed | DepsOutcome::Pending => {
+            DepsGate::Failed("Worktree dependency install failed.".into())
+        }
+    }
+}
+
 /// Outcome of checking worktree dependencies before a step runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepsGate {
@@ -248,16 +264,7 @@ impl Workflows {
                         .map_err(git_err)?
                     {
                         DepsInstallRun::Completed(done) => {
-                            return match done.outcome {
-                                DepsOutcome::Ready
-                                | DepsOutcome::NotNeeded
-                                | DepsOutcome::NoLockfile
-                                | DepsOutcome::None => Ok(DepsGate::Proceed),
-                                DepsOutcome::Skipped => Ok(DepsGate::Declined),
-                                _ => Ok(DepsGate::Failed(
-                                    "Worktree dependency install failed.".into(),
-                                )),
-                            };
+                            return Ok(gate_after_install(done.outcome));
                         }
                         DepsInstallRun::PlanChanged(updated) => {
                             // Inputs changed before spawn: re-evaluate policy on the new plan.
@@ -336,16 +343,7 @@ impl Workflows {
                         .map_err(git_err)?
                     {
                         DepsInstallRun::Completed(done) => {
-                            return match done.outcome {
-                                DepsOutcome::Ready
-                                | DepsOutcome::NotNeeded
-                                | DepsOutcome::NoLockfile
-                                | DepsOutcome::None => Ok(DepsGate::Proceed),
-                                DepsOutcome::Skipped => Ok(DepsGate::Declined),
-                                _ => Ok(DepsGate::Failed(
-                                    "Worktree dependency install failed.".into(),
-                                )),
-                            };
+                            return Ok(gate_after_install(done.outcome));
                         }
                         DepsInstallRun::PlanChanged(updated) => {
                             // Live files changed after the human approved the earlier plan:
@@ -541,5 +539,27 @@ impl Workflows {
             }
         }
         self.ensure_deps_ready_for_exec(worktree_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_install_that_ran_lets_the_step_go_on_only_when_nothing_is_left_to_install() {
+        let failed = DepsGate::Failed("Worktree dependency install failed.".into());
+        for (outcome, gate) in [
+            (DepsOutcome::Ready, DepsGate::Proceed),
+            (DepsOutcome::NotNeeded, DepsGate::Proceed),
+            // A package.json with dependencies and no lockfile: nothing to install from.
+            (DepsOutcome::NoLockfile, DepsGate::Proceed),
+            (DepsOutcome::None, DepsGate::Proceed),
+            (DepsOutcome::Skipped, DepsGate::Declined),
+            (DepsOutcome::Failed, failed.clone()),
+            (DepsOutcome::Pending, failed.clone()),
+        ] {
+            assert_eq!(gate_after_install(outcome), gate, "{}", outcome.as_str());
+        }
     }
 }

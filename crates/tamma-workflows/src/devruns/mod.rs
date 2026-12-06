@@ -385,7 +385,7 @@ impl DevBackend for LocalBackend {
                 let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        Self::advance_debug(&s.apply_human(Some(choice)))
+                        Self::advance_debug(&s.apply_human(Some(choice), answer))
                     }
                     _ => Self::advance_debug(&s),
                 }

@@ -73,6 +73,9 @@ pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_NO_REPRO: &str = "no_repro";
+/// The longest guidance kept from the person's answer.
+const MAX_GUIDANCE_CHARS: usize = 2000;
+
 /// The reason code of the wait a stage stops at after the same result in a row.
 pub const REPEATING: &str = "repeating";
 /// Stop the run (at a [`REPEATING`] wait).
@@ -353,6 +356,11 @@ pub struct State {
     /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
     pub tools: missing_tool::Answered,
+    /// What the person said to do instead ("Use an alternative" at a missing program, "Try
+    /// again with my guidance" at a repeating result): the stage's next turns read it, until
+    /// the run moves to another stage.
+    #[serde(default)]
+    pub guidance: Option<String>,
 }
 
 impl State {
@@ -402,6 +410,7 @@ impl State {
             steps_base: 0,
             answered_result: None,
             tools: missing_tool::Answered::default(),
+            guidance: None,
         }
     }
 
@@ -637,7 +646,9 @@ impl State {
     }
 
     /// The person's choice at a wait (`None` = the wait expired).
-    pub fn apply_human(&self, choice: Option<&str>) -> State {
+    /// The person's choice at a wait, and the words they gave with it (`answer`: their
+    /// alternative or guidance, which the stage's next turns read).
+    pub fn apply_human(&self, choice: Option<&str>, answer: Option<&str>) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -654,6 +665,10 @@ impl State {
             );
         }
         let c = choice.trim().to_ascii_lowercase();
+        let guidance = answer
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| a.chars().take(MAX_GUIDANCE_CHARS).collect::<String>());
         if self
             .pending
             .as_ref()
@@ -663,7 +678,7 @@ impl State {
             // alternative: either way the step runs again, told what the person chose.
             match c.as_str() {
                 missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
-                CHOICE_MORE_INFO => {}
+                CHOICE_MORE_INFO => next.guidance = guidance,
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
             }
             next.attempts.remove(&self.stage);
@@ -684,6 +699,7 @@ impl State {
                 return next.terminal(HALT, "stopped", "Stopped by the person.");
             }
             next.attempts.remove(&self.stage);
+            next.guidance = guidance;
             next.answered_result = self.last_result.clone();
             next.last_result = None;
             next.same_results = 0;
@@ -836,6 +852,7 @@ impl State {
         self.last_result = None;
         self.same_results = 0;
         self.answered_result = None;
+        self.guidance = None;
         self
     }
 
@@ -1323,6 +1340,11 @@ fn brief_for(s: &State) -> String {
     for note in s.tools.notes() {
         b.push_str(&format!("\n{note}"));
     }
+    if let Some(g) = &s.guidance {
+        b.push_str(&format!(
+            "\nThe person said what to do instead; do this, not what did not work:\n{g}"
+        ));
+    }
     if s.root_cause_rejected && s.stage == HYPOTHESIZE {
         b.push_str("\nThe independent reviewer did not accept the last root cause. Use the review on this computer.");
     }
@@ -1447,7 +1469,7 @@ mod tests {
             "{}",
             wait.question
         );
-        let s = s.apply_human(Some(CHOICE_MORE_INFO));
+        let s = s.apply_human(Some(CHOICE_MORE_INFO), None);
         assert!(s.pending.is_none());
         let s = s.advance(Some(&failed), 0);
         assert!(
@@ -1472,8 +1494,12 @@ mod tests {
             s.pending.as_ref().map(|w| w.reason_code.as_str()),
             Some(REPEATING)
         );
-        let answered = s.apply_human(Some(CHOICE_MORE_INFO));
+        let answered = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Check the proxy settings first."),
+        );
         assert!(answered.pending.is_none());
+        assert!(answered.brief().contains("Check the proxy settings first."));
         let again = answered.advance(Some(&blocked), 0);
         assert!(again.is_terminal() && again.pending.is_none(), "{again:?}");
         assert_eq!(
@@ -1489,6 +1515,38 @@ mod tests {
 
     /// A step that needs a program it could not install asks once, at once, and acts on the
     /// answer: skip reaches the brief; blocked by the same program again, the run escalates.
+    /// The person's alternative arrives through the backend's answer (the wait offers "Use an
+    /// alternative (say which)"): the debug step's next turn is told it.
+    #[test]
+    fn the_person_s_alternative_reaches_the_next_debug_turn_through_the_backend() {
+        use super::super::{DevBackend, Kind, LocalBackend};
+        let backend = LocalBackend {
+            kind: Kind::Debug,
+            wait_secs: 0,
+        };
+        let blocked = StepReceipt::missing("wrangler", "offline");
+        let s = State::initial(0).advance(Some(&blocked), 0);
+        let wait_id = s.pending.clone().expect("asked").wait_id;
+        let token = serde_json::to_string(&s).unwrap();
+        let a = backend
+            .respond(
+                &token,
+                &wait_id,
+                CHOICE_MORE_INFO,
+                Some("Run node src/worker.mjs instead of wrangler."),
+                0,
+            )
+            .unwrap();
+        let next: State = serde_json::from_str(&a.token).unwrap();
+        assert!(next.pending.is_none());
+        assert!(
+            next.brief()
+                .contains("Run node src/worker.mjs instead of wrangler."),
+            "{}",
+            next.brief()
+        );
+    }
+
     #[test]
     fn a_missing_program_is_asked_about_once_and_the_answer_is_acted_on() {
         let blocked = StepReceipt::missing("wrangler", "a global install was refused");
@@ -1496,7 +1554,7 @@ mod tests {
         let w = s.pending.clone().expect("asked at once");
         assert_eq!(w.reason_code, MISSING_TOOL);
         assert!(w.question.contains("needs wrangler"), "{}", w.question);
-        let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED));
+        let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None);
         assert!(skipped.pending.is_none() && !skipped.is_terminal());
         assert!(skipped
             .brief()
@@ -1523,13 +1581,27 @@ mod tests {
                 "{spelled}"
             );
         }
-        let alt = s.apply_human(Some(CHOICE_MORE_INFO));
+        let alt = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Use node src/worker.mjs instead."),
+        );
         assert!(alt.pending.is_none() && alt.tools.skipped.is_empty());
+        // The person's alternative reaches the step's next turn.
+        assert!(
+            alt.brief().contains("Use node src/worker.mjs instead."),
+            "{}",
+            alt.brief()
+        );
+        // Without words the step runs again with nothing more to read.
+        let silent = s.apply_human(Some(CHOICE_MORE_INFO), Some("  "));
+        assert_eq!(silent.guidance, None);
+        // Moving to another stage leaves the guidance behind.
+        assert_eq!(alt.clone().go(REPRODUCE).guidance, None);
         assert_eq!(
             alt.advance(Some(&blocked), 0).reason_code.as_deref(),
             Some(missing_tool::STILL_MISSING)
         );
-        let stopped = s.apply_human(Some(CHOICE_ABORT));
+        let stopped = s.apply_human(Some(CHOICE_ABORT), None);
         assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
     }
 
@@ -1688,13 +1760,13 @@ mod tests {
         assert_eq!(w.reason_code.as_deref(), Some("not_reproduced"));
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, ["more_info", "no_repro", "escalate"]);
-        let on = s.apply_human(Some("no_repro"));
+        let on = s.apply_human(Some("no_repro"), None);
         assert_eq!(on.stage, HYPOTHESIZE);
         assert!(on.no_repro);
-        assert_eq!(s.apply_human(Some("escalate")).stage, ESCALATE);
+        assert_eq!(s.apply_human(Some("escalate"), None).stage, ESCALATE);
         // Expiry never halts an open wait; it stays waiting for an answer or explicit cancel.
         assert!(matches!(
-            s.apply_human(None).decision(),
+            s.apply_human(None, None).decision(),
             DevDecision::Await(_)
         ));
     }
@@ -1741,7 +1813,7 @@ mod tests {
             panic!("no wait");
         };
         assert_eq!(w.reason_code.as_deref(), Some("no_root_cause"));
-        let more = s.apply_human(Some("more_info"));
+        let more = s.apply_human(Some("more_info"), None);
         assert_eq!(more.stage, HYPOTHESIZE);
         assert_eq!(more.max_rounds, DEFAULT_MAX_ROUNDS + 1);
     }
@@ -1783,7 +1855,7 @@ mod tests {
             panic!("no wait");
         };
         assert_eq!(w.questions[0].id, "r1q1");
-        assert_eq!(s.apply_human(Some("answer")).stage, INTAKE);
+        assert_eq!(s.apply_human(Some("answer"), None).stage, INTAKE);
         let blocked =
             State::initial(0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
         assert_eq!(blocked.stage, INTAKE);

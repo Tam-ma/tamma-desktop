@@ -535,6 +535,11 @@ fn build_test_and_install_tools_map_to_named_actions() {
         ),
         ("npm i -gD wrangler", "system.package.install", 90),
         ("npm i -Dg wrangler", "system.package.install", 90),
+        ("npm install -g=true wrangler", "system.package.install", 90),
+        ("npm update -g wrangler", "system.package.install", 90),
+        ("npm up -g wrangler", "system.package.install", 90),
+        ("npm it -g", "system.package.install", 90),
+        ("npm install-test -g", "system.package.install", 90),
         ("bun install", "deps.install", 85),
     ];
     let mut wrong = Vec::new();
@@ -646,6 +651,17 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "yarn global add wrangler",
         "npm_config_global=true pnpm add wrangler",
         "npm_config_location=global pnpm i wrangler",
+        "npm install -g=true wrangler",
+        "npm i -g=1 wrangler",
+        "export npm_config_global=true; npm i wrangler",
+        "export npm_config_global=true && npm i wrangler",
+        "npm_config_global=true; npm install wrangler",
+        "export npm_config_location=global && pnpm add wrangler",
+        "npm update -g wrangler",
+        "npm up -g wrangler",
+        "npm upgrade -g wrangler",
+        "npm it -g",
+        "npm install-test -g",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
@@ -662,6 +678,10 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm_config_location=project npm install wrangler",
         "FORCE_COLOR=0 npm install wrangler",
         "npm -g ls",
+        "npm install -g=false wrangler",
+        "export npm_config_global=false && npm i --no-save wrangler",
+        "export FORCE_COLOR=0 && npm i --no-save wrangler",
+        "npm update wrangler",
         "npm i -D wrangler",
         "npm i --no-save -E wrangler",
         "pnpm add wrangler",
