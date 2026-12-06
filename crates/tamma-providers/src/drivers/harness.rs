@@ -256,7 +256,8 @@ const REFUSAL: &str = r"\b(?:limit\w*|exceeded|throttl\w*|quota\w*|maximum|(?:hi
 /// "requests/second", "Requests per minute"; or a quota id, `requests_per_minute`,
 /// `RequestsPerMinute`) with a [`REFUSAL`] word either at most [`REFUSAL_REACH`] bytes before
 /// it in the same clause ("Limit: 3 / min", "exceeded the limit of 10 requests per minute"),
-/// or right after it ("60 requests per minute exceeded", "5 requests/sec limit reached"). A
+/// or "exceeded", "limit reached" or "limit exceeded" right after it on the same line, with
+/// only spaces between ("60 requests per minute exceeded", "5 requests/sec limit reached"). A
 /// speed line has neither ("eval rate: 16.2 tokens per second", "16.2 tokens per second
 /// (limit 4096 tokens)"), and "one value per sec" has no count.
 fn refused_window(t: &str) -> bool {
@@ -272,8 +273,12 @@ fn refused_window(t: &str) -> bool {
         .expect("valid pattern")
     });
     let before = BEFORE.get_or_init(|| regex::Regex::new(REFUSAL).expect("valid pattern"));
-    let after =
-        AFTER.get_or_init(|| regex::Regex::new(&format!(r"^\s*{REFUSAL}")).expect("valid pattern"));
+    // After the window only a refusal of it counts, on the same line with only spaces
+    // between: "limited by memory bandwidth" names what held a speed down, and a "Limit:" on
+    // the next line is another line.
+    let after = AFTER.get_or_init(|| {
+        regex::Regex::new(r"^ *(?:limit (?:reached|exceeded)|exceeded)").expect("valid pattern")
+    });
     window.find_iter(t).any(|m| {
         let head = &t[..m.start()];
         // The clause: after the last sentence end or line break.
@@ -308,6 +313,7 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ("Limited to 5 calls per second", ErrorKind::RateLimited),
     ("Exceeded 60 requests per second", ErrorKind::RateLimited),
     ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
+    ("60 requests per minute limit exceeded", ErrorKind::RateLimited),
     ("Maximum 60 requests per minute", ErrorKind::RateLimited),
     ("You hit the cap of 60 requests per minute", ErrorKind::RateLimited),
     ("Reached a cap: 60 requests per minute", ErrorKind::RateLimited),
@@ -396,6 +402,7 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "Limit raised. Now generating 12 tokens per second",
     "Limit raised; now generating 12 tokens per second",
     "Limit raised\nnow generating 12 tokens per second",
+    "Speed: 32 tokens per second\nExceeded the time budget for this run",
     "Batch limit 8 was set when this local server started, and it now generates 12 tokens per second",
     "Throughput above 30 tokens per second",
     // "unlimited" is no refusal.
@@ -2110,5 +2117,65 @@ mod r17_findings {
             None,
         );
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r18_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: Option<ErrorKind>) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = limit_kind(&t.to_lowercase());
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r18 #1: the refusal after a window is read with `^\s*`, and `\s` includes a line break,
+    // so a speed line whose NEXT line opens with "Limit" or "Exceeded" is read as refused. The
+    // refusal before a window stops at a line break (NOT_LIMITS has "Limit raised\nnow
+    // generating 12 tokens per second"); this is the same two lines the other way round.
+    #[test]
+    fn r18_a_speed_line_followed_by_a_limit_line_is_no_limit() {
+        let bad = kinds(
+            &[
+                "Throughput: 12 tokens per second\nLimit raised to 8192",
+                "Speed: 32 tokens per second\nLimit: 4096 tokens",
+            ],
+            None,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r18 #2: "limit\w*" and "throttl\w*" are refusal words after a window, but "limited by"
+    // and "throttled by" after a speed say what held the speed down. A local model's log line
+    // is read as rate limited and its account put on cooldown.
+    #[test]
+    fn r18_a_speed_line_limited_or_throttled_by_something_is_no_limit() {
+        let bad = kinds(
+            &[
+                "decode 20 tokens per second limited by memory bandwidth",
+                "decode 20 tokens per second throttled by thermal state",
+            ],
+            None,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r18 #3: `refused_window` steps `from` forward until it is a char boundary, but no test
+    // puts a multi-byte character where `m.start() - REFUSAL_REACH` lands. Without the loop
+    // this slices inside a character and panics; the branch is reachable and untested.
+    #[test]
+    fn r18_a_window_after_multibyte_text_is_read_not_a_panic() {
+        // 40 two-byte characters, so the window starts at byte 83 and 83 - 60 is inside one.
+        let lead = "é".repeat(40);
+        assert_eq!(limit_kind(&format!("{lead} 5 requests per second")), None);
+        assert_eq!(
+            limit_kind(&format!("{lead} limit 5 requests per second")),
+            Some(ErrorKind::RateLimited)
+        );
     }
 }
