@@ -1239,6 +1239,54 @@ fn a_carded_start_walks_back_its_thread_and_each_reply_waits_from_the_last_turn(
 }
 
 #[test]
+fn an_earlier_start_closes_its_thread_by_its_own_or_its_card_s_tag_when_its_message_is_gone() {
+    let chat = &[("projectId", "p1")];
+    // The earlier start's message ("gone") isn't stored: only a tag says which thread asked.
+    let by_card = vec![
+        card(2, 4_000, Some("gone"), "p-old", "orc-1"),
+        started(3, 5_000, "wf-old", ("proposalId", "p-old")),
+    ];
+    let by_own_tag = vec![at(
+        3,
+        "ORC.TOOL.COMPLETED",
+        5_000,
+        json!({"tool": "workflow.start", "workflowId": "wf-old", "messageId": "gone"}),
+        &[("orcId", "orc-1"), ("projectId", "p1")],
+    )];
+    for (case, earlier) in [("card", by_card), ("own tag", by_own_tag)] {
+        let mut events = vec![msg(1, 0, "m0", "orc-1")];
+        events.extend(earlier);
+        events.extend([
+            msg(4, 10_000, "m1", "orc-1"),
+            turn_at(5, 20_000, 10_000, "orc-default", chat),
+            started(7, 30_000, "wf-x", ("messageId", "m1")),
+        ]);
+        events.extend(run_x(6, 30_000, 40_000));
+        let t = build("wf-x", &events).unwrap();
+        assert_adds_up(&t);
+        // The request starts at m1, not at the earlier request's m0.
+        assert_eq!(t.wall_ms, 30_000, "{case}");
+        assert!(person_waits(&t).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_reply_the_moment_a_turn_ends_is_not_a_wait() {
+    let chat = &[("projectId", "p1")];
+    let mut events = vec![
+        msg(1, 0, "m1", "orc-1"),
+        turn_at(2, 5_000, 5_000, "orc-default", chat),
+        msg(3, 5_000, "m2", "orc-1"),
+        started(5, 10_000, "wf-x", ("messageId", "m2")),
+    ];
+    events.extend(run_x(4, 10_000, 20_000));
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert!(person_waits(&t).is_empty());
+    assert_eq!(t.person.replies, 0);
+}
+
+#[test]
 fn a_reply_while_a_turn_runs_is_not_a_wait() {
     let chat = &[("projectId", "p1")];
     let mut events = vec![

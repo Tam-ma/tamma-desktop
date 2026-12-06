@@ -1618,7 +1618,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     unpaired += open_marks.len() as u32;
     // The person's replies in the request thread: from the end of the last turn since the
     // message before each reply to that reply.
-    // A reply sent while a turn still runs waits on nothing: the agent was working.
+    // A reply sent while a turn still runs, or the moment it ends, waits on nothing.
     let thread: Vec<i64> = req
         .iter()
         .flat_map(|r| &r.thread)
@@ -1634,7 +1634,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             .map(|(_, e, _)| *e)
             .filter(|e| (before..=to).contains(e))
             .max();
-        if let Some(from) = from {
+        if let Some(from) = from.filter(|f| *f < to) {
             wait(
                 &mut intervals,
                 &mut delays,
