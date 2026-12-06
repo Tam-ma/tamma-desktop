@@ -47,6 +47,40 @@ it.each(Object.entries(tools))("%s gives the activity card the corresponding out
   expect(state.threads["work"]).toMatchObject([{ kind: "activity", label }]);
 });
 
+// A benchmark showed "Tamma could not complete the action" with nothing to act on when the
+// Orchestrator's start request was refused. The card now says what it means in plain words, and
+// never the refusal's raw text.
+it("a start refused for its argument shape says in plain words that nothing started", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", code: "ORC.START.BAD_ARGUMENTS",
+    reason: "`context.work_state` has the wrong type.", refusedArgs: [] });
+  const [card] = state.threads["work"] ?? [];
+  expect(card).toMatchObject({ kind: "activity", label: "The work did not start" });
+  expect(card).toMatchObject({ details: [expect.stringContaining("nothing has changed")] });
+  expect(JSON.stringify(card)).not.toContain("work_state");
+});
+
+it("a start with no project folder asks the person to choose one, not the shape card", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", code: "ORC.START.NO_FOLDER",
+    reason: "Choose a project folder before starting this work.", refusedArgs: [] });
+  const [card] = state.threads["work"] ?? [];
+  expect(card).toMatchObject({ kind: "activity", label: "Choose a project folder to start this work" });
+  expect(JSON.stringify(card)).not.toContain("The work did not start");
+});
+
+it("a code that names an object property is not a start card", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", code: "constructor", refusedArgs: [] });
+  expect(state.threads["work"]).toMatchObject([{ kind: "activity", label: "Tamma could not complete the action", details: [] }]);
+});
+
+it("any other failed start keeps the general card", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", reason: "engine error", refusedArgs: [] });
+  expect(state.threads["work"]).toMatchObject([{ kind: "activity", label: "Tamma could not complete the action", details: [] }]);
+});
+
 it("uses the synced task title in the focus divider and clears selection when the project is removed", () => {
   const { emit, state } = replay();
   emit("PROJECT.REGISTRATION.RECORDED", { projectId: "work", name: "Work" });
