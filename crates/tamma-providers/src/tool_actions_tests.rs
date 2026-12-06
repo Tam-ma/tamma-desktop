@@ -1114,6 +1114,7 @@ fn an_ordinary_acp_text_query_runs() {
         r"\n\nfn main",
         r"\d\d\d",
         r"\(foo\)bar",
+        r"\bfoo|\bbar",
         r"\w\\",
         // Code comment markers, not a root.
         "// TODO",
@@ -1217,6 +1218,9 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\my.dir\x", "path": "src"}),
         json!({"query": r"\Usuários\x", "path": "src"}),
         json!({"query": r"\Windows\.", "path": "src"}),
+        // Parentheses in a name, or a name made of them.
+        json!({"query": r"\Program Files (x86)\x", "path": "src"}),
+        json!({"query": r"\Windows\()", "path": "src"}),
         // A comment marker before a place.
         json!({"query": r"// \Windows\x", "path": "src"}),
         json!({"query": "// /etc/passwd", "path": "src"}),

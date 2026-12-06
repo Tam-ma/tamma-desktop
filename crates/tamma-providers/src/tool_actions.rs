@@ -604,8 +604,18 @@ fn opens_with_a_comment_marker(p: &str) -> bool {
     after_comment_markers(p).len() < p.len()
 }
 
-/// The regex characters a path name does not hold.
-const REGEX_ONLY: &[char] = &['+', '*', '?', '(', ')', '[', ']', '{', '}', '|', '^', '$'];
+/// The regex characters a path name does not hold. Parentheses are not among them: a name
+/// may hold a balanced pair (`Program Files (x86)`).
+const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
+
+/// The characters a regex escapes one at a time: `\(`, `\)`, `\[`, `\+`.
+const ESCAPED_PUNCTUATION: &str = "()[]{}+*?|^$";
+
+/// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
+/// (`(foo` in `\(foo\)bar`).
+fn regex_like(name: &str) -> bool {
+    name.contains(REGEX_ONLY) || name.matches('(').count() != name.matches(')').count()
+}
 
 /// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
 const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
@@ -623,9 +633,9 @@ fn lone_escape(segment: &str) -> bool {
 /// name with no regex character (dots and any letters are fine) then another separator, as
 /// in `\Windows\System32`, `\.ssh\id_rsa`, `\Usuários\x`, `\etc\(x)`, `\Windows\*`. A regex
 /// escape is not one:
-/// - a first part with a regex character: `\d+\s`, `\(foo\)bar`;
+/// - a first part with a regex character or an unpaired parenthesis: `\d+\s`, `\(foo\)bar`;
 /// - a lone escape letter after the separator: `\bfoo\b`, `\foo\w+`;
-/// - nothing after the separator but escaped regex punctuation: `\.unwrap\(\)`;
+/// - nothing after the separator but single escaped characters: `\.unwrap\(\)`;
 /// - a first part that is itself an escape letter or digit (`\w`, `\1`) is a root only when a
 ///   glob or two names follow (`\w\Windows\x`, `\1\etc\passwd`), not `\n\nfn main`, `\d\d\d`.
 fn opens_with_a_backslash_root(p: &str) -> bool {
@@ -639,7 +649,7 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         return true;
     }
     // An empty first part starts a `\\server` share, a root already.
-    if first.contains(REGEX_ONLY) {
+    if regex_like(first) {
         return false;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
@@ -650,9 +660,10 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
             .count();
         after.starts_with(['*', '?', '[']) || names >= 2
     } else {
+        // Each part after the separator one escaped character: `\.unwrap\(\)`.
         let escaped_punctuation = later
             .iter()
-            .all(|s| !s.is_empty() && s.chars().all(|c| REGEX_ONLY.contains(&c)));
+            .all(|s| s.chars().count() == 1 && ESCAPED_PUNCTUATION.contains(*s));
         after.starts_with(['*', '?', '[']) || !(lone_escape(later[0]) || escaped_punctuation)
     }
 }
