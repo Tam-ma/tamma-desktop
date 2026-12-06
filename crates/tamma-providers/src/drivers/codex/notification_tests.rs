@@ -69,7 +69,7 @@ fn completed_tools_emit_one_result_with_the_wire_status_and_output() {
         }
         let events = sink.events();
         assert!(
-            matches!(&events[..], [TurnEvent::ToolCallStarted{call_id,name:n,..}, TurnEvent::ToolCallCompleted{call_id:c,output,is_error}] if call_id=="tool-1" && c==call_id && n==name && output==expected && *is_error==failed),
+            matches!(&events[..], [TurnEvent::ToolCallStarted{call_id,name:n,..}, TurnEvent::ToolCallCompleted{call_id:c,output,is_error,..}] if call_id=="tool-1" && c==call_id && n==name && output==expected && *is_error==failed),
             "{events:?}"
         );
     }
