@@ -351,7 +351,11 @@ impl Project {
                 return Ok(());
             }
             // No record in it: the seal was cut short. Its bytes were made from the live `.seg`,
-            // which is still here and is recovered below, so nothing is lost with it.
+            // which is still here and is recovered below, so nothing is lost with it. Its name
+            // still says seqs up to `last` were written: keep that floor, since the sealed
+            // listing that sets floors runs after this and will no longer see the file.
+            let floor = self.floors.entry(dir.to_owned()).or_insert(0);
+            *floor = (*floor).max(last);
             std::fs::remove_file(&zst)?;
         }
         let bytes = std::fs::read(seg)?;

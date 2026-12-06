@@ -1262,3 +1262,36 @@ async fn a_sealed_file_from_a_newer_format_refuses_the_project() {
     assert_eq!(std::fs::read(&zst).unwrap(), stored, "never rewritten");
     assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
 }
+
+#[tokio::test]
+async fn a_deleted_half_done_seal_still_sets_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 3).await;
+    }
+    let live = std::fs::read(live_seg(&ctx(&dir), "p", "t")).unwrap();
+    {
+        let store = ContextStore::open_with(&ctx(&dir), sealing()).unwrap();
+        settle(&store).await;
+    }
+    // The seal of seqs 1-3 got as far as its rename but its bytes never reached the disk, and
+    // the live segment kept only seq 1; the index is gone too.
+    let zst = sealed(&ctx(&dir), "p", "t").remove(0);
+    std::fs::write(&zst, b"never written").unwrap();
+    let seg = thread_path(&ctx(&dir), "p", "live", "t").join(format!("{:020}.seg", 1));
+    std::fs::create_dir_all(seg.parent().unwrap()).unwrap();
+    std::fs::write(&seg, &live[..frame_offsets(&live)[1]]).unwrap();
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert!(!zst.exists());
+    assert_eq!(next.seq, 4, "seqs 2 and 3 may already be on A events");
+}

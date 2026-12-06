@@ -55,7 +55,9 @@ pub(crate) fn private_options() -> OpenOptions {
     opts
 }
 
-/// Creates `path` as an owner-only folder if needed, then checks it.
+/// Creates `path` as an owner-only folder if needed, then checks it. A folder it creates has its
+/// parent synced: the new entry lives there, and without the sync a power loss could keep an
+/// index commit or a `.seg` unlink while losing the folder that holds the bytes they rely on.
 pub(crate) fn ensure_dir(path: &Path, owner: Owner) -> Result<()> {
     #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
@@ -65,8 +67,9 @@ pub(crate) fn ensure_dir(path: &Path, owner: Owner) -> Result<()> {
         builder.mode(0o700);
     }
     match builder.create(path) {
+        Ok(()) => sync_dir(&path.join(".."))?,
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-        _ => {}
+        Err(_) => {}
     }
     check(path, owner, true)
 }
