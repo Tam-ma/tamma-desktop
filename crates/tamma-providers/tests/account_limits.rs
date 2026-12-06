@@ -661,7 +661,9 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
 }
 
 /// What an agent says when its list call fails (its RPC error, its stderr) can name the person,
-/// their account or a session: none of it is logged or shown, only Tamma's own reason.
+/// their account or a session: none of it is logged or shown, only Tamma's own reason. An
+/// empty list and an account that can't be prepared log and show Tamma's reason too. Failure
+/// messages name only the field under test, never the log or the account.
 #[test]
 fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
     let rig = Rig::with(&[("kimi", "acpRegistry:kimi-code")]);
@@ -671,6 +673,25 @@ fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
         "acct-lovelace-analytical",
         "session_1f2e3d4c-5b6a-4789-8abc-0d1e2f3a4b5c",
     ];
+    let refresh_says = |reason: &str| {
+        let (refreshed, log) = logged(|| rig.hub.models_refresh("kimi").unwrap());
+        assert!(log.contains("model discovery failed"), "nothing logged");
+        assert!(log.contains(reason), "the log has no reason {reason:?}");
+        let account = rig.hub.list(false)["accounts"][0].clone();
+        let shown = account["discovery_error"].as_str().unwrap_or_default();
+        assert_eq!(shown, reason);
+        for (i, text) in said.iter().enumerate() {
+            assert!(!log.contains(text), "said[{i}] is in the log");
+            assert!(
+                !refreshed.to_string().contains(text),
+                "said[{i}] is in the refresh answer"
+            );
+            assert!(
+                !account.to_string().contains(text),
+                "said[{i}] is in the account"
+            );
+        }
+    };
     for (kind, reason) in [
         (ErrorKind::Unknown, "the list call failed"),
         (ErrorKind::Unavailable, "the provider is unavailable"),
@@ -685,16 +706,27 @@ fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
                     said[2], said[0], said[1]
                 ),
             )));
-        let (refreshed, log) = logged(|| rig.hub.models_refresh("kimi").unwrap());
-        assert!(log.contains("model discovery failed"), "{log}");
-        let account = rig.hub.list(false)["accounts"][0].clone();
-        assert_eq!(account["discovery_error"], reason, "{account}");
-        for text in said {
-            assert!(!log.contains(text), "{text} logged: {log}");
-            assert!(!refreshed.to_string().contains(text), "{refreshed}");
-            assert!(!account.to_string().contains(text), "{account}");
-        }
+        refresh_says(reason);
     }
+    rig.factory.account("kimi").set_models(Ok(Vec::new()));
+    refresh_says("the provider returned no models");
+
+    // An account folder that has gone away: no list call runs.
+    let folders = tempfile::tempdir().unwrap();
+    let custom = folders.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir(&custom).unwrap();
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "kimi", "account_home": {"custom": custom}}),
+        ))
+        .unwrap();
+    std::fs::remove_dir(&custom).unwrap();
+    let discoveries = rig.factory.account("kimi").counters().discoveries;
+    refresh_says("the account could not be prepared");
+    assert_eq!(
+        rig.factory.account("kimi").counters().discoveries,
+        discoveries
+    );
 }
 
 #[test]

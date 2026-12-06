@@ -20,6 +20,21 @@ fn registry_ctx(f: &Fixture) -> DriverContext {
     ctx
 }
 
+/// A driver whose catalog grace is far longer than a normal list call takes (two minutes), so a
+/// call that ends well within [`NO_GRACE_WAIT`] proved the driver did not wait the grace out; a
+/// driver that did fails the named assertion after the grace.
+fn long_grace(launcher: &Arc<MockLauncher>) -> AcpDriver {
+    AcpDriver::new(kimi())
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            catalog_grace: Duration::from_secs(120),
+            ..limits()
+        })
+}
+
+/// Half of [`long_grace`]'s grace: far beyond a list call on a loaded runner.
+const NO_GRACE_WAIT: Duration = Duration::from_secs(60);
+
 /// Nothing more is sent until the driver lets the process go: no prompt, no other call.
 fn expect_nothing_more(a: &Agent) {
     if let Ok(frame) = a.rx.recv_timeout(WAIT) {
@@ -172,20 +187,13 @@ fn without_a_settled_catalog_the_last_one_seen_is_the_answer() {
     let driver = acp(kimi(), &launcher);
     assert_eq!(driver.discover_models(&ctx).unwrap(), ["only"]);
     drop(driver);
-    // With a grace far longer than any run, only the closed pipe can end the wait: a driver
-    // that waited the grace out would hang this test instead of passing it slowly.
-    let driver = AcpDriver::new(kimi())
-        .with_launcher(launcher.clone())
-        .with_limits(RpcLimits {
-            catalog_grace: Duration::from_secs(60 * 60),
-            ..limits()
-        });
+    let driver = long_grace(&launcher);
     let started = Instant::now();
     let err = driver.discover_models(&ctx).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(30 * 60),
-        "the closed pipe ended the wait"
+        started.elapsed() < NO_GRACE_WAIT,
+        "the closed pipe did not end the wait"
     );
     drop(driver);
     launcher.join();
@@ -241,15 +249,14 @@ fn an_update_without_models_keeps_the_catalog_the_session_named() {
     let driver = acp(kimi(), &launcher);
     assert_eq!(driver.discover_models(&ctx).unwrap(), ["only"]);
     drop(driver);
-    // Nothing follows `session/new`; a driver that waited for an update would still be
-    // waiting when the grace is an hour.
-    let driver = AcpDriver::new(kimi())
-        .with_launcher(launcher.clone())
-        .with_limits(RpcLimits {
-            catalog_grace: Duration::from_secs(60 * 60),
-            ..limits()
-        });
+    // Nothing follows `session/new`: two models are the answer without waiting for an update.
+    let driver = long_grace(&launcher);
+    let started = Instant::now();
     assert_eq!(driver.discover_models(&ctx).unwrap(), ["a", "b"]);
+    assert!(
+        started.elapsed() < NO_GRACE_WAIT,
+        "two models from session/new waited for an update"
+    );
     drop(driver);
     launcher.join();
 }
