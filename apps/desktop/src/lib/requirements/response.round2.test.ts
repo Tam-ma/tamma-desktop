@@ -48,10 +48,11 @@ it("keeps the previous run when reads fail, retries resume, and exposes refused 
   expect(requirements.runs.map((r) => r.runId)).toEqual(["run"]);
   expect(await requirements.load("run")).toBeNull();
   expect(await requirements.respond(run, "approve")).toBe(false);
-  expect(requirements.error).toBe("Unavailable");
+  // Shown in plain words, never tammad's own text.
+  expect(requirements.error).toBe("requirements.error.failed");
   request.mockRejectedValueOnce(new Error("Message already routed"));
   expect(await requirements.route("run", "message", "answer")).toBe(false);
-  expect(requirements.error).toBe("Message already routed");
+  expect(requirements.error).toBe("requirements.error.failed");
   request.mockResolvedValue({});
   expect(await requirements.cancel("run")).toBe(true);
   expect(requirements.runs).toEqual([]);
