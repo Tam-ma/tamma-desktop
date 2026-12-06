@@ -38,6 +38,38 @@ impl BackendKind {
     }
 }
 
+/// What a policy's local test server ([`crate::Network::local_server`]) reaches on a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalServerReach {
+    /// The command has its own network with its own loopback (Linux bwrap's network
+    /// namespace). A server and its client meet there; nothing outside can reach the server,
+    /// and the command still can't reach this computer's loopback. Every confined command can
+    /// already do this, so there is no allowance to give: a policy asking for one is refused,
+    /// as with [`LocalServerReach::Unsupported`]. Reported so Settings can say tests need
+    /// nothing here.
+    Private,
+    /// The command shares this computer's network (macOS Seatbelt). With the allowance it may
+    /// listen on any port (Seatbelt can't name the port the kernel picks for `listen(0)`, and
+    /// checks only the port, never the address, so the server can be reached from the local
+    /// network while it is up) and connect to any port on this computer's loopback (so also
+    /// to other services listening there). The sentinel check, which proves loopback is out of
+    /// reach, is skipped for such a spawn; the file checks still run.
+    HostLoopback,
+    /// The backend can't give the allowance (Linux Landlock and seccomp alone, Windows
+    /// AppContainer). A policy that asks for it is refused, never run without its limits.
+    Unsupported,
+}
+
+impl LocalServerReach {
+    pub fn code(self) -> &'static str {
+        match self {
+            LocalServerReach::Private => "private",
+            LocalServerReach::HostLoopback => "host_loopback",
+            LocalServerReach::Unsupported => "unsupported",
+        }
+    }
+}
+
 /// Why commands cannot be confined (now, or for this policy). Closed codes only: never a path.
 /// Any of these means `sandbox_verified` stays false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -157,6 +189,11 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
     /// stdout must reach the caller unchanged: the probe's report is its first line.
     fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable>;
+
+    /// What a local test server ([`crate::Network::local_server`]) reaches under this backend.
+    fn local_server(&self) -> LocalServerReach {
+        LocalServerReach::Unsupported
+    }
 
     /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
     /// self-test calls it for its own throwaway run. Default: nothing to remove.
