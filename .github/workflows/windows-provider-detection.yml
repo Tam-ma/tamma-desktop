@@ -2,10 +2,12 @@ name: Provider detection (Windows)
 on:
   pull_request:
     paths:
+      - 'crates/tamma-core/**'
       - 'crates/tamma-providers/**'
       - 'crates/tamma-pty/**'
       - 'crates/tammad/**'
       - 'apps/desktop/src/lib/components/settings/providers/**'
+      - 'apps/desktop/src-tauri/src/providers.rs'
       - '.github/workflows/windows-provider-detection.yml'
 permissions:
   contents: read
@@ -81,3 +83,47 @@ jobs:
         env:
           SMOKE_DRIVER: ${{ matrix.driver }}
         run: cargo test -p tammad --test windows_provider_login -- --ignored --nocapture
+  # The real Claude Code, installed each official way, found by the built tammad started with a
+  # Start-menu environment: a PATH of system folders only, never the folder Claude Code is in.
+  claude-start-menu:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [native, npm, npm-custom-prefix]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: matrix.install != 'native'
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Claude Code with the native installer
+        if: matrix.install == 'native'
+        shell: pwsh
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          "CLAUDE_INSTALL_DIR=$(Join-Path $env:USERPROFILE '.local\bin')" >> $env:GITHUB_ENV
+      - name: Install Claude Code with npm into its default folder
+        if: matrix.install == 'npm'
+        shell: pwsh
+        run: |
+          # npm's default global folder on a person's computer (the runner's own is under C:\).
+          $prefix = Join-Path $env:APPDATA 'npm'
+          npm install --global --prefix "$prefix" '@anthropic-ai/claude-code'
+          Get-ChildItem $prefix -Filter 'claude*'
+          "CLAUDE_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+      - name: Install Claude Code with npm into a custom prefix on the user PATH
+        if: matrix.install == 'npm-custom-prefix'
+        shell: pwsh
+        run: |
+          # Not a folder Tamma knows: only the user Path in the registry names it, as
+          # `npm config set prefix` plus "Edit environment variables" leaves it.
+          $prefix = Join-Path $env:LOCALAPPDATA 'Custom npm'
+          npm install --global --prefix "$prefix" '@anthropic-ai/claude-code'
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          [Environment]::SetEnvironmentVariable('Path', "$user;$prefix", 'User')
+          "CLAUDE_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+      - name: Detect and run from a Start-menu environment
+        run: cargo test --locked -p tammad --test windows_claude_start_menu -- --ignored --nocapture
