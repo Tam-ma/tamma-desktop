@@ -486,17 +486,19 @@ fn turn_servers<'a>(
 /// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
 /// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
 /// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
-/// `ACT.SESSION.STARTED`, usage is the turn's `COST.TURN.RECORDED`, and a rate-limit report
-/// updates the account's limits (`provider.quota.snapshot`, `PROVIDER.QUOTA.*`) from the
-/// driver's tap before it reaches this registry.
-pub const LIVE_ONLY: [&str; 7] = [
+/// `ACT.SESSION.STARTED`, and usage is the turn's `COST.TURN.RECORDED` (recorded for a failed
+/// or cancelled turn too, from the driver's last running total).
+///
+/// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
+/// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
+/// the order of statuses within a turn have no other record.
+pub const LIVE_ONLY: [&str; 6] = [
     "text_delta",
     "thinking_delta",
     "session_started",
     "tool_call_started",
     "tool_call_completed",
     "usage_updated",
-    "rate_limit_observed",
 ];
 
 fn kind_of(event: &Value) -> &str {

@@ -1080,13 +1080,14 @@ fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
 
 /// What a tool call is remembered by: its turn and its call id (a harness's call ids are unique
 /// only within its session), or the call id alone for an event without a turn. `None` when
-/// either isn't a safe id.
+/// either isn't a safe id. Each is checked on its own: the key is never shown, so a call id
+/// as long as any id may be is still remembered with its turn.
 fn call_key(p: &Map<String, Value>, call: &str) -> Option<String> {
-    let key = match string(p, &["turnId"]) {
-        Some(turn) => format!("{turn}/{call}"),
+    let call = activity_id(call)?;
+    Some(match string(p, &["turnId"]) {
+        Some(turn) => format!("{}/{call}", activity_id(turn)?),
         None => call.to_owned(),
-    };
-    activity_id(&key).map(str::to_owned)
+    })
 }
 
 /// The row for a finished call of a tool that changes files or runs commands.
@@ -3241,6 +3242,20 @@ mod tests {
                 json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_completed", "call_id": call, "is_error": is_error}}),
             ),
         ]
+    }
+
+    /// A call id as long as any id may be is remembered with its turn: the two are checked one
+    /// by one, not joined.
+    #[test]
+    fn a_call_id_of_any_allowed_length_is_keyed_with_its_turn() {
+        let turn = "t".repeat(MAX_ACTIVITY_ID_LEN);
+        let call = "c".repeat(MAX_ACTIVITY_ID_LEN);
+        let p = json!({"turnId": turn}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&p, &call), Some(format!("{turn}/{call}")));
+        assert_eq!(call_key(&p, &format!("{call}c")), None);
+        let bad_turn = json!({"turnId": "bad turn"}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&bad_turn, "c1"), None);
+        assert_eq!(call_key(&Map::new(), "c1"), Some("c1".to_owned()));
     }
 
     #[test]
