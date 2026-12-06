@@ -536,7 +536,13 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                 .any(|k| !known.contains(&k.as_str()) && !SEARCH_OPTIONS.contains(&k.as_str()))
         })
     };
-    if unread(input, SEARCH_KEYS) || unread(&input["metadata"], &["path", "pattern", "include"]) {
+    let metadata = &input["metadata"];
+    // A `metadata` that is not an object (a list, a string) could hold anything.
+    let odd_metadata = !(metadata.is_null() || metadata.is_object());
+    if unread(input, SEARCH_KEYS)
+        || odd_metadata
+        || unread(metadata, &["path", "pattern", "include"])
+    {
         return unseen("fs.read.outside");
     }
     let dirs = distinct(
@@ -618,29 +624,71 @@ fn names_a_place(pattern: &str) -> bool {
     // As written, and each form (or, when its braces cannot be followed, each piece between
     // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`). A brace
     // or comma a backslash escapes is literal, as a shell and a regex read it: `\{\w+\}`.
+    // A quantifier after an escape letter is no group either: `\d{4}`, `\d{1,3}`.
     let forms = crate::approvals::glob_forms(&hide_escaped_braces(pattern));
     std::iter::once(pattern.to_owned())
         .chain(forms.iter().map(|f| show_escaped_braces(f)))
         .any(|form| {
-            let form = form.trim_start();
-            spelled_like_a_place(form) || spelled_like_a_place(after_comment_markers(form))
+            // An escaped `/` is a slash to find, not a separator: `\/api\/users`.
+            let form = hide_escaped_slashes(form.trim_start());
+            spelled_like_a_place(&form) || spelled_like_a_place(after_comment_markers(&form))
         })
+}
+
+/// A stand-in for an escaped `/`, from the private use area: no rule reads it as a separator.
+const HIDDEN_SLASH: char = '\u{E003}';
+
+/// `p` with each `\/` (a backslash that is not itself escaped, then `/`) as one stand-in.
+fn hide_escaped_slashes(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut chars = p.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('/') => out.push(HIDDEN_SLASH),
+            Some(next) => {
+                out.push(c);
+                out.push(next);
+            }
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// Stand-ins for an escaped `{`, `,` and `}` while braces are expanded: characters from the
 /// private use area, which no brace rule reads.
 const HIDDEN_BRACES: [(char, char); 3] = [('{', '\u{E000}'), (',', '\u{E001}'), ('}', '\u{E002}')];
 
-/// `pattern` with each brace or comma that follows an unescaped backslash hidden.
+/// `pattern` with each brace or comma that follows an unescaped backslash hidden, and each
+/// brace group right after an escape letter (a regex quantifier: `\d{4}`, `\w{1,3}`).
 fn hide_escaped_braces(pattern: &str) -> String {
+    let hide = |c: char| {
+        HIDDEN_BRACES
+            .iter()
+            .find(|(b, _)| *b == c)
+            .map_or(c, |(_, h)| *h)
+    };
     let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
         out.push(c);
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                let hidden = HIDDEN_BRACES.iter().find(|(b, _)| *b == next);
-                out.push(hidden.map_or(next, |(_, h)| *h));
+        if c != '\\' {
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            break;
+        };
+        out.push(hide(next));
+        if ESCAPE_LETTERS.contains(next) && chars.peek() == Some(&'{') {
+            for q in chars.by_ref() {
+                out.push(hide(q));
+                if q == '}' {
+                    break;
+                }
             }
         }
     }
@@ -673,10 +721,12 @@ fn spelled_like_a_place(p: &str) -> bool {
         || opens_with_a_class_before_a_place(p)
 }
 
-/// A leading class that can match a root, a home, a dot or a drive (a negated class can),
-/// then a separator, another class, a name, or a wildcard before a separator (`[/]etc`,
-/// `[.][.]/x`, `[]/]etc`, `[^a]etc`, `[.]*/x`, and `[/]*`), or an unclosed one (`[/etc`). A class that a quantifier or nothing follows (`[^/]+`, `[\w.]+`,
-/// `[\s\S]*`, `[/\\]`) spells no more than one character.
+/// A leading class that can match a root, a home or a dot (a negated class can), then a
+/// separator, another class, a name, or a wildcard before a separator (`[/]etc`, `[.][.]/x`,
+/// `[]/]etc`, `[^a]etc`, `[.]*/x`, and `[/]*`), or an unclosed one (`[/etc`). A class that a
+/// quantifier, an escape or nothing follows (`[^/]+`, `[\w.]\s+`, `[^.]\.rs`, `[/\\]`)
+/// spells no more than one character, and a class of either separator (`[\\/]`) is the
+/// regex for one.
 fn opens_with_a_class_before_a_place(p: &str) -> bool {
     let Some(rest) = p.strip_prefix('[') else {
         return false;
@@ -691,20 +741,36 @@ fn opens_with_a_class_before_a_place(p: &str) -> bool {
         None => (rest, None),
     };
     // A negated class matches almost anything, a separator, `~` and `.` among them.
-    let wide = class.starts_with(['^', '!']) || class.contains(['/', '\\', '~', '.', ':']);
+    let wide = class.starts_with(['^', '!']) || class.contains(['/', '\\', '~', '.']);
+    let either_separator = matches!(class, r"\\/" | r"/\\");
     let place_follows = after.is_none_or(|a| {
         // A wildcard before the next separator (not an escape): `[.]*/x` is `.*/x`.
         let tail = read_escapes(a);
         let wildcard_then_separator = tail
             .find(['/', '\\'])
             .is_some_and(|end| tail[..end].contains(['*', '?']));
-        a.starts_with(|c: char| {
-            matches!(c, '/' | '\\' | '[' | '~' | '.' | '_' | '-') || c.is_alphanumeric()
-        }) || wildcard_then_separator
+        let next = match a.strip_prefix('\\') {
+            // A backslash that reads as an escape starts no part: `[\w.]\s+`.
+            Some(rest) => !reads_as_escape(rest),
+            None => a.starts_with(|c: char| {
+                matches!(c, '/' | '[' | '~' | '.' | '_' | '-') || c.is_alphanumeric()
+            }),
+        };
+        next || wildcard_then_separator
             // A class that holds `/`, then a wildcard: `[/]*` is `/*`.
             || (class.contains('/') && a.starts_with(['*', '?']))
     });
-    wide && place_follows
+    wide && !either_separator && place_follows
+}
+
+/// Whether the text after a backslash makes it a regex escape: an escape letter, or escaped
+/// punctuation that is not a secret dot-name or `..`.
+fn reads_as_escape(after_backslash: &str) -> bool {
+    let next = after_backslash
+        .split(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    next.starts_with(|n: char| ESCAPE_LETTERS.contains(n)) || escaped_punctuation(next)
 }
 
 /// `p` with each backslash that reads as a regex escape dropped, so only the backslashes that
@@ -714,13 +780,8 @@ fn read_escapes(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     let mut part_start = 0;
     for (i, c) in p.char_indices() {
-        if c == '\\' {
-            let next = p[i + 1..].split(['\\', '/']).next().unwrap_or_default();
-            let escape =
-                next.starts_with(|n: char| ESCAPE_LETTERS.contains(n)) || escaped_punctuation(next);
-            if escape && &out[part_start..] != ".." {
-                continue;
-            }
+        if c == '\\' && reads_as_escape(&p[i + 1..]) && &out[part_start..] != ".." {
+            continue;
         }
         out.push(c);
         if matches!(c, '/' | '\\') {
@@ -740,8 +801,9 @@ fn opens_at_a_root(p: &str) -> bool {
         || opens_with_variable(p)
 }
 
-/// `//`, `///` or `//!` then whitespace or nothing: a code comment to find, not a root
-/// (`//server/share` and `///etc` are still roots). What follows it is judged on its own.
+/// A code comment marker to find, not a root: `//`, `///`, `//!` or `/*!` then whitespace or
+/// nothing, or `/*` or `/**` then whitespace (`/*` and `/**` alone are root globs, and
+/// `//server/share` and `///etc` are roots). What follows it is judged on its own.
 fn opens_with_a_comment_marker(p: &str) -> bool {
     after_comment_markers(p).len() < p.len()
 }
@@ -759,27 +821,23 @@ fn regex_like(name: &str) -> bool {
 /// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
 const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 
-/// Dot-names that hold credentials. After a backslash, any other `.name` is a regex's escaped
-/// dot (`\.test\.ts`, `\.env\.local`, `\bconsole\.log`); one of these is a name, so
-/// `\.ssh\id_rsa` and `\Users\.aws` are places. Matched without regard to case, as Windows
-/// names are.
-const SECRET_DOT_NAMES: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".gcloud",
-    ".gnupg",
-    ".kube",
-    ".docker",
-    ".config",
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".pgpass",
-    ".password-store",
-    ".vault-token",
-];
+/// The names that hold credentials, from the shared secret lists (folders such as `.ssh` and
+/// files such as `.netrc`); only a dot-name can follow a backslash as punctuation does. After a backslash, any other `.name` is a regex's escaped dot
+/// (`\.test\.ts`, `\.github`, `\bconsole\.log`); one of these is a name, so `\.ssh\id_rsa`
+/// and `\Users\.aws` are places.
+fn secret_names() -> impl Iterator<Item = &'static str> {
+    tamma_sensitive_paths::SECRET_DIRS
+        .iter()
+        .chain(tamma_sensitive_paths::SECRET_NAMES)
+        .copied()
+}
+
+/// Whether a segment opens with a secret dot-name, matched as Windows matches names: without
+/// regard to case, and without trailing dots or spaces (`.SSH`, `.ssh.`).
+fn secret_dot_name(segment: &str) -> bool {
+    let name = name_run(segment).trim_end_matches(['.', ' ']);
+    secret_names().any(|n| name.eq_ignore_ascii_case(n))
+}
 
 /// The run of name characters a segment starts with.
 fn name_run(segment: &str) -> &str {
@@ -804,12 +862,9 @@ fn escaped_punctuation(segment: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    let secret = SECRET_DOT_NAMES
-        .iter()
-        .any(|n| name_run(segment).trim_end().eq_ignore_ascii_case(n));
     first.is_ascii_punctuation()
         && segment != ".."
-        && !secret
+        && !secret_dot_name(segment)
         && (chars.as_str().is_empty() || first == '.' || regex_like(segment))
 }
 
@@ -826,7 +881,7 @@ fn names_a_folder(segment: &str) -> bool {
 ///   `\etc\(x)`, `\.ssh\id_rsa`;
 /// - `\.\` then a name: the current drive's root (`\.\x`, not `\.\w+`); `\..\` is a name;
 /// - a first part that is an escape letter (`\w`, `\1`, `\\n`) then a glob or two names;
-/// - a first part that is escaped punctuation (`\.unwrap`, `\-`, `\/`) then two names.
+/// - a first part that is escaped punctuation (`\.unwrap`, `\-`) then two names.
 ///
 /// A later part names something only when it is not an escape: `\bfoo\b`, `\foo\w+` and
 /// `\bconsole\.log\(` are regexes. Three or more leading backslashes are read as one.
@@ -843,7 +898,14 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
-    let names = later.iter().filter(|s| names_a_folder(s)).count();
+    // An escape letter, then a regex operator (`\b|`, `\b.*`, `\s+`): the parts are a regex,
+    // so a later part that opens with an escape letter is one too (`\bTODO\b|\bFIXME\b`).
+    let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
+    let regex = later.iter().any(|s| escape_letter(s) && regex_like(s));
+    let names = later
+        .iter()
+        .filter(|s| names_a_folder(s) && !(regex && escape_letter(s)))
+        .count();
     let glob_next = after.starts_with(['*', '?', '[']);
     if first == "." {
         names >= 1
@@ -851,7 +913,7 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         false
     } else if lone_escape(first) {
         glob_next || names >= 2
-    } else if first.is_empty() || escaped_punctuation(first) {
+    } else if escaped_punctuation(first) {
         names >= 2
     } else {
         // `\\server\` is a share whatever follows (`\\fileserver\d`); a trailing separator
@@ -860,12 +922,22 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     }
 }
 
-/// What is left of a pattern after any leading comment markers (`//`, `///`, `//!` then
-/// whitespace), stripped in a loop: `// /etc/passwd` is `/etc/passwd`.
+/// Each comment marker, and whether it may end the pattern.
+const COMMENT_MARKERS: [(&str, bool); 6] = [
+    ("///", true),
+    ("//!", true),
+    ("//", true),
+    ("/*!", true),
+    ("/**", false),
+    ("/*", false),
+];
+
+/// What is left of a pattern after any leading comment markers, stripped in a loop:
+/// `// /etc/passwd` and `/* /etc/passwd` are `/etc/passwd`.
 fn after_comment_markers(mut p: &str) -> &str {
-    while let Some(rest) = ["///", "//!", "//"].iter().find_map(|marker| {
+    while let Some(rest) = COMMENT_MARKERS.iter().find_map(|(marker, may_end)| {
         p.strip_prefix(marker)
-            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .filter(|rest| (*may_end && rest.is_empty()) || rest.starts_with(char::is_whitespace))
     }) {
         p = rest.trim_start();
     }

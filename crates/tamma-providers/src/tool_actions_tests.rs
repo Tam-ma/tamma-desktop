@@ -1167,6 +1167,37 @@ fn an_ordinary_acp_text_query_runs() {
         r"[/\\]",
         // Plain relative paths.
         "src/main.rs",
+        // Two or more `\bWord` parts with regex between them.
+        r"\bTODO\b|\bFIXME\b",
+        r"\bfoo\b.*\bbar\b",
+        r"\bpub\b\s+\bfn\b",
+        r"\bnew\b\s+\bFoo\b",
+        r"\bimport\b.*\bfrom\b",
+        r"\bSELECT\b.*\bFROM\b",
+        // A quantifier brace after an escape letter, never a brace group.
+        r"\d{4}-\d{2}-\d{2}",
+        r"\d{1,3}\.\d{1,3}",
+        r"\bv\d{1}\b",
+        r"\bfoo\d{2}\b",
+        // A leading class, then an escape.
+        r"[:=]\s*\w+",
+        r"[\w.]\s+",
+        r"[\w.-]\w",
+        r"[^\s]\w+",
+        r#"[^"]\w+"#,
+        r"[^)]\)",
+        r"[^.]\.rs",
+        // Block comment markers.
+        "/* TODO",
+        "/*!",
+        // An escaped `/`, and a class of either separator.
+        r"\bhttp:\/\/",
+        r"\/api\/users",
+        r"[\\/]node_modules[\\/]",
+        r"[/\\]node_modules[/\\]",
+        "/** doc",
+        // Escaped punctuation first, then one name.
+        r"\-\-verbose",
         r"a\b\c",
         // Code comment markers, not a root.
         "// TODO",
@@ -1295,8 +1326,8 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\..\x", "path": "src"}),
         json!({"query": r"\Windows\..", "path": "src"}),
         // A `..` part, then an escaped dot: still the parent folder.
-        json!({"query": r"..\.env", "path": "src"}),
-        json!({"query": r"x/..\.env", "path": "src"}),
+        json!({"query": r"..\.cache", "path": "src"}),
+        json!({"query": r"x/..\.cache", "path": "src"}),
         // A leading class before a separator, and a negated class before a name.
         json!({"query": "[~]/.ssh", "path": "src"}),
         json!({"query": r"[~]\.ssh", "path": "src"}),
@@ -1305,6 +1336,28 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "[.]*/x", "path": "src"}),
         json!({"query": r"[.]?\x", "path": "src"}),
         json!({"query": "[/]*", "path": "src"}),
+        // A class that holds `/`, then a name that starts with `_`, `-` or `~`.
+        json!({"query": "[/]_x", "path": "src"}),
+        json!({"query": "[/]-x", "path": "src"}),
+        json!({"query": "[/]~x", "path": "src"}),
+        // A root glob, and a place after a block comment marker.
+        json!({"query": "/*", "path": "src"}),
+        json!({"query": "/**", "path": "src"}),
+        json!({"query": "/* /etc/passwd", "path": "src"}),
+        // A `..` group after a quantifier brace; a trailing lone backslash.
+        json!({"query": r"\d{2}/{..,x}/y", "path": "src"}),
+        json!({"query": r"\etc\", "path": "src"}),
+        // Braces after an escape that is not a letter are still a group: `..` is a piece.
+        json!({"query": r"\-{..,x}/y", "path": "src"}),
+        // A class of `\` alone before a name; a class with `/` before a dot-name.
+        json!({"query": r"[\\]Windows", "path": "src"}),
+        json!({"query": "[/].ssh", "path": "src"}),
+        // A regex part that opens with no escape letter leaves later names as names.
+        json!({"query": r"\Users\(x\Desktop", "path": "src"}),
+        // Secret names from the shared list, and a Windows trailing dot.
+        json!({"query": r"\Users\.htpasswd", "path": "src"}),
+        json!({"query": r"\Users\.envrc", "path": "src"}),
+        json!({"query": r"\Users\.ssh.", "path": "src"}),
         // A share whose name reads like an escape.
         json!({"query": r"\\fileserver\d", "path": "src"}),
         json!({"query": r"\\server\.data", "path": "src"}),
@@ -1360,7 +1413,7 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
 #[test]
 fn a_secret_dot_name_after_a_backslash_is_a_place() {
     let run = Run::new();
-    for name in super::SECRET_DOT_NAMES {
+    for name in super::secret_names().filter(|n| n.starts_with('.')) {
         let upper = name.to_ascii_uppercase();
         for query in [
             format!(r"\Users\{name}"),
@@ -1407,6 +1460,17 @@ fn a_search_with_a_key_the_rule_does_not_read_asks() {
         "base",
         "directories",
     ] {
+        // OpenCode puts its search in `metadata`: a key there, or beside it, asks.
+        for input in [
+            json!({"patterns": ["x"], "metadata": {"path": "src", key: "/"}}),
+            json!({"patterns": ["x"], "metadata": {"path": "src"}, key: "/"}),
+        ] {
+            assert_eq!(
+                resolve(&tool("opencode", "grep", input.clone())),
+                ToolAction::Own(Own::Unseen("fs.read.outside")),
+                "opencode {input}"
+            );
+        }
         for (driver, name) in [("acp", "search: Find"), ("pi", "grep"), ("pi", "find")] {
             let q = tool(
                 driver,
@@ -1431,6 +1495,28 @@ fn a_search_with_a_key_the_rule_does_not_read_asks() {
             "metadata {key}"
         );
     }
+    // A `metadata` that is not an object could hold anything.
+    for metadata in [json!([{"root": "/"}]), json!("/etc"), json!(1)] {
+        let q = tool(
+            "acp",
+            "search: Find",
+            json!({"pattern": "x", "path": "src", "metadata": metadata}),
+        );
+        assert_eq!(
+            resolve(&q),
+            ToolAction::Own(Own::Unseen("fs.read.outside")),
+            "metadata {metadata}"
+        );
+    }
+    // OpenCode's own search, with nothing unread, still runs.
+    assert_eq!(
+        run.decide(&tool(
+            "opencode",
+            "grep",
+            json!({"patterns": ["x"], "metadata": {"path": "src"}})
+        )),
+        (true, "fs.read".to_owned())
+    );
     let shaped = json!({
         "query": "x",
         "path": "src",
