@@ -126,8 +126,11 @@ impl RunNetwork {
 
 impl Drop for RunNetwork {
     fn drop(&mut self) {
-        // Tamma's own holder process, not an agent act.
-        let _ = self.holder.kill();
+        // Tamma's own holder process, not an agent act. Closing its stdin ends the probe
+        // (`hold_main` returns at end of input), and bwrap exits once its only child has, so the
+        // network is gone when `wait` returns. Killing bwrap instead would leave the probe to
+        // `--die-with-parent`, which the kernel delivers later.
+        drop(self.holder.stdin.take());
         let _ = self.holder.wait();
     }
 }
