@@ -1,4 +1,5 @@
 //! P5–P7 through the local RPC boundary, with a real workflow database and no vendor key.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 

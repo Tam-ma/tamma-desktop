@@ -20,6 +20,7 @@
 //! never guesses. Files are opened read-only (`query_only`), no link is followed (not the
 //! database and not its WAL, shared-memory or journal file), every read is bounded, and nothing
 //! read here leaves this computer.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

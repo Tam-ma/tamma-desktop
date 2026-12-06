@@ -1,4 +1,5 @@
 //! Exercise the local executable through registration, lookup, routing and ACP stdio.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 

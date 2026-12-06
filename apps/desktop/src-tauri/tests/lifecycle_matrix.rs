@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use tamma_desktop_lib::lifecycle::{transition, LifecycleEvent as E, LifecycleState as S};
 
 // Declaring the iterable cases and the exhaustive match together makes a new

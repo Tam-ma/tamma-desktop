@@ -1,4 +1,5 @@
 //! Check the user-facing help entry point at every depth of the command tree.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use clap::{error::ErrorKind, Command, CommandFactory, Parser};
 use tamma_cli::cli::Cli;

@@ -1,4 +1,5 @@
 //! Combined default-model and catalog edits must be validated against the resulting catalog.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
 use tamma_providers::registry::{InstanceSpec, Registry};

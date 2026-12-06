@@ -2,6 +2,7 @@
 //!
 //! No paid accounts, binaries or network: every provider is a [`ScriptedFactory`] account and
 //! the ambient environment is a fixed canary set.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

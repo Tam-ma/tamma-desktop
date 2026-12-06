@@ -5,6 +5,7 @@
 //!    `Purpose::DesktopPeer` AEAD envelope + verified peer receipt (and email-only session refusal).
 //! 3. Real no-ack / bad-receipt WebSocket tests proving `SaqrPeerTransport` never fabricates
 //!    `acked_at` and keeps unacknowledged messages `queued_offline`.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

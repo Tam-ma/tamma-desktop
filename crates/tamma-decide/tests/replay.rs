@@ -1,4 +1,5 @@
 //! Replay the documented System One response shapes through the production TLS transport.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};

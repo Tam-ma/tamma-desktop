@@ -1,5 +1,6 @@
 //! The bridge reproduces `packages/saqr-protocol/fixtures/saqr-vectors.v1.json` exactly —
 //! the same bytes the Rust core, the TypeScript protocol and the Swift reference adapter pin.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

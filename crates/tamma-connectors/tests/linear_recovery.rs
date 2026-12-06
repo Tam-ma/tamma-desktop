@@ -1,4 +1,5 @@
 //! A resolution must survive a restart while preserving the remote edit.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{stacked_repo, Fx};

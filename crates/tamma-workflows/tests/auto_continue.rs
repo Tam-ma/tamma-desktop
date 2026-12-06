@@ -6,6 +6,7 @@
 //! A run that stops for a reason Tamma recovers from (a provider or model error) is now
 //! continued by Tamma itself, a bounded number of times per step. At the bound, or when no
 //! account can run the step, the run stops and the person is told why.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

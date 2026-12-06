@@ -1,6 +1,7 @@
 //! Embeds the vendored SaaS role+action prompt store (`prompts/roles/<role>/<action>.md`,
 //! pinned by `prompts/saas-prompts.lock`) so the built-in config layer never reads files or the
 //! network at runtime. Re-pin with `scripts/sync-saas-prompts.py sync <commit>`.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::path::Path;
 

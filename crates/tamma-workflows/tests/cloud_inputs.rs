@@ -1,6 +1,7 @@
 //! A Tamma AI issue cycle's steps run on this computer: each step's output is kept here (the
 //! server has only its hash), and every later step gets what its role needs from it. One test
 //! per role; each fails when the role ran without a needed input the run had.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

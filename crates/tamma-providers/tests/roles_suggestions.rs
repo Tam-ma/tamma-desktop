@@ -2,6 +2,7 @@
 //! only from signed-in accounts and the models each one lists, best fit first by the shipped
 //! rule table, the reviewer independent of the developer, and several accounts of one vendor
 //! sharing the work. A suggestion never changes a saved ranking.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

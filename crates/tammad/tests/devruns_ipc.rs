@@ -1,6 +1,7 @@
 //! `devruns.*` over IPC: a work run whose bug has an unknown cause waits on its debug run's
 //! question, Tamma Desktop sees the hunt and answers, a client without the person's session
 //! cannot answer or cancel, and cancel ends the run.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
