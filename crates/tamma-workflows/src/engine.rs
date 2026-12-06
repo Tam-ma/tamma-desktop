@@ -6199,6 +6199,7 @@ impl Workflows {
         // The same check as the merge step: a worktree moved off the run's branch (an agent may
         // move `HEAD` to another local branch) gets no commit, so none builds on that branch.
         if let Some(branch) = rec.branch.as_deref() {
+            // Only reads which branch `HEAD` names; it changes nothing, so it records no act.
             let head = git
                 .cmd(&root)
                 .args(["symbolic-ref", "-q", "HEAD"])
