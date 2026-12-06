@@ -238,6 +238,8 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
         chain: 0,
         next_and: false,
         cd_chain: false,
+        sure_cd: false,
+        negated: false,
         newline_value: false,
         line_breaks: false,
         fns: BTreeMap::new(),
@@ -1744,11 +1746,13 @@ fn literal(word: &str) -> Option<String> {
                 let mut j = i + 1;
                 while j < b.len() && b[j] != b'"' {
                     match b[j] {
-                        // `$` that starts no expansion (`"^$"`, `"$ 5"`) is itself.
-                        // `$\` is not taken as text: a backslash-newline after it would
-                        // start an expansion.
+                        // `$` that starts no expansion (`"^$"`, `"$ 5"`, `"a$\\|b"`) is
+                        // itself. Before a backslash-newline it is not: the two go, and the `$`
+                        // meets what follows them.
                         b'$' if !b.get(j + 1).is_some_and(|n| {
-                            n.is_ascii_alphanumeric() || b"_{(?$!#*@-\\".contains(n)
+                            n.is_ascii_alphanumeric()
+                                || b"_{(?$!#*@-".contains(n)
+                                || *n == b'\\' && b.get(j + 2) == Some(&b'\n')
                         }) => {}
                         b'$' | b'`' => return None,
                         // A backslash-newline is a line continuation: both go.
@@ -2038,6 +2042,12 @@ struct State {
     next_and: bool,
     /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
     cd_chain: bool,
+    /// Set after a literal `cd` that is the line's first part, outside any branch, into a folder
+    /// that exists and can be entered: the part right after its `&&` runs as surely as the `cd`.
+    sure_cd: bool,
+    /// Set by `!` for the command after it: its exit status is turned around, so a `cd` there
+    /// that succeeds stops the `&&` chain after it.
+    negated: bool,
     /// Set when the word being expanded took a value with a line break (written as a space).
     newline_value: bool,
     /// Set when the command being flattened had a line break in a word written as a space.
@@ -2080,6 +2090,16 @@ impl State {
             };
             // Only what the `&&` chain after it runs is known to run there.
             self.cd_chain = true;
+            // Sure only as the line's first part (nothing before it can remove, move or lock the
+            // folder) into a folder that is there and can be entered: looking up `.` in it
+            // needs search permission, as `cd` does; listing it needs only read.
+            self.sure_cd = self.cond == 0
+                && !self.negated
+                && parts.is_empty()
+                && self.cwd.as_deref().is_some_and(|d| {
+                    std::fs::read_dir(d).is_ok()
+                        && std::fs::symlink_metadata(Path::new(d).join(".")).is_ok()
+                });
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
             .map(|w| w.trim_matches(['\'', '"']))
@@ -2342,6 +2362,7 @@ impl State {
         while i < toks.len() {
             match &toks[i] {
                 Tok::Newline => {
+                    self.sure_cd = false;
                     sep = ";";
                     i += 1;
                 }
@@ -2349,6 +2370,9 @@ impl State {
                     return self.syntax(format!("`{op}` outside a `case`"));
                 }
                 Tok::Op(op) => {
+                    if *op != "&&" {
+                        self.sure_cd = false;
+                    }
                     sep = if *op == "&" { ";" } else { op };
                     i += 1;
                 }
@@ -2365,7 +2389,10 @@ impl State {
                     opened -= 1;
                     i += 1;
                 }
-                Tok::Word(w) if w == "!" => i += 1,
+                Tok::Word(w) if w == "!" => {
+                    self.negated = true;
+                    i += 1;
+                }
                 // `time [-p]` before a subshell or group times it: the command is what follows.
                 Tok::Word(w) if w == "time" && times_compound(&toks[i + 1..]) => {
                     i += if matches!(toks.get(i + 1), Some(Tok::Word(p)) if p == "-p") {
@@ -2448,11 +2475,14 @@ impl State {
                     if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
                         return self.syntax("`(` right after a command word");
                     }
-                    // A part joined by `&&`, `||` or `|` may not run. A pipeline stage and a
+                    // A part after `&&`, `||` or `|` may not run, unless it follows the `&&` of
+                    // a `cd` that surely succeeds (an existing folder it can list). A part
+                    // before `&&` or `||` always runs, in this shell. A pipeline stage and a
                     // background job (`… &`) run in a subshell: what they set, the commands
                     // after them never see.
-                    let chained = matches!(sep, "&&" | "||" | "|")
-                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "&")));
+                    let after_sure_cd = sep == "&&" && std::mem::take(&mut self.sure_cd);
+                    let chained = matches!(sep, "&&" | "||" | "|") && !after_sure_cd
+                        || matches!(toks.get(end), Some(Tok::Op("|" | "&")));
                     if self.cd_chain && sep != "&&" {
                         self.cd_chain = false;
                         self.cwd = None;
@@ -2463,6 +2493,7 @@ impl State {
                         self.chain += 1;
                     }
                     let r = self.simple(&toks[i..end], sep, depth, parts);
+                    self.negated = false;
                     if chained {
                         self.cond -= 1;
                         self.chain -= 1;
@@ -3255,6 +3286,23 @@ impl State {
                     continue;
                 }
             }
+            // A `sed` script on several lines: its line breaks end commands and comments, so it
+            // is checked as written, and only a script that only prints, deletes or substitutes
+            // (`sed_script_is_safe`) reads on as the same commands on one line, joined by `;`.
+            // Any other script on several lines is not read: on one line, or with `;` for its
+            // line breaks, a `#` comment would hide the commands after it.
+            if !self.newline_value && sed_script_word(&words, n) {
+                if let Some(l) = literal(&e).filter(|l| l.contains('\n')) {
+                    if !super::command_map::sed_script_is_safe(&l) {
+                        return self.fail(Why::Unsupported(
+                            "a sed script on several lines that does more than print, delete or \
+                             substitute",
+                        ));
+                    }
+                    text.push_str(&canonical(&quote(&l.replace('\n', ";")))?);
+                    continue;
+                }
+            }
             if self.newline_value || has_line_break(&e) {
                 let plain = plain_text_word(&words, n);
                 let keep = self.line_breaks;
@@ -3435,6 +3483,35 @@ fn inline_code_word(words: &[&str], n: usize) -> bool {
         && words[1..n - 1]
             .iter()
             .all(|w| interpreter_plain_flag(interpreter, w))
+}
+
+/// Whether word `n` is the script of a plain `sed` (the command itself the first word): the
+/// value of `-e`/`--expression`, or, with neither and no `-f`, the first word after the flags
+/// that take no value.
+fn sed_script_word(words: &[&str], n: usize) -> bool {
+    const PLAIN: &[&str] = &["-n", "-E", "-r", "-s", "-u", "-z", "--quiet", "--silent"];
+    if words.first() != Some(&"sed") || n == 0 || words.get(n).is_none_or(|w| w.contains("$'")) {
+        return false;
+    }
+    let expr = |w: &&str| matches!(*w, "-e" | "--expression");
+    if expr(&words[n - 1]) {
+        // Every word before it is a plain flag or another `-e` with its script.
+        let mut i = 1;
+        while i < n - 1 {
+            if expr(&words[i]) {
+                i += 2;
+            } else if PLAIN.contains(&words[i]) {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        return i == n - 1;
+    }
+    !words
+        .iter()
+        .any(|w| expr(w) || *w == "-f" || w.starts_with("--file"))
+        && words[1..n].iter().all(|w| PLAIN.contains(w))
 }
 
 /// The interpreter's flag whose value is inline code.
@@ -3820,7 +3897,15 @@ fn substitute(value: &Value, in_double: bool) -> Option<String> {
             }
             let l = &l.replace(['\n', '\r'], " ");
             if in_double {
-                (!l.contains(['"', '\\', '$', '`'])).then(|| l.to_owned())
+                // Inside double quotes a backslash makes `"`, `\\`, `$` and `` ` `` themselves,
+                // so the value reads back as written: `"b \\"c\\""` as a loop word.
+                Some(l.chars().fold(String::new(), |mut out, c| {
+                    if matches!(c, '"' | '\\' | '$' | '`') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                    out
+                }))
             } else {
                 let splits = l.is_empty()
                     || l.starts_with(['-', '~'])
@@ -4206,6 +4291,58 @@ mod tests {
     fn lb(s: &str) -> (String, bool) {
         let flat = flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).unwrap();
         (flat.joined(), flat.parts.iter().any(|p| p.line_breaks))
+    }
+
+    /// A loop word with quotes, a backslash, a `$` or a backtick in it is spliced into a
+    /// double-quoted word escaped, so it reads back as the same text and is never expanded:
+    /// the v0.1.44 roombook loop, whose last word was `"planMove keeps the given \"following\""`.
+    #[test]
+    fn a_loop_word_with_quotes_reads_back_inside_double_quotes() {
+        assert_eq!(
+            f(r#"for t in a "b \"c\""; do grep -n "^x $t\|^y ${t}" r.txt; done"#).as_deref(),
+            Some(r#"grep -n '^x a\|^y a' r.txt ; grep -n '^x b "c"\|^y b "c"' r.txt"#)
+        );
+        assert_eq!(
+            f(r#"for t in '$HOME' 'a`id`' 'b\'; do grep -n "$t" r.txt; done"#).as_deref(),
+            Some(r#"grep -n '$HOME' r.txt ; grep -n 'a`id`' r.txt ; grep -n 'b\' r.txt"#)
+        );
+    }
+
+    /// A `$` before a backslash in double quotes starts no expansion, so the word is text:
+    /// the v0.1.44 gridcalc grep. A backslash-newline after the `$` is a line continuation, and
+    /// the `$` then expands what follows it, so that word is never text.
+    #[test]
+    fn a_dollar_before_a_backslash_in_double_quotes_is_text() {
+        assert_eq!(
+            f(r#"grep -n "^/\*\*$\|^ \* Sort the rows" src/ops.js"#).as_deref(),
+            Some(r"grep -n '^/\*\*$\|^ \* Sort the rows' src/ops.js")
+        );
+        assert_eq!(f(r#"echo "$\\""#).as_deref(), Some(r"echo '$\'"));
+        for not_text in ["grep \"a$\\\nHOME\" x", "grep \"a$\\\n{HOME}\" x"] {
+            assert_eq!(
+                literal(&not_text[5..not_text.len() - 2]),
+                None,
+                "{not_text:?}"
+            );
+        }
+    }
+
+    /// A `sed` script on several lines is checked as written: on one line a `#` comment would
+    /// swallow the commands after it, so a write after a comment must never read as safe.
+    #[test]
+    fn a_sed_script_on_several_lines_is_checked_as_written() {
+        assert_eq!(
+            f("sed -n -e '1p\n3p' README.md").as_deref(),
+            Some("sed -n -e '1p;3p' README.md")
+        );
+        for unsafe_script in [
+            "sed -n -e '1p\n#c\nw out.txt' README.md",
+            "sed -e '1p\nw out.txt' README.md",
+            "sed -e 's/a/b\\\nc/w out.txt' README.md",
+            "sed -e '1p\r\n2p' README.md",
+        ] {
+            assert_eq!(f(unsafe_script), None, "{unsafe_script:?}");
+        }
     }
 
     #[test]

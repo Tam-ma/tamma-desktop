@@ -1813,6 +1813,12 @@ impl ReadPolicy {
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
             )
             .with_net(self.net.policy());
+        // What git in the run starts for a diff, read once from its settings, for the map's
+        // patch-diff form. Not read, both stay off and that form does not match.
+        if command.contains("git") {
+            let programs = git_programs(cwd);
+            ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
+        }
         if let Some(s) = raw_scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -4329,20 +4335,50 @@ impl<'a> Readable<'a> {
     }
 
     /// `HEAD`, an ancestor of it by `~`/`^` steps (`HEAD~1`, `HEAD^2`: history a plain
-    /// `git log` already reads), or one of the run's commits, spelled exactly as a full id (a
-    /// short id or a name could be a ref someone made).
-    fn commit(&self, arg: &str) -> bool {
-        head_relative(arg)
-            || ((40..=64).contains(&arg.len())
-                && arg.bytes().all(|b| b.is_ascii_hexdigit())
-                && self.revisions.iter().any(|k| k.eq_ignore_ascii_case(arg)))
+    /// `git log` already reads), or one of the run's commits by its id: in full, or a short id
+    /// of at least 7 digits that git in `cwd` resolves to that same commit. A branch or tag
+    /// named like the short id wins over the id in git, so the short id is asked of git, not
+    /// matched against the run's ids by hand.
+    fn commit(&self, arg: &str, cwd: &Path) -> bool {
+        if head_relative(arg) {
+            return true;
+        }
+        if !(7..=64).contains(&arg.len()) || !arg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        if self.revisions.iter().any(|k| k.eq_ignore_ascii_case(arg)) {
+            return true;
+        }
+        let Some((_, out)) = git_output(
+            cwd,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{arg}^{{commit}}"),
+            ],
+            &[0],
+        ) else {
+            return false;
+        };
+        let resolved = String::from_utf8_lossy(&out);
+        let resolved = resolved.trim();
+        resolved.len() > arg.len()
+            && resolved
+                .get(..arg.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(arg))
+            && self
+                .revisions
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(resolved))
     }
 
     /// A range of the run's commits: `a..b` or `a...b`.
-    fn range(&self, arg: &str) -> bool {
+    fn range(&self, arg: &str, cwd: &Path) -> bool {
         arg.split_once("...")
             .or_else(|| arg.split_once(".."))
-            .is_some_and(|(a, b)| self.commit(a) && self.commit(b))
+            .is_some_and(|(a, b)| self.commit(a, cwd) && self.commit(b, cwd))
     }
 
     /// `git show`, `git diff` or `git log` that reads only the run's commits: a few read-only
@@ -4369,8 +4405,8 @@ impl<'a> Readable<'a> {
                 a if a.strip_prefix('-').is_some_and(decimal)
                     || a.strip_prefix("--max-count=").is_some_and(decimal) => {}
                 "--cached" | "--staged" if sub == "diff" => {}
-                a if self.commit(a) => commits += 1,
-                a if self.range(a) => ranges += 1,
+                a if self.commit(a, cwd) => commits += 1,
+                a if self.range(a, cwd) => ranges += 1,
                 _ => return false,
             }
         }

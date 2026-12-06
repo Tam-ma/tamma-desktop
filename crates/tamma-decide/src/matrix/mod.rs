@@ -12,9 +12,12 @@ pub mod local_hosts;
 mod matcher;
 mod normalize;
 mod plat_path;
+mod read_meter;
 pub mod risky_services;
 
 pub use normalize::{DataHeredocs, PlainStage};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use read_meter::{measure_reads, Reads};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;

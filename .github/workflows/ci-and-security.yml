@@ -305,6 +305,10 @@ jobs:
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
+      # The sandboxed check-redirect relaxation of S1 is off here: the floor stays. A `/` after
+      # the verbatim scratch path can't be placed and is never Tamma's own state.
+      - run: cargo test --locked -p tamma-decide --test run_private_temp -- a_sandboxed_check_redirect_then_read_stays_in_the_run a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read an_unverified_sandbox_floors_the_check_redirect_and_says_so
+      - run: cargo test --locked -p tamma-decide --lib -- an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling a_slash_after_a_verbatim_prefix_is_part_of_the_name a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed a_verbatim_path_is_recognised_on_every_os
 
   daemon-windows:
     name: Daemon & Core (Windows)

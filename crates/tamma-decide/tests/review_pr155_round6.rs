@@ -3,7 +3,9 @@
 #![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+
+#[path = "support/scaling.rs"]
+mod scaling;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
@@ -433,18 +435,22 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
     symlink(&run, src_sub.join("loop1")).unwrap();
     symlink(&run, src_sub.join("loop2")).unwrap();
     let bomb = format!("ls {}", vec!["*"; 20].join("/"));
-    let t0 = Instant::now();
-    let (id, lv) = bash_with(&c, &bomb);
-    let elapsed = t0.elapsed();
+    let ((id, lv), reads) = tamma_decide::matrix::measure_reads(|| bash_with(&c, &bomb));
+    // Unbounded, the two loops double the directories at each of the 20 levels (about a
+    // million listings). The shared path budgets (512 expanded paths, 2048 path evaluations)
+    // stop it first; count the listings rather than time them, which a loaded runner cannot
+    // change. It lists 385 today, and 1,152 with every budget tripled, so the bound sits just
+    // above today's count: a looser one passes a budget raised several times over.
+    assert!(
+        reads.dirs_listed <= 400,
+        "glob bomb listed {} directories; the path budget must stop it",
+        reads.dirs_listed
+    );
     assert_eq!(
         id, "shell.oversize",
         "over-budget glob bomb must fail closed to shell.oversize"
     );
     assert_eq!(lv, 101);
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "glob bomb took {elapsed:?}, expected < 1s"
-    );
 }
 
 #[test]
@@ -496,22 +502,46 @@ fn b9_stdin_to_shell_pipe_and_over_raise_fixes() {
 
 #[test]
 fn performance_stress_generators_finish_quickly() {
-    let cases = [
-        ("semis", vec!["echo a"; 200].join("; ")),
-        ("andand", vec!["echo a"; 200].join(" && ")),
-        ("amps", vec!["echo a"; 200].join(" & ")),
-        ("pipes", vec!["echo a"; 100].join(" | ")),
-        ("quotes", format!("echo {}", "'a'".repeat(400))),
-        ("dollar", format!("echo {}", r"$'a\''".repeat(200))),
-        ("sed", format!("sed -n '{}' src/x.rs", "1p;".repeat(200))),
+    // Each generator repeats a piece `n` times; the larger size is about the one this test has
+    // always used. Growing `n` 8x must not cost much more than 8x: a wall-clock bound failed on
+    // loaded runners, while the growth rate is the same on any machine.
+    type Generator = fn(usize) -> String;
+    let cases: [(&str, usize, Generator); 7] = [
+        ("semis", 25, |n| vec!["echo a"; n].join("; ")),
+        ("andand", 25, |n| vec!["echo a"; n].join(" && ")),
+        ("amps", 25, |n| vec!["echo a"; n].join(" & ")),
+        ("pipes", 12, |n| vec!["echo a"; n].join(" | ")),
+        ("quotes", 50, |n| format!("echo {}", "'a'".repeat(n))),
+        ("dollar", 25, |n| format!("echo {}", r"$'a\''".repeat(n))),
+        ("sed", 25, |n| {
+            format!("sed -n '{}' src/x.rs", "1p;".repeat(n))
+        }),
     ];
-    for (name, cmd) in cases {
-        let t0 = Instant::now();
-        let _ = bash(&cmd);
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "stress generator `{name}` took {elapsed:?}, expected < 1s"
-        );
+    for (name, n, generate) in cases {
+        scaling::assert_no_blowup(&format!("stress generator `{name}`"), n, |n| {
+            let _ = bash(&generate(n));
+        });
     }
+}
+
+#[test]
+fn a_glob_that_matches_nothing_in_a_big_directory_exhausts_the_path_evaluation_budget() {
+    // Each non-matching entry costs one evaluation, no expanded path: only the 2,048-evaluation
+    // budget can stop this (the glob bomb above stops at the 512-path one first).
+    let decide = |entries: usize| {
+        let tmp = Tmp::new("eval-budget");
+        let run = tmp.p().join("run");
+        std::fs::create_dir_all(run.join("big")).unwrap();
+        for i in 0..entries {
+            std::fs::write(run.join(format!("big/f{i}")), "x").unwrap();
+        }
+        let c = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir(tmp.p().join("home"))
+            .with_log_fallbacks(false);
+        bash_with(&c, "cat big/z*")
+    };
+    assert_eq!(decide(100), ("fs.read".to_owned(), 1));
+    // Past the budget the command is `shell.oversize` (#584): always asks, named for the limit.
+    assert_eq!(decide(1_000), ("shell.oversize".to_owned(), 101));
 }

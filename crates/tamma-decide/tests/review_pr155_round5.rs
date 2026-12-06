@@ -3,7 +3,10 @@
 #![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+#[path = "support/scaling.rs"]
+mod scaling;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
@@ -212,55 +215,53 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101()
             symlink(run.join(format!("c{}", i - 1)), run.join(format!("c{i}")))
                 .expect("symlink chain");
         }
-        // 150 operands x 32 brace expansions (~4.5 KB command, 4,800 expanded paths).
-        let mut cmd = String::from("rm -rf");
-        for _ in 0..150 {
-            cmd.push_str(" c59/{a,b}{c,d}{e,f}{g,h}{i,j}");
-        }
+        let real = MatchContext::for_run(&run)
+            .with_project_root(&run)
+            .with_home_dir("/home/dev")
+            .with_log_fallbacks(false);
+        let brace_command = |chain_link: &str, operands: usize| {
+            let mut cmd = String::from("rm -rf");
+            for _ in 0..operands {
+                cmd.push_str(&format!(
+                    " {chain_link}/{{a,b}}{{c,d}}{{e,f}}{{g,h}}{{i,j}}"
+                ));
+            }
+            cmd
+        };
+        let brace_bomb = |chain_link: &str, operands: usize| {
+            let command = brace_command(chain_link, operands);
+            classify_fixture(shipped_matrix(), &real, &ToolCall::Bash { command })
+        };
+
+        // 150 operands x 32 brace expansions (~4.5 KB command, 4,800 expanded paths) stay under
+        // the byte cap, and the expanded-path budget (512) makes them fail closed.
+        let cmd = brace_command("c59", 150);
         assert!(
             cmd.len() < 16_000,
             "test command ({} bytes) must stay under byte cap",
             cmd.len()
         );
-
-        let real = MatchContext::for_run(&run)
-            .with_project_root(&run)
-            .with_home_dir("/home/dev")
-            .with_log_fallbacks(false);
-
-        // A debug build on a shared runner: the bound catches an unbounded expansion (the
-        // budget stops it at 512 paths), not a slow machine. 1 s failed there at 1.3 s.
-        let limit = Duration::from_secs(5);
-        let t0 = Instant::now();
-        let cl = classify_fixture(shipped_matrix(), &real, &ToolCall::Bash { command: cmd });
-        let dt = t0.elapsed();
-        assert!(
-            dt < limit,
-            "brace bomb through 60-deep symlink chain took {dt:?}, must be < {limit:?}"
-        );
+        let cl = brace_bomb("c59", 150);
         assert_eq!(
             (cl.action_id.as_str(), cl.level),
             ("shell.oversize", 101),
             "over expanded-path budget must fail closed to shell.oversize (101)"
         );
+        // The level above is what shows the budget fired: an unbounded expansion would still
+        // grow only linearly with the operands, so no timing check could tell. This one catches
+        // superlinear work on the way, like re-expanding earlier operands: 8x the operands must
+        // not cost much more than 8x. A 1 s bound failed at 1.3 s on a loaded runner; the growth
+        // rate is the same on any machine.
+        scaling::assert_no_blowup("brace bomb through 60-deep chain", 20, |n| {
+            brace_bomb("c59", n);
+        });
 
-        // Also verify a live 20-deep symlink chain under the budget finishes fast via canon cache.
-        let mut sub_cmd = String::from("rm -rf");
-        for _ in 0..10 {
-            sub_cmd.push_str(" c20/{a,b}{c,d}{e,f}{g,h}{i,j}");
-        }
-        let t1 = Instant::now();
-        let cl_sub = classify_fixture(
-            shipped_matrix(),
-            &real,
-            &ToolCall::Bash { command: sub_cmd },
-        );
-        assert!(
-            t1.elapsed() < limit,
-            "cached 20-deep chain took {:?}",
-            t1.elapsed()
-        );
-        assert!(cl_sub.level >= 50);
+        // A live 20-deep chain under the budget (10 x 32 = 320 paths) is decided, and its cost
+        // grows with the operands, not faster.
+        assert!(brace_bomb("c20", 10).level >= 50);
+        scaling::assert_no_blowup("brace expansion through 20-deep chain", 1, |n| {
+            brace_bomb("c20", n);
+        });
     }
 }
 

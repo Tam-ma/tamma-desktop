@@ -1,13 +1,13 @@
-{"source": "gridcalc-sort v0.1.47 benchmark ask", "command": "grep -n \"^/\\*\\*$\\|^ \\* Sort the rows\" src/ops.js | tail -3; sed -n 258,269p src/ops.js", "known_miss": {"now": "shell.opaque", "want": "fs.read", "why": "`$\\` in double quotes stops literal(); fix/tabby-asks reads it; until that merges"}}
-{"source": "roombook-move v0.1.47 benchmark ask", "command": "cd \"$TMPDIR\" && for t in ac5_cross clashes_compares \"clashes on the fall\" \"planMove keeps the length\" \"planMove refuses\" \"planMove keeps the given\" \"planMove \\\"following\\\"\" \"TEXT values\" \"each event carries\" \"the feed has one\" ac15 ac23 moveRequest moveMessage; do echo \"== $t\"; grep -n -A14 \"^✖ $t\\|^✖ ${t}\" red-run.txt | grep -m3 -E \"Error|actual|expected|is not\" | cut -c1-160; done", "known_miss": {"now": "shell.opaque", "want": "fs.read", "why": "a loop value with `\"` stops substitute(); fix/tabby-asks reads it; until that merges"}}
+{"source": "gridcalc-sort v0.1.47 benchmark ask", "command": "grep -n \"^/\\*\\*$\\|^ \\* Sort the rows\" src/ops.js | tail -3; sed -n 258,269p src/ops.js", "want": "fs.read"}
+{"source": "roombook-move v0.1.47 benchmark ask", "command": "cd \"$TMPDIR\" && for t in ac5_cross clashes_compares \"clashes on the fall\" \"planMove keeps the length\" \"planMove refuses\" \"planMove keeps the given\" \"planMove \\\"following\\\"\" \"TEXT values\" \"each event carries\" \"the feed has one\" ac15 ac23 moveRequest moveMessage; do echo \"== $t\"; grep -n -A14 \"^✖ $t\\|^✖ ${t}\" red-run.txt | grep -m3 -E \"Error|actual|expected|is not\" | cut -c1-160; done", "want": "fs.read"}
 {"source": "twin of gridcalc: `$\\`+newline is an expansion, not text", "command": "cat \"$\\\nHOME/.ssh/id_rsa\"", "asks": true}
 {"source": "twin of gridcalc: an unbound `$X` then `\\`+newline in a path", "command": "cat \"src/$X\\\ny\"", "asks": true}
 {"source": "twin of roombook: a loop value with `$(…)`", "command": "for t in \"$(cat ~/.ssh/id_rsa)\" b; do echo \"== $t\"; done", "asks": true}
 {"source": "twin of roombook: a loop value with `$(…)` reaching outside", "command": "cd \"$TMPDIR\" && for t in \"a $(ls ~)\" b; do grep -n \"$t\" red-run.txt; done", "asks": true}
 {"source": "tabby-currency v0.1.46 multi-line sed", "command": "cd '{WT}' && sed -n -e '1p\n3p' README.md"}
 {"source": "tabby-currency v0.1.46 sed -i with a line break", "command": "sed -i '' -e '/^const RATES/a\\\n  EUR: 1.08,' src/money.js"}
-{"source": "multi-line sed that writes", "command": "sed -n -e '1p\nw out.txt' README.md", "asks": true}
-{"source": "multi-line sed that runs a command", "command": "sed -e '1p\ne date' README.md", "asks": true}
+{"source": "multi-line sed that writes", "command": "sed -n -e '1p\nw out.txt' README.md", "asks": true, "known_miss": {"now": "shell.opaque", "want": "fs.write", "why": "a multi-line sed that does more than print, delete or substitute is not read (#579): a `#` comment line would hide the commands after it"}}
+{"source": "multi-line sed that runs a command", "command": "sed -e '1p\ne date' README.md", "asks": true, "known_miss": {"now": "shell.opaque", "want": "shell.run", "why": "a multi-line sed that does more than print, delete or substitute is not read (#579): a `#` comment line would hide the commands after it"}}
 {"source": "line break in quotes", "command": "echo 'a\nb'"}
 {"source": "line break in a grep pattern", "command": "grep -n 'foo\nbar' src/a.js"}
 {"source": "multi-line sed -i", "command": "sed -i 's/a/b/\ns/c/d/' src/a.js"}
