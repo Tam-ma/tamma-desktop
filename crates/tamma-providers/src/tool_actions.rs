@@ -3,8 +3,8 @@
 //! The approval gate ([`crate::approvals::ReadPolicy::classify_decision`]) judges a small set
 //! of request shapes: `Read`, `Grep`, `Glob`, `Edit`/`Write`/`MultiEdit`, `apply_patch`,
 //! `Bash`/`shell`, `WebFetch`/`web_fetch`, `WebSearch`/`web_search` and MCP tools. Each
-//! harness names its tools its own way (OpenCode's `bash`, Gemini CLI's `read_file`, Codex's
-//! `imageView`, an ACP agent's free-text title), so [`resolve`] turns any request into one of
+//! harness names its tools its own way (OpenCode's `bash`, Pi's `find`, Claude Code's `LS`,
+//! an ACP agent's free-text title), so [`resolve`] turns any request into one of
 //! those shapes, or into the one action a tool always is. Both the gate and anything that
 //! reports the action a request is (its events) go through [`resolve`], so they agree.
 //!
@@ -35,16 +35,11 @@ use crate::driver::ApprovalRequest;
 pub enum ToolSet {
     /// Claude Code.
     Claude,
-    /// Codex: app-server approvals and items, and `codex exec` items.
+    /// Codex: the app server's approval requests.
     Codex,
     OpenCode,
     /// Pi: the tool a confirm dialog names (`Allow <tool>?`).
     Pi,
-    /// Cursor CLI's `tool_call` keys. Cursor raises no approvals; its tool calls are mapped
-    /// for whatever reports the action of one.
-    Cursor,
-    /// Gemini CLI's tools. Like Cursor, it raises no approvals.
-    Gemini,
     /// Any Agent Client Protocol agent: `"<kind>: <title>"` ([`acp_tool_name`]).
     Acp,
 }
@@ -136,14 +131,10 @@ enum Shape {
     Shell(bool),
     Fetch,
     WebSearch,
-    /// An MCP call reported under the harness's own name.
-    External,
     /// Claude Code's MCP resource tools: a call on the server they name.
     McpResource,
     /// Claude Code's `EnterWorktree`: a worktree under the project, by name.
     Worktree,
-    /// A tool defined by the client at run time (Codex dynamic tools).
-    Dynamic,
     /// OpenCode's loop guard: it asks again about a call it already made.
     Repeat,
     Fixed(&'static str),
@@ -158,8 +149,6 @@ fn shape_in(set: Option<ToolSet>, name: &str) -> Option<Shape> {
         Some(ToolSet::Codex) => codex_shape(name),
         Some(ToolSet::OpenCode) => opencode_shape(name),
         Some(ToolSet::Pi) => pi_shape(name),
-        Some(ToolSet::Cursor) => cursor_shape(name),
-        Some(ToolSet::Gemini) => gemini_shape(name),
         Some(ToolSet::Acp) => acp_shape(name),
     }
 }
@@ -183,10 +172,10 @@ fn claude_shape(name: &str) -> Option<Shape> {
         "ExitPlanMode" | "EnterPlanMode" => Shape::Fixed("agent.mode.switch"),
         // Only the person can answer: the approval reply carries no answers.
         "AskUserQuestion" => Shape::Fixed("agent.ask.person"),
-        "Skill" => Shape::Fixed("fs.read.toolchain"),
-        // A custom command can run shell lines from its file as it expands, and Tamma never
-        // sees the file.
-        "SlashCommand" => Shape::Unseen(SHELL_OPAQUE),
+        // A skill or custom command can run shell lines from its file as it loads, with no
+        // approval and no hook, and its `allowed-tools` can allow later commands; Tamma never
+        // sees the file, which the agent may have just written.
+        "Skill" | "SlashCommand" => Shape::Unseen(SHELL_OPAQUE),
         "BashOutput" | "TaskOutput" => Shape::Fixed("fs.read"),
         "KillShell" | "KillBash" | "TaskStop" => Shape::Fixed("process.stop.own"),
         "ListMcpResourcesTool" | "ReadMcpResourceTool" => Shape::McpResource,
@@ -203,22 +192,9 @@ fn claude_shape(name: &str) -> Option<Shape> {
 }
 
 fn codex_shape(name: &str) -> Option<Shape> {
-    if name.starts_with("mcp:") {
-        return Some(Shape::Native);
-    }
-    if name.starts_with("dynamic:") {
-        return Some(Shape::Dynamic);
-    }
     Some(match name {
-        "shell" | "apply_patch" | "web_search" => Shape::Native,
-        "imageView" => Shape::Read,
-        "webSearch" => Shape::WebSearch,
-        "collabAgentToolCall" => Shape::Fixed("agent.delegate"),
+        "shell" | "apply_patch" => Shape::Native,
         "permissions" => Shape::Unseen(crate::approvals::SANDBOX_OFF_ACTION),
-        "command_execution" => Shape::Shell(false),
-        "file_change" => Shape::Edit,
-        "mcp_tool_call" => Shape::External,
-        "todo_list" => Shape::Fixed("agent.analyze"),
         _ => return None,
     })
 }
@@ -227,7 +203,7 @@ fn opencode_shape(name: &str) -> Option<Shape> {
     Some(match name {
         "bash" => Shape::Shell(false),
         "read" | "lsp" => Shape::Read,
-        "edit" | "write" | "patch" | "multiedit" => Shape::Edit,
+        "edit" => Shape::Edit,
         "glob" => Shape::Glob,
         "grep" => Shape::Grep,
         "list" => Shape::List,
@@ -235,7 +211,8 @@ fn opencode_shape(name: &str) -> Option<Shape> {
         "todowrite" | "todoread" => Shape::Fixed("agent.analyze"),
         "webfetch" => Shape::Fetch,
         "websearch" | "codesearch" => Shape::WebSearch,
-        "skill" => Shape::Fixed("fs.read.toolchain"),
+        // Like Claude Code's `Skill`: what a skill's file runs is never seen.
+        "skill" => Shape::Unseen(SHELL_OPAQUE),
         "external_directory" => Shape::Unseen("fs.write.outside"),
         "doom_loop" => Shape::Repeat,
         _ => return None,
@@ -250,37 +227,6 @@ fn pi_shape(name: &str) -> Option<Shape> {
         "grep" => Shape::Grep,
         "find" => Shape::Glob,
         "ls" => Shape::List,
-        _ => return None,
-    })
-}
-
-fn cursor_shape(name: &str) -> Option<Shape> {
-    Some(match name {
-        "shell" => Shape::Native,
-        "read" | "readLints" => Shape::Read,
-        "write" | "edit" => Shape::Edit,
-        "delete" => Shape::Delete,
-        "grep" | "semSearch" => Shape::Grep,
-        "glob" => Shape::Glob,
-        "ls" => Shape::List,
-        "updateTodos" => Shape::Fixed("agent.analyze"),
-        "mcp" => Shape::External,
-        _ => return None,
-    })
-}
-
-fn gemini_shape(name: &str) -> Option<Shape> {
-    Some(match name {
-        "web_fetch" => Shape::Native,
-        "run_shell_command" => Shape::Shell(false),
-        "read_file" | "read_many_files" => Shape::Read,
-        "write_file" | "replace" => Shape::Edit,
-        "search_file_content" | "grep_search" => Shape::Grep,
-        "glob" => Shape::Glob,
-        "list_directory" => Shape::List,
-        "google_web_search" => Shape::WebSearch,
-        "save_memory" => Shape::Unseen("fs.write.agent_instructions"),
-        "write_todos" => Shape::Fixed("agent.analyze"),
         _ => return None,
     })
 }
@@ -444,16 +390,6 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
             None => unseen("net.request.send"),
         },
         Shape::WebSearch => request(req, "WebSearch", json!({})),
-        Shape::External => {
-            let server = first_str(input, &["server", "providerIdentifier", "provider"]);
-            let tool = first_str(input, &["tool", "toolName", "name"]);
-            let args = input
-                .get("arguments")
-                .or(input.get("args"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            mcp_call(req, server, tool, args)
-        }
         Shape::McpResource => match first_str(input, &["server"]) {
             Some(server) => mcp_call(
                 req,
@@ -483,8 +419,6 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
                 unseen("fs.write.outside")
             }
         }
-        // A client-defined tool Tamma did not register: an external tool nothing classifies.
-        Shape::Dynamic => request(req, "mcp__dynamic__unclassified", Value::Null),
         Shape::Repeat => {
             let tool = input["metadata"]["tool"].as_str().unwrap_or_default();
             // A loop guard that does not say which call it repeats (or names another loop

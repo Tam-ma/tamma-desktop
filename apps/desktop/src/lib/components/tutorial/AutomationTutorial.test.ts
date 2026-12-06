@@ -149,7 +149,9 @@ describe("AutomationTutorial", () => {
       await advance();
       expect(step()).toBe(6);
       const list = screen.getByTestId("tutorial-always-ask");
-      expect(screen.getByTestId("tutorial-always-ask-toggle").textContent).toContain("58");
+      const m = parseTutorialMatrix(tutorialLevelsReply());
+      const count = m.actions.filter((a) => a.level === m.dial.never).length;
+      expect(screen.getByTestId("tutorial-always-ask-toggle").textContent).toContain(String(count));
       const row = (id: string) => list.querySelector(`[data-action="${id}"]`)?.textContent?.trim();
       expect(row("agent.mode.switch")).toBe("The agent enters or leaves plan mode, or switches to another of its modes.");
       expect(row("agent.ask.person")).toBe("The agent asks the person a question and waits for the answer.");

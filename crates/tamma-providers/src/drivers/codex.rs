@@ -973,17 +973,7 @@ fn approval_tool(method: &str) -> Option<&'static str> {
         .map(|(_, tool)| *tool)
 }
 
-/// The tool item types `codex exec --json` reports (its own snake_case names).
-#[cfg(test)]
-pub(crate) const EXEC_TOOL_ITEMS: &[&str] = &[
-    "command_execution",
-    "file_change",
-    "mcp_tool_call",
-    "web_search",
-    "todo_list",
-];
-
-pub(crate) const TOOL_ITEMS: &[&str] = &[
+const TOOL_ITEMS: &[&str] = &[
     "commandExecution",
     "fileChange",
     "mcpToolCall",
@@ -994,7 +984,7 @@ pub(crate) const TOOL_ITEMS: &[&str] = &[
 ];
 
 /// Tool name and input for a Codex tool item.
-pub(crate) fn tool_identity(item: &Value) -> Option<(String, Value)> {
+fn tool_identity(item: &Value) -> Option<(String, Value)> {
     let ty = str_at(item, "type")?;
     if !TOOL_ITEMS.contains(&ty) {
         return None;
@@ -1016,9 +1006,8 @@ pub(crate) fn tool_identity(item: &Value) -> Option<(String, Value)> {
             ),
             item.get("arguments").cloned().unwrap_or(Value::Null),
         ),
-        // Tamma registers no dynamic tools: one is a client tool nothing classifies.
         "dynamicToolCall" => (
-            format!("dynamic:{}", str_at(item, "tool").unwrap_or("tool")),
+            str_at(item, "tool").unwrap_or("dynamic_tool").to_owned(),
             item.get("arguments").cloned().unwrap_or(Value::Null),
         ),
         other => (other.to_owned(), item.clone()),

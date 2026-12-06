@@ -74,8 +74,12 @@ describe("automation tutorial model", () => {
   });
 
   it("lists the always-ask actions with the six locked ones first, in plain words", () => {
-    const all = alwaysAsk(matrix());
-    expect(all.length).toBe(58);
+    const m = matrix();
+    const all = alwaysAsk(m);
+    // Every action at the never-runs level, as the background service reports them (the
+    // matrix's own test pins how many there are).
+    expect(all.length).toBe(m.actions.filter((a) => a.level === m.dial.never).length);
+    expect(all.length).toBeGreaterThan(6);
     expect(all.slice(0, 6).map((a) => a.id)).toEqual([
       "account.credentials.change",
       "fs.write.agent_permissions",

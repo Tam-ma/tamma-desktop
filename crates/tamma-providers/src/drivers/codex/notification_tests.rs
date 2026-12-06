@@ -36,7 +36,7 @@ fn completed_tools_emit_one_result_with_the_wire_status_and_output() {
         ),
         (
             json!({"type":"dynamicToolCall","status":"declined"}),
-            "dynamic:tool",
+            "dynamic_tool",
             "declined",
             true,
         ),

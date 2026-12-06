@@ -609,15 +609,13 @@ impl Codec for OpenCodeCodec {
     }
 }
 
-/// OpenCode's permission names (`permission.asked`) and tool names (`tool_use` parts).
+/// OpenCode's permission names (`permission.asked`): its `write`, `patch` and `multiedit`
+/// tools ask under `edit`.
 #[cfg(test)]
 pub(crate) const OPENCODE_TOOLS: &[&str] = &[
     "bash",
     "read",
     "edit",
-    "write",
-    "patch",
-    "multiedit",
     "glob",
     "grep",
     "list",
@@ -847,25 +845,8 @@ struct CursorCodec {
     tools_started: HashSet<String>,
 }
 
-/// The `tool_call` keys `cursor-agent --output-format=stream-json` reports.
-#[cfg(test)]
-pub(crate) const CURSOR_TOOL_CALLS: &[&str] = &[
-    "readToolCall",
-    "writeToolCall",
-    "editToolCall",
-    "deleteToolCall",
-    "shellToolCall",
-    "grepToolCall",
-    "globToolCall",
-    "lsToolCall",
-    "semSearchToolCall",
-    "readLintsToolCall",
-    "updateTodosToolCall",
-    "mcpToolCall",
-];
-
 /// `{"readToolCall": {"args": …, "result": …}}` → (`read`, inner object).
-pub(crate) fn cursor_tool(tool_call: &Value) -> (String, Value) {
+fn cursor_tool(tool_call: &Value) -> (String, Value) {
     match tool_call.as_object().and_then(|m| m.iter().next()) {
         Some((k, inner)) => (
             k.strip_suffix("ToolCall").unwrap_or(k).to_owned(),
@@ -967,24 +948,6 @@ impl Codec for CursorCodec {
 }
 
 // --- Gemini CLI ------------------------------------------------------------------------------
-
-/// Gemini CLI's built-in tools, as its `tool_use` events name them.
-#[cfg(test)]
-pub(crate) const GEMINI_TOOLS: &[&str] = &[
-    "run_shell_command",
-    "read_file",
-    "read_many_files",
-    "write_file",
-    "replace",
-    "search_file_content",
-    "grep_search",
-    "glob",
-    "list_directory",
-    "web_fetch",
-    "google_web_search",
-    "save_memory",
-    "write_todos",
-];
 
 #[derive(Debug, Default)]
 struct GeminiCodec {
