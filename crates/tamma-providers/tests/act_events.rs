@@ -502,8 +502,14 @@ fn web_mcp_and_session_facts_carry_targets_never_bodies() {
     assert_contract(&events);
     let starts = of_type(&events, act::TOOL_STARTED);
     assert_eq!(starts[0]["kind"], "web_fetch");
-    assert_eq!(starts[0]["host"], "docs.example.com");
-    assert_eq!(starts[0]["path"], "/a/b");
+    assert_eq!(starts[0]["scheme"], "https");
+    assert_eq!(starts[0]["hostClass"], "public");
+    let all =
+        serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>()).unwrap();
+    assert!(
+        !all.contains("docs.example.com"),
+        "no stored event names a host"
+    );
     assert_eq!(starts[1]["kind"], "web_search");
     assert_eq!(starts[2]["kind"], "mcp");
     assert_eq!(

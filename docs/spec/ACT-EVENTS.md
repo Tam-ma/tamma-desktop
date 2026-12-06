@@ -8,9 +8,17 @@ every place in the code that spawns, writes or calls out is in [ACT-SITES.md](AC
 ## The rule
 
 **Act only, never content.** An act event names the act: the action id, the program, the path, the
-host, the commit sha, the branch. It never carries command output, file contents, diffs, request
-or response bodies, prompts, search queries, query strings, environment values, tokens, or reflog
-author names and emails. Sizes (`inputBytes`, `outputBytes`) stand in for content.
+commit sha, the branch. It never carries command output, file contents, diffs, request or response
+bodies, prompts, search queries, query strings, environment values, tokens, or reflog author names
+and emails. Sizes (`inputBytes`, `outputBytes`) stand in for content.
+
+**No hosts.** No stored event names a network host (the rule the net-scan tests enforce for every
+stored event, act events included). Command lines show each host as `[HOST]`: URL authorities with
+their credentials, `user@host` targets, IP addresses, and domain names ending in a common
+top-level domain. A bare domain whose top-level domain is also a file extension (`docs.rs`,
+`get.sh`) can't be told from a file name and is kept; in a URL or `user@host` it is always
+removed. A web fetch records only its `scheme` and `hostClass`. Whether act events may name
+hosts is the owner's decision; until then they don't.
 
 **Permanent.** Act events live in store A, Tamma's event store (`dcb_events` / `dcb_event_tags`),
 which is never deleted, pruned, compacted or expired (see
@@ -67,10 +75,10 @@ title). `STARTED` carries `inputBytes` and the act:
 
 | `kind` | fields |
 |---|---|
-| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`), `command` (redacted command line: env values, credentials and home folders removed, the checkout's own folder shown as `.`, other absolute paths redacted, at most 300 characters), `cwd` |
+| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`), `command` (redacted command line: env values, credentials, hosts (`[HOST]`) and home folders removed, the checkout's own folder shown as `.`, other absolute paths redacted, at most 300 characters), `cwd` |
 | `file_write` / `file_read` | `paths` (relative to the checkout; outside it home folders become `~` and other absolute paths are redacted), at most 50, `more` |
 | `search` | none (patterns are content) |
-| `web_fetch` | `host`, `path`: the URL parsed as a browser would, without credentials, port, query or fragment; path segments that look like keys or opaque ids (20+ characters mixing letters and digits) and known tokens become `[REDACTED]`. A URL that doesn't parse records neither. |
+| `web_fetch` | `scheme`, `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). No host, path, query or fragment. A URL that doesn't parse records neither. |
 | `web_search` | none (the query is content) |
 | `mcp` | `server`, `tool` (Claude `mcp__server__tool`, Codex `mcp:server/tool`) |
 | `tamma` | `server: "tamma"`, `tool`, `targetThreadId` when the tool names another thread (reading another thread's history is recorded this way) |
