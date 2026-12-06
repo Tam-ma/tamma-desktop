@@ -300,10 +300,15 @@ fn tokens(command: &str) -> Vec<Token> {
             // its delimiters so that it is never shown.
             '`' => {
                 w.in_word = true;
-                let end = chars[i + 1..]
-                    .iter()
-                    .position(|x| *x == '`')
-                    .map_or(chars.len() - 1, |p| i + 1 + p);
+                // Up to the next unescaped backtick.
+                let mut end = i + 1;
+                while end < chars.len() && chars[end] != '`' {
+                    if chars[end] == '\\' {
+                        end += 1;
+                    }
+                    end += 1;
+                }
+                let end = end.min(chars.len() - 1);
                 w.word.extend(&chars[i..=end]);
                 i = end;
             }
@@ -312,10 +317,22 @@ fn tokens(command: &str) -> Vec<Token> {
                     w.flush();
                 }
                 w.in_word = true;
+                // Up to the matching `)`, skipping quoted text and escaped characters, which
+                // may hold a `)` of their own.
                 let mut depth = 0usize;
                 let mut end = i + 1;
                 while end < chars.len() {
                     match chars[end] {
+                        '\\' => end += 1,
+                        q @ ('\'' | '"') => {
+                            end += 1;
+                            while end < chars.len() && chars[end] != q {
+                                if q == '"' && chars[end] == '\\' {
+                                    end += 1;
+                                }
+                                end += 1;
+                            }
+                        }
                         '(' => depth += 1,
                         ')' => {
                             depth -= 1;
@@ -1285,6 +1302,11 @@ mod tests {
             ),
             (
                 format!("ls `cat a {pw}` x && ls $(cat {pw} b) y"),
+                "ls <arg> x && ls <arg> y",
+            ),
+            // A `)` or backtick inside quotes or escaped doesn't end the substitution.
+            (
+                format!("ls $(echo ')' \"(\" \\) {pw}) x && ls `echo \\` {pw}` y"),
                 "ls <arg> x && ls <arg> y",
             ),
             // A URL's path may be the secret (a webhook's): only its scheme and host.
