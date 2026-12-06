@@ -2433,7 +2433,7 @@ mod tests {
 
     /// A failing test command or an unreadable reply says nothing about which work is open: a
     /// round that fixed test A and broke test B fails with the same reason. Such a failure
-    /// never counts as a repair round that changed nothing.
+    /// never counts as a repair round that left the same work open.
     #[test]
     fn a_failure_that_did_not_measure_the_open_work_has_no_signature() {
         let tests_failed = json!({"checks": [

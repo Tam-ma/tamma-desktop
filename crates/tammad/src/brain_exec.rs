@@ -186,6 +186,17 @@ impl DaemonExecutor {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
         let d = ctx.directive;
+        // A planning step: the run's tasks are verified against the plan it saves. Recorded
+        // before it runs, so a plan that is then missing is never taken for a playbook
+        // without one.
+        if role == Role::Planner && d.stage_id != "clarify" {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                if let Err(e) = w.expect_cloud_plan(wf, &d.stage_id) {
+                    tracing::warn!(error = %e, "could not record the cloud run's planning step");
+                    return CallOutcome::failed("step.failed");
+                }
+            }
+        }
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
         // The change under work, read before an implementing step starts a new one: the

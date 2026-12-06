@@ -193,6 +193,7 @@ fn failed(s: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
+        // The reason of a check skipped until earlier ones pass (`done_gates::SKIPPED`).
         .filter(|c| c["ok"] != true && c["reason"] != "Skipped until earlier checks pass.")
         .map(|c| c["id"].as_str().unwrap().to_owned())
         .collect()

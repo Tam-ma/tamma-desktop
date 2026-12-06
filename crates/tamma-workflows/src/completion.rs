@@ -185,9 +185,22 @@ fn count(n: usize, noun: &str) -> String {
     }
 }
 
+/// Whether the run's tasks are verified against a plan: a local run that implements an accepted
+/// plan, or a cloud run whose playbook reached a planning step ([`Workflows::expect_cloud_plan`]).
+/// A playbook without one (`bugfix-fast`: reproduce, fix, check) has no plan to verify.
+fn plan_expected(wf: &WorkflowRow) -> bool {
+    if wf.definition_id.starts_with("tamma-ai.") {
+        wf.outputs.contains_key("cloud_plan_expected")
+    } else {
+        wf.graph
+            .iter()
+            .any(|stage| matches!(stage, crate::engine::StageDef::Implement { .. }))
+    }
+}
+
 /// The plan tasks' verdict until Tamma's reply settles it. A plan document always has tasks, so
-/// no tasks means no plan is on record (a cloud run whose plan was not saved): the tasks then
-/// stay unverified, whatever the reply says.
+/// no tasks means no plan is on record where one was expected ([`plan_expected`]): the tasks
+/// then stay unverified, whatever the reply says.
 fn unverified_tasks(plan_tasks: &[String]) -> std::result::Result<(), String> {
     if plan_tasks.is_empty() {
         Err(crate::done_gates::NO_PLAN.to_owned())
@@ -2402,10 +2415,12 @@ impl Workflows {
         let plan_tasks = plan_task_names(&plan);
         let asked = source_labels(&sources);
         let not_checked = "Tamma has not checked them yet.";
-        let mut tasks = if cheap_checks_ok {
-            unverified_tasks(&plan_tasks)
-        } else {
+        let mut tasks = if !cheap_checks_ok {
             skipped()
+        } else if plan_tasks.is_empty() && !plan_expected(wf) {
+            Ok(())
+        } else {
+            unverified_tasks(&plan_tasks)
         };
         // The plan tasks Tamma's reply said are unfinished.
         let mut tasks_open: Vec<String> = Vec::new();
@@ -3137,6 +3152,24 @@ mod tests {
             created_at: "2026-06-01T12:00:00.000Z".into(),
             updated_at: "2026-06-01T12:00:00.000Z".into(),
         }
+    }
+
+    /// A plan is required only where the run has a planning step: a local run that implements
+    /// an accepted plan, or a cloud run whose playbook reached one.
+    #[test]
+    fn a_plan_is_expected_only_where_the_run_has_a_planning_step() {
+        let mut cloud = local_ready_run();
+        cloud.definition_id = "tamma-ai.bugfix-fast".into();
+        assert!(!plan_expected(&cloud), "a playbook without a planning step");
+        cloud
+            .outputs
+            .insert("cloud_plan_expected".into(), json!({"stage": "plan"}));
+        assert!(plan_expected(&cloud));
+        let mut local = local_ready_run();
+        local.graph = crate::engine::definition("adl.plan").unwrap().stages;
+        assert!(!plan_expected(&local), "a read-only run implements nothing");
+        local.graph = crate::engine::definition("adl.issue-to-pr").unwrap().stages;
+        assert!(plan_expected(&local));
     }
 
     #[test]
