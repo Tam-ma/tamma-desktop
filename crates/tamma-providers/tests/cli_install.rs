@@ -2,6 +2,7 @@
 //! platform, exactly the provider's documented command, started exactly so, with the person's
 //! environment unchanged; no flag that accepts terms or answers yes; never elevated; and only the
 //! provider's own hosts and npm packages.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
