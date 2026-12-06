@@ -12,6 +12,6 @@ db1f303fb46236891977ebbb1559ab0e28e5d873:crates/tamma-providers/src/hub/tool_loo
 # Fake token and fake Bearer header (not real keys) in #532's redaction tests of act_events.rs (branch commits); to be built at runtime in a later commit.
 2815a2045415aea958f912ce21e8b9b76fcfa939:crates/tamma-core/src/act_events.rs:github-pat:361
 8aeb0565096abcd1d9f8dbe934653072776143ba:crates/tamma-core/src/act_events.rs:curl-auth-header:298
-# Fake curl -u user:pw examples (not real credentials) in #532's redaction test and spec (branch commit); to be replaced in a later commit.
+# Fake basic-auth CLI examples (not real credentials) in #532's redaction test and spec (branch commit); to be replaced in a later commit.
 711c867fc36dd5263a28e390607139558e22626d:crates/tamma-core/src/act_events.rs:curl-auth-user:666
 711c867fc36dd5263a28e390607139558e22626d:docs/spec/ACT-EVENTS.md:curl-auth-user:119
