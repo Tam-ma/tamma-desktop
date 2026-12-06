@@ -60,6 +60,9 @@ pub const PLUGINS_LOADED: &str = "ACT.PLUGINS.LOADED";
 pub const SANDBOX_CREATED: &str = "ACT.SANDBOX.CREATED";
 /// A command ran with the sandbox turned off, and the decision that allowed it.
 pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
+/// A command ran with an allowance beyond the turn's sandbox (a local test server), and the
+/// decision that gave it.
+pub const SANDBOX_LOOSENED: &str = "ACT.SANDBOX.LOOSENED";
 
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
@@ -87,6 +90,7 @@ pub const ALL_TYPES: &[&str] = &[
     PLUGINS_LOADED,
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
+    SANDBOX_LOOSENED,
 ];
 
 /// The one tag every act event carries: its thread.
@@ -1129,6 +1133,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         ],
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
+        SANDBOX_LOOSENED => &["allowance", "redeemed"],
         _ => return None,
     })
 }
@@ -1781,7 +1786,7 @@ mod tests {
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
         assert_eq!(Decision::Unknown.as_str(), "unknown");
-        assert_eq!(ALL_TYPES.len(), 24);
+        assert_eq!(ALL_TYPES.len(), 25);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }

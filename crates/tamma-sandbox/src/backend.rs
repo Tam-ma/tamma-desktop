@@ -43,8 +43,10 @@ impl BackendKind {
 pub enum LocalServerReach {
     /// The command has its own network with its own loopback (Linux bwrap's network
     /// namespace). A server and its client meet there; nothing outside can reach the server,
-    /// and the command still can't reach this computer's loopback. Needs no grant: a confined
-    /// command can always do this, and the per-spawn sentinel check still runs.
+    /// and the command still can't reach this computer's loopback. Every confined command can
+    /// already do this, so there is no allowance to give: a policy asking for one is refused,
+    /// as with [`LocalServerReach::Unsupported`]. Reported so Settings can say tests need
+    /// nothing here.
     Private,
     /// The command shares this computer's network (macOS Seatbelt). With the allowance it may
     /// listen on any port (Seatbelt can't name the port the kernel picks for `listen(0)`, and

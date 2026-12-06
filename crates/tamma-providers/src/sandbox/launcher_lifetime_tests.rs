@@ -122,21 +122,26 @@ fn linked_worktrees_supply_distinct_git_metadata_roots_to_the_read_policy() {
 
 #[cfg(unix)]
 #[test]
-fn a_ticket_is_redeemed_once_only_when_fresh_and_written_by_tamma() {
+fn a_ticket_is_redeemed_once_only_when_fresh_written_by_tamma_and_for_its_command() {
     let dir = tempfile::tempdir().unwrap();
     let files = LocalServerFiles {
         tickets_dir: dir.path().join("tickets"),
         refused_marker: dir.path().join("listen-refused"),
     };
     std::fs::create_dir(&files.tickets_dir).unwrap();
-    let nonce = random_hex(16).unwrap();
-    write_ticket(&files.tickets_dir.join(&nonce)).unwrap();
-    let cmd = |text: String| vec![OsString::from(text)];
-    let shaped = |inner: &str| {
-        cmd(format!(
-            "source snap 2>/dev/null || true && eval '{inner}' < /dev/null && pwd -P >| cwd"
-        ))
+    let mint = |command: &str| {
+        let nonce = random_hex(16).unwrap();
+        write_ticket(&files.tickets_dir.join(&nonce), &command_digest(command)).unwrap();
+        nonce
     };
+    // Claude Code's shape: the approved command in `eval '…'`, each `'` written as `'\''`.
+    let shaped = |inner: &str| {
+        let inner = inner.replace('\'', r"'\''");
+        vec![OsString::from(format!(
+            "source snap 2>/dev/null || true && eval '{inner}' < /dev/null && pwd -P >| cwd"
+        ))]
+    };
+    let nonce = mint("npm test");
     // No ticket, a malformed one, someone else's: nothing.
     assert!(!redeem_ticket(&files, &shaped("npm test")));
     assert!(!redeem_ticket(
@@ -153,13 +158,51 @@ fn a_ticket_is_redeemed_once_only_when_fresh_and_written_by_tamma() {
     ));
     // The ticket Tamma wrote works once, inside Claude Code's command shape.
     let with = shaped(&with_local_server_ticket("npm test", &nonce));
-    assert_eq!(ticket_in(&with).as_deref(), Some(nonce.as_str()));
+    assert_eq!(
+        ticket_in(&with),
+        Some((nonce.clone(), "npm test".to_owned()))
+    );
     assert!(redeem_ticket(&files, &with));
     assert!(!redeem_ticket(&files, &with));
+    // A valid ticket on any other command is spent and refused: appended, altered, quoted
+    // inside a second command, or anywhere but the front of what Claude Code evaluates.
+    for other_command in [
+        format!(
+            "{} ; node server.js",
+            with_local_server_ticket("npm test", "N")
+        ),
+        with_local_server_ticket("npm test -- --grep x", "N"),
+        format!(
+            "echo {} ; node server.js",
+            with_local_server_ticket("npm test", "N")
+        ),
+        format!("eval '{}'", with_local_server_ticket("npm test", "N")),
+    ] {
+        let nonce = mint("npm test");
+        let path = files.tickets_dir.join(&nonce);
+        let command = other_command.replace("=N ", &format!("={nonce} "));
+        assert!(!redeem_ticket(&files, &shaped(&command)), "{command}");
+        // One that names its ticket where Tamma puts it is spent, so it can't be tried again.
+        if command.starts_with(LOCAL_SERVER_TICKET_ENV) {
+            assert!(!path.exists(), "{command}");
+        }
+    }
+    // Text outside Claude Code's `eval '…'` is never read for a ticket.
+    let nonce = mint("npm test");
+    assert!(!redeem_ticket(
+        &files,
+        &[OsString::from(with_local_server_ticket("npm test", &nonce))]
+    ));
+    // A command with quotes round-trips through Claude Code's quoting.
+    let quoted = "npm test -- --grep 'it works'";
+    let nonce = mint(quoted);
+    assert!(redeem_ticket(
+        &files,
+        &shaped(&with_local_server_ticket(quoted, &nonce))
+    ));
     // An old ticket is spent but not honoured.
-    let stale = random_hex(16).unwrap();
+    let stale = mint("npm test");
     let path = files.tickets_dir.join(&stale);
-    write_ticket(&path).unwrap();
     let old =
         std::time::SystemTime::now() - LOCAL_SERVER_TICKET_TTL - std::time::Duration::from_secs(5);
     std::fs::File::options()
@@ -170,7 +213,7 @@ fn a_ticket_is_redeemed_once_only_when_fresh_and_written_by_tamma() {
         .unwrap();
     assert!(!redeem_ticket(
         &files,
-        &cmd(with_local_server_ticket("npm test", &stale))
+        &shaped(&with_local_server_ticket("npm test", &stale))
     ));
     assert!(!path.exists());
     // A link in place of a ticket is not one.
@@ -178,7 +221,7 @@ fn a_ticket_is_redeemed_once_only_when_fresh_and_written_by_tamma() {
     std::os::unix::fs::symlink(dir.path(), files.tickets_dir.join(&linked)).unwrap();
     assert!(!redeem_ticket(
         &files,
-        &cmd(with_local_server_ticket("npm test", &linked))
+        &shaped(&with_local_server_ticket("npm test", &linked))
     ));
 }
 
@@ -225,27 +268,45 @@ fn tickets_are_minted_only_for_an_armed_turn_and_destroyed_when_refused() {
     let ctl = TurnSandboxController::new();
     // Not active: arming does nothing, so no ticket.
     ctl.arm_local_server(files.clone());
-    assert!(!ctl.mint_local_server_ticket("r1"));
+    assert!(!ctl.mint_local_server_ticket("r1", "npm test"));
     assert!(!ctl.listen_refused_seen());
     ctl.active.store(true, Ordering::SeqCst);
     ctl.arm_local_server(files.clone());
     assert!(!ctl.listen_refused_seen());
     std::fs::write(&files.refused_marker, b"1").unwrap();
     assert!(ctl.listen_refused_seen());
-    assert!(ctl.mint_local_server_ticket("r1"));
+    assert!(ctl.mint_local_server_ticket("r1", "npm test"));
     assert!(
-        ctl.mint_local_server_ticket("r1"),
+        ctl.mint_local_server_ticket("r1", "npm test"),
         "a second call keeps the first ticket"
     );
     assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
-    let ticket = ctl.take_local_server_ticket("r1", true).unwrap();
-    assert!(files.tickets_dir.join(&ticket).is_file());
+    // The driver gets the approved command with its ticket in front; the ticket holds that
+    // command's digest.
+    let ticketed = ctl.take_local_server_ticket("r1", true).unwrap();
+    let nonce = ticketed
+        .strip_prefix(&format!("{LOCAL_SERVER_TICKET_ENV}="))
+        .and_then(|rest| rest.strip_suffix(" npm test"))
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        std::fs::read(files.tickets_dir.join(&nonce)).unwrap(),
+        command_digest("npm test").as_bytes()
+    );
     assert_eq!(ctl.take_local_server_ticket("r1", true), None);
-    assert!(ctl.mint_local_server_ticket("r2"));
+    // Not redeemed yet, then redeemed: asked once.
+    assert_eq!(ctl.local_server_ticket_redeemed("r1"), Some(false));
+    assert_eq!(ctl.local_server_ticket_redeemed("r1"), None);
+    assert!(ctl.mint_local_server_ticket("r2", "npm test"));
     assert_eq!(ctl.take_local_server_ticket("r2", false), None);
     assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
+    assert_eq!(ctl.local_server_ticket_redeemed("r2"), None);
+    assert!(ctl.mint_local_server_ticket("r4", "npm test"));
+    ctl.take_local_server_ticket("r4", true).unwrap();
+    std::fs::remove_dir_all(&files.tickets_dir).unwrap();
+    assert_eq!(ctl.local_server_ticket_redeemed("r4"), Some(true));
     // A reset forgets the files.
     ctl.reset_for_attempt();
-    assert!(!ctl.mint_local_server_ticket("r3"));
+    assert!(!ctl.mint_local_server_ticket("r3", "npm test"));
     assert!(!ctl.local_server_armed());
 }

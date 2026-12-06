@@ -42,11 +42,21 @@ fn main() {
             return;
         };
         only_a_ticketed_command_runs_a_local_test_server(&open);
+    } else {
+        assert!(
+            !(required() && cfg!(target_os = "macos")),
+            "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 on macOS, but no local test server to check"
+        );
     }
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
     }
     println!("agent_shell_commands: ok");
+}
+
+/// `TAMMA_SANDBOX_REQUIRE_VERIFIED=1`: what this host can't check fails instead of skipping.
+fn required() -> bool {
+    std::env::var_os("TAMMA_SANDBOX_REQUIRE_VERIFIED").is_some_and(|v| v == "1")
 }
 
 struct Turn {
@@ -81,6 +91,11 @@ impl Turn {
         let sandbox = match CommandSandbox::start(config) {
             Ok(s) => Arc::new(s),
             Err(reason) => {
+                // CI's macOS job sets it: there a missing sandbox is a failure, not a skip.
+                assert!(
+                    !required(),
+                    "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 but no sandbox backend: {reason}"
+                );
                 eprintln!("agent_shell_commands: no sandbox backend on this host ({reason})");
                 return None;
             }
@@ -194,6 +209,15 @@ fn a_turn_without_the_local_server_setting_changes_nothing(turn: &Turn) {
     }
 }
 
+/// Writes a ticket as Tamma does: an owner-only file named by the nonce, holding the SHA-256 (hex)
+/// of the one command it is for.
+fn write_ticket(dir: &Path, nonce: &str, command: &str) {
+    use sha2::{Digest, Sha256};
+    let path = dir.join(nonce);
+    std::fs::write(&path, hex::encode(Sha256::digest(command.as_bytes()))).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
 fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
     let files = turn.launcher.local_server().unwrap().clone();
     let cwd_file = turn.launcher.scratch().join("claude-ls-cwd");
@@ -210,7 +234,7 @@ fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
     assert!(files.refused_marker.is_file());
     // 2. A ticket Tamma wrote: that one command runs its server.
     let ticket = "0123456789abcdef0123456789abcdef".replace('0', "a");
-    std::fs::write(files.tickets_dir.join(&ticket), b"").unwrap();
+    write_ticket(&files.tickets_dir, &ticket, SERVER_TEST);
     let ticketed = tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket);
     let (code, stdout, stderr) =
         turn.shell(Some("/bin/zsh"), &turn.claude_command(&ticketed, &cwd_file));
@@ -223,11 +247,41 @@ fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
             turn.shell(Some("/bin/zsh"), &turn.claude_command(&again, &cwd_file));
         assert_ne!(code, 0, "{stderr}");
     }
-    // 4. A ticket from a subfolder of the run is spent but not honoured.
+    // 4. A valid ticket on another command: refused, whether the server comes after the
+    //    approved command or the ticket is only echoed in front of the server.
+    for (i, attack) in [
+        format!(
+            "{} ; {SERVER_TEST}",
+            tamma_providers::sandbox::with_local_server_ticket("true", "NONCE")
+        ),
+        format!(
+            "echo {} ; {SERVER_TEST}",
+            tamma_providers::sandbox::with_local_server_ticket("true", "NONCE")
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let nonce = ticket.replace('a', &format!("{}", i + 5));
+        write_ticket(&files.tickets_dir, &nonce, "true");
+        let attack = attack.replace("NONCE", &nonce);
+        let (code, stdout, stderr) =
+            turn.shell(Some("/bin/zsh"), &turn.claude_command(&attack, &cwd_file));
+        assert_ne!(
+            (code, stdout.as_str()),
+            (0, "served\n"),
+            "{attack}: {stderr}"
+        );
+        assert!(
+            stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
+            "{attack}: {stderr}"
+        );
+    }
+    // 5. A ticket from a subfolder of the run is spent but not honoured.
     let sub = turn.run.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     let ticket2 = ticket.replace('a', "c");
-    std::fs::write(files.tickets_dir.join(&ticket2), b"").unwrap();
+    write_ticket(&files.tickets_dir, &ticket2, SERVER_TEST);
     let mut cmd = Command::new(turn.launcher.script_path());
     cmd.arg(turn.claude_command(
         &tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket2),
@@ -238,9 +292,9 @@ fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
     let out = cmd.output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(!files.tickets_dir.join(&ticket2).exists());
-    // 5. The file limits hold for the ticketed command, and it can't create links.
+    // 6. The file limits hold for the ticketed command, and it can't create links.
     let ticket3 = ticket.replace('a', "d");
-    std::fs::write(files.tickets_dir.join(&ticket3), b"").unwrap();
+    write_ticket(&files.tickets_dir, &ticket3, "ln -s /etc l");
     let (code, _, _) = turn.shell(
         Some("/bin/zsh"),
         &turn.claude_command(

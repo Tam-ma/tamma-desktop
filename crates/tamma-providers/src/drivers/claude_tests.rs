@@ -1420,7 +1420,9 @@ fn an_allowed_ticketed_request_runs_with_its_ticket_and_others_unchanged() {
         suggestions: None,
         tool_set: None,
     };
-    assert!(exec.sandbox_controller().mint_local_server_ticket("t1"));
+    assert!(exec
+        .sandbox_controller()
+        .mint_local_server_ticket("t1", "npm test"));
     let sent = with_ticket(&req("t1"), &exec, true);
     let command = sent.input["command"].as_str().unwrap();
     let ticket = command
@@ -1437,7 +1439,9 @@ fn an_allowed_ticketed_request_runs_with_its_ticket_and_others_unchanged() {
     // No ticket: unchanged.
     assert_eq!(with_ticket(&req("t2"), &exec, true).input, req("t2").input);
     // Refused: unchanged, and the ticket is gone.
-    assert!(exec.sandbox_controller().mint_local_server_ticket("t3"));
+    assert!(exec
+        .sandbox_controller()
+        .mint_local_server_ticket("t3", "npm test"));
     assert_eq!(with_ticket(&req("t3"), &exec, false).input, req("t3").input);
     assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
 }

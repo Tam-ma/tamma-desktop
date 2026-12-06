@@ -18,10 +18,11 @@
 //!
 //! Network: neither level can let only the run's loopback ports through yet (that needs the
 //! run-port proxy forwarded into the namespace), so a policy with ports or a proxy is refused.
-//! A local test server ([`crate::Network::local_server`]) needs nothing more at the full level:
-//! the network namespace has its own `lo`, where a server and its client meet and which
-//! nothing outside reaches ([`LocalServerReach::Private`]). The reduced level blocks every
-//! `socket()` and has no namespace to keep a server private, so it can't give one.
+//! A local test server needs no allowance at the full level: the network namespace has its own
+//! `lo`, where a server and its client meet and which nothing outside reaches
+//! ([`LocalServerReach::Private`]), so a policy asking for one
+//! ([`crate::Network::local_server`]) is refused. The reduced level blocks every `socket()` and
+//! has no namespace to keep a server private, so it can't give one either.
 
 pub mod confine;
 mod enforce;

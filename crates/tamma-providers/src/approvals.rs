@@ -1132,25 +1132,26 @@ impl ReadPolicy {
     /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
     /// else, from the run folder: the only request a local test server (`net.listen.local`)
     /// may go with. One plain command: no variable in front, no pipe, no second command, no
-    /// redirection, nothing that asks for more than the sandbox.
-    pub fn confirmed_test_only(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+    /// redirection, nothing that asks for more than the sandbox. Returns the command's full
+    /// text, which a ticket is minted for.
+    pub fn confirmed_test_command(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<String> {
         let req = &*crate::tool_actions::canonical(req);
         if !crate::env_access::is_shell(req)
             || !posix_shell(req)
             || shell_forces_human(req)
             || self.refused(root, req)
         {
-            return false;
+            return None;
         }
-        let (Some(canonical_root), Some(command)) = (
-            root.and_then(|r| tamma_core::paths::canonicalize(r).ok()),
-            crate::env_access::command_of(req),
-        ) else {
-            return false;
-        };
-        let Some(words) = shlex::split(&command) else {
-            return false;
-        };
+        // The full text, never a shortened one: a long command can't hide a second one past
+        // the cut.
+        let canonical_root = root.and_then(|r| tamma_core::paths::canonicalize(r).ok())?;
+        let command = crate::env_access::shell_command_text(req)?;
+        let words = shlex::split(&command)?;
         let one_plain = matches!(
             command_list(&command, true).as_deref(),
             Some([(Condition::Always, stages)]) if stages.len() == 1 && stages[0] == words.join(" ")
@@ -1162,7 +1163,7 @@ impl ReadPolicy {
                 .iter()
                 .any(|c| same_command(c, &words))
         {
-            return false;
+            return None;
         }
         // The matcher agrees: every entry is `test.run` (so the command ran from the run
         // folder itself, where a confirmed command counts), none refused or out of scope.
@@ -1171,7 +1172,7 @@ impl ReadPolicy {
             .action
             .all_entries()
             .all(|e| e.action_id == "test.run" && !e.refused && !e.out_of_scope && !e.force_human);
-        all_test_run
+        all_test_run.then_some(command)
     }
 
     /// True when the environment floor puts this request before a person at this policy's

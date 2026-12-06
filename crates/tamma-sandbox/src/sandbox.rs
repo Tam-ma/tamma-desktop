@@ -181,8 +181,10 @@ impl Sandbox {
         if policy.state_root() != self.state_root {
             return Err(Unavailable::PolicyInvalid);
         }
-        let reach = self.backend.local_server();
-        if policy.network().local_server && reach == LocalServerReach::Unsupported {
+        // Only a backend that shares this computer's network has an allowance to give.
+        if policy.network().local_server
+            && self.backend.local_server() != LocalServerReach::HostLoopback
+        {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let nonce = nonce()?;
@@ -211,7 +213,7 @@ impl Sandbox {
             sentinel_port,
             // Only where the allowance really opens this computer's loopback; in a private
             // network (bwrap) the sentinel must stay out of reach as for any other command.
-            loopback_open: policy.network().local_server && reach == LocalServerReach::HostLoopback,
+            loopback_open: policy.network().local_server,
             backend_args: Vec::new(),
             mode,
         };

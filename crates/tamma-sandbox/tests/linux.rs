@@ -875,6 +875,7 @@ fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
     );
     let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = host.local_addr().unwrap().port();
+    // No allowance to give here: a policy asking for one is refused.
     let granted = Policy::builder(
         Purpose::AgentCommand,
         RunPaths {
@@ -887,12 +888,21 @@ fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
     .local_test_server()
     .build()
     .unwrap();
-    // With and without the allowance: the namespace's own `lo` carries the test server, and
-    // each spawn passed the sentinel check (the report came back), so the sentinel and this
-    // host listener stay out of reach.
-    for policy in [fx.policy(), granted] {
+    assert_eq!(
+        sb.command(&granted, Path::new("/bin/true"), [""; 0])
+            .unwrap_err(),
+        tamma_sandbox::Unavailable::PolicyNotExpressible
+    );
+    // The plain policy: the namespace's own `lo` carries the test server, and the spawn passed
+    // the sentinel check (the report came back), so the sentinel and this host listener stay
+    // out of reach.
+    {
         let mut cmd = sb
-            .command(&policy, Path::new("/bin/sh"), ["-c", &serve_script(port)])
+            .command(
+                &fx.policy(),
+                Path::new("/bin/sh"),
+                ["-c", &serve_script(port)],
+            )
             .unwrap();
         cmd.current_dir(&fx.run).stderr(Stdio::piped());
         let out = cmd

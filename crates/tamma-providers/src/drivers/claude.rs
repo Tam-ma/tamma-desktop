@@ -501,18 +501,11 @@ fn with_ticket(
     allowed: bool,
 ) -> ApprovalRequest {
     let mut req = req.clone();
-    let ticket = exec
+    if let Some(ticketed) = exec
         .sandbox_controller()
-        .take_local_server_ticket(&req.request_id, allowed);
-    if let (Some(ticket), Some(command)) = (
-        ticket,
-        req.input
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    ) {
-        req.input["command"] =
-            Value::String(crate::sandbox::with_local_server_ticket(&command, &ticket));
+        .take_local_server_ticket(&req.request_id, allowed)
+    {
+        req.input["command"] = Value::String(ticketed);
     }
     req
 }

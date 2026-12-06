@@ -115,7 +115,7 @@ threads. Older events aren't retagged.
 
 | event | gate fields |
 |---|---|
-| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED` | all four |
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.SANDBOX.LOOSENED` | all four |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
 
@@ -276,6 +276,7 @@ These carry `toolCallId: null` and no gate fields.
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
 | `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles}`, `verified`, `hash` |
 | `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's gate fields |
+| `ACT.SANDBOX.LOOSENED` | (on a tool call, after its completion) Tamma gave the call an allowance beyond the turn's sandbox: `allowance: "local_server"` (the project's confirmed test command may listen and reach this computer's loopback, `net.listen.local`); `redeemed`: the launcher spent the call's one-use ticket, which gives the allowance only to that exact command run from the run folder. Carries `net.listen.local`'s gate fields with the call's decision. The person's answer to the card is the call's own `ACT.TOOL.STARTED` gate (`actionId: net.listen.local`) |
 
 **Configuration is stored once per thread.** The four configuration events carry `hash`, a
 fingerprint of their body. When a later turn of the same thread has the same configuration, the

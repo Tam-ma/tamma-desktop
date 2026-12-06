@@ -271,6 +271,7 @@ impl CommandSandbox {
                     refused_marker: launchers_dir.join(format!("{id}.listen-refused")),
                 };
                 if let Err(e) = ensure_private_dir(&files.tickets_dir) {
+                    // Tamma's own launcher state, not an agent act: undo this setup.
                     let _ = std::fs::remove_file(&failure_marker);
                     let _ = std::fs::remove_file(&seen_marker);
                     let _ = std::fs::remove_dir_all(&pgids_dir);
@@ -282,6 +283,7 @@ impl CommandSandbox {
             };
             let drop_local_server = || {
                 if let Some(files) = &local_server {
+                    // Tamma's own sandbox ticket files, not an agent act.
                     let _ = std::fs::remove_dir_all(&files.tickets_dir);
                 }
             };
@@ -487,6 +489,7 @@ impl Drop for LauncherGuard {
         let _ = std::fs::remove_file(&self.seen_marker);
         let _ = std::fs::remove_dir_all(&self.pgids_dir);
         if let Some(files) = &self.local_server {
+            // Tamma's own sandbox ticket files and marker, not an agent act.
             let _ = std::fs::remove_dir_all(&files.tickets_dir);
             let _ = std::fs::remove_file(&files.refused_marker);
         }
@@ -540,8 +543,12 @@ struct ControllerInner {
     seen_nonce: Option<String>,
     /// The armed turn's local test server files ([`TurnSandboxController::arm_local_server`]).
     local_server: Option<LocalServerFiles>,
-    /// Tickets minted for approved requests, by request id, until the driver takes them.
-    tickets: std::collections::HashMap<String, String>,
+    /// Tickets minted for approved requests, by request id, until the driver takes them: the
+    /// command to send back (with the ticket in front) and the ticket's file.
+    tickets: std::collections::HashMap<String, (String, PathBuf)>,
+    /// Tickets the driver put in an approved command, by request id, until the call's act event
+    /// asks whether the launcher redeemed it ([`TurnSandboxController::local_server_ticket_redeemed`]).
+    handed: std::collections::HashMap<String, PathBuf>,
 }
 
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
@@ -581,6 +588,7 @@ impl TurnSandboxController {
         inner.seen_nonce = None;
         inner.local_server = None;
         inner.tickets.clear();
+        inner.handed.clear();
     }
 
     /// Hands a verified turn policy to the driver about to run. Does **not** set
@@ -781,9 +789,9 @@ impl TurnSandboxController {
         })
     }
 
-    /// Writes a one-use ticket for `request_id` (once; later calls keep the first). `false` when
-    /// the turn has no local test server files or the ticket could not be written.
-    pub fn mint_local_server_ticket(&self, request_id: &str) -> bool {
+    /// Writes a one-use ticket for `request_id`'s `command` (once; later calls keep the first).
+    /// `false` when the turn has no local test server files or the ticket could not be written.
+    pub fn mint_local_server_ticket(&self, request_id: &str, command: &str) -> bool {
         let mut inner = self.lock();
         if inner.tickets.contains_key(request_id) {
             return true;
@@ -794,25 +802,39 @@ impl TurnSandboxController {
         let Ok(nonce) = random_hex(16) else {
             return false;
         };
-        if write_ticket(&dir.join(&nonce)).is_err() {
+        let path = dir.join(&nonce);
+        if write_ticket(&path, &command_digest(command)).is_err() {
             return false;
         }
-        inner.tickets.insert(request_id.to_owned(), nonce);
+        inner.tickets.insert(
+            request_id.to_owned(),
+            (with_local_server_ticket(command, &nonce), path),
+        );
         true
     }
 
-    /// Takes `request_id`'s ticket for the command the driver sends back. When the request was
-    /// not allowed, the ticket is destroyed instead and `None` comes back.
+    /// Takes `request_id`'s ticketed command, which the driver sends back in place of the
+    /// approved one: the same command with its ticket in front. When the request was not
+    /// allowed, the ticket is destroyed instead and `None` comes back.
     pub fn take_local_server_ticket(&self, request_id: &str, allowed: bool) -> Option<String> {
         let mut inner = self.lock();
-        let nonce = inner.tickets.remove(request_id)?;
+        let (ticketed, path) = inner.tickets.remove(request_id)?;
         if allowed {
-            return Some(nonce);
+            inner.handed.insert(request_id.to_owned(), path);
+            return Some(ticketed);
         }
-        if let Some(files) = &inner.local_server {
-            let _ = std::fs::remove_file(files.tickets_dir.join(&nonce));
-        }
+        // Tamma's own sandbox ticket file, not an agent act: a refused request's ticket must
+        // never work.
+        let _ = std::fs::remove_file(path);
         None
+    }
+
+    /// Whether the launcher redeemed the ticket handed out for `request_id` (its file is gone),
+    /// once: `None` when no ticket went out with that request. A redeemed ticket gave the
+    /// command the allowance only when it ran from the run root. Reads only.
+    pub fn local_server_ticket_redeemed(&self, request_id: &str) -> Option<bool> {
+        let path = self.lock().handed.remove(request_id)?;
+        Some(std::fs::symlink_metadata(path).is_err())
     }
 
     pub fn is_latched_failed(&self) -> bool {
@@ -849,6 +871,7 @@ impl Drop for ActiveSandboxGuard {
         inner.seen_nonce = None;
         inner.local_server = None;
         inner.tickets.clear();
+        inner.handed.clear();
     }
 }
 
@@ -858,8 +881,15 @@ pub fn with_local_server_ticket(command: &str, ticket: &str) -> String {
     format!("{LOCAL_SERVER_TICKET_ENV}={ticket} {command}")
 }
 
-/// Creates an empty owner-only ticket file; never replaces one.
-fn write_ticket(path: &Path) -> std::io::Result<()> {
+/// What a ticket holds: the SHA-256 (hex) of the one command it was minted for.
+fn command_digest(command: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(command.as_bytes()))
+}
+
+/// Creates an owner-only ticket file holding `digest`; never replaces one.
+fn write_ticket(path: &Path, digest: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -867,28 +897,53 @@ fn write_ticket(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map(|_| ())
+    // Tamma's own sandbox ticket file, not an agent act: the act is the approved call
+    // (`ACT.TOOL.*`, then `ACT.SANDBOX.LOOSENED`).
+    opts.open(path)?.write_all(digest.as_bytes())
 }
 
-/// The ticket a command carries: `TAMMA_LOCAL_SERVER_TICKET=<32 hex>` anywhere in its text.
+/// The text of the first `eval '…'` in a command line, unquoted. Claude Code runs the approved
+/// command as `eval '<command>'` and writes each `'` in it as `'\''`, so the agent's own text
+/// can never hold a raw `eval '`: the first one is Claude Code's.
 #[cfg(unix)]
-fn ticket_in(cmd_args: &[OsString]) -> Option<String> {
-    let needle = format!("{LOCAL_SERVER_TICKET_ENV}=");
+fn evaluated(line: &str) -> Option<String> {
+    const OPEN: &str = "eval '";
+    let mut rest = &line[line.find(OPEN)? + OPEN.len()..];
+    let mut text = String::new();
+    loop {
+        let quote = rest.find('\'')?;
+        text.push_str(&rest[..quote]);
+        match rest[quote..].strip_prefix("'\\''") {
+            Some(after) => {
+                text.push('\'');
+                rest = after;
+            }
+            None => return Some(text),
+        }
+    }
+}
+
+/// The ticket a command carries and the command it carries it for: Claude Code's evaluated
+/// text must be exactly `TAMMA_LOCAL_SERVER_TICKET=<32 hex> <command>`.
+#[cfg(unix)]
+fn ticket_in(cmd_args: &[OsString]) -> Option<(String, String)> {
+    let prefix = format!("{LOCAL_SERVER_TICKET_ENV}=");
     cmd_args.iter().find_map(|arg| {
-        let text = arg.to_str()?;
-        let at = text.find(&needle)? + needle.len();
-        let hex = text.get(at..at + 32)?;
+        let text = evaluated(arg.to_str()?)?;
+        let (hex, command) = text.strip_prefix(&prefix)?.split_at_checked(32)?;
+        let command = command.strip_prefix(' ')?;
         hex.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            .then(|| hex.to_owned())
+            .then(|| (hex.to_owned(), command.to_owned()))
     })
 }
 
 /// Redeems the command's ticket: `true` once, for a fresh ticket Tamma wrote in this turn's
-/// tickets folder. The file is removed, so a ticket never works twice.
+/// tickets folder for exactly this command. The file is removed whatever it holds, so a ticket
+/// never works twice.
 #[cfg(unix)]
 fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
-    let Some(nonce) = ticket_in(cmd_args) else {
+    let Some((nonce, command)) = ticket_in(cmd_args) else {
         return false;
     };
     let path = files.tickets_dir.join(nonce);
@@ -900,8 +955,11 @@ fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age <= LOCAL_SERVER_TICKET_TTL)
     });
-    // Removing it is the redemption: of two commands with the same ticket, one wins.
-    std::fs::remove_file(&path).is_ok() && fresh
+    let for_this_command =
+        fresh && std::fs::read(&path).is_ok_and(|held| held == command_digest(&command).as_bytes());
+    // Tamma's own sandbox ticket file, not an agent act. Removing it is the redemption: of two
+    // commands with the same ticket, one wins.
+    std::fs::remove_file(&path).is_ok() && for_this_command
 }
 
 /// Spots a listen or bind the sandbox refused, in a command's output, one line at a time.
