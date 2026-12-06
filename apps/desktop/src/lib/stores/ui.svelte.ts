@@ -175,6 +175,8 @@ export class UiStore {
   focusCheckpointRequest = $state(0);
   /** Lawh decision to highlight in the Reading Room / right pane. */
   focusDecision = $state<string | null>(null);
+  /** Bumped on every request to show `focusDecision`, so asking for the same card again scrolls to it again. */
+  focusDecisionRequest = $state(0);
 
   /** Orc stream row to scroll to (⌘K task jump); cleared once handled. */
   jumpTarget = $state<string | null>(null);
@@ -354,6 +356,13 @@ export class UiStore {
     this.leaveZen();
     this.rightOpen = true;
     this.setRightTab(tab);
+  }
+
+  /** Open the Decisions pane on this decision's card. */
+  openDecision(decisionId: string): void {
+    this.focusDecision = decisionId;
+    this.focusDecisionRequest += 1;
+    this.openRight("lawh");
   }
 
   openCheckpoint(checkpointId: string): void {
