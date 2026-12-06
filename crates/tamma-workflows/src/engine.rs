@@ -8504,6 +8504,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage_actor_says_who_does_the_work() {
+        let effect = StageDef::Effect {
+            stage_id: "push".into(),
+            action_key: "effect:git.push".into(),
+        };
+        assert_eq!(stage_actor(&effect), ("tamma", None));
+        let local = StageDef::Local {
+            stage_id: "hygiene-check".into(),
+            op: crate::repo_hygiene::LocalOp::HygieneCheck,
+        };
+        assert_eq!(stage_actor(&local), ("tamma", None));
+        let visual = StageDef::VisualVerify {
+            stage_id: "visual".into(),
+            role: "tester".into(),
+            implement_stage: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&visual), ("tamma", None));
+        let implement = StageDef::Implement {
+            stage_id: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&implement), ("agent", Some("implementer")));
+        let cloud = StageDef::Cloud {
+            playbook: "p".into(),
+        };
+        assert_eq!(stage_actor(&cloud), ("cloud", None));
+    }
+
+    #[test]
     fn run_origin_names_what_started_the_run() {
         let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
             workflow_id: "wf-1".into(),

@@ -2468,7 +2468,10 @@ mod tests {
             assert_eq!(human["escalate"], false);
             assert_eq!(human["choice"], "allow_once");
             assert_eq!(human["reasonCode"], "human_resolved");
-            assert_eq!(human["requestId"], "req-tighten", "the same id as its request");
+            assert_eq!(
+                human["requestId"], "req-tighten",
+                "the same id as its request"
+            );
             assert_eq!(human["turnId"], turn.turn_id.as_str());
             assert!(!serde_json::to_string(human)
                 .unwrap()

@@ -322,6 +322,7 @@ Return a JSON object with:
         workflow_id.truncate(128);
         let spec = TurnSpec {
             stage_id: None,
+            place: Default::default(),
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 scratch_dir: access.scratch_dir.clone(),

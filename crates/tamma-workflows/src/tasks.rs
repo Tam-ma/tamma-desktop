@@ -1255,6 +1255,23 @@ impl Workflows {
 }
 
 #[cfg(test)]
+mod answered_by_tests {
+    use super::*;
+
+    #[test]
+    fn names_who_answered_each_card() {
+        let none = json!({"decision": "accept"});
+        assert_eq!(answered_by("local-uid:501", &none), "person");
+        assert_eq!(answered_by("orc:proj:orc-1", &none), "orchestrator");
+        assert_eq!(answered_by("tutorial", &none), "tamma");
+        assert_eq!(answered_by("superseded", &none), "tamma");
+        // Tamma accepted within the dial on the Orchestrator's behalf: the decider answered.
+        let ruled = json!({"decision": "accept", "decider": "jev"});
+        assert_eq!(answered_by("orc:proj:orc-1", &ruled), "jev");
+    }
+}
+
+#[cfg(test)]
 mod decision_option_regression {
     use super::*;
 

@@ -2079,6 +2079,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn step_ids_come_from_op_ids() {
+        assert_eq!(
+            step_of("req-1-a-assess-1", "assess").as_deref(),
+            Some("assess-1")
+        );
+        // A run id that holds the stage's name is not mistaken for the step.
+        assert_eq!(
+            step_of("cod-design-7-red_review-4", "red_review").as_deref(),
+            Some("red_review-4")
+        );
+        assert_eq!(step_of("cod-7-red-2", "design"), None);
+        assert_eq!(
+            lifecycle_step("wf-1:research:g1:produce:r0:a1", "wf-1").as_deref(),
+            Some("research:g1:produce:r0:a1")
+        );
+        assert_eq!(lifecycle_step("wf-1", "wf-1"), None);
+        assert_eq!(lifecycle_step("wf-2:research", "wf-1"), None);
+    }
+
+    #[test]
     fn stop_replies_are_read_as_questions() {
         assert_eq!(
             needs_person(&json!({"needsPerson": " Which database? "})).as_deref(),

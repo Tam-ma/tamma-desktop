@@ -893,7 +893,11 @@ fn the_benchmark_start_with_checks_inside_work_state_succeeds_first_time() {
     let details = wf
         .orc_start_proposal(json!({"project_id": "proj", "proposal_id": result["proposal_id"]}))
         .unwrap();
-    assert_eq!(details["lint_command"], json!(["npm", "run", "lint"]), "{details}");
+    assert_eq!(
+        details["lint_command"],
+        json!(["npm", "run", "lint"]),
+        "{details}"
+    );
     assert!(
         !details.to_string().contains("proposed_"),
         "nothing is left inside work_state: {details}"
