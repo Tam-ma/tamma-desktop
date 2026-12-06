@@ -8633,7 +8633,7 @@ impl ProviderHub {
         let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
         let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
             .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
-            .ok_or_else(|| HubError::not_found("agy was not found for this account"))?;
+            .ok_or_else(|| HubError::not_found(crate::detect::not_found_detail("agy")))?;
         Ok((
             resolved.to_string_lossy().into_owned(),
             env,
@@ -9389,9 +9389,8 @@ impl ProviderHub {
         let binary_override = ctx.instance.config.get("binary").and_then(Value::as_str);
         let candidates = crate::detect::driver_binary_candidates(&inst.driver);
         let resolved = if let Some(ov) = binary_override.filter(|s| !s.trim().is_empty()) {
-            crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows)).ok_or_else(
-                || HubError::not_found(format!("configured CLI `{ov}` was not found")),
-            )?
+            crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows))
+                .ok_or_else(|| HubError::not_found(crate::detect::not_found_detail(ov)))?
         } else {
             candidates
                 .iter()
@@ -9400,9 +9399,7 @@ impl ProviderHub {
                 })
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
-                    HubError::not_found(format!(
-                        "`{name}` was not found in any of the folders Tamma looked in"
-                    ))
+                    HubError::not_found(crate::detect::not_found_detail(name))
                 })?
         };
         // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this

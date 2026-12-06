@@ -9,7 +9,7 @@ it("rechecks the CLI and recovers when it disappears between detection and conse
   let available = false;
   let removed = true;
   vi.spyOn(daemon, "request").mockImplementation(async (cmd, args) => {
-    if (cmd === "gh_cli_status") return { available, loggedIn: available, login: available ? "reader" : null, host: "github.com", searched: [] };
+    if (cmd === "gh_cli_status") return { available, loggedIn: available, login: available ? "reader" : null, host: "github.com" };
     if (cmd === "connector_connect_gh_cli") {
       if (removed) throw Object.assign(new Error("GitHub CLI unavailable"), { code: "CONNECTOR.GH_CLI_UNAVAILABLE" });
       return { account: { account_id: "work", principal: { login: "reader" } } };

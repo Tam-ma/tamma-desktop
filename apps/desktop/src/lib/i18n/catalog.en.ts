@@ -48,7 +48,6 @@ export const en = {
   "signIn.save": "Use this sign-in",
   "provider.saveFolder": "Save folder",
   "provider.tool.notFound": "Not found",
-  "provider.tool.lookedIn": "Tamma looked in:",
   "provider.tool.chooseFile": "Choose the file…",
   "provider.tool.checkAgain": "Check again",
   "provider.tool.notFoundNamed": "{tool} not found",
