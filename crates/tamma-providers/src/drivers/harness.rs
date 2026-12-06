@@ -328,28 +328,35 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "cannot find value `credit`",
     "`billing`",
     "billing::Invoice",
+    "error[E0433]: failed to resolve: could not find `Invoice` in `crate::billing`",
     "?billing=true",
     "C:\\srv\\billing\\ledger.rs",
     "Unknown parameter: 'billing'.",
 ];
 
 /// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
-/// word, a path, a file name, an identifier or code (`_`, `/`, `\\`, `-`, a quote or
-/// backtick, `:`, `=`, or `.` before more of a name).
+/// word, a path, a file name or an identifier (`_`, `/`, `\\` or `-` on either side, `.`
+/// before it or before more of a name), not code (`::` on either side, or `:\\`, `:/` or `=`
+/// after it), and not quoted as a value (the same quote or backtick on both sides). A colon
+/// and a space after the word ("credit: insufficient") are prose.
 fn names_word(t: &str, word: &str) -> bool {
-    let name_char = |c: char| {
-        c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-' | '\'' | '"' | '`' | ':' | '=')
-    };
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-');
     t.match_indices(word).any(|(i, _)| {
-        let before = t[..i].chars().next_back();
+        let head = &t[..i];
+        let before = head.chars().next_back();
         let rest = &t[i + word.len()..];
         let rest = rest.strip_prefix('s').unwrap_or(rest);
         let mut after = rest.chars();
         let next = after.next();
         let dotted_name = next == Some('.') && after.next().is_some_and(char::is_alphanumeric);
+        let code_after = ["::", ":\\", ":/", "="].iter().any(|p| rest.starts_with(p));
+        let quoted = before.is_some_and(|q| matches!(q, '\'' | '"' | '`') && next == Some(q));
         !before.is_some_and(|c| name_char(c) || c == '.')
+            && !head.ends_with("::")
             && !next.is_some_and(name_char)
             && !dotted_name
+            && !code_after
+            && !quoted
     })
 }
 
@@ -953,6 +960,64 @@ mod tests {
         .unwrap();
         assert_eq!(result.native_thread_id, None);
         assert_eq!(result.reported_cost_micros, Some(800_000));
+    }
+
+    #[test]
+    fn a_colon_after_the_word_still_names_a_limit() {
+        for text in [
+            "Not enough credit: top up to continue",
+            "credit: insufficient",
+            "Billing: payment required",
+            "Out of credit: add funds",
+            "Monthly: exceeded",
+            "error:billing problem",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_message_opening_with_the_word_names_a_limit() {
+        let text = r#"{"error":{"message":"Monthly usage exceeded"}}"#;
+        assert_eq!(classify_text(text).kind, ErrorKind::QuotaExhausted);
+    }
+
+    #[test]
+    fn a_wait_beyond_f64_is_not_a_short_one() {
+        let text = format!(
+            "Rate limit reached. Please try again in {} seconds.",
+            "9".repeat(400)
+        );
+        assert_eq!(classify_text(&text).kind, ErrorKind::QuotaExhausted);
+    }
+
+    #[test]
+    fn a_wait_of_an_hour_is_used_up_and_a_minute_less_is_not() {
+        let retry = |wait: &str| format!("Rate limit reached. Please try again in {wait}.");
+        for wait in ["3599s", "59m59s", "59 minutes"] {
+            assert_eq!(
+                classify_text(&retry(wait)).kind,
+                ErrorKind::RateLimited,
+                "{wait}"
+            );
+        }
+        for wait in ["3600s", "60 minutes", "1h", "1h0m0s"] {
+            assert_eq!(
+                classify_text(&retry(wait)).kind,
+                ErrorKind::QuotaExhausted,
+                "{wait}"
+            );
+        }
+        let delay = |wait: &str| format!(r#"{{"retryDelay":"{wait}"}}"#);
+        assert_eq!(classify_text(&delay("3599s")).kind, ErrorKind::RateLimited);
+        assert_eq!(
+            classify_text(&delay("3600s")).kind,
+            ErrorKind::QuotaExhausted
+        );
     }
 
     #[test]

@@ -591,7 +591,8 @@ fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
             _ => 1_000.0,
         };
     }
-    (total > 0.0 && total.is_finite()).then_some(total)
+    // A wait too long for f64 is infinite: a long wait, not a missing one.
+    (total > 0.0).then_some(total)
 }
 
 /// How long an error asks to wait before a retry, in milliseconds: "try again in 20s",
