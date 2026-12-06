@@ -892,6 +892,65 @@ fn a_folder_without_git_is_added_and_left_alone() {
 }
 
 #[test]
+fn only_the_designer_role_has_the_design_tool_unless_the_person_says_otherwise() {
+    use tamma_threads::config::builtin::{ALIASES, DESIGNER_ROLE, DESIGN_TOOL};
+    let fx = Fx::new();
+    let t = fx.threads();
+    // Built in: the designer (under either of its names) and nobody else.
+    let roles = ok(&t, "config.resolve", json!({"section": "roles"}));
+    let roles = roles["value"].as_object().unwrap();
+    assert!(roles.len() >= 10);
+    for id in roles.keys() {
+        assert_eq!(
+            t.role_allows_tool(id, DESIGN_TOOL),
+            id == DESIGNER_ROLE,
+            "{id}"
+        );
+    }
+    for (alias, to) in ALIASES {
+        assert_eq!(
+            t.role_allows_tool(alias, DESIGN_TOOL),
+            *to == DESIGNER_ROLE,
+            "{alias}"
+        );
+    }
+    assert!(!t.role_allows_tool("no-such-role", DESIGN_TOOL));
+    assert!(!t.role_allows_tool("", DESIGN_TOOL));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, "no_such_tool"));
+    // The designer's other tools are unchanged.
+    assert!(t.role_allows_tool(DESIGNER_ROLE, "file_read"));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, "file_edit"));
+
+    // A repository cannot hand the tool to its own roles.
+    write(
+        &fx.repo.join(".tamma/agents/reviewer.toml"),
+        "allowed_tools = [\"file_read\", \"design_generate\"]\n",
+    );
+    assert!(!t.role_allows_tool("reviewer", DESIGN_TOOL));
+
+    // The person can: their own configuration gives it to another role, or takes it away.
+    write(
+        &fx.home.join("agents/reviewer.toml"),
+        "allowed_tools = [\"file_read\", \"design_generate\"]\n",
+    );
+    write(
+        &fx.home.join("agents/ux-designer.toml"),
+        "denied_tools = [\"design_generate\"]\n",
+    );
+    let t = fx.threads();
+    assert!(t.role_allows_tool("reviewer", DESIGN_TOOL));
+    assert!(!t.role_allows_tool(DESIGNER_ROLE, DESIGN_TOOL));
+    assert!(!t.role_allows_tool("ux_designer", DESIGN_TOOL));
+
+    // A configuration that does not load allows nothing.
+    write(
+        &fx.home.join("agents/planner.toml"),
+        "max_turns = \"many\"\n",
+    );
+    assert!(!fx.threads().role_allows_tool("reviewer", DESIGN_TOOL));
+}
+
+#[test]
 fn saving_a_decision_cleans_retired_runtime_rows_and_local_keys() {
     let fx = Fx::new();
     let t = fx.threads();

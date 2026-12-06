@@ -1269,6 +1269,12 @@ pub enum DaemonOp {
     DevrunsCancel {
         run_id: String,
     },
+    /// Runs a held step again once the person has checked the workspace.
+    DevrunsRetry {
+        run_id: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -1348,6 +1354,26 @@ pub enum DaemonOp {
     DecisionKeyClear {},
     DecisionKeyCheck {},
     DecisionKeyVerify {},
+    // -- Juice design connector: the person's sign-in only. Design calls are made by the
+    // designer role through governed tools, never from the page. There is no key readback op.
+    ConnectorJuiceStatus {},
+    ConnectorJuiceSignInStart {},
+    ConnectorJuiceSignInCancel {},
+    ConnectorJuiceKeySet {
+        key: JuiceKeyInput,
+    },
+    ConnectorJuiceSignOut {},
+}
+
+/// Redacted wrapper for a Juice API key so Debug logs never leak it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JuiceKeyInput(String);
+
+impl std::fmt::Debug for JuiceKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JuiceKey([REDACTED])")
+    }
 }
 
 /// Redacted wrapper for a TypeSafe decision API key so Debug logs never leak it.
@@ -3997,12 +4023,15 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
             let choice = id("choice", choice)?;
+            // `retry` tries a step again after the agent's broken shell was fixed; the daemon
+            // takes it only at a wait that offers it, never at a coding run's hand-off (whose
+            // retry comes from its debug run).
             if !matches!(
                 choice.as_str(),
-                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort"
+                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort"
             ) {
                 return Err(bad(
-                    "choice must be answer, proceed, more_info, no_repro, escalate or abort",
+                    "choice must be answer, proceed, more_info, no_repro, escalate, retry or abort",
                 ));
             }
             m.insert("choice".into(), json!(choice));
@@ -4031,6 +4060,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DevrunsCancel { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "devruns.cancel"
+        }
+        DaemonOp::DevrunsRetry { run_id, command_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.retry"
         }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
@@ -4152,6 +4186,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
         DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
+        DaemonOp::ConnectorJuiceStatus {} => "connector.juice.status",
+        DaemonOp::ConnectorJuiceSignInStart {} => "connector.juice.sign_in.start",
+        DaemonOp::ConnectorJuiceSignInCancel {} => "connector.juice.sign_in.cancel",
+        DaemonOp::ConnectorJuiceKeySet { key } => {
+            let trimmed = key.0.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(bad("Juice key must be 1-512 printable characters"));
+            }
+            m.insert("key".into(), json!(trimmed));
+            "connector.juice.key.set"
+        }
+        DaemonOp::ConnectorJuiceSignOut {} => "connector.juice.sign_out",
     };
     Ok((method, Value::Object(m)))
 }
@@ -4242,6 +4288,7 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
     let raw = match op {
         DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
         DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
+        DaemonOp::ConnectorJuiceKeySet { key } => key.0.trim(),
         DaemonOp::ProviderAccountEnvSet {
             value,
             secret: true,
@@ -4530,15 +4577,22 @@ mod tests {
         );
         assert_eq!(params["note"], "NOTE-CANARY");
         assert_eq!(params["command_id"], "c-1");
-        for choice in ["proceed", "more_info", "no_repro", "escalate", "abort"] {
+        for choice in [
+            "proceed",
+            "more_info",
+            "no_repro",
+            "escalate",
+            "retry",
+            "abort",
+        ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
             .unwrap();
             assert!(plan(&ok).is_ok(), "{choice}");
         }
-        // A coding run's `retry` comes only from its debug run, never from the WebView.
-        for choice in ["retry", "expired", "approve", "delete"] {
+        // Closed choices only (the daemon refuses a person's `retry` at a coding hand-off).
+        for choice in ["expired", "approve", "delete"] {
             let bad = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
@@ -4606,6 +4660,10 @@ mod tests {
             (
                 json!({"op":"devruns_cancel","run_id":"dbg-1"}),
                 "devruns.cancel",
+            ),
+            (
+                json!({"op":"devruns_retry","run_id":"dbg-1","command_id":"c1"}),
+                "devruns.retry",
             ),
             (
                 json!({"op":"governance_environments_list"}),
@@ -6411,6 +6469,57 @@ mod tests {
             },
         );
         assert!(!err.message.contains(code), "{}", err.message);
+    }
+
+    #[test]
+    fn juice_ops_map_validate_and_redact_the_key() {
+        let secret = "fixture-not-a-real-juice-key";
+        let set_op = op(json!({ "op": "connector_juice_key_set", "key": format!("  {secret}  ") }))
+            .expect("connector_juice_key_set must parse");
+        let debug_repr = format!("{set_op:?}");
+        assert!(!debug_repr.contains(secret), "{debug_repr}");
+        assert!(debug_repr.contains("JuiceKey([REDACTED])"));
+
+        let (method, params) = plan(&set_op).expect("valid key must plan");
+        assert_eq!(method, "connector.juice.key.set");
+        assert_eq!(params, json!({ "key": secret }));
+
+        for invalid in ["   ", "bad\nsecret_value_123", &"x".repeat(513)] {
+            let parsed = op(json!({ "op": "connector_juice_key_set", "key": invalid })).unwrap();
+            let err = plan(&parsed).expect_err("invalid Juice key must be rejected");
+            assert!(
+                !err.message.contains("secret_value_123") && !err.message.contains(invalid),
+                "validation error must never echo the key"
+            );
+        }
+
+        // A daemon error that repeats the key is scrubbed before it reaches the page.
+        let scrubbed = scrub_op_error(
+            &set_op,
+            CommandError {
+                code: "CONNECTOR.JUICE.SIGN_IN".into(),
+                message: format!("rejected {secret}"),
+            },
+        );
+        assert_eq!(scrubbed.message, "rejected [redacted]");
+
+        for (name, method) in [
+            ("connector_juice_status", "connector.juice.status"),
+            (
+                "connector_juice_sign_in_start",
+                "connector.juice.sign_in.start",
+            ),
+            (
+                "connector_juice_sign_in_cancel",
+                "connector.juice.sign_in.cancel",
+            ),
+            ("connector_juice_sign_out", "connector.juice.sign_out"),
+        ] {
+            let (out, params) = plan(&op(json!({ "op": name })).unwrap()).unwrap();
+            assert_eq!(out, method);
+            assert_eq!(params, json!({}));
+            assert!(op(json!({ "op": name, "key": "x" })).is_err(), "{name}");
+        }
     }
 
     #[test]

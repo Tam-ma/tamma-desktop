@@ -1419,9 +1419,12 @@ impl Workflows {
         })
     }
 
-    /// When the workflow already has approved requirements with no unanswered open points,
-    /// short-circuit `ambiguity-assessment` with a synthetic zero-LLM-turn `"proceed"` document
-    /// so we never reopen or contradict requirements the person just approved.
+    /// When the workflow already has approved requirements, short-circuit
+    /// `ambiguity-assessment` with a synthetic zero-LLM-turn `"proceed"` document so we never
+    /// reopen or contradict requirements the person just approved. Their open points are not
+    /// assessed again here: the open-points gate asks each one once, in the document's own
+    /// words, and records the answers under them (an assessment would ask them again in new
+    /// words, which the gate cannot recognise as answered, so the person was asked three times).
     fn approved_requirements_ambiguity(&self, ctx: &StageCtx) -> Result<Option<AgentOutput>> {
         let approved = self.read(|conn| {
             let Ok(wf) = crate::engine::load_workflow(conn, &ctx.workflow_id) else {
@@ -1429,10 +1432,7 @@ impl Workflows {
             };
             crate::requirements::driver::approved_requirements(conn, &wf)
         })?;
-        let Some(req) = approved else {
-            return Ok(None);
-        };
-        if !crate::requirements::stages::open_points(&req.document).is_empty() {
+        if approved.is_none() {
             return Ok(None);
         }
         Ok(Some(AgentOutput {
@@ -1557,10 +1557,18 @@ impl Workflows {
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
+        // A design step whose Juice call ended in something only the person can clear (not
+        // signed in, out of credits, access off) stops here, whatever it returned: its brief
+        // would be a design made without Juice.
+        let design_stop = (spec.role == crate::ux_design::ROLE)
+            .then(|| self.take_design_stop(&ctx.workflow_id))
+            .flatten();
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
-            if let Some(question) = body.as_ref().and_then(crate::ports::needs_person) {
+            if let Some(question) =
+                design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
+            {
                 op_annotate(tx, &op_id, &[], None)?;
                 self.escalate(
                     tx,
