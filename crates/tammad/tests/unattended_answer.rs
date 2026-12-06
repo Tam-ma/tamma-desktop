@@ -5,6 +5,7 @@
 //! start a run (`orc.approve_start`) without Tamma Desktop. It never sets a project's test
 //! command itself. Agent processes never may, Desktop folders still need Desktop's session,
 //! and a seal file written after start opens nothing.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

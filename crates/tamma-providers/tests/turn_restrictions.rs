@@ -2,6 +2,7 @@
 //! turn only to accounts whose driver genuinely enforces it, plumbs the restrictions into the
 //! `TurnRequest`, and fails closed (`provider_turn.restrictions_unenforced`) when no account
 //! can — never running a restricted turn unrestricted.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

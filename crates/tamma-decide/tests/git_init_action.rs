@@ -1,6 +1,7 @@
 //! `git.init`: making a folder a Git repository when the person asks. Its level lives in one
 //! place, the matrix entry; the shell form `git init` reaches it only through the command map,
 //! in the run's own folder, and every other shape of `git init` stays at 85 or above.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

@@ -1,5 +1,6 @@
 //! Every event the Lawh runtime emits appends to a real `tamma-store`, redelivers
 //! idempotently and carries no nulls, personal paths or secret material.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

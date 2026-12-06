@@ -1,5 +1,6 @@
 //! `HubChat` runs one chat reply on the model the message box pinned, and opens the reply with
 //! the hub's sentence when that account could not answer and another one did.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

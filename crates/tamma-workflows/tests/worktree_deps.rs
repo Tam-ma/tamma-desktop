@@ -4,6 +4,7 @@
 //! - One Needs-you approval card covers the whole install and displays the script package count (no paths or package names).
 //! - Agents cannot answer their own dependency install cards.
 //! - Mid-run lockfile changes drop links and switch to the install path.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

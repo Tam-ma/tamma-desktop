@@ -2,6 +2,7 @@
 //! and, acting on a confident answer, writes the ambiguity assessment in place of the
 //! analyst's turn (its text is built by code). In `abstract` mode, or on an error or low
 //! confidence, planning keeps its normal local analyst turn.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 

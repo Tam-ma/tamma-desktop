@@ -1,6 +1,7 @@
 //! No workflow starts while the agent is not ready (no account ranked for the work), whatever
 //! started it: a direct start, Chat starting it on its own at a high dial, a schedule, or an
 //! approval. A dry run only previews, so it still runs.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -7,6 +7,7 @@
 //! - governance action `agent-action:peer.message` asks (at default dial, and ALWAYS for other
 //!   computers even at dial 100);
 //! - secret rejection and metadata-only events on both sides.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

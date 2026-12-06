@@ -1,4 +1,5 @@
 //! Restored cloud steps use the accepted requirements and the original managed revision.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

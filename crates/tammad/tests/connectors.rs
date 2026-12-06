@@ -10,6 +10,7 @@
 //! Hermetic: deterministic in-process fake providers (no sockets beyond the daemon's own
 //! local IPC), a real store, real SQLite connector state, the real D4 Action Catalog and real
 //! system Git.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -1,4 +1,5 @@
 //! Exercise the server at the line-delimited protocol and control-plane boundaries.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use std::io::{BufReader, Cursor};

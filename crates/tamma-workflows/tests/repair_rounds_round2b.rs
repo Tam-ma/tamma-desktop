@@ -1,5 +1,6 @@
 //! Repair rounds and cancellation around them: a cancel that lands while Tamma's own check
 //! runs, and review triage carrying an unresolved blocker into the next round.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
