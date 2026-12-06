@@ -584,9 +584,11 @@ fn governance_registers_v2_browser_actions_and_launch_is_strictly_headless() {
         },
     );
     assert!(args.iter().any(|a| a == "--headless=new"));
-    assert!(args
+    // DevTools over the pipe Tamma holds, never a port another program could connect to.
+    assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
+    assert!(!args
         .iter()
-        .any(|a| a == "--remote-debugging-address=127.0.0.1"));
+        .any(|a| a.starts_with("--remote-debugging-port")));
     assert!(
         !args.iter().any(|a| a == "--no-sandbox"),
         "default launch args must keep the Chromium sandbox enabled"

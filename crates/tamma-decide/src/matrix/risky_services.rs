@@ -656,25 +656,18 @@ pub struct NetTargetEvent {
 }
 
 /// Runtime in-memory endpoints owned by Tamma itself (daemon IPC under `state_root`, gateway
-/// `lan.port`, peer relay, connectors, headless browser CDP). Always locked at 101.
+/// `lan.port`, peer relay, connectors). Always locked at 101. The headless browser has no port:
+/// Tamma drives it over a pipe only Tamma holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TammaEndpoints {
     pub ports: Vec<u16>,
     pub state_root: Option<PathBuf>,
 }
 
-/// Callback returning live in-memory ports owned by a Tamma subsystem.
-pub type TammaPortsProvider = fn() -> Vec<u16>;
-
 static TAMMA_RUNTIME_PORTS: OnceLock<Mutex<BTreeMap<u16, usize>>> = OnceLock::new();
-static TAMMA_PORT_PROVIDERS: OnceLock<Mutex<Vec<TammaPortsProvider>>> = OnceLock::new();
 
 fn runtime_ports_map() -> &'static Mutex<BTreeMap<u16, usize>> {
     TAMMA_RUNTIME_PORTS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn port_providers() -> &'static Mutex<Vec<TammaPortsProvider>> {
-    TAMMA_PORT_PROVIDERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// RAII guard holding one in-memory Tamma port registration (gateway `lan.port`, peer relay,
@@ -710,17 +703,6 @@ pub fn register_tamma_port(port: u16) -> TammaPortGuard {
     TammaPortGuard { port }
 }
 
-/// Registers a callback returning live in-memory ports owned by a Tamma subsystem (e.g. headless
-/// browser CDP ports) without coupling that crate to `tamma-decide`.
-pub fn register_tamma_ports_provider(provider: fn() -> Vec<u16>) {
-    let mut list = port_providers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !list.iter().any(|&p| std::ptr::fn_addr_eq(p, provider)) {
-        list.push(provider);
-    }
-}
-
 /// Snapshots Tamma's current in-memory ports and merges them with `extra` and `state_root`.
 pub fn runtime_tamma_endpoints(
     state_root: Option<PathBuf>,
@@ -732,15 +714,6 @@ pub fn runtime_tamma_endpoints(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ports.extend(map.keys().copied());
-    }
-    {
-        let providers = port_providers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for provider in providers {
-            ports.extend(provider().into_iter().filter(|&p| p != 0));
-        }
     }
     ports.sort_unstable();
     ports.dedup();

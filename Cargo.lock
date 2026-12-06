@@ -3444,6 +3444,7 @@ dependencies = [
  "sha2",
  "tamma-computer-use",
  "tamma-core",
+ "tamma-sandbox",
  "tempfile",
  "tracing",
  "uuid",

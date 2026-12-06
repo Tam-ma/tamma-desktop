@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 382 | 372 |
-| network | 101 | 101 |
+| fs_write | 381 | 371 |
+| network | 100 | 100 |
 | durable_state | 596 | 235 |
-| **all** | **1082** | **708** |
+| **all** | **1080** | **706** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -301,9 +301,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `browser/cdp.rs` | `connect`: 1 network | none |
 | `browser/fake.rs` | `set_cookie`: 1 fs_write | none |
-| `browser/headless.rs` | `spawn_and_wait_cdp`: 1 fs_write | none |
 | `browser/profile.rs` | `create_private_dir`: 1 fs_write; `delete`: 1 fs_write; `open`: 1 fs_write; `remove_dir_all_with_retry`: 1 fs_write; `restrict`: 1 fs_write; `write_metadata`: 1 fs_write | none |
 | `device/platforms.rs` | `screenshot`: 1 fs_write | none |
 | `xcode.rs` | `write_log`: 3 fs_write | none [XCODE.COMMAND.ADMITTED, XCODE.COMMAND.COMPLETED, XCODE.COMMAND.FAILED, XCODE.CREDENTIAL.ESCALATED, XCODE.SIGNING.ESCALATED] |

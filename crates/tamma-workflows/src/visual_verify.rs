@@ -1856,7 +1856,7 @@ impl Workflows {
                     .as_ref()
                     .and_then(|d| d["browser_launch_failed"].as_bool())
                     == Some(true)
-                    || e.message.contains("DevToolsActivePort")
+                    || e.message.contains("DevTools pipe")
                     || e.message.contains("exited before opening CDP")
                     || e.message.contains("failed to launch headless browser");
                 if launch_failed {

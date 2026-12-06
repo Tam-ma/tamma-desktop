@@ -16,24 +16,6 @@ fn exiting_binary() -> PathBuf {
 }
 
 #[test]
-fn replacing_and_dropping_guards_release_the_ports_they_own() {
-    let exe = exiting_binary();
-    let args = [];
-    let mut first = ChromeProcessGuard::spawn(&exe, &args).unwrap();
-    let mut second = ChromeProcessGuard::spawn(&exe, &args).unwrap();
-    first.set_cdp_port(61001);
-    second.set_cdp_port(61001);
-    first.set_cdp_port(61002);
-    assert!(active_cdp_ports().contains(&61001));
-    assert!(active_cdp_ports().contains(&61002));
-    drop(second);
-    assert!(!active_cdp_ports().contains(&61001));
-    assert!(active_cdp_ports().contains(&61002));
-    drop(first);
-    assert!(!active_cdp_ports().contains(&61002));
-}
-
-#[test]
 fn startup_errors_return_actionable_diagnostics_and_no_tab() {
     let dir = tempfile::tempdir().unwrap();
     let profile = super::super::profile::ProfileHandle {
@@ -50,13 +32,6 @@ fn startup_errors_return_actionable_diagnostics_and_no_tab() {
         .unwrap_err()
         .message
         .contains("no Chromium"));
-    assert!(
-        ChromeProcessGuard::spawn(&dir.path().join("absent"), &[])
-            .unwrap_err()
-            .data
-            .unwrap()["browser_launch_failed"]
-            == true
-    );
     let backend = HeadlessChromiumBackend::with_binary(Some(exiting_binary()));
     let error = backend.open_tab(target).unwrap_err();
     assert_eq!(error.data.unwrap()["browser_launch_failed"], true);

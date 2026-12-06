@@ -939,26 +939,10 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-computer-use/src/browser/cdp.rs",
-      "function": "connect",
-      "kind": "network",
-      "site": "let mut stream = TcpStream::connect_timeout(&addr, timeout)"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-computer-use/src/browser/fake.rs",
       "function": "set_cookie",
       "kind": "fs_write",
       "site": "std::fs::write(Self::cookies_path(store), bytes)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/browser/headless.rs",
-      "function": "spawn_and_wait_cdp",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(profile_dir.join(\"DevToolsActivePort\"));"
     },
     {
       "count": 1,

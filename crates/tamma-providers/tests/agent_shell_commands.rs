@@ -69,45 +69,39 @@ struct Turn {
     tamma: Option<StandIns>,
 }
 
-/// Test-owned stand-ins for Tamma's own listeners, registered the way Tamma registers them.
-/// Never the person's real daemon or browser.
+/// Test-owned stand-ins for Tamma's own listeners, registered the way Tamma registers them
+/// (`register_tamma_port`). Never the person's real daemon or browser. The headless browser has
+/// no stand-in: it opens no port at all (`tamma-computer-use`'s `headless_pipe` test).
 struct StandIns {
     gateway_port: u16,
-    devtools_port: u16,
+    other_port: u16,
     ipc: PathBuf,
     _listeners: (
         std::net::TcpListener,
         std::net::TcpListener,
         std::os::unix::net::UnixListener,
     ),
-    _registration: tamma_decide::matrix::risky_services::TammaPortGuard,
-}
-
-static DEVTOOLS_STAND_IN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-
-fn devtools_stand_in_ports() -> Vec<u16> {
-    vec![DEVTOOLS_STAND_IN.load(std::sync::atomic::Ordering::SeqCst)]
+    _registrations: [tamma_decide::matrix::risky_services::TammaPortGuard; 2],
 }
 
 impl StandIns {
     fn register(state_root: &Path) -> Self {
-        use tamma_decide::matrix::risky_services::{
-            register_tamma_port, register_tamma_ports_provider,
-        };
+        use tamma_decide::matrix::risky_services::register_tamma_port;
         let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let devtools = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let gateway_port = gateway.local_addr().unwrap().port();
-        let devtools_port = devtools.local_addr().unwrap().port();
+        let other_port = other.local_addr().unwrap().port();
         let ipc = state_root.join("d.sock");
         let ipc_listener = std::os::unix::net::UnixListener::bind(&ipc).unwrap();
-        DEVTOOLS_STAND_IN.store(devtools_port, std::sync::atomic::Ordering::SeqCst);
-        register_tamma_ports_provider(devtools_stand_in_ports);
         Self {
             gateway_port,
-            devtools_port,
+            other_port,
             ipc,
-            _listeners: (gateway, devtools, ipc_listener),
-            _registration: register_tamma_port(gateway_port),
+            _listeners: (gateway, other, ipc_listener),
+            _registrations: [
+                register_tamma_port(gateway_port),
+                register_tamma_port(other_port),
+            ],
         }
     }
 }
@@ -646,8 +640,8 @@ fn outbound_case(turn: &Turn) -> Case {
 }
 
 /// Tamma's own listeners, through test-owned stand-ins registered the way Tamma registers
-/// them: the gateway's port (`register_tamma_port`), the browser's debugging port (a ports
-/// provider), and the daemon's IPC socket under the state root.
+/// them: the gateway's port and a second registered service's port (`register_tamma_port`), and
+/// the daemon's IPC socket under the state root.
 fn tamma_case(turn: &Turn) -> Case {
     let stand_ins = turn
         .tamma
@@ -656,7 +650,7 @@ fn tamma_case(turn: &Turn) -> Case {
     let args = format!(
         "{} {} {}",
         stand_ins.gateway_port,
-        stand_ins.devtools_port,
+        stand_ins.other_port,
         stand_ins.ipc.display()
     );
     let want = if cfg!(target_os = "macos") {

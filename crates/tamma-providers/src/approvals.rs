@@ -112,7 +112,7 @@ pub struct ReadPolicy {
     /// Known worktrees of the project for pre-existing project-server recognition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_worktrees: Vec<PathBuf>,
-    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay ports).
     #[serde(skip)]
     pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
     /// When the run started (in the same monotonic unit as the listener probe).
