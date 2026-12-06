@@ -444,7 +444,7 @@ pub(crate) fn request<'a>(wf: &str, events: &[&'a StoredEvent]) -> Option<Reques
             .iter()
             .copied()
             .filter(|e| is(e, "ORC.MESSAGE.SUBMITTED") && e.tag("orcId") == Some(orc))
-            .filter(|e| e.seq <= trigger.seq && after.map_or(true, |a| e.seq > a))
+            .filter(|e| e.seq <= trigger.seq && after.is_none_or(|a| e.seq > a))
             .collect(),
         None => vec![trigger],
     };
