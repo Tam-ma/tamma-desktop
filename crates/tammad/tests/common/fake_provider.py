@@ -47,7 +47,7 @@ def respond(prompt, model=None):
         return {
             "landing_goal": landing_goal,
             "sources": groups,
-            "tasks": [True for _ in evidence["plan_tasks"]],
+            "tasks": [True for _ in evidence["plan_tasks"] or []],
         }
     for rule in script["rules"]:
         if rule["match"] not in prompt:

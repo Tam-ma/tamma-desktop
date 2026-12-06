@@ -2401,6 +2401,29 @@ impl ChatModel for FencedChat {
     }
 }
 
+/// Answers like another completion chat but leaves out its `tasks` (`None`) or sends them as
+/// `null`.
+#[derive(Debug)]
+struct NoTasksChat {
+    inner: Arc<CompletionChat>,
+    tasks: Option<Value>,
+}
+
+impl ChatModel for NoTasksChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = self.inner.reply(req)?;
+        let mut v: Value = serde_json::from_str(&reply.text).unwrap();
+        match &self.tasks {
+            Some(t) => v["tasks"] = t.clone(),
+            None => {
+                v.as_object_mut().unwrap().remove("tasks");
+            }
+        }
+        reply.text = v.to_string();
+        Ok(reply)
+    }
+}
+
 fn check_reason(check: &Value, id: &str) -> String {
     check["checks"]
         .as_array()
@@ -2471,6 +2494,46 @@ fn a_fenced_reply_also_completes_a_read_only_run() {
         "{status}"
     );
     assert_eq!(status["status"], "completed", "{status}");
+}
+
+/// A completion reply that leaves out its `tasks`, or sends them as `null`, reports no tasks:
+/// the ask is still judged, and the plan judges the tasks, so a run with a plan is held on its
+/// tasks alone, never on a reply that could not be read.
+#[test]
+fn a_completion_reply_without_tasks_reports_none_and_the_plan_judges_them() {
+    for tasks in [None, Some(Value::Null)] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(NoTasksChat {
+            inner: CompletionChat::all_done(),
+            tasks: tasks.clone(),
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        let check = &status["completion_check"];
+        assert_eq!(
+            status["escalation"]["failed_checks"],
+            json!(["tasks"]),
+            "{tasks:?} {status}"
+        );
+        let reason = check_reason(check, "tasks");
+        assert!(
+            reason.starts_with("Tamma's completion check answered for 0 of 2 plan tasks."),
+            "{tasks:?} {reason}"
+        );
+        let ask = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "ask_completed")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(ask["ok"], true, "{tasks:?} {check}");
+    }
 }
 
 /// A failing completion check names what it could not verify, in the check and on the card.
@@ -2707,8 +2770,8 @@ fn a_test_failing_the_same_way_after_a_repair_round_is_not_held_as_unchanged() {
     assert_eq!(fixing(&h), 2, "no second repair round");
 }
 
-/// No plan on record (a cloud run whose plan was not saved): the tasks cannot be verified, the
-/// card says how to go on, and "Check again" re-runs the check without a repair round that
+/// No plan on record (a local run that lost its accepted plan): the tasks cannot be verified,
+/// the card says how to go on, and "Check again" re-runs the check without a repair round that
 /// could not make a plan.
 #[test]
 fn a_run_with_no_plan_on_record_names_the_way_on_and_starts_no_repair_round() {
