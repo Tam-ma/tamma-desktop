@@ -1218,6 +1218,37 @@ fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()
 }
 
+/// Whether the item at `from`, past its attributes and visibility, is a field or a variant
+/// (`name: T,`, `Name,`) rather than an item (`fn`, `const`, `impl`, …) whose generics or
+/// `where` clause hold commas. Unreadable text counts as an item, so it is read further.
+fn is_field(bytes: &[u8], from: usize) -> bool {
+    const ITEMS: &[&str] = &[
+        "fn",
+        "const",
+        "static",
+        "struct",
+        "enum",
+        "union",
+        "impl",
+        "mod",
+        "use",
+        "type",
+        "trait",
+        "extern",
+        "unsafe",
+        "async",
+        "macro_rules",
+        "let",
+    ];
+    let end = bytes.len().min(from.saturating_add(64 * 1024));
+    let text = strip_attributes_and_comments(&String::from_utf8_lossy(&bytes[from..end]));
+    let word: String = without_visibility(&text)
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    !word.is_empty() && !ITEMS.contains(&word.as_str())
+}
+
 /// Whether line `i` starts a `#[cfg(…)]` whose predicate names `test`.
 fn cfg_names_test_at(lines: &[String], i: usize) -> bool {
     if !lines[i].trim_start().starts_with("#[cfg(") {
@@ -1233,11 +1264,12 @@ fn cfg_names_test_at(lines: &[String], i: usize) -> bool {
     false
 }
 
-/// The byte just past the item that starts at `from` with its attributes: past its `;` or
-/// `,`, or the `}` that closes its body, at the outer depth; or where its enclosing block
-/// closes. Strings, characters and comments are skipped. An item that never ends runs to the
-/// end of the file.
+/// The byte just past the item that starts at `from` with its attributes: past its `;`, a
+/// field's or variant's `,`, or the `}` that closes its body, at the outer depth; or where its
+/// enclosing block closes. Strings, characters and comments are skipped. An item that never
+/// ends runs to the end of the file.
 fn item_end(bytes: &[u8], from: usize) -> usize {
+    let field = is_field(bytes, from);
     let mut depth = 0i32;
     let mut opened = false;
     let mut i = from;
@@ -1307,7 +1339,8 @@ fn item_end(bytes: &[u8], from: usize) -> usize {
                     return i + 1;
                 }
             }
-            b';' | b',' if depth == 0 => return i + 1,
+            b';' if depth == 0 => return i + 1,
+            b',' if depth == 0 && field => return i + 1,
             _ => {}
         }
         i += 1;
@@ -1457,13 +1490,18 @@ fn strip_attributes_and_comments(text: &str) -> String {
 /// Whether an item is a `mod`, with any visibility (`pub`, `pub(crate)`, `pub(super)`,
 /// `pub(in path)`).
 fn is_mod(t: &str) -> bool {
+    without_visibility(t).starts_with("mod ")
+}
+
+/// `t` past its leading visibility (`pub`, `pub(crate)`, `pub(in path)`) and whitespace.
+fn without_visibility(t: &str) -> &str {
     let t = t.trim_start();
     let t = match t.strip_prefix("pub") {
         Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
         Some(rest) => rest,
         None => t,
     };
-    t.trim_start().starts_with("mod ")
+    t.trim_start()
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -2725,6 +2763,14 @@ mod tests {
             "#[cfg(test)]\nfn h() -> &'static [u8] { br\"\\\"; X }",
             "#[cfg(test)]\nfn h<'a>() -> char { '}'; '\\'';'}'; X }",
             "#[cfg(test)]\nconst H: [u8; 1] = [X];",
+            "#[cfg(test)]\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub(crate) fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)] // a helper\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\nfn h<A>() -> u8\nwhere\n    A: Clone,\n    A: Copy,\n{\n    X\n}",
+            "#[cfg(test)]\nconst H: Vec<(u8, u8)> = vec![(1, X)];",
+            "#[cfg(test)]\nconst H: std::collections::HashMap<u8, u8> = make(X);",
+            "enum E {\n    #[cfg(test)]\n    H([u8; X]),\n    B([u8; P]),\n}",
             "struct S {\n    #[cfg(test)]\n    h: [u8; X],\n    b: [u8; P],\n}",
             "struct S {\n    #[cfg(test)]\n    h: [u8; X]\n}",
         ] {
