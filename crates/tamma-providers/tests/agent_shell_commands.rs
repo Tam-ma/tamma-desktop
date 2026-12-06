@@ -15,7 +15,7 @@
 #![allow(clippy::unwrap_used)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +50,11 @@ fn main() {
             !(required() && cfg!(target_os = "macos")),
             "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 on macOS, but no local test server to check"
         );
+    }
+    // Building an app means running it and testing it: with the local-servers setting on (its
+    // default), every command of a turn may run local servers and reach them.
+    if let Some(servers) = Turn::start(true) {
+        local_servers_and_connections(&servers);
     }
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
@@ -410,4 +415,326 @@ fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {
         !seen.is_empty(),
         "the command did not go through the sandbox wrapper"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local servers and local connections, in the profile every agent command of a turn gets.
+//
+// Each case is one or two plain commands, as an agent runs them, through the real launcher.
+// python3's standard library stands in for Node, Vite, Flask and the like. Every server binds
+// 127.0.0.1 or ::1 on a port the kernel picks; nothing here reaches past this computer.
+// ---------------------------------------------------------------------------------------------
+
+/// (a) An HTTP server and its client in one command.
+const HTTP_CASE: &str = r#"
+import http.server, threading, urllib.request
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"hello-http"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+print(opener.open("http://127.0.0.1:%d/" % s.server_address[1], timeout=5).read().decode())
+s.shutdown()
+"#;
+
+/// (b) A WebSocket echo: the RFC 6455 handshake and one masked text frame, both ends.
+const WEBSOCKET_CASE: &str = r#"
+import base64, hashlib, os, socket, threading
+GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+def recvn(s, n):
+    b = b""
+    while len(b) < n:
+        chunk = s.recv(n - len(b))
+        if not chunk:
+            raise EOFError("closed")
+        b += chunk
+    return b
+def head(s):
+    b = b""
+    while b"\r\n\r\n" not in b:
+        b += recvn(s, 1)
+    return b
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+def serve():
+    c, _ = srv.accept()
+    req = head(c)
+    key = [l.split(b":", 1)[1].strip() for l in req.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key:")][0]
+    accept = base64.b64encode(hashlib.sha1(key + GUID).digest())
+    c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    h = recvn(c, 2)
+    mask = recvn(c, 4)
+    data = recvn(c, h[1] & 0x7F)
+    msg = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    c.sendall(bytes([0x81, len(msg)]) + msg)
+threading.Thread(target=serve, daemon=True).start()
+cl = socket.create_connection(("127.0.0.1", srv.getsockname()[1]), timeout=5)
+key = base64.b64encode(os.urandom(16))
+cl.sendall(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+resp = head(cl)
+assert b" 101 " in resp.split(b"\r\n")[0], resp
+assert base64.b64encode(hashlib.sha1(key + GUID).digest()) in resp, resp
+mask = os.urandom(4)
+cl.sendall(bytes([0x81, 0x80 | 4]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(b"ping")))
+h = recvn(cl, 2)
+print("ws-echo " + recvn(cl, h[1] & 0x7F).decode())
+"#;
+
+/// (c) Raw sockets: a TCP pair and a UDP datagram, over IPv4 and IPv6 loopback.
+const SOCKETS_CASE: &str = r#"
+import socket
+def tcp(family, host):
+    s = socket.socket(family)
+    s.bind((host, 0))
+    s.listen(1)
+    c = socket.create_connection((host, s.getsockname()[1]), timeout=5)
+    a, _ = s.accept()
+    c.sendall(b"t")
+    assert a.recv(1) == b"t"
+    a.sendall(b"u")
+    assert c.recv(1) == b"u"
+def udp(family, host):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.bind((host, 0))
+    s.settimeout(5)
+    c = socket.socket(family, socket.SOCK_DGRAM)
+    c.sendto(b"d", s.getsockname()[:2])
+    assert s.recv(1) == b"d"
+tcp(socket.AF_INET, "127.0.0.1")
+tcp(socket.AF_INET6, "::1")
+udp(socket.AF_INET, "127.0.0.1")
+udp(socket.AF_INET6, "::1")
+print("sockets ok")
+"#;
+
+/// (d) A Unix socket in the project folder and one in the temp folder (`TMPDIR`), stream and
+/// datagram.
+const UNIX_CASE: &str = r#"
+import os, socket
+for d in (os.getcwd(), os.environ["TMPDIR"]):
+    p = os.path.join(d, "t.sock")
+    if os.path.exists(p):
+        os.unlink(p)
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(p)
+    s.listen(1)
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(p)
+    a, _ = s.accept()
+    c.sendall(b"x")
+    assert a.recv(1) == b"x"
+    os.unlink(p)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(p)
+    s.settimeout(5)
+    socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"y", p)
+    assert s.recv(1) == b"y"
+    os.unlink(p)
+print("unix ok")
+"#;
+
+/// (e) The client half: fetches a page from the dev server a previous command started.
+const FETCH_CASE: &str = r#"
+import sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+print(opener.open("http://127.0.0.1:%s/hello.txt" % sys.argv[1], timeout=5).read().decode().strip())
+"#;
+
+/// Outbound past this computer stays refused, at once (not a timeout): TCP and UDP to a
+/// documentation address (192.0.2.1, RFC 5737), which no network routes.
+const OUTBOUND_CASE: &str = r#"
+import socket
+refused = []
+try:
+    socket.create_connection(("192.0.2.1", 80), timeout=3)
+except socket.timeout:
+    pass
+except OSError as e:
+    refused.append("tcp " + type(e).__name__)
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("192.0.2.1", 9))
+except OSError as e:
+    refused.append("udp " + type(e).__name__)
+print("refused: " + ", ".join(refused))
+"#;
+
+/// The dev server (e) runs: `python3 -m http.server` on a port the kernel picks.
+const DEV_SERVER: &str = "python3 -u -m http.server 0 --bind 127.0.0.1 --directory site";
+
+impl Turn {
+    /// Writes `script` into the project and runs `python3 <name>` there as one agent command.
+    fn python(&self, name: &str, script: &str, args: &str) -> (i32, String, String) {
+        std::fs::write(self.run.join(name), script).unwrap();
+        let cwd_file = self.launcher.scratch().join(format!("claude-{name}-cwd"));
+        let line = format!("python3 {name} {args}");
+        self.shell(
+            Some("/bin/zsh"),
+            &self.claude_command(line.trim(), &cwd_file),
+        )
+    }
+
+    /// Starts `command` the way Claude Code runs a background command: the launcher keeps
+    /// running while it does. Its stdout goes to `log`.
+    fn start_background(&self, command: &str, log: &Path) -> std::process::Child {
+        let cwd_file = self.launcher.scratch().join("claude-bg-server-cwd");
+        Command::new(self.launcher.script_path())
+            .arg(self.claude_command(command, &cwd_file))
+            .current_dir(&self.run)
+            .env("SHELL", "/bin/zsh")
+            .stdout(std::fs::File::create(log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+}
+
+/// The port `python3 -m http.server` announced in `log` ("Serving HTTP on 127.0.0.1 port N").
+fn announced_port(log: &Path) -> Result<u16, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = text
+            .split_whitespace()
+            .skip_while(|w| *w != "port")
+            .nth(1)
+            .and_then(|p| p.parse().ok())
+        {
+            return Ok(port);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("the dev server never announced a port: {text:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One case's outcome: `Ok(())`, or what went wrong (exit code, output).
+type Case = Result<(), String>;
+
+fn expect(got: (i32, String, String), want: &str) -> Case {
+    let (code, stdout, stderr) = got;
+    if code == 0 && stdout.trim() == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "exit {code}, stdout {stdout:?}, stderr {:?}",
+            stderr.trim()
+        ))
+    }
+}
+
+fn http_case(turn: &Turn) -> Case {
+    expect(turn.python("a_http.py", HTTP_CASE, ""), "hello-http")
+}
+
+fn websocket_case(turn: &Turn) -> Case {
+    expect(turn.python("b_ws.py", WEBSOCKET_CASE, ""), "ws-echo ping")
+}
+
+fn sockets_case(turn: &Turn) -> Case {
+    expect(turn.python("c_sockets.py", SOCKETS_CASE, ""), "sockets ok")
+}
+
+fn unix_case(turn: &Turn) -> Case {
+    expect(turn.python("d_unix.py", UNIX_CASE, ""), "unix ok")
+}
+
+/// (e) A dev server started as a background command; a later command fetches from it.
+fn dev_server_case(turn: &Turn) -> Case {
+    std::fs::create_dir_all(turn.run.join("site")).unwrap();
+    std::fs::write(turn.run.join("site/hello.txt"), "hello-dev-server\n").unwrap();
+    let log = turn.outside.join("dev-server.log");
+    let mut server = turn.start_background(DEV_SERVER, &log);
+    let result = announced_port(&log).and_then(|port| {
+        expect(
+            turn.python("e_fetch.py", FETCH_CASE, &port.to_string()),
+            "hello-dev-server",
+        )
+    });
+    // Stops only what this test started: the background command's process groups, as Tamma
+    // does when a turn ends, then the launcher.
+    turn.launcher.terminate_active_pgids();
+    let _ = server.kill();
+    let _ = server.wait();
+    result
+}
+
+/// (e) The same with the server detached (`&`) in one command, which then returns.
+#[cfg(target_os = "macos")]
+fn detached_dev_server_case(turn: &Turn) -> Case {
+    std::fs::create_dir_all(turn.run.join("site")).unwrap();
+    std::fs::write(turn.run.join("site/hello.txt"), "hello-dev-server\n").unwrap();
+    let cwd_file = turn.launcher.scratch().join("claude-detached-cwd");
+    let line = format!("nohup {DEV_SERVER} > dev.log 2>&1 & echo $!");
+    let (code, stdout, stderr) =
+        turn.shell(Some("/bin/zsh"), &turn.claude_command(&line, &cwd_file));
+    if code != 0 {
+        return Err(format!("exit {code}, stderr {stderr:?}"));
+    }
+    let pid: i32 = stdout
+        .trim()
+        .parse()
+        .map_err(|_| format!("no pid: {stdout:?}"))?;
+    let result = announced_port(&turn.run.join("dev.log")).and_then(|port| {
+        expect(
+            turn.python("e_fetch.py", FETCH_CASE, &port.to_string()),
+            "hello-dev-server",
+        )
+    });
+    // The server this test started, by its pid.
+    let _ = Command::new("kill").arg(pid.to_string()).status();
+    result
+}
+
+fn outbound_case(turn: &Turn) -> Case {
+    let want = if cfg!(target_os = "macos") {
+        "refused: tcp PermissionError, udp PermissionError"
+    } else {
+        // Linux: the command's own network has no route out.
+        "refused: tcp OSError, udp OSError"
+    };
+    expect(turn.python("f_outbound.py", OUTBOUND_CASE, ""), want)
+}
+
+/// Runs every local-server case, prints each outcome, then fails listing the ones that failed.
+fn local_servers_and_connections(turn: &Turn) {
+    type Check = (&'static str, fn(&Turn) -> Case);
+    let mut cases: Vec<Check> = vec![
+        ("(a) HTTP server and client", http_case),
+        ("(b) WebSocket echo", websocket_case),
+        ("(c) TCP pair and UDP, IPv4 and IPv6", sockets_case),
+        (
+            "(d) Unix sockets in the project and temp folders",
+            unix_case,
+        ),
+        (
+            "(e) dev server in a background command, fetched later",
+            dev_server_case,
+        ),
+    ];
+    #[cfg(target_os = "macos")]
+    cases.push((
+        "(e) dev server detached with &, fetched later",
+        detached_dev_server_case,
+    ));
+    cases.push(("outbound past this computer stays refused", outbound_case));
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        match case(turn) {
+            Ok(()) => println!("local servers: {name}: passes"),
+            Err(why) => {
+                println!("local servers: {name}: FAILS: {why}");
+                failed.push(name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "local server cases failed: {failed:?}");
 }
