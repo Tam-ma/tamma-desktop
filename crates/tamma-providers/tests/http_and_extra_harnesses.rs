@@ -1291,6 +1291,21 @@ fn opencode_errors_are_classified() {
     ));
 }
 
+/// OpenCode's missing-model error has no message: only its name and the provider and model.
+#[test]
+fn r9_opencode_provider_model_not_found_is_a_model_error() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type":"error","sessionID":"ses_1","error":{"name":"ProviderModelNotFoundError","data":{"providerID":"openai","modelID":"gpt-9","suggestions":[]}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (_sink, exec) = collecting();
+    let e = harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ModelUnavailable, "{e:?}");
+}
+
 /// Each finished step reports the turn's running total, so a turn that fails after its steps
 /// still has their tokens to record.
 #[test]

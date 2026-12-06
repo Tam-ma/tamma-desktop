@@ -175,7 +175,10 @@ pub(crate) fn run_bounded(
 /// Text saying the account cannot serve the requested model (lowercase input). It must be in the
 /// text that is itself the error: its first line, after nothing but error labels such as
 /// `Error:`, `API Error: 404`, `unexpected status 404 Not Found:`, or a JSON body that starts
-/// there (a whole text that is JSON, pretty-printed or not, starts there too). What counts:
+/// there and is read up to its close (a whole text that is JSON, pretty-printed or not, starts
+/// there too; Codex's `, url: …` after the body is left out). Warnings printed before the error
+/// (Node's `(node:N) …DeprecationWarning`, its `(Use \`node --trace-…` hint, `Warning:` lines)
+/// are passed over; any other line before it makes the text a log. What counts:
 /// - a vendor's own sentence or error name: Claude Code's "There's an issue with the selected
 ///   model" and "API model not found:"; Codex's "The 'x' model is not supported when using
 ///   Codex"; OpenAI's "The model `x` does not exist"; Gemini's "models/x is not found for API
@@ -253,7 +256,19 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
             && id.contains(['-', '/', '.'])
             && !file.is_match(id)
     };
-    let trimmed = lc.trim();
+    // Warnings a CLI prints before its error (Node's deprecation notices and the hint after
+    // them, a `Warning:` line) are passed over. Nothing else is: a log or test line before the
+    // error makes the text a log.
+    let warning = |l: &str| {
+        l.starts_with("(node:") || l.starts_with("(use `node --trace-") || l.starts_with("warning:")
+    };
+    let all = lc.trim();
+    let skipped: usize = all
+        .split_inclusive('\n')
+        .take_while(|l| warning(l))
+        .map(str::len)
+        .sum();
+    let trimmed = &all[skipped..];
     // The text that is itself the error: its first line. A log, a panic's message or an echoed
     // fixture after it is not.
     let first = trimmed.lines().next().unwrap_or_default();
@@ -288,12 +303,14 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         let at = c.get(0).map_or(0, |m| m.start());
         model_id(&c[2]) && in_error(at) && (quoted || short)
     };
-    // The body read as JSON (over several lines when the whole text is one): its error's code,
-    // type, name or message.
+    // The body read as JSON (over several lines when the whole text is one, and up to its
+    // close: Codex adds `, url: …` after it): its error's code, type, name or message.
     let body_says = || {
-        let Some(body) =
-            body_at.and_then(|b| serde_json::from_str::<serde_json::Value>(&trimmed[b..]).ok())
-        else {
+        let Some(Ok(body)) = body_at.and_then(|b| {
+            serde_json::Deserializer::from_str(&trimmed[b..])
+                .into_iter::<serde_json::Value>()
+                .next()
+        }) else {
             return false;
         };
         let text = |at: &str| body.pointer(at).and_then(serde_json::Value::as_str);
@@ -1040,6 +1057,43 @@ mod tests {
     }
 
     #[test]
+    fn r9_codex_error_with_a_pretty_printed_body_and_its_url_suffix_is_a_model_error() {
+        let text =
+            "unexpected status 404 Not Found: {\n  \"error\": {\n    \"message\": \"The model \
+                    `gpt-9` does not exist or you do not have access to it.\",\n    \"type\": \
+                    \"invalid_request_error\",\n    \"param\": \"model\",\n    \"code\": \
+                    \"model_not_found\"\n  }\n}, url: https://api.openai.com/v1/responses, request \
+                    id: req_1";
+        assert_eq!(classify_text(text).kind, ErrorKind::ModelUnavailable);
+    }
+
+    #[test]
+    fn r9_a_model_error_after_a_warning_line_is_still_the_error() {
+        for text in [
+            "(node:48211) [DEP0040] DeprecationWarning: The punycode module is deprecated.\n\
+             Error: models/gemini-9 is not found for API version v1beta",
+            "(node:48211) [DEP0040] DeprecationWarning: The punycode module is deprecated.\n\
+             (Use `node --trace-deprecation ...` to show where the warning was created)\n\
+             Error: unknown model 'gpt-9'",
+            "Warning: no stdin data received in 3s, proceeding without it.\nAPI Error: 404 model \
+             not found: claude-opus-4-1",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::ModelUnavailable,
+                "{text:?}"
+            );
+        }
+        // Only warnings are passed over: a log or test line is not.
+        for text in [
+            "running 1 test\nError: unknown model 'gpt-9'",
+            "Warning: x\nrunning 1 test\nError: unknown model 'gpt-9'",
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::Unknown, "{text:?}");
+        }
+    }
+
+    #[test]
     fn a_model_the_account_cannot_use_is_its_own_kind() {
         let unavailable = [
             // Claude Code's result text for a model the account may not use.
@@ -1151,6 +1205,8 @@ mod tests {
             "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"file: x\"\n  }\n}",
             "{\n  \"error\": {\n    \"message\": \"unknown model flag\"\n  }\n}",
             "{\n  \"name\": \"OtherError\"\n}",
+            // A label alone on the first line: the next line is not the error itself.
+            "Error:\nThe model `gpt-8` does not exist",
             // A log line is a log, whatever program wrote it: not the error itself.
             "2026-01-01T00:00:00Z ERROR codex: unknown model 'gpt-9'",
             // Not OpenAI's or Gemini's sentence: no quoted model, no `models/`.

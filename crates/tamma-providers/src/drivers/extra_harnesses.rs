@@ -489,8 +489,15 @@ impl OpenCodeCodec {
     }
 
     fn error(err: &Value) -> ProviderError {
+        // An error with no message (OpenCode's `ProviderModelNotFoundError` names only the
+        // provider and the model) reads as its name and what it names, so it is classified.
+        let named = s_at(err, "/name")
+            .zip(s_at(err, "/data/providerID"))
+            .zip(s_at(err, "/data/modelID"))
+            .map(|((name, provider), model)| format!("{name}: {provider}/{model}"));
         let msg = s_at(err, "/data/message")
             .or_else(|| s_at(err, "/message"))
+            .or(named.as_deref())
             .or_else(|| s_at(err, "/name"))
             .unwrap_or("OpenCode reported an error");
         if s_at(err, "/name") == Some("MessageAbortedError") {

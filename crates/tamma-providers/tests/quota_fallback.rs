@@ -987,6 +987,40 @@ fn a_fresh_session_step_is_handed_only_its_own_interrupted_attempt() {
 }
 
 #[test]
+fn r9_a_fresh_step_of_another_stage_is_handed_nothing_and_resumes_no_thread() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let step = |stage: &str, input: &str| {
+        let mut s = coder_turn("wf-stages", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some(stage.into());
+        s
+    };
+    // The implement step stops on a after its tools ran, and fails on b too: it stays
+    // interrupted.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unknown, "boom"));
+    let _ = rig
+        .hub
+        .run_turn_streaming(step("implement", "Implement step 2."), &exec);
+
+    // A fresh step of another stage is handed nothing and resumes no thread.
+    let r = rig
+        .hub
+        .run_turn_streaming(step("test", "Test step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let requests = rig.factory.account("b").requests();
+    let last = requests.last().unwrap();
+    assert!(last.input.ends_with("Test step 2."), "{}", last.input);
+    assert!(last.handoff.is_none(), "{:?}", last.handoff);
+    assert_eq!(last.native_thread_id, None);
+}
+
+#[test]
 fn a_read_only_review_moves_on_after_reading_files() {
     let rig = Rig::new();
     let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
