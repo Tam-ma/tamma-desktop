@@ -2659,7 +2659,9 @@ impl Workflows {
                 struct Assessment {
                     landing_goal: String,
                     sources: Vec<Vec<Item>>,
-                    tasks: Vec<bool>,
+                    // Missing or null: no tasks reported. The plan then judges them: with no
+                    // plan that passes, and with one each task is unverified.
+                    tasks: Option<Vec<bool>>,
                 }
                 match read_reply::<Assessment>(reply) {
                     Err(cause) => {
@@ -2693,12 +2695,13 @@ impl Workflows {
                             "local_merge" => base.landed_local,
                             _ => false,
                         };
+                        let reported = a.tasks.unwrap_or_default();
                         if !plan_tasks.is_empty() {
-                            tasks = if a.tasks.len() != plan_tasks.len() {
+                            tasks = if reported.len() != plan_tasks.len() {
                                 Err(not_verified(
                                     &format!(
                                     "Tamma's completion check answered for {} of {} plan tasks.",
-                                    a.tasks.len(),
+                                    reported.len(),
                                     plan_tasks.len()
                                 ),
                                     &plan_tasks,
@@ -2706,7 +2709,7 @@ impl Workflows {
                             } else {
                                 tasks_open = plan_tasks
                                     .iter()
-                                    .zip(&a.tasks)
+                                    .zip(&reported)
                                     .filter(|(_, done)| !**done)
                                     .map(|(name, _)| name.clone())
                                     .collect();
