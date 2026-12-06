@@ -112,7 +112,7 @@
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
-      if (reason === "repeating" || reason === "cannot_run_commands") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
+      if (reason === "repeating" || reason === "cannot_run_commands" || reason === "missing_tool") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
       return i18n.t("devruns.status.questions", { name });
     }
     return i18n.t("devruns.status.working", { name, stage: stageName(run.stage) });
