@@ -376,6 +376,11 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "\u{1b}[日本語",
         "\u{1b}[ ご確認ください",
         "\u{1b}[12\n中文回复",
+        "\u{1b}[日",
+        // A charset designation ends in an ASCII byte; other text after `ESC (` is kept.
+        "\u{1b}(日",
+        "\u{1b}(😀",
+        "\u{1b})日本語",
         // An OSC with no end on its line is text.
         "\u{1b}]0;not a title",
         "<think><think>plan</think></think>",
@@ -442,6 +447,9 @@ fn stripping_a_looping_reply_is_linear() {
             format!("{}{}", "<think>".repeat(n), "</think>".repeat(n)),
             true,
         ),
+        // Terminated OSCs on one line, each ended by BEL or by `ESC \`.
+        ("\u{1b}]0;x\u{7}".repeat(50_000), true),
+        ("\u{1b}]0;x\u{1b}\\".repeat(50_000), true),
     ];
     for (text, empty) in cases {
         let started = std::time::Instant::now();
@@ -452,5 +460,24 @@ fn stripping_a_looping_reply_is_linear() {
             &text[..20],
             started.elapsed()
         );
+    }
+}
+
+#[test]
+fn a_charset_designation_ends_in_an_ascii_byte() {
+    let visible = |text: &str| -> String {
+        super::without_ansi_escapes(text)
+            .chars()
+            .filter(|c| !super::invisible(*c))
+            .collect()
+    };
+    assert_eq!(visible("\u{1b}(B\u{1b})0done"), "done");
+    for (text, kept) in [
+        ("\u{1b}(日", "(日"),
+        ("\u{1b}(😀", "(😀"),
+        ("\u{1b})日本語", ")日本語"),
+        ("\u{1b}[日", "日"),
+    ] {
+        assert_eq!(visible(text), kept, "{text:?}");
     }
 }

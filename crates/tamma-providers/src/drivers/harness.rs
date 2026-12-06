@@ -191,14 +191,10 @@ pub(crate) fn run_bounded(
 ///
 /// [`classify_http`]: crate::drivers::http_api::classify_http
 pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
-    static SHORT_RETRY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let short_retry = SHORT_RETRY.get_or_init(|| {
-        regex::Regex::new(
-            r"(?:try again|retry)(?: in| after)? ~?\d+(?:\.\d+)?\s*(?:ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)(?:\b|\d)",
-        )
-        .expect("valid pattern")
-    });
+    // A wait of an hour or more is as long as the per-day windows: used up.
+    const SHORT_WAIT_MS: f64 = 3_600_000.0;
+    let wait = crate::limits::retry_wait_ms(t);
     let add_credits = ADD_CREDITS.get_or_init(|| {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
     });
@@ -221,9 +217,10 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
         "insufficient_quota",
     ]) || add_credits.is_match(t)
         || names_word(t, "monthly")
+        || wait.is_some_and(|ms| ms >= SHORT_WAIT_MS)
     {
         Some(ErrorKind::QuotaExhausted)
-    } else if short_retry.is_match(t)
+    } else if wait.is_some()
         || any(&[
             "per minute",
             "per min",
@@ -264,6 +261,20 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     (
         "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
         ErrorKind::RateLimited,
+    ),
+    // Gemini's body with only a short `retryDelay`: a rate limit.
+    (
+        r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"36s"}]}}"#,
+        ErrorKind::RateLimited,
+    ),
+    // A wait of a day, written in seconds or minutes: used up.
+    (
+        "Requests to the ChatCompletions_Create Operation under Azure OpenAI API version 2024-02-01 have exceeded token rate limit of your current OpenAI S0 pricing tier. Please retry after 86400 seconds.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached. Please try again in 4320 minutes.",
+        ErrorKind::QuotaExhausted,
     ),
     // A per-day window with credits to add, credits that ran out, or a long wait: used up.
     (
@@ -310,12 +321,25 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "ERROR: schema validation failed: credit_card field not allowed",
     "Invalid schema for function 'monthly_report': additionalProperties must be false",
     "Invalid value: 'accredited'. Supported values are: 'pending' and 'approved'.",
+    // A quote, backtick, backslash, `:` or `=` next to the word marks code, not prose.
+    "TypeError: Cannot read properties of undefined (reading 'credit')",
+    "KeyError: 'billing'",
+    "Invalid value: 'monthly'. Supported values are: 'daily' and 'weekly'.",
+    "cannot find value `credit`",
+    "`billing`",
+    "billing::Invoice",
+    "?billing=true",
+    "C:\\srv\\billing\\ledger.rs",
+    "Unknown parameter: 'billing'.",
 ];
 
 /// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
-/// word, a path, a file name or an identifier (`_`, `/`, `-`, or `.` before more of a name).
+/// word, a path, a file name, an identifier or code (`_`, `/`, `\\`, `-`, a quote or
+/// backtick, `:`, `=`, or `.` before more of a name).
 fn names_word(t: &str, word: &str) -> bool {
-    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '-');
+    let name_char = |c: char| {
+        c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-' | '\'' | '"' | '`' | ':' | '=')
+    };
     t.match_indices(word).any(|(i, _)| {
         let before = t[..i].chars().next_back();
         let rest = &t[i + word.len()..];
@@ -1007,7 +1031,7 @@ mod tests {
         for used_up in [
             "Your monthly limit is used up.",
             "Check your billing details.",
-            "Not enough credit: top up to continue",
+            "Not enough credit, top up to continue",
         ] {
             assert_eq!(
                 classify_text(used_up).kind,

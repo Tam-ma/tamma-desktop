@@ -1679,15 +1679,14 @@ fn invisible(c: char) -> bool {
 
 /// `text` without terminal escape sequences: CSI (`ESC [`, parameter and intermediate bytes,
 /// then a final byte, as in a colour reset `\u{1b}[0m`), OSC (`ESC ]` up to BEL or `ESC \`,
-/// as in a window title) and a charset designation (`ESC (B`). A CSI cut short ends at the
-/// first byte that cannot belong to it, so the text after it is kept; an OSC with no end on
-/// its line is left as text. A lone ESC is left for [`invisible`].
+/// as in a window title) and a charset designation (`ESC (` and one ASCII byte, as in
+/// `ESC (B`). A CSI cut short ends at the first byte that cannot belong to it, so the text
+/// after it is kept; an OSC that meets another ESC or a line end before its end is left as
+/// text. A lone ESC is left for [`invisible`]. One forward pass: each OSC reads only up to
+/// where it stops.
 fn without_ansi_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    // Where the line that an OSC found no end on ends: a later OSC before it has none either,
-    // so each line is searched once.
-    let mut no_osc_end_before = 0;
     while let Some(c) = rest.chars().next() {
         let after = &rest[c.len_utf8()..];
         if c != '\u{1b}' {
@@ -1710,20 +1709,12 @@ fn without_ansi_escapes(text: &str) -> String {
             }
             (Some(']'), _) => {
                 let body = &after[1..];
-                let at = text.len() - body.len();
-                let end = if at < no_osc_end_before {
-                    None
-                } else {
-                    let line = &body[..body.find('\n').unwrap_or(body.len())];
-                    let end = [("\u{7}", 1), ("\u{1b}\\", 2)]
-                        .iter()
-                        .filter_map(|(t, n)| line.find(t).map(|i| i + n))
-                        .min();
-                    if end.is_none() {
-                        no_osc_end_before = at + line.len();
-                    }
-                    end
-                };
+                let stop = body.find(['\u{7}', '\u{1b}', '\n']);
+                let end = stop.and_then(|i| match body.as_bytes()[i] {
+                    0x07 => Some(i + 1),
+                    0x1b if body.as_bytes().get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                });
                 if let Some(end) = end {
                     rest = &body[end..];
                 } else {
@@ -1731,9 +1722,7 @@ fn without_ansi_escapes(text: &str) -> String {
                     rest = after;
                 }
             }
-            (Some(set @ ('(' | ')' | '*' | '+')), Some(charset)) => {
-                rest = &after[set.len_utf8() + charset.len_utf8()..];
-            }
+            (Some('(' | ')' | '*' | '+'), Some('\u{20}'..='\u{7e}')) => rest = &after[2..],
             _ => {
                 out.push(c);
                 rest = after;

@@ -986,16 +986,14 @@ const TOOL_ITEMS: &[&str] = &[
     "collabAgentToolCall",
 ];
 
-/// The `codex exec --json` item types that are tool calls (the exec form of [`TOOL_ITEMS`]).
-/// Any other item (`agent_message`, `reasoning`, `todo_list`, `error`) is no tool run.
+/// The `codex exec --json` item types that are tool calls. The others are `agent_message`,
+/// `reasoning`, `todo_list` and `error`, which run no tool.
 const EXEC_TOOL_ITEMS: &[&str] = &[
     "command_execution",
     "file_change",
     "mcp_tool_call",
-    "dynamic_tool_call",
+    "collab_tool_call",
     "web_search",
-    "image_view",
-    "collab_agent_tool_call",
 ];
 
 /// Tool name and input for a Codex tool item.
