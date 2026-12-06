@@ -6,6 +6,7 @@
   device codes, and triggers status re-verification on exit.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { openExternal } from "../../../shell/open-external";
   import { i18n } from "../../../i18n/i18n.svelte";
   import { onDestroy, onMount } from "svelte";
@@ -347,13 +348,12 @@
 
   {#if phase === "running"}
     <form class="flex items-center gap-1.5" onsubmit={(e) => void submitInput(e)}>
-      <input
+      <input {...plainText}
         type="text"
         class="field !h-7 flex-1 font-mono text-xs"
         placeholder="Type input and press Enter…"
         aria-label="Sign-in terminal input"
         autocomplete="off"
-        spellcheck="false"
         bind:value={inputText}
         data-testid="provider-auth-terminal-input"
       />

@@ -40,6 +40,7 @@ import {
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
+import { readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -1381,6 +1382,7 @@ export class DaemonStore {
       ...(taskKind ? { taskKind } : {}),
       ...(subjectKind ? { subjectKind } : {}),
       ...(notDone ? { notDone } : {}),
+      ...(subject["kind"] === "not_done" ? { notDoneOpen: readNotDoneOpenWork(subject) } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
       ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),

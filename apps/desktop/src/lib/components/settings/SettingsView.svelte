@@ -8,6 +8,7 @@
   at a time instead of one long scroll.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
   import { tutorial } from "../../stores/tutorial.svelte";
@@ -108,7 +109,7 @@
   <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
     <div class="relative mb-2">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
-      <input
+      <input {...plainText}
         type="search"
         class="field !h-8 !ps-8 text-xs"
         placeholder="Search settings…"

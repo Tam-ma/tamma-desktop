@@ -5,6 +5,7 @@
   Known agents get friendly fields at the top (GLM: API key and base URL).
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import type { DaemonOp } from "../../../ipc/daemon-ops";
   import { daemon } from "../../../stores/daemon.svelte";
   import { t } from "../../../i18n/i18n.svelte";
@@ -132,7 +133,7 @@
     </div>
   {:else}
     <form class="flex flex-wrap items-center gap-2" onsubmit={(e) => { e.preventDefault(); const v = drafts[name] ?? ""; if (v.trim()) void save(name, v, true); }}>
-      <input type="password" class="field !h-8 min-w-52 flex-1 font-mono text-xs" autocomplete="off" spellcheck="false"
+      <input {...plainText} type="password" class="field !h-8 min-w-52 flex-1 font-mono text-xs" autocomplete="off"
         aria-label={saved ? t("accountEnv.newValue", { name: label }) : label}
         placeholder={saved ? t("accountEnv.newValue", { name: label }) : t("accountEnv.notSet")}
         maxlength="16384"
@@ -153,7 +154,7 @@
 {#snippet plainRow(name: string, label: string)}
   {@const saved = row(name)}
   <form class="flex flex-wrap items-center gap-2" onsubmit={(e) => { e.preventDefault(); void save(name, plainDraft(name), false); }}>
-    <input type="text" class="field !h-8 min-w-52 flex-1 font-mono text-xs" spellcheck="false" maxlength="4096"
+    <input {...plainText} type="text" class="field !h-8 min-w-52 flex-1 font-mono text-xs" maxlength="4096"
       aria-label={label}
       placeholder={t("accountEnv.notSet")}
       disabled={daemonOffline || busy !== null}
@@ -209,12 +210,12 @@
     onsubmit={(e) => { e.preventDefault(); void add(); }}>
     <label class="flex min-w-40 flex-1 flex-col gap-1 text-xs">
       <span class="text-2xs font-medium text-muted">{t("accountEnv.name")}</span>
-      <input type="text" class="field !h-8 font-mono text-xs" spellcheck="false" maxlength="128" autocomplete="off"
+      <input {...plainText} type="text" class="field !h-8 font-mono text-xs" maxlength="128" autocomplete="off"
         disabled={daemonOffline || busy !== null} bind:value={newName} data-testid="account-env-new-name" />
     </label>
     <label class="flex min-w-40 flex-1 flex-col gap-1 text-xs">
       <span class="text-2xs font-medium text-muted">{t("accountEnv.value")}</span>
-      <input type={newSecret ? "password" : "text"} class="field !h-8 font-mono text-xs" spellcheck="false" autocomplete="off"
+      <input {...plainText} type={newSecret ? "password" : "text"} class="field !h-8 font-mono text-xs" autocomplete="off"
         maxlength={newSecret ? 16384 : 4096}
         disabled={daemonOffline || busy !== null} bind:value={newValue} data-testid="account-env-new-value" />
     </label>

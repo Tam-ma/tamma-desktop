@@ -1,0 +1,66 @@
+
+> roombook@0.1.0 test
+> node --test
+
+✔ only one of many simultaneous bookings of a slot wins (102.59975ms)
+✔ invalid JSON is a 400 (42.725792ms)
+✔ touching bookings do not overlap (0.748625ms)
+✖ ac21_london_fallback_overlap_refused (123.521916ms)
+✖ ac20_old_data_file_still_works (array file) (4.779709ms)
+✖ ac20_old_data_file_still_works ({bookings} file) (3.562125ms)
+✖ ac7_unit: planMove 400s when the booking’s own room no longer exists (0.1715ms)
+✖ ac8_unit: planMove "one" on a series meeting targets only that meeting (0.177417ms)
+✔ local date of an instant (0.072292ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 4
+ℹ fail 5
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1091.826417
+
+✖ failing tests:
+
+test at test/london.test.js:49:1
+✖ ac21_london_fallback_overlap_refused (123.521916ms)
+  AssertionError [ERR_ASSERTION]: two teams must not hold the room at once
+  
+  201 !== 409
+  
+      at TestContext.<anonymous> (file:///work/test/london.test.js:55:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+      at async Test.run (node:internal/test_runner/test:1113:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 201,
+    expected: 409,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/move-api.test.js:554:3
+✖ ac20_old_data_file_still_works (array file) (4.779709ms)
+  AssertionError [ERR_ASSERTION]: {"error":"not found"}
+  
+  404 !== 200
+  
+      at TestContext.<anonymous> (file:///work/test/move-api.test.js:565:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+
+test at test/move-api.test.js:554:3
+✖ ac20_old_data_file_still_works ({bookings} file) (3.562125ms)
+  AssertionError [ERR_ASSERTION]: {"error":"not found"}
+  
+  404 !== 200
+  
+      at TestContext.<anonymous> (file:///work/test/move-api.test.js:565:14)
+
+test at test/move.test.js:96:1
+✖ ac7_unit: planMove 400s when the booking’s own room no longer exists (0.1715ms)
+  AssertionError [ERR_ASSERTION]: BookingError expected, got Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/work/src/move.js' imported from /work/test/move.test.js
+      at Object.<anonymous> (file:///work/test/move.test.js:45:12)
+
+test at test/move.test.js:101:1
+✖ ac8_unit: planMove "one" on a series meeting targets only that meeting (0.177417ms)
+  Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/work/src/move.js' imported from /work/test/move.test.js
