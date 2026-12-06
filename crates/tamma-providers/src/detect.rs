@@ -1083,6 +1083,43 @@ pub fn run_probe_command(
     })
 }
 
+/// `program --version`, run again once with [`tamma_core::first_start::FIRST_START_TIMEOUT`]
+/// when it ran out of [`VERSION_PROBE_TIMEOUT`] (a first start waiting for the antivirus
+/// scan), once for each build of the program ([`tamma_core::first_start`]).
+pub fn run_version_probe(
+    program: &str,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> std::io::Result<ProbeOutput> {
+    run_version_probe_within(
+        program,
+        env,
+        cwd,
+        [
+            VERSION_PROBE_TIMEOUT,
+            tamma_core::first_start::FIRST_START_TIMEOUT,
+        ],
+        agent_pids,
+    )
+}
+
+/// [`run_version_probe`] with its two timeouts: the first try, then the one retry.
+fn run_version_probe_within(
+    program: &str,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    [first, cold]: [Duration; 2],
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> std::io::Result<ProbeOutput> {
+    let args = ["--version".to_owned()];
+    let out = run_probe_command(program, &args, env, cwd, first, agent_pids)?;
+    if !out.timed_out || !tamma_core::first_start::retry_slow_start(Path::new(program)) {
+        return Ok(out);
+    }
+    run_probe_command(program, &args, env, cwd, cold, agent_pids)
+}
+
 fn extract_json_auth_fields(stdout: &str) -> (Option<String>, Option<String>) {
     let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) else {
         return (None, None);
@@ -1365,14 +1402,7 @@ pub fn detect_account(
         || std::fs::canonicalize(&resolved)
             .is_ok_and(|real| tamma_core::tool_path::other_apps_copy(&real));
     let resolved_str = resolved.to_string_lossy().into_owned();
-    let version_out = run_probe_command(
-        &resolved_str,
-        &["--version".to_owned()],
-        env,
-        cwd,
-        VERSION_PROBE_TIMEOUT,
-        agent_pids,
-    );
+    let version_out = run_version_probe(&resolved_str, env, cwd, agent_pids);
     let (installed, version, version_err) = match version_out {
         Ok(out) => {
             let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
@@ -1907,6 +1937,72 @@ example   small-model  16K      4K       no        no";
             String::from_utf8_lossy(&out.stdout).trim(),
             "[one two][three]"
         );
+    }
+
+    /// A program whose first start waits (as for the antivirus scan of a fresh download) longer
+    /// than the first try allows: run again once with the longer limit, its version is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_check_that_times_out_on_a_first_start_is_tried_again_once() {
+        let tmp = neutral_tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let runs = dir.join("runs");
+        let cold = dir.join("cold");
+        // The first start waits; the next ones answer at once.
+        tamma_core::spawn_retry::write_executable(
+            &cold,
+            format!(
+                "#!/bin/sh\necho run >> '{runs}'\nif [ ! -e '{warm}' ]; then : > '{warm}'; exec sleep 5; fi\necho 1.2.3\n",
+                runs = runs.display(),
+                warm = dir.join("warm").display(),
+            ),
+        )
+        .unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let limits = [Duration::from_millis(300), Duration::from_secs(10)];
+        let runs_so_far = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let out =
+            run_version_probe_within(cold.to_str().unwrap(), &[], None, limits, &pids).unwrap();
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(
+            parse_cli_version(&out.stdout, &out.stderr, out.success).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(runs_so_far(), 2);
+        // Started quickly, it is run once.
+        run_version_probe_within(cold.to_str().unwrap(), &[], None, limits, &pids).unwrap();
+        assert_eq!(runs_so_far(), 3);
+    }
+
+    /// A program that never answers gets the longer try only on its first check: the next
+    /// check of the same build gives up after the first limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_never_answers_is_tried_again_only_once_per_build() {
+        let tmp = neutral_tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let runs = dir.join("runs");
+        let stuck = dir.join("stuck");
+        let script = |extra: &str| {
+            format!(
+                "#!/bin/sh\necho run >> '{}'\n{extra}exec sleep 30\n",
+                runs.display()
+            )
+        };
+        tamma_core::spawn_retry::write_executable(&stuck, script("")).unwrap();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let limits = [Duration::from_millis(200), Duration::from_millis(400)];
+        let runs_so_far = || std::fs::read_to_string(&runs).unwrap().lines().count();
+        let check =
+            || run_version_probe_within(stuck.to_str().unwrap(), &[], None, limits, &pids).unwrap();
+        assert!(check().timed_out);
+        assert_eq!(runs_so_far(), 2, "tried again once");
+        assert!(check().timed_out);
+        assert_eq!(runs_so_far(), 3, "the same build is not tried again");
+        // A new build (an update) gets its own retry.
+        tamma_core::spawn_retry::write_executable(&stuck, script(": updated\n")).unwrap();
+        assert!(check().timed_out);
+        assert_eq!(runs_so_far(), 5);
     }
 
     /// A program planted in a project or worktree (its folder, `bin`, `node_modules/.bin`, a
