@@ -354,8 +354,8 @@ pub struct AgentOutput {
     /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
     #[serde(default)]
     pub reviewer_independence: Option<String>,
-    /// For a review: which kind of model the independence was judged on (`reported` or
-    /// `resolved`).
+    /// For a review: which kind of model the independence was judged on: `reported` (the
+    /// reviewer and every author reported), `resolved` (nobody reported) or `mixed`.
     #[serde(default)]
     pub reviewer_independence_basis: Option<String>,
     /// For a review: the reported models show the reviewer ran on an author's model although

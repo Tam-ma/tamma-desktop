@@ -423,8 +423,9 @@ fn op_dispatch(conn: &Connection, op_id: &str, run_id: &str, kind: &str, now: &s
     Ok(())
 }
 
-/// The finished review's title in the sub-agent panel: who reviewed, and, when no model Tamma
-/// suggests could review, the model that did and that it is not one Tamma suggests.
+/// The finished review's title in the sub-agent panel: who reviewed; when no model Tamma
+/// suggests could review, the model that did and that it is not one Tamma suggests; and an
+/// independence failure, certain only on a `reported` basis.
 fn review_title(output: &AgentOutput) -> String {
     let by = match output.provider.as_deref() {
         Some("codex") => "Review by Codex".to_owned(),
@@ -441,10 +442,15 @@ fn review_title(output: &AgentOutput) -> String {
         (Some(false), None) => format!("{by}, not on a model Tamma suggests"),
         _ => by,
     };
-    if output.reviewer_independence_failed {
-        format!("{by}, which ran on the author's model")
-    } else {
-        by
+    // A failure is certain only when both sides reported; with a resolved model on either
+    // side it is only possible.
+    match (
+        output.reviewer_independence_failed,
+        output.reviewer_independence_basis.as_deref(),
+    ) {
+        (false, _) => by,
+        (true, Some("reported")) => format!("{by}, which ran on the author's model"),
+        (true, _) => format!("{by}, which may have run on the author's model"),
     }
 }
 
@@ -2345,7 +2351,7 @@ impl Workflows {
             ) {
                 review_event["reviewer_independence_basis"] = json!(basis);
             }
-            // A reviewer the reported models show ran on an author's model: an independence
+            // A reviewer that ran, or may have run, on an author's model: an independence
             // failure, surfaced on the review.
             if reviewer_routes
                 .iter()
@@ -3966,14 +3972,37 @@ mod tests {
             review_title(&out(Some("codex"), None, Some(false))),
             "Review by Codex, not on a model Tamma suggests"
         );
-        // An independence failure the reported models showed is in the title.
+        // An independence failure both sides' reports showed is certain.
         let failed = AgentOutput {
             reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("reported".into()),
             ..out(Some("claude"), Some("claude-opus-4-1"), Some(true))
         };
         assert_eq!(
             review_title(&failed),
             "Review by Claude, which ran on the author's model"
+        );
+        // (a) The author reported claude-sonnet-4-5; the reviewer resolved sonnet and reported
+        // nothing: a mixed basis, so the collision is only possible.
+        let reviewer_unreported = AgentOutput {
+            models: TurnModels::new(None, Some("sonnet"), None),
+            reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("mixed".into()),
+            ..out(Some("claude"), None, Some(true))
+        };
+        assert_eq!(
+            review_title(&reviewer_unreported),
+            "Review by Claude, which may have run on the author's model"
+        );
+        // (b) The mirror: the reviewer reported claude-opus-4-1; the author only resolved opus.
+        let author_unreported = AgentOutput {
+            reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("mixed".into()),
+            ..out(Some("claude"), Some("claude-opus-4-1"), Some(true))
+        };
+        assert_eq!(
+            review_title(&author_unreported),
+            "Review by Claude, which may have run on the author's model"
         );
     }
 

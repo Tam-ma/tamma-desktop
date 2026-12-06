@@ -2182,12 +2182,12 @@ impl HubState {
         Ok(chain)
     }
 
-    /// How independent the reviewer on `account_id` is from the turn's authors, judged on
-    /// `resolved` or, when it and every author reported one, on `reported` (`None` for other
-    /// turns).
+    /// How independent the reviewer on `account` is from the turn's authors, each side judged
+    /// on its reported model where it has one and its resolved model otherwise (`None` for
+    /// other turns).
     fn review_check(
         &self,
-        account_id: &str,
+        account: &ProviderInstance,
         resolved: &str,
         reported: Option<&str>,
         spec: &TurnSpec,
@@ -2195,7 +2195,6 @@ impl HubState {
         if spec.review_authors.is_empty() {
             return None;
         }
-        let account = self.registry.get(account_id)?;
         Some(crate::roles::check_independence(
             &self.registry,
             account,
@@ -7610,10 +7609,8 @@ impl ProviderHub {
             completed.payload["actualModel"] = json!(m);
         }
         completed.payload["modelSource"] = json!(record.model_source);
-        // A removed reviewer account fences its attempt before this point, so the account is
-        // always found here.
         let review = inner.state.review_check(
-            inst.instance_id.as_str(),
+            &inst,
             models.resolved.as_deref().unwrap_or_default(),
             models.reported.as_deref(),
             spec,
