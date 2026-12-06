@@ -5170,19 +5170,20 @@ impl ProviderHub {
 
     /// `provider.routing.chain.set`.
     pub fn set_chain(&self, spec: ChainSetSpec) -> Result<Value, HubError> {
-        self.write_chains(spec, |_, _| {})
+        self.write_chains(|_| Ok(spec), |_, _| {})
     }
 
-    /// Saves `spec` as [`Self::set_chain`] does, after `also` has changed the same new routing
-    /// config: under one lock and in one save, so nothing reads or writes the rankings between
-    /// the two.
+    /// Saves the chains `plan` makes from the current state as [`Self::set_chain`] does, after
+    /// `also` has changed the same new routing config: planned, changed and saved under one
+    /// lock and in one save, so nothing reads or writes the rankings in between.
     fn write_chains(
         &self,
-        spec: ChainSetSpec,
+        plan: impl FnOnce(&Inner) -> Result<ChainSetSpec, HubError>,
         also: impl FnOnce(&Inner, &mut crate::chains::ChainConfig),
     ) -> Result<Value, HubError> {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let spec = plan(inner)?;
         let chain_id = spec.chain.id.clone();
         let mut updated = inner.state.chains.clone();
         updated.upsert(
@@ -5405,6 +5406,23 @@ impl ProviderHub {
             return;
         }
         let mut inner = self.lock();
+        let events = self.offer_accounts_locked(&mut inner, signed_in);
+        drop(inner);
+        self.emit(events);
+    }
+
+    /// [`Self::offer_accounts`] under the caller's lock, returning the events to send once it
+    /// is released.
+    ///
+    /// `signed_in` was checked without the lock, so each is offered only as it stands here:
+    /// still here, choosable, and known to be signed in on its current credentials
+    /// ([`Self::known_signed_in`]). One that signed out or was disabled since is not offered
+    /// (and so not counted as offered): it is offered once it can be.
+    fn offer_accounts_locked(
+        &self,
+        inner: &mut Inner,
+        signed_in: &[ProviderInstance],
+    ) -> Vec<ProviderEvent> {
         let known: Vec<ProviderInstance> = inner
             .state
             .registry
@@ -5412,14 +5430,13 @@ impl ProviderHub {
             .into_iter()
             .cloned()
             .collect();
-        // Only accounts still here with the credentials that were checked.
         let live: Vec<ProviderInstance> = signed_in
             .iter()
-            .filter(|i| {
-                known.iter().any(|k| {
-                    k.instance_id == i.instance_id
-                        && k.credential_generation == i.credential_generation
-                })
+            .filter_map(|i| known.iter().find(|k| k.instance_id == i.instance_id))
+            .filter(|k| {
+                k.admissible()
+                    && k.billing == Billing::Subscription
+                    && Self::known_signed_in(inner, k)
             })
             .cloned()
             .collect();
@@ -5438,12 +5455,12 @@ impl ProviderHub {
             },
         );
         if inner.state.chains == before {
-            return;
+            return Vec::new();
         }
-        if self.save(&inner).is_err() {
+        if self.save(inner).is_err() {
             tracing::warn!("could not save the roles an account was added to");
             inner.state.chains = before;
-            return;
+            return Vec::new();
         }
         let chains = &inner.state.chains;
         let mut events: Vec<ProviderEvent> = chains
@@ -5464,8 +5481,7 @@ impl ProviderHub {
             )
             .tag(ev::TAG_INSTANCE, a.instance_id.as_str())
         }));
-        drop(inner);
-        self.emit(events);
+        events
     }
 
     /// After an account is added or signs in: when it is signed in, offers it to the saved
@@ -5477,24 +5493,19 @@ impl ProviderHub {
     /// Roles page next reads the view.
     ///
     /// Only for the credentials `(generation, nonce)` the caller worked on: an account changed
-    /// or replaced meanwhile is left for its own check.
+    /// or replaced meanwhile is left for its own check. Checked and offered under one lock.
     fn offer_account(&self, id: &str, generation: u64, nonce: &str) {
-        let inst = {
-            let inner = self.lock();
-            let Ok(inst) = inner.state.registry.live(id) else {
-                return;
-            };
-            if inst.credential_generation != generation
-                || inst.instance_nonce != nonce
-                || !inst.admissible()
-                || inst.billing != Billing::Subscription
-                || !Self::known_signed_in(&inner, inst)
-            {
-                return;
-            }
-            inst.clone()
+        let mut inner = self.lock();
+        let Ok(inst) = inner.state.registry.live(id) else {
+            return;
         };
-        self.offer_accounts(std::slice::from_ref(&inst));
+        if inst.credential_generation != generation || inst.instance_nonce != nonce {
+            return;
+        }
+        let inst = inst.clone();
+        let events = self.offer_accounts_locked(&mut inner, std::slice::from_ref(&inst));
+        drop(inner);
+        self.emit(events);
     }
 
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
@@ -5751,49 +5762,50 @@ impl ProviderHub {
         if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
             return Err(HubError::invalid("choose a ranking for 1-8 roles"));
         }
-        let mut chains = Vec::new();
-        {
-            let inner = self.lock();
-            for ranking in &spec.roles {
-                let work = crate::roles::work_role(&ranking.role)
-                    .ok_or_else(|| HubError::invalid(format!("unknown role `{}`", ranking.role)))?;
-                if chains
-                    .iter()
-                    .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(work.routing_roles[0]))
-                {
-                    return Err(HubError::invalid("each role can be ranked once"));
-                }
-                // A first ranking takes the switching settings already chosen.
-                let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
-                    Some(inner.state.chains.chains.get(id).map_or_else(
-                        || inner.state.chains.default_policy.clone(),
-                        |c| c.policy.clone(),
-                    ))
-                });
-                if let Some(rules) = &ranking.rules {
-                    let any = !rules.allow.is_empty() || !rules.deny.is_empty();
-                    for chain in &mut written {
-                        chain.policy.role_models = any.then(|| rules.clone());
-                    }
-                }
-                chains.extend(written);
-            }
-        }
-        let first = chains.remove(0);
         // The person has now chosen their roles: the setup notice has done its job, and every
         // account they could choose from counts as offered (left out on purpose stays out).
         // One they could not choose yet (not signed in, disabled, set aside for its sign-in)
         // is offered once it can be: it was never left out.
         //
-        // Recorded with the rankings, under the same lock: a role saved without its offers
-        // would be seen for the first time by an account appended meanwhile (a sign-in check
-        // or a catalog refresh finishing), which counts every account there as offered.
+        // Planned from, and recorded with the rankings in, one locked state: switching
+        // settings read under an earlier lock would overwrite any changed since, and a role
+        // saved without its offers would be seen for the first time by an account appended
+        // meanwhile (a sign-in check or a catalog refresh finishing), which counts every
+        // account there as offered.
         self.write_chains(
-            ChainSetSpec {
-                chain: first,
-                additional_chains: chains,
-                tiers: None,
-                expected_revision: spec.expected_revision,
+            |inner| {
+                let mut chains = Vec::new();
+                for ranking in &spec.roles {
+                    let work = crate::roles::work_role(&ranking.role).ok_or_else(|| {
+                        HubError::invalid(format!("unknown role `{}`", ranking.role))
+                    })?;
+                    if chains.iter().any(|c: &ProviderChain| {
+                        c.scope.role.as_deref() == Some(work.routing_roles[0])
+                    }) {
+                        return Err(HubError::invalid("each role can be ranked once"));
+                    }
+                    // A first ranking takes the switching settings already chosen.
+                    let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
+                        Some(inner.state.chains.chains.get(id).map_or_else(
+                            || inner.state.chains.default_policy.clone(),
+                            |c| c.policy.clone(),
+                        ))
+                    });
+                    if let Some(rules) = &ranking.rules {
+                        let any = !rules.allow.is_empty() || !rules.deny.is_empty();
+                        for chain in &mut written {
+                            chain.policy.role_models = any.then(|| rules.clone());
+                        }
+                    }
+                    chains.extend(written);
+                }
+                let first = chains.remove(0);
+                Ok(ChainSetSpec {
+                    chain: first,
+                    additional_chains: chains,
+                    tiers: None,
+                    expected_revision: spec.expected_revision,
+                })
             },
             |inner, config| {
                 let choosable: Vec<String> = inner
