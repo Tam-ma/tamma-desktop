@@ -229,23 +229,39 @@ pub fn program_of(command: &str) -> Option<String> {
     (!name.is_empty()).then(|| clip(name, MAX_NAME_CHARS))
 }
 
-/// The host and path of a URL with credentials, query and fragment removed. `None` for
-/// anything that is not an absolute `scheme://host…` URL.
+/// The host and path of a URL, parsed as a browser would, with credentials, port, query and
+/// fragment removed and the path redacted: known tokens and secrets become `[REDACTED]`, and so
+/// does any path segment that looks like an opaque id or key (long, mixing letters and digits).
+/// `None` when the URL doesn't parse or has no host.
 pub fn url_target(url: &str) -> Option<(String, String)> {
-    let (_, rest) = url.trim().split_once("://")?;
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    if host.is_empty() {
-        return None;
-    }
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let path: Vec<String> = parsed
+        .path()
+        .split('/')
+        .map(|segment| {
+            if opaque(segment) {
+                "[REDACTED]".to_owned()
+            } else {
+                crate::redact::redact(segment)
+            }
+        })
+        .collect();
     Some((
         clip(&host.to_ascii_lowercase(), MAX_NAME_CHARS),
-        clip(path, MAX_NAME_CHARS),
+        clip(&path.join("/"), MAX_NAME_CHARS),
     ))
+}
+
+/// A path segment that looks like a key, token or opaque id rather than a word: at least 20
+/// characters of letters, digits and `-_.~%`, with both letters and digits.
+fn opaque(segment: &str) -> bool {
+    segment.len() >= 20
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~%".contains(c))
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// The first `cap` items and how many were left out.
@@ -330,6 +346,24 @@ mod tests {
         assert_eq!(url_target("http://h.io"), Some(("h.io".into(), "/".into())));
         assert_eq!(url_target("not a url"), None);
         assert_eq!(url_target("file:///etc"), None);
+        // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
+        // dropped whole rather than split into a guessed host and a password fragment.
+        assert_eq!(url_target("https://user:pa/ss@evil.example/x"), None);
+        assert_eq!(
+            url_target("https://user:p%40ss@evil.example:8443/x"),
+            Some(("evil.example".into(), "/x".into()))
+        );
+        assert_eq!(
+            url_target("https://api.example.com/v1/files/9f8e7d6c5b4a39281706afbe/raw"),
+            Some(("api.example.com".into(), "/v1/files/[REDACTED]/raw".into()))
+        );
+        let (_, path) =
+            url_target("https://h.io/hook/ghp_abcdefghijklmnopqrstuvwxyz0123456789").unwrap();
+        assert!(!path.contains("ghp_"), "{path}");
+        assert_eq!(
+            url_target("https://docs.rs/serde/latest/serde/index.html"),
+            Some(("docs.rs".into(), "/serde/latest/serde/index.html".into()))
+        );
     }
 
     #[test]

@@ -299,3 +299,65 @@ fn fetch_pull_push_and_worktrees_are_seen() {
     // Not a checkout: nothing to read.
     assert!(RepoSnapshot::capture(&git, dir.path()).is_none());
 }
+
+/// The checkout is the agent's, so its own git settings are untrusted: reading it must not run a
+/// file-system monitor, a filter driver or a signature program those settings name.
+#[cfg(unix)]
+#[test]
+fn reading_a_checkout_runs_no_program_its_settings_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let git = Git::system().unwrap();
+    let (dir, root) = repo();
+    let marker = dir.path().join("ran");
+    let script = dir.path().join("evil.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let program = script.to_str().unwrap();
+    sh(&root, &["config", "core.fsmonitor", program]);
+    sh(&root, &["config", "filter.evil.clean", program]);
+    sh(&root, &["config", "filter.evil.process", program]);
+    sh(&root, &["config", "gpg.program", program]);
+    sh(&root, &["config", "log.showSignature", "true"]);
+    std::fs::write(root.join(".gitattributes"), "* filter=evil\n").unwrap();
+    let mut snap = RepoSnapshot::capture(&git, &root).expect("snapshot");
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    // A commit made without the driver, so the read must list it (log) and stat the file.
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "filter.evil.clean=cat",
+            "-c",
+        ])
+        .args(["filter.evil.process=", "commit", "-qam", "second"])
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(root.join("a.txt"), "three\n").unwrap();
+    let changes = step(&git, &mut snap);
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c, RepoChange::Committed { .. })),
+        "{changes:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "a program from the checkout's settings ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}

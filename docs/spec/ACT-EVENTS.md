@@ -28,7 +28,10 @@ into the same `ToolCallStarted` / `ToolCallCompleted` events, and the registry r
 so no tool, by any name, is left out.
 
 Repo-derived events (`ACT.FILES.CHANGED`, `ACT.GIT.*`) come from reading the checkout itself
-(`crates/tamma-git/src/observe.rs`). After each tool call that may change something (every tool
+(`crates/tamma-git/src/observe.rs`). The checkout's own git settings are the agent's, so they are
+untrusted: those reads use the guarded git defaults (`repo_guard::for_checks`: every filter
+driver off, no file-system monitor, no replace refs, no maintenance) plus no signature program,
+and `git status` skips submodules. After each tool call that may change something (every tool
 but the read-only ones: `Read`, `Grep`, `Glob`, `LS`, web fetch and search, todo lists), Tamma
 runs one `git status`, one `git for-each-ref`, and reads the reflog, `FETCH_HEAD` and the worktree
 list. It compares that with the previous read and records the difference against that tool call.
@@ -67,7 +70,7 @@ title). `STARTED` carries `inputBytes` and the act:
 | `shell` | `program` (the first program run, after env assignments and `sudo`/`env`), `command` (redacted command line: env values, credentials and home folders removed, the checkout's own folder shown as `.`, other absolute paths redacted, at most 300 characters), `cwd` |
 | `file_write` / `file_read` | `paths` (relative to the checkout; outside it home folders become `~` and other absolute paths are redacted), at most 50, `more` |
 | `search` | none (patterns are content) |
-| `web_fetch` | `host`, `path` (no credentials, query or fragment) |
+| `web_fetch` | `host`, `path`: the URL parsed as a browser would, without credentials, port, query or fragment; path segments that look like keys or opaque ids (20+ characters mixing letters and digits) and known tokens become `[REDACTED]`. A URL that doesn't parse records neither. |
 | `web_search` | none (the query is content) |
 | `mcp` | `server`, `tool` (Claude `mcp__server__tool`, Codex `mcp:server/tool`) |
 | `tamma` | `server: "tamma"`, `tool`, `targetThreadId` when the tool names another thread (reading another thread's history is recorded this way) |

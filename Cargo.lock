@@ -3477,6 +3477,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "unicode-normalization",
+ "url",
  "uuid",
  "windows-permissions",
 ]

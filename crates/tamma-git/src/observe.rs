@@ -10,6 +10,10 @@
 //! way. Never content: no diffs, no file contents, no reflog author names or emails, and remote
 //! refs are named by remote and branch, never by URL.
 //!
+//! The checkout belongs to an agent, so its own git settings are untrusted: every git command a
+//! snapshot runs goes through [`guarded`] (no file-system monitor, filter driver, signature
+//! program, replace refs or maintenance), and `git status` skips submodules.
+//!
 //! What a snapshot cannot see is documented in `docs/spec/ACT-EVENTS.md` ("Git: what can't be
 //! detected").
 
@@ -17,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::repo_guard;
 use crate::runner::{split_nul, Git};
 
 /// Bound on each git read a snapshot makes.
@@ -174,6 +179,17 @@ pub enum RepoChange {
     },
 }
 
+/// `git` with the guarded defaults for a checkout an agent controls: [`repo_guard::for_checks`]
+/// (every filter driver off, no fsmonitor, no replace refs, no maintenance) and no signature
+/// verification program. `None` when the checkout can't be read safely (for example, grafts).
+fn guarded(git: &Git, root: &Path) -> Option<Git> {
+    Some(
+        repo_guard::for_checks(git, root, false)
+            .ok()?
+            .with_defaults(["-c", "log.showSignature=false"]),
+    )
+}
+
 fn git_path(git: &Git, root: &Path, what: &str) -> Option<PathBuf> {
     let out = git
         .cmd(root)
@@ -275,6 +291,8 @@ impl RepoSnapshot {
         git_dir: PathBuf,
         common_dir: PathBuf,
     ) -> Option<RepoSnapshot> {
+        // Read again on every capture: the agent may have added a filter since the last one.
+        let git = &guarded(git, root)?;
         let (status, truncated) = git
             .cmd(root)
             .args([
@@ -361,6 +379,9 @@ impl RepoSnapshot {
         tip: &str,
         before: &[&String],
     ) -> Vec<(String, Vec<String>, String)> {
+        let Some(git) = guarded(git, &self.root) else {
+            return Vec::new();
+        };
         let mut cmd = git
             .cmd(&self.root)
             .args(["log", "-z", "--format=%H%x1f%P%x1f%s"])
