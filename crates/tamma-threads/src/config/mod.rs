@@ -1312,18 +1312,40 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "expected a boolean",
         ));
     }
-    if v["project"]
-        .get("test_command_fingerprint")
-        .is_some_and(|f| {
+    for key in ["test_command_fingerprint", "lint_command_fingerprint"] {
+        if v["project"].get(key).is_some_and(|f| {
             !f.as_str().is_some_and(|f| {
                 f.is_empty() || (f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        }) {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                format!("project.{key}"),
+                "expected a SHA-256 hex digest",
+            ));
+        }
+    }
+    if v["project"]
+        .get("lint_command_declined")
+        .is_some_and(|offer| {
+            !offer.as_array().is_some_and(|commands| {
+                commands.len() <= 64
+                    && commands.iter().all(|c| {
+                        c.as_array().is_some_and(|args| {
+                            !args.is_empty()
+                                && args.len() <= 64
+                                && args
+                                    .iter()
+                                    .all(|a| a.as_str().is_some_and(|s| s.len() <= 4096))
+                        })
+                    })
             })
         })
     {
         out.push(Diagnostic::error(
             "CONFIG.INVALID_VALUE",
-            "project.test_command_fingerprint",
-            "expected a SHA-256 hex digest",
+            "project.lint_command_declined",
+            "expected a list of command argument arrays",
         ));
     }
     if v["project"]
