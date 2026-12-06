@@ -392,9 +392,12 @@ pub(crate) enum AfterFailure {
 /// Why a provider turn stopped, in words for the thread, when Tamma recovers from it by running
 /// the step again: a turn that did not finish (the next turn may pick another account or
 /// model), or a provider failure with no kind. Closed codes only: the provider's own message
-/// never reaches the thread. An account out of usage is not here: when every account is out
-/// the step waits for a reset instead of failing, and a single account's `quota_exhausted`
-/// turn already failed over inside the hub.
+/// never reaches the thread. Not here: an account out of usage (when every account is out the
+/// step waits for a reset instead of failing), and an account that cannot use its model
+/// (`model_unavailable`: running the step again would ask the same account for the same
+/// model). Either one already moved to the next account inside the hub, even partway through
+/// the work, unless the step's outcome is unknown; a step that still fails for them wakes the
+/// Orchestrator.
 fn recoverable(code: Option<&str>) -> Option<&'static str> {
     match code? {
         "unavailable" => Some("its AI provider was unavailable"),

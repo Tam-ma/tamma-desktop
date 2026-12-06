@@ -48,12 +48,25 @@ pub enum ErrorKind {
     /// separate Antigravity account on an `agy` that shares one sign-in). Not a sign-in
     /// problem: the account is set aside, with [`ProviderError::code`] saying why.
     CannotRun,
+    /// The account cannot serve the model the turn asked for ("model is unavailable", "model
+    /// not found", HTTP 404): another model or account takes the work, and this account's
+    /// model is set aside for a while ([`crate::usage::UsageState::model_unavailable`]).
+    ModelUnavailable,
     Unknown,
 }
 
 impl ErrorKind {
     pub fn is_transient(self) -> bool {
         matches!(self, ErrorKind::RateLimited | ErrorKind::Unavailable)
+    }
+
+    /// The account stopped for a reason another account does not share: the work moves on and
+    /// continues there, even when tools already ran (the next account is told what was done).
+    pub fn hands_over_mid_work(self) -> bool {
+        matches!(
+            self,
+            ErrorKind::QuotaExhausted | ErrorKind::ModelUnavailable
+        )
     }
 }
 
@@ -1325,6 +1338,9 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
+    /// The tools the current attempt used, in order (bounded): what a next account is told
+    /// when this attempt stops partway.
+    tool_log: Arc<Mutex<ToolLog>>,
     /// The turn's tokens so far: the last `UsageUpdated` (no driver emits deltas, only running
     /// totals), so a turn that fails or is cancelled still has its spent tokens recorded. Cursor,
     /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
@@ -1373,12 +1389,114 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
+/// The tool calls of one attempt: the newest [`TOOL_LOG_MAX`], and how many older ones were
+/// dropped to keep it at that.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolLog {
+    pub calls: Vec<ToolLogEntry>,
+    pub dropped: usize,
+}
+
+/// One tool call of an attempt, as a next account is told about it: the tool, what it was
+/// aimed at (a command, a path, or its input's keys and values) and how it ended. Bounded,
+/// redacted text only ([`crate::record_text::shown`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLogEntry {
+    pub call_id: String,
+    pub name: String,
+    /// The whole command a shell tool ran, the path a file tool used, or else the input's
+    /// keys and values (`key: value, …`); empty when the input had nothing to show.
+    pub target: String,
+    /// `None` while the call had not finished when the attempt stopped.
+    pub outcome: Option<ToolOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutcome {
+    pub is_error: bool,
+    /// The first line of the tool's output (bounded).
+    pub first_line: String,
+}
+
+/// Calls kept per attempt (the newest are kept).
+pub const TOOL_LOG_MAX: usize = 64;
+/// Longest command kept (all its lines, redacted).
+const TOOL_COMMAND_MAX: usize = 500;
+const TOOL_TEXT_MAX: usize = 200;
+/// Longest value kept for one key of an input summary.
+const TOOL_VALUE_MAX: usize = 60;
+
+/// A string field, or an argv array joined with spaces.
+fn text_field(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+/// What a tool call was aimed at: the whole command, a path, or else a summary of its input's
+/// keys and values, so a call to any tool says what it did.
+fn tool_target(input: &serde_json::Value) -> String {
+    use crate::record_text::{shown, HIDDEN};
+    if let Some(command) = ["command", "cmd"]
+        .iter()
+        .find_map(|k| text_field(&input[*k]))
+    {
+        return crate::record_command::shown_command(&command, TOOL_COMMAND_MAX);
+    }
+    if let Some(path) = ["file_path", "path", "notebook_path", "pattern", "url"]
+        .iter()
+        .find_map(|k| text_field(&input[*k]))
+    {
+        return shown(&path, TOOL_TEXT_MAX);
+    }
+    let serde_json::Value::Object(map) = input else {
+        return match input {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => shown(s, TOOL_TEXT_MAX),
+            other => shown(&other.to_string(), TOOL_TEXT_MAX),
+        };
+    };
+    let parts: Vec<String> = map
+        .iter()
+        .map(|(key, value)| {
+            let name = shown(key, TOOL_VALUE_MAX);
+            if crate::record_text::is_secret_name(key) {
+                return format!("{name}: {HIDDEN}");
+            }
+            let value = match value {
+                serde_json::Value::String(s) => format!("\"{}\"", shown(s, TOOL_VALUE_MAX)),
+                serde_json::Value::Array(items) => format!("[{} item(s)]", items.len()),
+                serde_json::Value::Object(_) => "{…}".to_owned(),
+                other => other.to_string(),
+            };
+            format!("{name}: {value}")
+        })
+        .collect();
+    let summary = parts.join(", ");
+    if summary.chars().count() <= TOOL_TEXT_MAX {
+        summary
+    } else {
+        let mut cut: String = summary.chars().take(TOOL_TEXT_MAX - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 /// Passes every event on and keeps a copy of rate-limit reports and the turn's latest usage
 /// for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
     tool_activity: Arc<AtomicBool>,
+    tool_log: Arc<Mutex<ToolLog>>,
     usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
@@ -1402,8 +1520,43 @@ impl TurnEventSink for RateLimitTap {
                     }
                 }
             }
-            TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
+            TurnEvent::ToolCallStarted {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if log.calls.len() == TOOL_LOG_MAX {
+                        log.calls.remove(0);
+                        log.dropped += 1;
+                    }
+                    log.calls.push(ToolLogEntry {
+                        call_id: call_id.clone(),
+                        name: crate::record_text::shown(name, TOOL_TEXT_MAX),
+                        target: tool_target(input),
+                        outcome: None,
+                    });
+                }
+            }
+            TurnEvent::ToolCallCompleted {
+                call_id,
+                output,
+                is_error,
+                ..
+            } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if let Some(entry) = log.calls.iter_mut().rev().find(|e| &e.call_id == call_id)
+                    {
+                        let line = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        entry.outcome = Some(ToolOutcome {
+                            is_error: *is_error,
+                            first_line: crate::record_text::shown(line, TOOL_TEXT_MAX),
+                        });
+                    }
+                }
             }
             TurnEvent::UsageUpdated(u) => {
                 if let Ok(mut usage) = self.usage.lock() {
@@ -1420,16 +1573,19 @@ impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
         let tool_activity = Arc::new(AtomicBool::new(false));
+        let tool_log = Arc::new(Mutex::new(ToolLog::default()));
         let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
             tool_activity: tool_activity.clone(),
+            tool_log: tool_log.clone(),
             usage: usage.clone(),
         });
         TurnExecutionContext {
             rate_limits,
             tool_activity,
+            tool_log,
             usage,
             sink,
             approvals: None,
@@ -1518,9 +1674,21 @@ impl TurnExecutionContext {
         self.usage.lock().ok().and_then(|mut u| u.take())
     }
 
-    /// Resets per-attempt tool activity tracking before a dispatch attempt starts.
+    /// Resets per-attempt tool activity tracking (and the attempt's tool log) before a dispatch
+    /// attempt starts.
     pub fn reset_tool_activity(&self) {
         self.tool_activity.store(false, Ordering::Relaxed);
+        if let Ok(mut log) = self.tool_log.lock() {
+            *log = ToolLog::default();
+        }
+    }
+
+    /// Takes the tools the last attempt used, in order.
+    pub fn take_tool_log(&self) -> ToolLog {
+        self.tool_log
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     /// Returns whether any tool call event has streamed during the current attempt without
@@ -1618,6 +1786,144 @@ pub fn replay_outcome(sink: &dyn TurnEventSink, outcome: &TurnOutcome) {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn the_tool_log_keeps_each_calls_target_and_first_result_line_per_attempt() {
+        let exec = TurnExecutionContext::default();
+        let start = |id: &str, name: &str, input: serde_json::Value| {
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: id.into(),
+                name: name.into(),
+                input,
+                tool_set: None,
+            });
+        };
+        let done = |id: &str, output: &str, is_error: bool| {
+            exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: id.into(),
+                output: output.into(),
+                is_error,
+                exit_code: None,
+            });
+        };
+        start(
+            "1",
+            "Bash",
+            serde_json::json!({"command": "cargo test\n--quiet"}),
+        );
+        start(
+            "2",
+            "exec_command",
+            serde_json::json!({"cmd": ["git", "status"]}),
+        );
+        start("3", "Read", serde_json::json!({"file_path": "src/lib.rs"}));
+        start(
+            "4",
+            "mcp__linear__save_issue",
+            serde_json::json!({"title": "Fix it", "labels": ["a", "b"], "api_key": "x", "n": 3,
+                               "session": "s", "username": "u"}),
+        );
+        done("1", "\n  test result: ok\nmore", false);
+        done("2", "fatal: not a repo", true);
+        done("unknown", "ignored", false);
+        let log = exec.take_tool_log();
+        assert_eq!(log.dropped, 0);
+        let seen: Vec<_> = log
+            .calls
+            .iter()
+            .map(|t| (t.name.as_str(), t.target.as_str(), t.outcome.clone()))
+            .collect();
+        let ok = |line: &str, is_error| {
+            Some(ToolOutcome {
+                is_error,
+                first_line: line.into(),
+            })
+        };
+        assert_eq!(
+            seen,
+            vec![
+                // The whole command, every line.
+                ("Bash", "cargo test ; --quiet", ok("test result: ok", false)),
+                ("exec_command", "git status", ok("fatal: not a repo", true)),
+                ("Read", "src/lib.rs", None),
+                // A tool with none of the usual keys still says what it did; a credential key's
+                // value is hidden.
+                (
+                    "mcp__linear__save_issue",
+                    "api_key: <hidden>, labels: [2 item(s)], n: 3, session: <hidden>, \
+                     title: \"Fix it\", username: <hidden>",
+                    None
+                ),
+            ]
+        );
+        assert_eq!(exec.take_tool_log(), ToolLog::default());
+
+        // The newest calls are kept, and a new attempt starts with an empty log.
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        exec.reset_tool_activity();
+        assert_eq!(exec.take_tool_log(), ToolLog::default());
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        let log = exec.take_tool_log();
+        assert_eq!(log.calls.len(), TOOL_LOG_MAX);
+        assert_eq!(log.calls[0].target, "f1");
+        assert_eq!(
+            log.dropped, 1,
+            "the call dropped to keep the cap is counted"
+        );
+    }
+
+    #[test]
+    fn the_tool_log_keeps_no_credential_a_command_or_its_output_carried() {
+        let exec = TurnExecutionContext::default();
+        // Dummy values built at run time, so no literal credential sits in the source.
+        let fake = format!("pw{}", "Xk9".repeat(5));
+        for (i, command) in [
+            format!("git push https://bot:{fake}@example.com/r.git"),
+            // curl's user flag, put together at run time like the value.
+            format!(
+                "curl {} admin:{fake} https://example.com",
+                ["-", "u"].concat()
+            ),
+            format!("mysql -p{fake} app"),
+            format!("psql --password {fake}"),
+            format!("NPM_AUTH={fake} npm publish"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: i.to_string(),
+                name: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+                tool_set: None,
+            });
+            exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: i.to_string(),
+                output: format!("using --token {fake}"),
+                is_error: false,
+                exit_code: None,
+            });
+        }
+        let log = exec.take_tool_log();
+        assert_eq!(log.calls.len(), 5);
+        for call in &log.calls {
+            let line = &call.outcome.as_ref().unwrap().first_line;
+            assert!(!call.target.contains(&fake), "call {} target", call.call_id);
+            assert!(!line.contains(&fake), "call {} output", call.call_id);
+        }
+    }
 
     #[test]
     fn fail_closed_without_handler_and_on_timeout() {
