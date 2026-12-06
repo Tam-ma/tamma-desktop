@@ -117,6 +117,12 @@ impl Ev {
 
     /// Writes the event to the outbox inside the caller's transaction.
     pub fn emit(self, conn: &Connection) -> Result<()> {
+        self.emit_keyed(conn).map(drop)
+    }
+
+    /// As [`Ev::emit`], and returns the event's key (its id), for a record that names it.
+    pub fn emit_keyed(self, conn: &Connection) -> Result<Uuid> {
+        let key = Uuid::now_v7();
         let mut payload = self.payload;
         strip_nulls(&mut payload);
         conn.prepare_cached(
@@ -124,13 +130,13 @@ impl Ev {
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
         .execute(params![
-            Uuid::now_v7().to_string(),
+            key.to_string(),
             self.event_type,
             serde_json::to_string(&payload)?,
             serde_json::to_string(&self.tags)?,
             tamma_core::now_rfc3339(),
         ])?;
-        Ok(())
+        Ok(key)
     }
 }
 

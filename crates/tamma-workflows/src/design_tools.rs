@@ -36,6 +36,26 @@ pub const ROLE_TOOL: &str = "design_generate";
 pub const MAX_INLINE_HTML: usize = 96 * 1024;
 /// How much of a held create's prompt its card shows (bytes, cut at a character).
 const MAX_CARD_PROMPT: usize = 300;
+
+/// What a held create's card shows: every argument Allow would send, as sent, except that a
+/// long prompt is cut (and `prompt_cut` says so). Image links, the model and reference ids are
+/// shown whole, because Juice acts on them.
+fn card_view(args: &Value) -> Value {
+    let mut out = Map::new();
+    for (key, value) in args.as_object().into_iter().flatten() {
+        match (key.as_str(), value) {
+            ("prompt", Value::String(prompt)) => {
+                let shown = bounded(prompt, MAX_CARD_PROMPT);
+                out.insert("prompt".into(), json!(shown));
+                out.insert("prompt_cut".into(), json!(shown.len() < prompt.len()));
+            }
+            _ => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
 const MAX_PROMPT_CHARS: usize = 32_000;
 const MAX_IMAGES: usize = 4;
 const MAX_REFERENCES: usize = 5;
@@ -494,19 +514,19 @@ impl Workflows {
         let now_ms = self.now_ms();
         let mut verdict = None;
         let governed = if creates {
-            self.govern_tool_call_with(caller, tool, &request, dial, &mut |tx, decision_id| {
+            self.govern_tool_call_with(caller, tool, &request, dial, &mut |tx, ask| {
                 let v = crate::design_budget::answer(
                     tx,
                     &crate::design_budget::Ask {
                         project_id: &project_id,
-                        decision_id,
+                        ask,
                         designs,
                         cost,
                         now_ms,
                     },
                 )?;
                 let answered = v.answered();
-                verdict = Some(v);
+                verdict = Some((v, ask.audit_id.clone()));
                 Ok(answered)
             })?
         } else {
@@ -516,7 +536,10 @@ impl Workflows {
             Governed::Proceed(base) => base,
             Governed::Stop(held) => {
                 // The budget was asked only for an ask; a refusal never reaches it.
-                let Some(v) = verdict else {
+                let Some((v, decision_id, message)) = verdict
+                    .as_ref()
+                    .and_then(|(v, id)| v.held_message().map(|m| (v, id.as_str(), m)))
+                else {
                     let outcome = if held["status"] == "needs_you" {
                         DesignOutcome::ApprovalNeeded
                     } else {
@@ -528,25 +551,20 @@ impl Workflows {
                 // stops the step, and Allow on the card approves exactly this create.
                 let budget = v.to_json();
                 if let Some(workflow_id) = access.workflow_id.as_deref() {
-                    let decision_id = held["decision_id"].as_str().unwrap_or_default();
                     // A later held create in the same turn replaces this one, here and on the
                     // card alike; Allow runs only the one whose ask the card names.
                     self.hold_design(workflow_id, &project_id, &juice_args, decision_id)?;
                     let mut card = budget.clone();
                     card["decision_id"] = json!(decision_id);
-                    // The designer's own words go in a field of their own, never into Tamma's
-                    // question: the card shows them apart, marked as the designer's.
-                    let prompt = juice_args["prompt"].as_str().unwrap_or_default();
-                    let shown = bounded(prompt, MAX_CARD_PROMPT);
-                    card["prompt"] = json!(shown);
-                    card["prompt_cut"] = json!(shown.len() < prompt.len());
-                    card["designs_asked"] = json!(designs);
+                    // Everything Allow would send, in a field of its own: the designer wrote it,
+                    // so it never goes into Tamma's question, and the card shows it apart.
+                    card["create"] = card_view(&juice_args);
                     crate::service::lock(&self.design_stops).insert(
                         workflow_id.to_owned(),
                         DesignStop {
                             question: format!(
-                                "{} The designer asked for {designs} design{}; its prompt is shown on this card. Allow runs this design once and the design step goes on; reply to tell the designer something else.",
-                                v.message(),
+                                "{} The designer asked for {designs} design{}; what it would send is shown on this card. Allow runs this design once and the design step goes on; reply to tell the designer something else.",
+                                message,
                                 if designs == 1 { "" } else { "s" },
                             ),
                             budget: Some(card),
@@ -556,14 +574,14 @@ impl Workflows {
                 return Ok(answer(
                     held,
                     DesignOutcome::ApprovalNeeded,
-                    json!({"message": v.message(), "budget": budget}),
+                    json!({"message": message, "budget": budget}),
                 ));
             }
         };
         // Proceeding with a verdict means the budget answered the ask.
         let approved_by_budget = verdict.is_some();
         let mut base = base;
-        if let (Some(v), Some(map)) = (&verdict, base.as_object_mut()) {
+        if let (Some((v, _)), Some(map)) = (&verdict, base.as_object_mut()) {
             map.insert("approved_by".into(), json!("budget"));
             map.insert("budget".into(), v.to_json());
         }
@@ -696,33 +714,30 @@ impl Workflows {
             principal: allowed.allowed_by.clone(),
             confirmed: true,
         };
-        // The rules are asked again, as the person who allowed it: making designs may have been
-        // turned off since the card was shown.
-        let (_, subject) = plan(JuiceOp::CreateGeneration, allowed.args.clone())?;
-        let (request, dial) = self.tool_request(&allowed.project_id, tool, subject)?;
-        if let Governed::Stop(_) = self.govern_tool_call(&caller, tool, &request, dial)? {
+        // Juice did not start on this computer (its connectors could not open): nothing is sent.
+        let Some(juice) = self.design_service() else {
+            let outcome = DesignOutcome::Failed(JuiceFailure::Unavailable);
+            self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
+            self.tool_event(
+                &caller,
+                tool,
+                json!({"outcome": outcome.as_str(), "allowedOnCard": true, "reason": "connector_unavailable"}),
+            )?;
             return Ok(Some(
-                "The person allowed the Juice design you asked for, but Tamma's rules now refuse making designs, so nothing was made. Do not create it again.".to_owned(),
+                "The person allowed the Juice design you asked for, but Juice is not available on this computer, so Tamma sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person Juice needs to be connected.".to_owned(),
             ));
-        }
-        let ran =
-            match self.design_service() {
-                Some(juice) => {
-                    let before = self.read_account(&juice)?;
-                    self.create_and_settle(
-                        &juice,
-                        &Settle {
-                            project_id: &allowed.project_id,
-                            args: &allowed.args,
-                            before,
-                            decision_id: &allowed.decision_id,
-                            answered_by: "person",
-                        },
-                    )?
-                }
-                None => Err(JuiceError::new(JuiceFailure::Unavailable)
-                    .with("reason", "connector_unavailable")),
-            };
+        };
+        let before = self.read_account(&juice)?;
+        let ran = self.create_and_settle(
+            &juice,
+            &Settle {
+                project_id: &allowed.project_id,
+                args: &allowed.args,
+                before,
+                decision_id: &allowed.decision_id,
+                answered_by: "person",
+            },
+        )?;
         let outcome = match &ran {
             Ok(_) => DesignOutcome::Ok,
             Err(error) => DesignOutcome::Failed(error.failure),

@@ -7,8 +7,7 @@
 //!   whole create (all `count` designs) fits in what is left this month. The create that would
 //!   go over asks again, and the answer says the budget is used up.
 //! * **Only that ask.** The budget answers nothing else: sharing a design, deleting one, or
-//!   any other action asks as before. A refusal (the action turned off) is never answered, and
-//!   neither is an ask a managed rule adds ([`managed`]).
+//!   any other action asks as before. A refusal is never answered.
 //!
 //! **Money.** Juice bills in US dollars. Each create's spend is the drop in the account's
 //! `balance_usd` across the call (`get_account` before and after, a read-only call). When that
@@ -161,12 +160,18 @@ pub fn settle(
     }
 }
 
+/// A budget the person set: micro-dollars per month, and who set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    pub micros: u64,
+    pub set_by: String,
+}
+
 /// A project's budget this month.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
-    /// Micro-dollars per month, or `None` when no budget is set.
-    pub limit: Option<u64>,
-    pub set_by: Option<String>,
+    /// `None` when no budget is set.
+    pub limit: Option<Limit>,
     /// Micro-dollars recorded as spent this month.
     pub used: u64,
     /// Designs recorded this month.
@@ -176,17 +181,26 @@ pub struct Budget {
 
 impl Budget {
     pub fn remaining(&self) -> Option<u64> {
-        self.limit.map(|limit| limit.saturating_sub(self.used))
+        self.limit.as_ref().map(|l| self.left_of(l))
+    }
+
+    fn left_of(&self, limit: &Limit) -> u64 {
+        limit.micros.saturating_sub(self.used)
+    }
+
+    /// `limit_usd` and `remaining_usd`, when a budget is set.
+    fn add_limit(&self, out: &mut Value, limit_key: &str, remaining_key: &str) {
+        if let Some(l) = &self.limit {
+            out[limit_key] = usd(l.micros);
+            out[remaining_key] = usd(self.left_of(l));
+        }
     }
 
     /// The budget fields every answer carries (never JSON null: an absent value is left out).
     fn facts(&self) -> Value {
         let mut out =
             json!({"used_usd": usd(self.used), "designs": self.designs, "period": self.period});
-        if let (Some(limit), Some(remaining)) = (self.limit, self.remaining()) {
-            out["limit_usd"] = usd(limit);
-            out["remaining_usd"] = usd(remaining);
-        }
+        self.add_limit(&mut out, "limit_usd", "remaining_usd");
         out
     }
 }
@@ -213,13 +227,11 @@ pub(crate) fn load(conn: &Connection, project_id: &str, period: &str) -> Result<
         params![project_id, period],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (limit, set_by) = match row {
-        Some((limit, by)) => (Some(to_u64(limit)), Some(by)),
-        None => (None, None),
-    };
     Ok(Budget {
-        limit,
-        set_by,
+        limit: row.map(|(micros, set_by)| Limit {
+            micros: to_u64(micros),
+            set_by,
+        }),
         used: to_u64(used),
         designs: to_u64(designs),
         period: period.to_owned(),
@@ -257,8 +269,6 @@ fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Resul
 pub enum Verdict {
     /// No budget is set: the person answers.
     None(Budget),
-    /// A managed rule asks here (the admin's own always-ask rule): the budget does not answer.
-    Managed(Budget),
     /// A budget is set but Tamma does not know yet what a design costs, so it cannot tell
     /// whether this one fits.
     Unpriced(Budget),
@@ -270,7 +280,7 @@ pub enum Verdict {
 
 impl Verdict {
     pub fn answered(&self) -> bool {
-        matches!(self, Verdict::Within(_))
+        self.held_message().is_none()
     }
 
     /// What a held or approved answer says about the budget. `settings` names the page that
@@ -278,7 +288,6 @@ impl Verdict {
     pub fn to_json(&self) -> Value {
         let (state, budget) = match self {
             Verdict::None(b) => ("none", b),
-            Verdict::Managed(b) => ("managed", b),
             Verdict::Unpriced(b) => ("unpriced", b),
             Verdict::UsedUp(b) => ("used_up", b),
             Verdict::Within(b) => ("within", b),
@@ -291,35 +300,22 @@ impl Verdict {
         out
     }
 
-    /// The line a held create adds to its answer.
-    pub fn message(&self) -> &'static str {
+    /// Why the create is held for the person, or None when the budget answered.
+    pub fn held_message(&self) -> Option<&'static str> {
         match self {
-            Verdict::None(_) => "Making a design spends money on Juice, so it needs your OK. Set a Juice budget in Settings to stop being asked.",
-            Verdict::UsedUp(_) => "The Juice budget for this month is used up, so this design needs your OK. Raise the budget in Settings, or wait for next month.",
-            Verdict::Unpriced(_) => "Tamma does not know yet what a Juice design costs, so it cannot check the budget. This design needs your OK.",
-            Verdict::Managed(_) | Verdict::Within(_) => "Making a design spends money on Juice, so it needs your OK.",
+            Verdict::None(_) => Some("Making a design spends money on Juice, so it needs your OK. Set a Juice budget in Settings to stop being asked."),
+            Verdict::UsedUp(_) => Some("The Juice budget for this month is used up, so this design needs your OK. Raise the budget in Settings, or wait for next month."),
+            Verdict::Unpriced(_) => Some("Tamma does not know yet what a Juice design costs, so it cannot check the budget. This design needs your OK."),
+            Verdict::Within(_) => None,
         }
     }
-}
-
-/// True when a managed rule (the admin's access rules) asks before a design whatever the
-/// budget says: an always-ask rule for the action that is not the shipped one.
-fn managed(conn: &Connection) -> Result<bool> {
-    let policy = crate::policy::load_stored_policy(conn)?;
-    Ok(policy
-        .always_escalate
-        .iter()
-        .any(|f| f.source != "shipped" && is_create(&f.action_key)))
-}
-
-fn is_create(key: &str) -> bool {
-    key == BUDGET_ACTION || crate::governance::canonical_action_id(key) == Some(BUDGET_ACTION)
 }
 
 /// One ask before a create, for the budget to answer.
 pub(crate) struct Ask<'a> {
     pub project_id: &'a str,
-    pub decision_id: &'a str,
+    /// The rules' ask the budget answers (`DECISION.AUDIT.MADE`, outcome `escalate`).
+    pub ask: &'a tamma_decide::decision::AuditEvent,
     pub designs: u64,
     /// The whole create's expected cost, when a price is known.
     pub cost: Option<u64>,
@@ -331,43 +327,44 @@ pub(crate) struct Ask<'a> {
 pub(crate) fn answer(tx: &Connection, ask: &Ask<'_>) -> Result<Verdict> {
     let (period, _) = period(ask.now_ms)?;
     let budget = load(tx, ask.project_id, &period)?;
-    let mut verdict = if managed(tx)? {
-        Verdict::Managed(budget)
-    } else {
-        match (budget.remaining(), ask.cost) {
-            (None, _) => Verdict::None(budget),
-            (Some(_), None) => Verdict::Unpriced(budget),
-            (Some(left), Some(cost)) if cost <= left => Verdict::Within(budget),
-            (Some(_), Some(_)) => Verdict::UsedUp(budget),
+    Ok(match (&budget.limit, ask.cost) {
+        (None, _) => Verdict::None(budget),
+        (Some(_), None) => Verdict::Unpriced(budget),
+        (Some(limit), Some(cost)) if cost <= budget.left_of(limit) => {
+            let left = budget.left_of(limit);
+            let event_id = ev(
+                "DESIGN.BUDGET.APPROVED",
+                json!({
+                    "projectId": ask.project_id,
+                    "decisionId": ask.ask.audit_id,
+                    "actionId": BUDGET_ACTION,
+                    "answeredBy": "budget",
+                    "rule": "budget",
+                    "budgetSetBy": limit.set_by,
+                    "designs": ask.designs,
+                    "estimatedUsd": usd(cost),
+                    "limitUsd": usd(limit.micros),
+                    "usedUsd": usd(budget.used),
+                    "remainingUsd": usd(left - cost),
+                    "period": budget.period,
+                }),
+            )
+            .tag("projectId", ask.project_id)
+            .tag("decisionId", &ask.ask.audit_id)
+            .emit_keyed(tx)?;
+            // The same answer in the shared decision record: decider `rules`, rule `budget`.
+            crate::decision::emit_decision_audit(
+                tx,
+                &tamma_decide::decision::AuditEvent::budget_resolution(ask.ask, event_id),
+            )?;
+            // The approved answer shows the budget as it stands with this create in it.
+            let mut b = budget;
+            b.used = b.used.saturating_add(cost);
+            b.designs += ask.designs;
+            Verdict::Within(b)
         }
-    };
-    if let (Verdict::Within(b), Some(cost)) = (&mut verdict, ask.cost) {
-        let limit = b.limit.unwrap_or_default();
-        ev(
-            "DESIGN.BUDGET.APPROVED",
-            json!({
-                "projectId": ask.project_id,
-                "decisionId": ask.decision_id,
-                "actionId": BUDGET_ACTION,
-                "answeredBy": "budget",
-                "rule": "design_budget",
-                "budgetSetBy": b.set_by.clone().unwrap_or_default(),
-                "designs": ask.designs,
-                "estimatedUsd": usd(cost),
-                "limitUsd": usd(limit),
-                "usedUsd": usd(b.used),
-                "remainingUsd": usd(limit.saturating_sub(b.used.saturating_add(cost))),
-                "period": b.period,
-            }),
-        )
-        .tag("projectId", ask.project_id)
-        .tag("decisionId", ask.decision_id)
-        .emit(tx)?;
-        // The approved answer shows the budget as it stands with this create in it.
-        b.used = b.used.saturating_add(cost);
-        b.designs += ask.designs;
-    }
-    Ok(verdict)
+        (Some(_), Some(_)) => Verdict::UsedUp(budget),
+    })
 }
 
 /// Credits Juice may have charged for one create.
@@ -553,10 +550,7 @@ impl Workflows {
                 "monthDesigns": month.designs,
                 "period": month.period,
             });
-            if let (Some(limit), Some(remaining)) = (month.limit, month.remaining()) {
-                payload["limitUsd"] = usd(limit);
-                payload["remainingUsd"] = usd(remaining);
-            }
+            month.add_limit(&mut payload, "limitUsd", "remainingUsd");
             ev("DESIGN.BUDGET.SPENT", payload)
                 .tag("projectId", spend.project_id)
                 .tag("decisionId", spend.decision_id)
@@ -653,14 +647,12 @@ fn budget_json(
     if let Some(p) = price {
         out["per_design_usd"] = usd(p);
     }
-    match (budget.limit, budget.remaining()) {
-        (Some(limit), Some(remaining)) => {
-            out["state"] = json!(if remaining == 0 { "used_up" } else { "within" });
-            out["limit_usd"] = usd(limit);
-            out["remaining_usd"] = usd(remaining);
-        }
-        _ => out["state"] = json!("none"),
-    }
+    out["state"] = json!(match budget.remaining() {
+        None => "none",
+        Some(0) => "used_up",
+        Some(_) => "within",
+    });
+    budget.add_limit(&mut out, "limit_usd", "remaining_usd");
     out
 }
 
@@ -735,15 +727,16 @@ mod tests {
     #[test]
     fn a_held_design_says_why_and_points_at_the_setting_only_where_a_budget_helps() {
         let budget = Budget {
-            limit: Some(3_000_000),
-            set_by: Some("local:person".into()),
+            limit: Some(Limit {
+                micros: 3_000_000,
+                set_by: "local:person".into(),
+            }),
             used: 3_000_000,
             designs: 75,
             period: "2026-11".into(),
         };
         let none = Budget {
             limit: None,
-            set_by: None,
             used: 0,
             designs: 0,
             period: "2026-11".into(),
@@ -762,21 +755,16 @@ mod tests {
                 false,
                 "does not know yet",
             ),
-            (Verdict::Managed(none), "managed", false, "needs your OK"),
-            (Verdict::Within(budget), "within", false, "needs your OK"),
         ] {
             let shown = verdict.to_json();
             assert_eq!(shown["state"], state);
             assert_eq!(shown.get("settings").is_some(), link, "{state}");
-            assert!(verdict.message().contains(says), "{state}");
-            assert_eq!(verdict.answered(), state == "within");
+            assert!(verdict.held_message().unwrap().contains(says), "{state}");
+            assert!(!verdict.answered());
         }
-    }
-
-    #[test]
-    fn only_making_a_design_is_answered_by_the_budget() {
-        assert!(is_create("design.generation.create"));
-        assert!(!is_create("design.generation.share"));
-        assert!(!is_create("design.generation.delete"));
+        let within = Verdict::Within(budget);
+        assert_eq!(within.to_json()["state"], "within");
+        assert!(within.to_json().get("settings").is_none());
+        assert_eq!((within.held_message(), within.answered()), (None, true));
     }
 }

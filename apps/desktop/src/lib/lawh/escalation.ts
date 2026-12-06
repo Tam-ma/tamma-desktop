@@ -27,8 +27,11 @@ export interface EscalationContext {
   designBudget?: DesignBudgetAsk | null;
   /** The ask is before one Juice design: its accept runs exactly that design, once. */
   designAllow?: boolean;
-  /** That design's prompt, as the designer wrote it (shown apart, never as Tamma's words). */
-  designPrompt?: { text: string; cut: boolean } | null;
+  /**
+   * Everything Allow would send for that design, as the designer wrote it (shown apart, never
+   * as Tamma's words): the prompt (cut when long), image links, model and reference ids.
+   */
+  designCreate?: DesignCreate | null;
 }
 
 export type DesignBudgetAsk = "none" | "used_up";
@@ -42,10 +45,22 @@ function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | 
   return linked && (budget["state"] === "none" || budget["state"] === "used_up") ? budget["state"] : null;
 }
 
-function readDesignPrompt(evidence: Record<string, unknown>): { text: string; cut: boolean } | null {
-  const budget = obj(evidence["designBudget"]);
-  const prompt = text(budget["prompt"]);
-  return prompt ? { text: prompt, cut: budget["prompt_cut"] === true } : null;
+export interface DesignCreate {
+  prompt: string;
+  cut: boolean;
+  images: string[];
+  model: string | null;
+  referenceIds: string[];
+}
+
+const strings = (value: unknown): string[] => arr(value).flatMap((v) => (typeof v === "string" && v ? [v] : []));
+
+function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | null {
+  const create = obj(obj(evidence["designBudget"])["create"]);
+  const prompt = text(create["prompt"]);
+  return prompt
+    ? { prompt, cut: create["prompt_cut"] === true, images: strings(create["images"]), model: text(create["model"]), referenceIds: strings(create["reference_ids"]) }
+    : null;
 }
 
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
@@ -96,7 +111,7 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
     designAllow: evidence["designBudget"] !== null && typeof evidence["designBudget"] === "object"
       ? true
       : previous?.designAllow ?? false,
-    designPrompt: readDesignPrompt(evidence) ?? previous?.designPrompt ?? null,
+    designCreate: readDesignCreate(evidence) ?? previous?.designCreate ?? null,
   };
 }
 

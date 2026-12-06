@@ -1304,7 +1304,7 @@ impl Workflows {
         tool: &BuiltinTool,
         req: &DecisionRequest,
         dial: u8,
-        answer: &mut dyn FnMut(&rusqlite::Connection, &str) -> Result<bool>,
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
     ) -> Result<Governed> {
         let project_id = caller.project_id();
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(req);
@@ -1318,9 +1318,8 @@ impl Workflows {
         let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
         let answered = self.tx(|tx| {
             emit_decision_audit(tx, &audit)?;
-            let answered = decision.outcome == DecisionOutcome::Escalate
-                && !human
-                && answer(tx, &decision.audit_id)?;
+            let answered =
+                decision.outcome == DecisionOutcome::Escalate && !human && answer(tx, &audit)?;
             if human {
                 let resolution = AuditEvent::human_resolution(
                     project_id,

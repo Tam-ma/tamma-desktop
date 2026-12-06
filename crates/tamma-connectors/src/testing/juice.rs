@@ -41,6 +41,7 @@ struct PendingCode {
 struct State {
     offline: bool,
     lose_replies: bool,
+    unreadable_reply: Option<u16>,
     event_stream: bool,
     sessions: bool,
     access_disabled: bool,
@@ -414,6 +415,7 @@ impl FakeJuice {
             state: Mutex::new(State {
                 offline: false,
                 lose_replies: false,
+                unreadable_reply: None,
                 event_stream: false,
                 sessions: false,
                 access_disabled: false,
@@ -518,6 +520,12 @@ impl FakeJuice {
     /// Tool calls reach Juice and take effect, but the reply never comes back.
     pub fn set_lose_replies(&self, on: bool) -> &Self {
         self.lock().lose_replies = on;
+        self
+    }
+
+    /// Tool calls take effect, but the reply is an unreadable body with this HTTP status.
+    pub fn set_unreadable_reply(&self, status: Option<u16>) -> &Self {
+        self.lock().unreadable_reply = status;
         self
     }
 
@@ -818,6 +826,9 @@ impl HttpTransport for FakeJuice {
             return Err(TransportError::LostAfterSend(
                 "fake juice dropped the reply".into(),
             ));
+        }
+        if let Some(status) = tool_call.then(|| self.lock().unreadable_reply).flatten() {
+            return Ok(HttpResponse::new(status, "<html>gateway</html>"));
         }
         Ok(response)
     }

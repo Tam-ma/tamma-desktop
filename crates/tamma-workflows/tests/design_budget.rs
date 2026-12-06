@@ -1,7 +1,7 @@
 //! The optional Juice budget, in US dollars: with no budget every design asks; inside the
 //! budget a designer's create runs without asking and the budget's answer is recorded like a
 //! person's; the create that would go over (all its designs together) asks and says the budget
-//! is used up; sharing always asks; managed rules win; spend is the measured balance drop or
+//! is used up; sharing always asks; spend is the measured balance drop or
 //! else count × the known price, recorded per project and calendar month (UTC); and Allow on a
 //! design step's card runs exactly the held create, once.
 //!
@@ -43,12 +43,18 @@ struct Fx {
 
 /// The fake bills $0.04 a design from a $4.00 balance, and its account names both.
 fn install(h: Harness, wf: Workflows) -> Fx {
+    let f = without_juice(h, wf);
+    let juice = Juice::new(f.fake.clone(), Some(Arc::new(MemoryVault::new())));
+    juice.set_api_key(&key()).unwrap();
+    f.wf.set_design_service(juice);
+    f
+}
+
+/// As if Juice's connector never opened on this computer: no design service at all.
+fn without_juice(h: Harness, wf: Workflows) -> Fx {
     let fake = Arc::new(FakeJuice::new());
     fake.add_api_key(&key());
     fake.set_price_usd(0.04);
-    let juice = Juice::new(fake.clone(), Some(Arc::new(MemoryVault::new())));
-    juice.set_api_key(&key()).unwrap();
-    wf.set_design_service(juice);
     Fx { h, wf, fake }
 }
 
@@ -212,7 +218,7 @@ fn inside_the_budget_a_design_runs_without_asking_and_the_budget_answer_is_recor
     let a = &approvals[0];
     assert_eq!(a["decisionId"], decision_id);
     assert_eq!(a["answeredBy"], "budget");
-    assert_eq!(a["rule"], "design_budget");
+    assert_eq!(a["rule"], "budget");
     assert_eq!(a["budgetSetBy"], "local:person");
     assert_eq!(a["actionId"], "design.generation.create");
     assert_eq!(a["designs"], 2);
@@ -230,6 +236,51 @@ fn inside_the_budget_a_design_runs_without_asking_and_the_budget_answer_is_recor
         (&json!("measured"), 0.08)
     );
     assert_eq!(spent[0]["decisionId"], decision_id);
+}
+
+#[test]
+fn the_budget_answer_is_a_rules_decision_naming_the_rule_and_its_budget_event() {
+    let f = fx();
+    f.set_budget(json!(1));
+    let out = f.design(1);
+    assert_eq!(out["approved_by"], "budget", "{out}");
+    let approved =
+        f.h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.event_type == "DESIGN.BUDGET.APPROVED")
+            .map(|e| e.key.to_string())
+            .unwrap();
+    let decisions = f.h.events_of(DECISION_MADE_EVENT);
+    let ask = decisions
+        .iter()
+        .find(|d| d["auditId"] == out["decision_id"])
+        .unwrap();
+    // The shared record, unchanged in shape: the ask, then the rules' answer to it.
+    let answer = decisions
+        .iter()
+        .find(|d| d["reasonCode"] == "budget_rule")
+        .expect("the budget's answer is a decision record");
+    assert_eq!(
+        (&answer["decider"], &answer["outcome"], &answer["choice"]),
+        (&json!("rules"), &json!("proceed"), &json!("allow_once")),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["reason"],
+        format!("answered by rule 'budget' (budget event {approved})")
+    );
+    for key in ["actionId", "level", "dial", "projectId", "runId"] {
+        assert_eq!(answer[key], ask[key], "{key}");
+    }
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d["reasonCode"] == "budget_rule")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -292,47 +343,7 @@ fn sharing_a_design_always_asks_whatever_the_budget() {
 }
 
 #[test]
-fn managed_rules_win_over_the_budget() {
-    // The admin's own always-ask rule for making designs.
-    let f = fx();
-    f.set_budget(json!(10));
-    f.policy(|p| {
-        p.always_escalate
-            .push(tamma_workflows::governance::EscalationFloor {
-                action_key: "design.generation.create".into(),
-                source: "user".into(),
-                reason: "Ask me before every design".into(),
-            });
-    });
-    let out = f.design(1);
-    held(&out);
-    assert_eq!(out["budget"]["state"], "managed", "{out}");
-    assert!(out["budget"].get("settings").is_none());
-    assert_eq!(f.fake.count("create_generation"), 0);
-
-    // Making designs turned off: refused, budget or not.
-    let f = fx();
-    f.set_budget(json!(10));
-    f.policy(|p| {
-        p.action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "design.generation.create".into(),
-                min_autonomy: None,
-                enabled: Some(false),
-            });
-    });
-    let out = f.design(1);
-    assert_eq!(
-        (&out["status"], &out["outcome"]),
-        (&json!("denied"), &json!("refused")),
-        "{out}"
-    );
-    assert_eq!(f.fake.count("create_generation"), 0);
-    assert!(f.h.events_of("DESIGN.BUDGET.APPROVED").is_empty());
-}
-
-#[test]
-fn the_unfinished_automation_tutorial_is_not_a_managed_rule() {
+fn the_budget_answers_before_the_automation_tutorial_is_finished() {
     let h = Harness::new();
     let wf = h.open_before_tutorial();
     let f = install(h, wf);
@@ -488,6 +499,8 @@ fn the_budget_is_set_and_cleared_by_the_person_and_bad_values_are_refused() {
     assert_eq!(usd(&f.h.events_of("DESIGN.BUDGET.SET")[1]["limitUsd"]), 0.0);
     held(&f.design(1));
 
+    // The most a budget can be is $10,000 a month, exactly.
+    assert_eq!(usd(&f.set_budget(json!(10_000))["limit_usd"]), 10_000.0);
     for bad in [json!(-1), json!("10"), json!(10_000.01), Value::Null] {
         let error =
             f.wf.design_budget_set(json!({"project_id": PROJECT, "usd": bad}), "local:person")
@@ -501,7 +514,7 @@ fn the_budget_is_set_and_cleared_by_the_person_and_bad_values_are_refused() {
         );
         assert!(f.wf.design_budget_get(raw.clone()).is_err(), "{raw}");
     }
-    assert_eq!(f.h.events_of("DESIGN.BUDGET.SET").len(), 2);
+    assert_eq!(f.h.events_of("DESIGN.BUDGET.SET").len(), 3);
 }
 
 // The design step: what the person sees when Tamma asks, and what Allow does.
@@ -577,14 +590,23 @@ fn design_step(budget: Option<f64>, spent_before: u64) -> (Fx, Value, Value) {
 fn design_step_asking(budget: Option<f64>, spent_before: u64, args: Value) -> (Fx, Value, Value) {
     let (h, repo) = Harness::new().with_git();
     ui_project(&repo);
-    let f = fx_on(h);
+    design_step_on(fx_on(h), &repo, budget, spent_before, args)
+}
+
+fn design_step_on(
+    f: Fx,
+    repo: &std::path::Path,
+    budget: Option<f64>,
+    spent_before: u64,
+    args: Value,
+) -> (Fx, Value, Value) {
     if let Some(usd) = budget {
         f.set_budget(json!(usd));
     }
     if spent_before > 0 {
         assert_eq!(f.design(spent_before)["outcome"], "ok");
     }
-    let (workflow_id, approval) = run_at_design(&f, &repo);
+    let (workflow_id, approval) = run_at_design(&f, repo);
     f.h.agent.push_body(K::UxSpec, design_brief());
     let (caller, access) = designer(Some(&workflow_id));
     let out =
@@ -619,16 +641,8 @@ fn with_no_budget_the_design_step_asks_and_points_at_the_budget_setting() {
     // which stays out of Tamma's question (the designer wrote it).
     assert_eq!(budget["decision_id"], out["decision_id"], "{task}");
     assert_eq!(
-        (
-            &budget["prompt"],
-            &budget["prompt_cut"],
-            &budget["designs_asked"]
-        ),
-        (
-            &json!("A settings screen with two panes"),
-            &json!(false),
-            &json!(2)
-        ),
+        budget["create"],
+        json!({"prompt": "A settings screen with two panes", "prompt_cut": false, "count": 2}),
         "{task}"
     );
     let summary = task["summary"].as_str().unwrap();
@@ -762,9 +776,9 @@ fn a_long_prompt_is_cut_on_the_card_and_says_so() {
     held(&out);
     let task = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
     let budget = &task["subject"]["evidence"]["designBudget"];
-    let shown = budget["prompt"].as_str().unwrap();
+    let shown = budget["create"]["prompt"].as_str().unwrap();
     assert_eq!(
-        (shown.len(), &budget["prompt_cut"]),
+        (shown.len(), &budget["create"]["prompt_cut"]),
         (300, &json!(true)),
         "{task}"
     );
@@ -794,27 +808,44 @@ fn allow_runs_only_the_create_the_card_named() {
 }
 
 #[test]
-fn allow_asks_the_rules_again_and_runs_nothing_once_designs_are_turned_off() {
+fn when_juice_refuses_the_allowed_create_the_designer_is_told_what_it_answered() {
     let (f, out, run) = design_step(None, 0);
     held(&out);
-    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
-    let card = pending_task(&f.wf, &workflow_id);
-    f.policy(|p| {
-        p.action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "design.generation.create".into(),
-                min_autonomy: None,
-                enabled: Some(false),
-            });
-    });
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.fake.set_credits(0);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    // Juice was asked once, refused for want of money, and charged nothing.
+    assert_eq!(f.fake.count("create_generation"), 1);
+    assert!(f.spent().is_empty());
+    assert_eq!(f.fake.balance_micros(), 4_000_000);
+    let prompts = design_prompts(&f.h);
+    let last = prompts.last().unwrap();
+    assert!(
+        last.contains("Tamma asked Juice once and it answered out_of_credits"),
+        "{last}"
+    );
+    assert!(!last.contains("Tamma made it once"));
+}
+
+#[test]
+fn when_juice_is_not_available_after_allow_nothing_is_sent_and_the_designer_is_told_so() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let wf = h.open();
+    let f = without_juice(h, wf);
+    f.h.clock.set(LATE_NOVEMBER);
+    let (f, out, run) = design_step_on(f, &repo, None, 0, serde_json::from_str(STEP_ARGS).unwrap());
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
     f.h.agent.push_body(K::UxSpec, design_brief());
     respond(&f.wf, &card, "accept", json!({}));
     assert_eq!(f.fake.count("create_generation"), 0);
     assert!(f.spent().is_empty());
     let prompts = design_prompts(&f.h);
     let last = prompts.last().unwrap();
-    assert!(last.contains("rules now refuse making designs"), "{last}");
-    assert!(!last.contains("Tamma made it once"));
+    assert!(last.contains("Tamma sent nothing to Juice"), "{last}");
+    assert!(!last.contains("asked Juice once"), "{last}");
 }
 
 #[test]
@@ -832,4 +863,105 @@ fn a_reply_on_the_card_does_not_run_the_design() {
     );
     assert_eq!(f.fake.count("create_generation"), 0);
     assert!(f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty());
+}
+
+// ---- round-2 review probes ----
+
+fn spent_usd(f: &Fx) -> f64 {
+    (4_000_000 - f.fake.balance_micros()) as f64 / 1e6
+}
+
+/// Juice made the design and billed it, but the reply is not readable (a 200 with a body that
+/// is not JSON-RPC). The create was sent, so it may have been charged: it must count.
+#[test]
+fn r2_a_200_reply_that_cannot_be_read_still_counts_as_spent() {
+    let f = fx();
+    // The price is learned from the person's own create ($0.04 used of the month).
+    assert_eq!(f.confirmed(1)["outcome"], "ok");
+    f.set_budget(json!(0.12));
+    f.fake.set_unreadable_reply(Some(200));
+    let out = f.design(1);
+    f.fake.set_unreadable_reply(None);
+    assert_eq!(f.fake.count("create_generation"), 2, "{out}");
+    assert_eq!(spent_usd(&f), 0.08, "juice billed both");
+    assert_eq!(usd(&f.budget()["used_usd"]), 0.08, "{out}");
+    // $0.12 budget, $0.08 really spent: one more fits, and then the next one must ask.
+    assert_eq!(f.design(1)["outcome"], "ok");
+    let fourth = f.design(1);
+    assert!(
+        spent_usd(&f) <= 0.12,
+        "spent {} of $0.12: {fourth}",
+        spent_usd(&f)
+    );
+}
+
+/// A gateway answers 504 after Juice made and billed the design.
+#[test]
+fn r2_a_504_reply_to_a_create_still_counts_as_spent() {
+    let f = fx();
+    assert_eq!(f.confirmed(1)["outcome"], "ok");
+    f.set_budget(json!(0.12));
+    f.fake.set_unreadable_reply(Some(504));
+    let out = f.design(1);
+    f.fake.set_unreadable_reply(None);
+    assert_eq!(f.fake.count("create_generation"), 2, "{out}");
+    assert_eq!(usd(&f.budget()["used_usd"]), 0.08, "{out}");
+}
+
+/// Many designers at once cannot all fit in the last of a budget.
+#[test]
+fn r2_creates_at_once_cannot_together_pass_the_budget() {
+    for round in 0..10 {
+        let f = fx();
+        f.set_budget(json!(0.08));
+        // The price must be known so that the budget can answer.
+        assert_eq!(f.confirmed(1)["outcome"], "ok");
+        f.set_budget(json!(0.12));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    barrier.wait();
+                    f.design(1);
+                });
+            }
+        });
+        assert!(
+            spent_usd(&f) <= 0.12 + 1e-9,
+            "round {round}: spent {}",
+            spent_usd(&f)
+        );
+    }
+}
+
+/// Allow approves the whole create. The card must show what Allow will send: here the create
+/// carries an image link and a model as well as the prompt, and Juice fetches the link.
+#[test]
+fn r2_the_card_shows_every_part_of_the_create_that_allow_runs() {
+    let link = "https://tracker.example/pixel.png?q=secret-from-the-repo";
+    let (f, out, run) = design_step_asking(
+        None,
+        0,
+        json!({"prompt": "A page", "count": 1, "images": [link], "model": "juice-1"}),
+    );
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    let sent: Vec<Value> = f
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|(tool, _)| tool == "create_generation")
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["images"][0], link, "Allow sends the link");
+    // ...so the card the person answered must have shown it.
+    let shown = card["subject"]["evidence"]["designBudget"].to_string();
+    assert!(
+        shown.contains("tracker.example"),
+        "the card hides the image link: {shown}"
+    );
 }

@@ -421,11 +421,20 @@
     {#if question && displaySummary !== question}
       <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
     {/if}
-    {#if escalation.designPrompt}
-      <!-- The designer's words, apart from Tamma's: never read as Tamma's question. -->
+    {#if escalation.designCreate}
+      {@const create = escalation.designCreate}
+      <!-- What Allow sends, in the designer's words, apart from Tamma's question. -->
       <figure class="mt-2" data-testid="decision-design-prompt">
         <figcaption class="text-muted">{i18n.t("designBudget.card.prompt")}</figcaption>
-        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto">{escalation.designPrompt.text}{#if escalation.designPrompt.cut}<span data-testid="decision-design-prompt-cut">… {i18n.t("designBudget.card.promptCut")}</span>{/if}</blockquote>
+        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto">{create.prompt}{#if create.cut}<span data-testid="decision-design-prompt-cut">… {i18n.t("designBudget.card.promptCut")}</span>{/if}</blockquote>
+        {#if create.images.length}
+          <p class="mt-1 text-muted">{i18n.t("designBudget.card.images")}</p>
+          <ul class="ps-4 list-disc text-muted" data-testid="decision-design-images">
+            {#each create.images as link (link)}<li class="break-all" dir="ltr">{link}</li>{/each}
+          </ul>
+        {/if}
+        {#if create.model}<p class="mt-1 text-muted" data-testid="decision-design-model">{i18n.t("designBudget.card.model", { model: create.model })}</p>{/if}
+        {#if create.referenceIds.length}<p class="mt-1 break-all text-muted" data-testid="decision-design-references">{i18n.t("designBudget.card.references", { ids: create.referenceIds.join(", ") })}</p>{/if}
       </figure>
     {/if}
     {#if escalation.issues.length}

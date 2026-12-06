@@ -127,6 +127,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         CompletionNeedsVerification,
         OutsideProject,
         ActionMissing,
+        BudgetRule,
     ];
     let (_dir, store) = fixture();
     append(
@@ -191,6 +192,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             ActionMissing => {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
             }
+            BudgetRule => "your monthly Juice budget answered this",
         };
         assert_eq!(row["decision"]["reason"], expected);
         assert!(row["detail"].as_str().unwrap().ends_with(expected));
