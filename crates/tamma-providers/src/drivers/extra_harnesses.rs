@@ -550,7 +550,7 @@ impl Codec for OpenCodeCodec {
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
-                out.push(Inbound::Approval(ApprovalRequest {
+                let req = ApprovalRequest {
                     request_id: id,
                     tool_name: s_at(p, "/permission")
                         .or_else(|| s_at(p, "/type"))
@@ -562,7 +562,10 @@ impl Codec for OpenCodeCodec {
                     }),
                     tool_use_id: s_at(p, "/tool/callID").map(str::to_owned),
                     suggestions: None,
-                }));
+                    tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
+                };
+                crate::tool_actions::log_if_unknown("opencode", &req);
+                out.push(Inbound::Approval(req));
             }
             "error" => out.push(Inbound::Done(Err(Self::error(
                 v.get("error").unwrap_or(&Value::Null),
@@ -606,7 +609,33 @@ impl Codec for OpenCodeCodec {
     }
 }
 
+/// OpenCode's permission names (`permission.asked`): its `write`, `patch` and `multiedit`
+/// tools ask under `edit`.
+#[cfg(test)]
+pub(crate) const OPENCODE_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "edit",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "task",
+    "todowrite",
+    "todoread",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "skill",
+    "external_directory",
+    "doom_loop",
+];
+
 // --- Pi --------------------------------------------------------------------------------------
+
+/// Pi's built-in tools, as its confirm dialogs name them (`Allow <tool>?`).
+#[cfg(test)]
+pub(crate) const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
 const PI_PROMPT_ID: &str = "tamma-prompt";
 const PI_STATE_ID: &str = "tamma-state";
@@ -729,13 +758,16 @@ impl Codec for PiCodec {
                         self.structured_confirms.insert(id.clone());
                     }
                     let tool = named.unwrap_or("confirm");
-                    out.push(Inbound::Approval(ApprovalRequest {
+                    let req = ApprovalRequest {
                         request_id: id,
                         tool_name: tool.into(),
                         input: json!({"title": title, "message": v.get("message")}),
                         tool_use_id: None,
                         suggestions: None,
-                    }));
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
+                    };
+                    crate::tool_actions::log_if_unknown("pi", &req);
+                    out.push(Inbound::Approval(req));
                 } else {
                     // Free-form dialogs (select / input / editor) are declined in unattended turns.
                     out.push(Inbound::Send(
@@ -1767,6 +1799,7 @@ mod tests {
             input: Value::Null,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         for d in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
             assert_eq!(c.approval_frame(&req, &d).unwrap()["reply"], "once");
