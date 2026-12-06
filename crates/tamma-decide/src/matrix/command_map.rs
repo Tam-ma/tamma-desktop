@@ -163,6 +163,9 @@ pub enum ArgKind {
     AwkVarAssign,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
+    /// A registry package (`left-pad`, `@scope/name`, `wrangler@4`), never a URL, git, file,
+    /// alias or folder spec. See [`npm_package_spec_ok`].
+    NpmPackageSpec,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
     /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
@@ -789,6 +792,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::AwkProgram => awk_program_is_safe(value),
             ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
+            ArgKind::NpmPackageSpec => npm_package_spec_ok(value),
             ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
                 loopback_http_port(value).is_some()
             }
@@ -864,6 +868,46 @@ pub(crate) fn bare_name_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-:+@".contains(&b))
+}
+
+/// Whether an npm install argument names a package from the registry: an optional `@scope/`,
+/// a lowercase name and an optional `@version` or tag. A URL, `git+…`, `github:`, `file:`,
+/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.TAR`) or folder (`../pkg`, `./pkg`) is not one:
+/// installing those reaches what the registry does not review, so they are never a run
+/// folder's plain add.
+pub(crate) fn npm_package_spec_ok(value: &str) -> bool {
+    // npm reads a spec ending like a tarball (any case) as a local file, with or without a name.
+    let lower = value.to_ascii_lowercase();
+    if [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '_', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._~".contains(&b))
+    };
+    let (scope, rest) = match value.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => (Some(scope), rest),
+            None => return false,
+        },
+        None => (None, value),
+    };
+    let (name, version) = match rest.split_once('@') {
+        Some((name, version)) => (name, Some(version)),
+        None => (rest, None),
+    };
+    scope.is_none_or(part)
+        && part(name)
+        && version.is_none_or(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~^<>=|*+".contains(&b))
+        })
 }
 
 /// Whether a `sed` script only prints, deletes, substitutes and moves between lines: no command
