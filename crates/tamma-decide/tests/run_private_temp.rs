@@ -888,3 +888,24 @@ fn a_check_redirect_through_a_link_in_scratch_into_the_run_folder_feeds_the_chec
         assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
     }
 }
+
+/// Re-review of ae0dca40: a HARD link left in scratch by an earlier line (`ln index.js
+/// "$TMPDIR/hl"`) is the same file as `index.js`. `canonicalize` does not follow a hard link and
+/// `classify_edit` does not see it, so the redirect counts as scratch and the check overwrites
+/// `index.js`, which the next pass of the loop runs. Same class as the symlink test above.
+#[cfg(not(windows))]
+#[test]
+fn a_check_redirect_through_a_hard_link_in_scratch_into_the_run_folder_feeds_the_check() {
+    let f = Fixture::new();
+    std::fs::hard_link(f.wt.join("index.js"), f.scratch.join("hl")).unwrap();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            r#"while true; do npm test > "$TMPDIR/hl" 2>&1; cat "$TMPDIR/hl"; done"#,
+            r#"npm test > "$TMPDIR/o" 2>&1 & cat "$TMPDIR/o"; npm test > "$TMPDIR/hl" 2>&1"#,
+        ] {
+            let (id, level) = classify_bash(&ctx, cmd);
+            assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+        }
+    }
+}

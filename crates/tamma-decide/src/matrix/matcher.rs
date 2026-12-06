@@ -7941,6 +7941,19 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
 }
 
+/// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
+#[cfg(unix)]
+fn has_other_names(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
+}
+
+/// The check's redirect is spared only on macOS and Linux (`SANDBOX_CONFINES_CHECK_READS`).
+#[cfg(not(unix))]
+fn has_other_names(_path: &Path) -> bool {
+    true
+}
+
 /// Whether every file a segment's redirections name is a plain write in the run's scratch
 /// folder (with links followed), and it reads none
 /// (`npm test > "$TMPDIR/out.txt" 2>&1`). A write into the run's own folder is not: in a loop or
@@ -7972,14 +7985,17 @@ fn redirects_write_only_in_scratch(
             .all(|t| {
                 let c = classify_edit(matrix, &own_scratch_only, t, resolver);
                 // With links followed: a link left in scratch by an earlier line may point at a
-                // file the check runs.
+                // file the check runs. A hard link is the same file under a second name, which
+                // following links does not reveal, so a file with more than one name is not
+                // scratch.
                 let in_scratch = ctx.scratch_root.as_deref().is_some_and(|sc| {
                     let r = resolve_logical_path_for_ctx(t, ctx.cwd.as_deref(), ctx);
                     let canon = (
                         canonicalize_with_suffix(&r.path, ctx),
                         canonicalize_with_suffix(sc, ctx),
                     );
-                    matches!(canon, (Some(cr), Some(cs)) if plat_path::within(&cr, &cs))
+                    matches!(canon, (Some(cr), Some(cs))
+                        if plat_path::within(&cr, &cs) && !has_other_names(&cr))
                 });
                 c.action_id == "fs.write"
                     && c.scope == ActionScope::Run
