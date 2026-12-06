@@ -222,7 +222,8 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
             act::envelope(act::TOOL_STARTED, s, Some(REPLAY_THREAD)),
             act::envelope(act::TOOL_COMPLETED, e, Some(REPLAY_THREAD)),
         );
-        // Timing ids: both carry the workflow and turn; the start names the stage and step.
+        // Timing ids: both carry the workflow and turn; the start names the stage and phase,
+        // which its completion (paired on `turnId` and `toolCallId`) doesn't repeat.
         assert_eq!(s["turnId"], e["turnId"]);
         assert_eq!(se.workflow_id, Some("wf-replay"));
         assert_eq!(ee.workflow_id, Some("wf-replay"));
@@ -393,9 +394,14 @@ fn calls_without_an_id_are_recorded_unpaired() {
     for e in starts.iter().chain(&ends) {
         assert_eq!(e["toolCallId"], Value::Null, "{e}");
     }
-    // The end is recorded as one with no start: it names nothing it can't know.
+    // The end is recorded as one with no start: it names nothing it can't know, but says
+    // where it ran, since no start does.
     assert_eq!(ends[0]["toolName"], Value::Null);
     assert_eq!(ends[0]["durationMs"], Value::Null);
+    assert_eq!(
+        (&ends[0]["stageId"], &ends[0]["phase"]),
+        (&json!("implement"), &json!("implement"))
+    );
 }
 
 /// A harness's own tool name is read against its own tool set, as the gate reads its approval

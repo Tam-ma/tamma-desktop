@@ -1157,6 +1157,8 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
             "sandboxed",
             "observed",
             "changed",
+            "stageId",
+            "phase",
         ],
         FILES_CHANGED => &["files", "count", "more", "truncated"],
         GIT_COMMITTED => &["sha", "parents", "branch", "via", "truncated"],

@@ -148,7 +148,10 @@ where the call ran, for timing: `stageId` (the stage, `TurnSpec::stage_id`, boun
 runtime) and `phase` (the step within it, `TurnSpec::phase`), each only when the turn has one and
 it is a name without spaces (`name_of`: letters, digits and `_ . : / + -`, at most 120
 characters). `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` and
-`toolCallId`, and both carry `workflowId`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
+`toolCallId`, and both have the workflow (`workflowId`, or the `threadId` tag that names it:
+`envelope`). A completion whose start was never recorded carries `stageId` and `phase` itself,
+since no start says where it ran. A tool's time is its pair's: `STARTED`'s and `COMPLETED`'s
+recorded times, and `durationMs`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|

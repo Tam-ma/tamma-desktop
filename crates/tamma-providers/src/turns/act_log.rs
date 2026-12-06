@@ -546,13 +546,8 @@ impl LiveTurn {
         let tool_name = act::name_of(name);
         let mut body = act_of(&req, self.cwd.as_deref());
         body.insert("toolName".into(), json!(tool_name));
-        // The stage and step the call ran in, when the turn has them (a workflow's turn), for
-        // timing: ids only. COMPLETED pairs with this event on `turnId` and `toolCallId`.
-        for (key, id) in [("stageId", &self.stage_id), ("phase", &self.phase)] {
-            if let Some(id) = id.as_deref().and_then(act::name_of) {
-                body.insert(key.into(), json!(id));
-            }
-        }
+        // COMPLETED pairs with this event on `turnId` and `toolCallId`.
+        self.act_place(&mut body);
         body.insert("inputBytes".into(), json!(bytes_of(input)));
         // A harness that names no call reports `""`: such a call has no id to pair or look up
         // by, so it is recorded with `toolCallId: null` and kept out of the open calls.
@@ -587,6 +582,16 @@ impl LiveTurn {
             GateFields::Full(&aid, lvl, decision, by),
             body,
         );
+    }
+
+    /// The stage and phase a call ran in, when the turn has them (a workflow's turn), for
+    /// timing: ids only.
+    fn act_place(&self, body: &mut Map<String, Value>) {
+        for (key, id) in [("stageId", &self.stage_id), ("phase", &self.phase)] {
+            if let Some(id) = id.as_deref().and_then(act::name_of) {
+                body.insert(key.into(), json!(id));
+            }
+        }
     }
 
     /// `ACT.TOOL.COMPLETED`, carrying the files the call changed (`changed`), then the other
@@ -630,8 +635,10 @@ impl LiveTurn {
         };
         let mut body = Map::new();
         if open.is_none() {
-            // No start was recorded: this event is the only one naming the call.
+            // No start was recorded: this event is the only one naming the call, so it also
+            // says where the call ran.
             body.insert("toolName".into(), Value::Null);
+            self.act_place(&mut body);
         }
         body.insert(
             "status".into(),
