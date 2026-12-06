@@ -1,0 +1,178 @@
+//! `ChatJudge`: the Orchestrator's model judging an unclear agent ask, on the ask's own turn
+//! key with no tools. The Orchestrator's chat (`orc-<project>`) stays free, so a switch of its
+//! provider or model is not refused while a judge runs.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+use tamma_providers::clock::SystemClock;
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::orchestrator_judge::{judge_key, ApprovalJudge, JudgeRequest};
+use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
+use tamma_workflows::ports::{ChatJudge, ChatModel, ChatReply, ChatRequest, HubChat, PortError};
+
+fn spec<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+/// A hub with two accounts on the Orchestrator's order, and the project chat over it.
+fn hub() -> (
+    tempfile::TempDir,
+    Arc<ScriptedFactory>,
+    Arc<ProviderHub>,
+    HubChat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let sink: EventSink = Arc::new(|_| {});
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+                env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for id in ["first", "second"] {
+        hub.register(spec(json!({
+            "instance_id": id, "driver": "claude", "account": id, "account_home": "isolated",
+            "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    }
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "first", "model": "m"}, {"instance_id": "second", "model": "m"}]
+    }})))
+    .unwrap();
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let chat = HubChat::new(hub.clone(), turns);
+    (dir, factory, hub, chat)
+}
+
+fn judge_request(key: &str) -> JudgeRequest {
+    JudgeRequest {
+        project_id: "shop".into(),
+        key: key.into(),
+        prompt: "decide".into(),
+    }
+}
+
+/// The person switches the Orchestrator chat to the second account.
+fn switch_orchestrator(hub: &ProviderHub) -> Result<serde_json::Value, String> {
+    hub.select(spec(json!({
+        "workflow_id": "orc-shop", "project_id": "shop", "role": "orchestrator",
+        "task_type": "chat", "target_instance_id": "second", "target_model": "m",
+    })))
+    .map_err(|e| e.message)
+}
+
+/// A chat model that records each request: the fake `HubChat` port.
+#[derive(Debug, Default)]
+struct Recorded(Mutex<Vec<ChatRequest>>);
+
+impl ChatModel for Recorded {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        self.0.lock().unwrap().push(req.clone());
+        Ok(ChatReply {
+            text: r#"{"verdict":"ask","reason":"Not sure."}"#.into(),
+            tool_calls: Vec::new(),
+            provider_instance_id: None,
+            output_tokens: 0,
+            models: Default::default(),
+        })
+    }
+}
+
+#[test]
+fn a_judge_turn_runs_on_its_own_key_with_no_tools() {
+    let chat = Arc::new(Recorded::default());
+    let judge = ChatJudge::new(chat.clone());
+    let key = judge_key();
+    let reply = judge.judge(&judge_request(&key)).unwrap();
+    assert_eq!(reply.text, r#"{"verdict":"ask","reason":"Not sure."}"#);
+    let seen = chat.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].workflow_id.as_deref(), Some(key.as_str()));
+    assert_ne!(seen[0].workflow_id.as_deref(), Some("orc-shop"));
+    assert_eq!(seen[0].allowed_tools.as_deref(), Some(&[][..]));
+    assert_eq!(seen[0].project_id, "shop");
+    assert_eq!(seen[0].prompt, "decide");
+}
+
+/// While a judge turn is out on the provider, the person switches the Orchestrator chat's
+/// account and model: the switch is accepted. The same switch during a turn on the chat's
+/// own key is refused, which is what a judge on `orc-<project>` would cause.
+#[test]
+fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
+    let (_dir, factory, hub, chat) = hub();
+    let hold = |factory: &ScriptedFactory, account: &str| {
+        let (started_tx, started) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        factory.account(account).during_next_turn(move || {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        });
+        (started, release)
+    };
+
+    // A judge holds a turn on its own key, on the chat's first account.
+    let (started, release) = hold(&factory, "first");
+    let key = judge_key();
+    let judge = ChatJudge::new(Arc::new(chat.clone()));
+    let request = judge_request(&key);
+    let running = std::thread::spawn(move || judge.judge(&request));
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    let switched = switch_orchestrator(&hub);
+    release.send(()).unwrap();
+    running.join().unwrap().unwrap();
+    assert!(switched.is_ok(), "{switched:?}");
+    let seen = factory.account("first").requests();
+    let last = seen.last().unwrap();
+    assert_eq!(last.workflow_id, key);
+    assert_eq!(last.allowed_tools.as_deref(), Some(&[][..]));
+
+    // The same switch while the chat's own key has a turn out (now on the second account,
+    // which the switch chose) is refused.
+    let (started, release) = hold(&factory, "second");
+    let on_chat_key = chat.clone();
+    let running = std::thread::spawn(move || {
+        let mut request = ChatRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            message_id: "m-1".into(),
+            project_id: "shop".into(),
+            prompt: "hello".into(),
+            text: "hello".into(),
+            allowed_tools: None,
+            workflow_id: None,
+            run_id: None,
+            model: None,
+            options: None,
+            strict_pin: false,
+        };
+        request.allowed_tools = Some(Vec::new());
+        on_chat_key.reply(&request)
+    });
+    started.recv_timeout(Duration::from_secs(60)).unwrap();
+    let refused = switch_orchestrator(&hub);
+    release.send(()).unwrap();
+    let _ = running.join().unwrap();
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("live attempt")),
+        "{refused:?}"
+    );
+}

@@ -932,6 +932,7 @@ export const en = {
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
   "approval.route.guard_needs_person": "a safety check needs you",
+  "approval.route.unclear": "Tamma could not prove it safe and its model did not clear it, so it asks you",
   "dock.waitingOnOrchestrator": "{agent} is waiting on Tamma ({tool})",
   "dock.waitingOnOrchestrator.open": "Open the card in the chat",
   "approval.title": "{tool} wants to run",

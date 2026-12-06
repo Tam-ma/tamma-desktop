@@ -52,6 +52,11 @@ describe("normalizeTurnPage reads the Orchestrator's routing", () => {
     expect(agentAsk(ABOVE).routing).toEqual({ rule: "above_dial", role: "tester", stage: "verify" });
   });
 
+  it("keeps an unclear ask the Orchestrator's model did not clear", () => {
+    const unclear = { ...ABOVE, rule: "unclear", judge: { outcome: "timed_out", delayMs: 20_000 } };
+    expect(agentAsk(unclear).routing).toEqual({ rule: "unclear", role: "tester", stage: "verify" });
+  });
+
   it("drops a routing that is not to the person, or names an unknown rule", () => {
     expect(agentAsk({ ...ABOVE, to: "orchestrator" }).routing).toBeUndefined();
     expect(agentAsk({ ...ABOVE, rule: "made_up" }).routing).toBeUndefined();
@@ -108,6 +113,14 @@ describe("the card is in the main chat, not the agent's thread", () => {
     await userEvent.click(screen.getByTestId("agent-waiting-open-card"));
     expect(document.activeElement).toBe(within(chat).getByTestId("approval-card"));
     chat.remove();
+  });
+
+  it("an unclear card says the model did not clear it", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent(
+      "@tester asked in the verify step · Tamma could not prove it safe and its model did not clear it, so it asks you",
+    );
   });
 
   it("an always-ask card names its rule in Arabic too", () => {

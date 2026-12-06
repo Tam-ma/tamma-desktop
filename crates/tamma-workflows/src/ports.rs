@@ -2036,6 +2036,50 @@ impl ChatModel for HubChat {
     }
 }
 
+/// The Orchestrator's model judging an unclear agent ask
+/// ([`tamma_providers::orchestrator_judge`]): one chat reply with no tools, on the ask's own
+/// turn key. Never the Orchestrator's chat `orc-<project>`, which would be busy ("a live
+/// attempt") and would hold up a switch of its provider or model while the judge runs.
+#[derive(Debug, Clone)]
+pub struct ChatJudge {
+    chat: Arc<dyn ChatModel>,
+}
+
+impl ChatJudge {
+    pub fn new(chat: Arc<dyn ChatModel>) -> Self {
+        ChatJudge { chat }
+    }
+}
+
+impl tamma_providers::orchestrator_judge::ApprovalJudge for ChatJudge {
+    fn judge(
+        &self,
+        request: &tamma_providers::orchestrator_judge::JudgeRequest,
+    ) -> Result<tamma_providers::orchestrator_judge::JudgeReply, String> {
+        let reply = self
+            .chat
+            .reply(&ChatRequest {
+                approval_policy: Default::default(),
+                cwd: None,
+                message_id: request.key.clone(),
+                project_id: request.project_id.clone(),
+                prompt: request.prompt.clone(),
+                text: String::new(),
+                allowed_tools: Some(Vec::new()),
+                workflow_id: Some(request.key.clone()),
+                run_id: None,
+                model: None,
+                options: None,
+                strict_pin: false,
+            })
+            .map_err(|e| e.message)?;
+        Ok(tamma_providers::orchestrator_judge::JudgeReply {
+            model: reply.models.reported,
+            text: reply.text,
+        })
+    }
+}
+
 /// Deterministic fallback when no provider account is configured: acknowledges the message
 /// and points at the local status tools (no model, no tokens).
 #[derive(Debug, Default, Clone, Copy)]

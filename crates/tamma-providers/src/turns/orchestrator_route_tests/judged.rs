@@ -1,0 +1,440 @@
+//! Unclear asks go to the Orchestrator's model; clear asks and policy never do.
+//!
+//! An ask is unclear when the rules escalated it only because they could not prove it safe: a
+//! file written then read or run, a structural disqualifier (`fs.read.outside` from `$(…)`), a
+//! program the command map does not know, a tool the harness does not have. The judge here is
+//! a fake port: no model is called.
+use super::*;
+use crate::orchestrator_judge::{ApprovalJudge, JudgeReply, JudgeRequest};
+use std::sync::mpsc;
+
+/// Write then read: `out.txt` is written by the redirect, then read (`shell.run`, 85).
+const WRITE_THEN_READ: &str = "npm run test > out.txt 2>&1; echo done; grep x out.txt";
+/// A structural disqualifier: `$(…)` names the files `cat` reads (`fs.read.outside`, 90).
+const DISQUALIFIED: &str = "cat $(ls src)";
+/// A program the command map does not know (`ACTION.MISSING`, 85).
+const UNKNOWN_PROGRAM: &str = "frobnicate --all";
+
+const ALLOW: &str = r#"{"verdict":"allow","reason":"It runs the tests and reads their output."}"#;
+
+/// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
+struct FakeJudge {
+    seen: Mutex<Vec<JudgeRequest>>,
+    reply: String,
+    hold: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl FakeJudge {
+    fn new(reply: &str) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::default(),
+            reply: reply.into(),
+            hold: Mutex::new(None),
+        })
+    }
+
+    /// A judge that answers only after the returned sender sends or drops.
+    fn held(reply: &str) -> (Arc<Self>, mpsc::Sender<()>) {
+        let (release, held) = mpsc::channel();
+        let judge = Self::new(reply);
+        *judge.hold.lock().unwrap() = Some(held);
+        (judge, release)
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+impl ApprovalJudge for FakeJudge {
+    fn judge(&self, request: &JudgeRequest) -> Result<JudgeReply, String> {
+        self.seen.lock().unwrap().push(request.clone());
+        let held = self.hold.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+        Ok(JudgeReply {
+            text: self.reply.clone(),
+            model: Some("orc-model".into()),
+        })
+    }
+}
+
+impl Run {
+    fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
+        self.registry.set_approval_judge(judge, deadline);
+    }
+}
+
+fn outside_read(id: &str, path: &Path) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": path}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+/// Asks `req` in a fresh step and returns the turn, the decision and the ask's audit.
+fn ask_in(
+    run: &Run,
+    workflow: &str,
+    stage: &str,
+    edits: bool,
+    req: &ApprovalRequest,
+) -> (Arc<LiveTurn>, ApprovalDecision, Value) {
+    let (turn, exec) = run.step(workflow, stage, edits);
+    let before = run.audits().len();
+    let decision = std::thread::scope(|s| {
+        let asked = s.spawn(|| exec.decide(req));
+        // An ask that reaches the person parks until answered: deny it once its card is up.
+        while !asked.is_finished() {
+            if carded(&turn, &req.request_id) {
+                let _ = run.registry.respond(
+                    &turn.turn_id,
+                    &req.request_id,
+                    ApprovalChoice::Deny,
+                    Some("the person said no"),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        asked.join().unwrap()
+    });
+    let audit = run.audits()[before].clone();
+    (turn, decision, audit)
+}
+
+#[test]
+fn a_clear_ask_never_calls_the_judge() {
+    let run = Run::new();
+    // Were it called, it would hold the ask for a minute.
+    let (judge, _release) = FakeJudge::held(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("notes.txt"), "x").unwrap();
+    // A read-only step's below-dial ask the Orchestrator answers by rule.
+    let lint = bash("lint", "npm run lint 2>&1 | tail -3");
+    let (turn, decision, a) = ask_in(&run, "wf-clear-1", "verify", false, &lint);
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+    assert_eq!(a["decider"], "orchestrator", "{a}");
+    assert!(!carded(&turn, "lint"));
+    // A read-only step writing a project file: refused by rule.
+    let w = write("w", &run.root_path().join("src/cli.js"), "changed\n");
+    let (_, decision, a) = ask_in(&run, "wf-clear-2", "verify", false, &w);
+    assert!(!decision.is_allow());
+    assert_eq!(a["routing"]["rule"], "read_only_step", "{a}");
+    // A plain read outside the project, above the dial: the person, by rule.
+    let read = outside_read("read", &outside.path().join("notes.txt"));
+    let (_, _, a) = ask_in(&run, "wf-clear-3", "implement", true, &read);
+    assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
+    assert_eq!(a["routing"].get("judge"), None, "{a}");
+    // Within the dial: the rules run it.
+    let (turn, exec) = run.step("wf-clear-4", "implement", true);
+    assert_eq!(exec.decide(&bash("ls", "ls src")), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "ls"));
+    assert_eq!(judge.calls(), 0);
+}
+
+#[test]
+fn a_policy_escalation_never_calls_the_judge() {
+    let run = Run::new();
+    let (judge, _release) = FakeJudge::held(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let cases = [
+        // Always-human (101): the ask-the-person tool, and a script run from a file it wrote.
+        (
+            ApprovalRequest {
+                request_id: "ask-person".into(),
+                tool_name: "AskUserQuestion".into(),
+                input: json!({"questions": [{"question": "Which?", "options": []}]}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            },
+            "always_ask",
+        ),
+        (bash("opaque", "echo 'echo hi' > run.sh; sh run.sh"), "always_ask"),
+        // Turning the sandbox off, on a command that is otherwise unclear.
+        (
+            ApprovalRequest {
+                input: json!({"command": DISQUALIFIED, "dangerouslyDisableSandbox": true}),
+                ..bash("unsandboxed", DISQUALIFIED)
+            },
+            "always_ask",
+        ),
+        // An unclear part beside a part whose own action is above the dial.
+        (
+            bash("mixed", &format!("{DISQUALIFIED}; cat /etc/hosts")),
+            "above_dial",
+        ),
+        (
+            bash("missing-mixed", &format!("{UNKNOWN_PROGRAM}; cat /etc/hosts")),
+            "always_ask",
+        ),
+        // An always-ask rule: the request asks for more permissions.
+        (
+            ApprovalRequest {
+                input: json!({"command": DISQUALIFIED, "additionalPermissions": {"fs": ["/"]}}),
+                ..bash("more", DISQUALIFIED)
+            },
+            "always_ask",
+        ),
+    ];
+    for (i, (req, rule)) in cases.into_iter().enumerate() {
+        let (_, decision, a) = ask_in(&run, &format!("wf-policy-{i}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "{}: {a}", req.request_id);
+        assert_eq!(a["routing"]["to"], "person", "{}: {a}", req.request_id);
+        assert_eq!(a["routing"]["rule"], rule, "{}: {a}", req.request_id);
+        assert_eq!(a["routing"].get("judge"), None, "{}: {a}", req.request_id);
+    }
+    // A managed refusal is never an ask at all.
+    let (turn, exec) = run.step("wf-policy-refused", "implement", true);
+    assert!(!exec.decide(&bash("rm", "rm -rf ~")).is_allow());
+    assert!(!carded(&turn, "rm"));
+    assert_eq!(judge.calls(), 0);
+}
+
+#[test]
+fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
+    let run = Run::new();
+    let judge = FakeJudge::new(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let cases = [
+        (bash("wtr", WRITE_THEN_READ), "shell.run", 85),
+        (bash("dq", DISQUALIFIED), "fs.read.outside", 90),
+        (bash("missing", UNKNOWN_PROGRAM), "shell.run", 85),
+        (
+            ApprovalRequest {
+                request_id: "tool".into(),
+                tool_name: "custom_frob_tool".into(),
+                input: json!({"arg": 1}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            },
+            "tool:unknown",
+            101,
+        ),
+    ];
+    for (i, (req, action, level)) in cases.into_iter().enumerate() {
+        let (turn, decision, a) = ask_in(&run, &format!("wf-unclear-{i}"), "implement", true, &req);
+        assert_eq!(decision, ApprovalDecision::AllowOnce, "{}: {a}", req.request_id);
+        assert!(!carded(&turn, &req.request_id), "{}: a person card", req.request_id);
+        assert_eq!(a["actionId"], action, "{a}");
+        assert_eq!(a["level"], level, "{a}");
+        assert_eq!(a["decider"], "llm_judged", "{a}");
+        assert_eq!(a["outcome"], "proceed", "{a}");
+        assert_eq!(a["escalate"], false, "{a}");
+        assert_eq!(a["choice"], "allow_once", "{a}");
+        assert_eq!(a["reasonCode"], "llm_judged_allowed", "{a}");
+        assert_eq!(
+            a["reason"],
+            "the Orchestrator's model judged it safe to run (orc-model): It runs the tests and \
+             reads their output.",
+            "{a}"
+        );
+        assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
+        assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+        assert_eq!(a["routing"]["answer"], "judged", "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], "allowed", "{a}");
+        assert_eq!(a["routing"]["judge"]["model"], "orc-model", "{a}");
+        assert!(a["routing"]["judge"]["delayMs"].is_u64(), "{a}");
+        assert!(a["guard"].is_string(), "why it asked: {a}");
+    }
+    let seen = judge.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let mut keys = std::collections::BTreeSet::new();
+    for r in seen.iter() {
+        assert_eq!(r.project_id, "proj");
+        assert_ne!(r.key, "orc-proj");
+        assert!(r.key.starts_with("orc-judge-"), "{}", r.key);
+        assert!(keys.insert(r.key.clone()), "a reused key");
+    }
+    assert!(seen[0].prompt.contains("write_then_read"), "{}", seen[0].prompt);
+    assert!(seen[1].prompt.contains("structural_disqualifier"), "{}", seen[1].prompt);
+}
+
+#[test]
+fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
+    let run = Run::new();
+    let (judge, release) = FakeJudge::held(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_millis(200));
+    let req = bash("slow", DISQUALIFIED);
+    let (turn, decision, a) = ask_in(&run, "wf-slow", "implement", true, &req);
+    drop(release);
+    assert_eq!(judge.calls(), 1);
+    assert!(!decision.is_allow(), "the person said no");
+    assert_eq!(a["decider"], "rules", "{a}");
+    assert_eq!(a["escalate"], true, "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "timed_out", "{a}");
+    assert!(a["routing"]["judge"]["delayMs"].as_u64().unwrap() >= 200, "{a}");
+    assert_eq!(a["guard"], "exceeds_dial", "{a}");
+    let card = turn
+        .lock()
+        .events
+        .iter()
+        .find(|b| b.event["type"] == "approval_requested")
+        .map(|b| b.event.clone())
+        .unwrap();
+    assert_eq!(card["routing"]["to"], "person", "{card}");
+    assert_eq!(card["routing"]["rule"], "unclear", "{card}");
+    assert_eq!(card["routing"]["judge"]["outcome"], "timed_out", "{card}");
+}
+
+#[test]
+fn an_unreadable_a_maybe_or_a_no_reply_sends_the_ask_to_the_person() {
+    for (i, (reply, outcome)) in [
+        ("Looks fine to me, allow it.", "unreadable"),
+        (r#"{"verdict":"maybe","reason":"Probably fine."}"#, "unreadable"),
+        (r#"{"verdict":"ask","reason":"It writes a file it then reads."}"#, "declined"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
+        let req = bash("unsure", WRITE_THEN_READ);
+        let (turn, decision, a) = ask_in(&run, &format!("wf-unsure-{i}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "{reply}");
+        assert!(turn
+            .lock()
+            .events
+            .iter()
+            .any(|b| b.event["type"] == "approval_requested"));
+        assert_eq!(a["routing"]["to"], "person", "{a}");
+        assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], outcome, "{a}");
+    }
+}
+
+#[test]
+fn with_no_judge_attached_an_unclear_ask_goes_to_the_person() {
+    let run = Run::new();
+    let (_, decision, a) = ask_in(&run, "wf-none", "implement", true, &bash("none", DISQUALIFIED));
+    assert!(!decision.is_allow());
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
+}
+
+/// While a judge holds one agent's ask, another agent's clear ask in the same session is
+/// decided at once: only the asking turn waits.
+#[test]
+fn only_the_asking_turn_waits_on_the_judge() {
+    let run = Run::new();
+    let (judge, release) = FakeJudge::held(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let (_, waiting) = run.step("wf-wait-1", "implement", true);
+    let (other, exec) = run.step("wf-wait-2", "verify", false);
+    std::thread::scope(|s| {
+        let judged = s.spawn(|| waiting.decide(&bash("held", DISQUALIFIED)));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while judge.calls() == 0 {
+            assert!(std::time::Instant::now() < until, "the judge was never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            exec.decide(&bash("lint", "npm run lint 2>&1 | tail -3")),
+            ApprovalDecision::AllowOnce
+        );
+        assert!(!carded(&other, "lint"));
+        assert!(!judged.is_finished(), "the judge still holds the first ask");
+        release.send(()).unwrap();
+        assert_eq!(judged.join().unwrap(), ApprovalDecision::AllowOnce);
+    });
+}
+
+/// An ask that is unclear and also out of scope (here a read-only step writing a file it then
+/// reads) has a guard of its own: the person answers, and the judge is not asked.
+#[test]
+fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
+    let run = Run::new();
+    let judge = FakeJudge::new(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let out = run.scratch_path().join("out.txt");
+    for (i, command) in [
+        WRITE_THEN_READ.to_owned(),
+        format!("npm run test > {o} 2>&1; echo done; grep x {o}", o = out.display()),
+        format!("cat $(ls src) > {o}", o = out.display()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = bash(&format!("ro-{i}"), &command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-ro-{i}"), "verify", false, &req);
+        assert!(!decision.is_allow(), "{a}");
+        assert_eq!(a["guard"], "out_of_scope", "{a}");
+        assert_eq!(a["routing"]["to"], "person", "{a}");
+        assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
+    }
+    assert_eq!(judge.calls(), 0);
+}
+
+/// The twelve v0.1.46 roombook asks the measurement classed as unclear, replayed through the
+/// routing as recorded (action, level, dial, reason code and shell parts; the store keeps no
+/// command text). All twelve came from the implement step, which may edit. Ten reach the
+/// judge. Seq 888 is also out of scope, a guard of its own, so it goes to the person. Seq 902
+/// is the rules' `unknown` shell action at level 101 with `always_human`: policy, the person.
+#[test]
+fn the_recorded_unclear_asks_that_reach_the_judge() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Recorded {
+        seq: u32,
+        action_id: String,
+        level: u8,
+        dial: u8,
+        reason_code: ReasonCode,
+        parts: Option<Vec<tamma_decide::matrix::PartDecision>>,
+    }
+    let recorded: Vec<Recorded> =
+        serde_json::from_str(include_str!("roombook_v0146_asks.json")).unwrap();
+    assert_eq!(recorded.len(), 12);
+    let run = Run::new();
+    let root = run.root_path();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        scratch_dir: Some(run.scratch_path()),
+        ..Default::default()
+    };
+    let req = bash("replay", "true");
+    let (_, base) = policy.decide_with_audit("default", "wf", Some(&root), &req);
+    let mut routed = Vec::new();
+    for r in &recorded {
+        let parts = r.parts.clone().unwrap_or_default();
+        let rules = tamma_decide::decision::AuditEvent {
+            action_id: r.action_id.clone(),
+            level: r.level,
+            dial: r.dial,
+            reason: tamma_decide::decision::DecisionReason::new(r.reason_code),
+            shape: tamma_decide::decision::ActionShape::for_action(&r.action_id, &parts),
+            ..base.clone()
+        };
+        let ask = crate::orchestrator_route::Ask::from_rules(
+            &policy,
+            Some(&root),
+            &req,
+            &rules,
+            AskedBy::default(),
+        );
+        let routing = crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
+        eprintln!(
+            "seq {} {} {} {:?} -> {:?} {:?}",
+            r.seq, r.action_id, r.level, r.reason_code, routing.to, routing.rule
+        );
+        routed.push((r.seq, routing.to, routing.rule));
+    }
+    let judged: Vec<u32> = routed
+        .iter()
+        .filter(|(_, to, rule)| *to == RouteTo::Judge && *rule == RouteRule::Unclear)
+        .map(|(seq, ..)| *seq)
+        .collect();
+    assert_eq!(judged, [545, 568, 609, 623, 654, 662, 692, 785, 809, 863]);
+    assert!(routed.contains(&(888, RouteTo::Person, RouteRule::AboveDial)));
+    assert!(routed.contains(&(902, RouteTo::Person, RouteRule::AlwaysAsk)));
+}

@@ -1274,7 +1274,15 @@ async fn open_workflows(
                 hub.clone(),
                 turns.clone(),
             ));
-            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
+            let chat: Arc<dyn tamma_workflows::ports::ChatModel> = Arc::new(
+                tamma_workflows::ports::HubChat::new(hub.clone(), turns.clone()),
+            );
+            // Unclear agent asks go to the Orchestrator's model, each on its own turn key.
+            turns.set_approval_judge(
+                Arc::new(tamma_workflows::ports::ChatJudge::new(chat.clone())),
+                tamma_providers::orchestrator_judge::JUDGE_DEADLINE,
+            );
+            cfg.ports.chat = chat;
         }
     }
     cfg.ports.agent_pids = agent_pids;

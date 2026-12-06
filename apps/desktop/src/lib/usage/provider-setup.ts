@@ -164,8 +164,8 @@ function netGrant(value: unknown): NetGrantHost[] {
 }
 
 /** The rule that made the Orchestrator pass an agent's ask to the person. */
-export type RouteRule = "above_dial" | "always_ask" | "guard_needs_person";
-const ROUTE_RULES: readonly RouteRule[] = ["above_dial", "always_ask", "guard_needs_person"];
+export type RouteRule = "above_dial" | "always_ask" | "guard_needs_person" | "unclear";
+const ROUTE_RULES: readonly RouteRule[] = ["above_dial", "always_ask", "guard_needs_person", "unclear"];
 
 /** Which agent and step asked, and the rule that sent the ask to the person. */
 export interface ApprovalRouting {

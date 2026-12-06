@@ -237,6 +237,11 @@ pub struct Phase {
     /// Agent asks the Orchestrator answered itself (allowed or refused), bound by a rule: its
     /// decisions, not waits on the person.
     pub orchestrator_answered_tool_calls: u32,
+    /// Unclear asks the Orchestrator's model allowed (`decider: llm_judged`).
+    pub llm_judged_tool_calls: u32,
+    /// How long asking turns waited on the Orchestrator's model in this phase, whatever it
+    /// answered (`routing.judge.delayMs`): the LLM path's delay, apart from the rules' own.
+    pub llm_judge_ms: u64,
     pub steps: Vec<Step>,
 }
 
@@ -689,6 +694,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             turns: 0,
             auto_allowed_tool_calls: 0,
             orchestrator_answered_tool_calls: 0,
+            llm_judged_tool_calls: 0,
+            llm_judge_ms: 0,
             steps: Vec::new(),
         });
         to
@@ -1396,6 +1403,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut asked: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     let mut auto_allowed: Vec<(i64, u32)> = Vec::new();
     let mut orchestrator_answered: Vec<i64> = Vec::new();
+    let mut llm_judged: Vec<i64> = Vec::new();
+    let mut llm_judge_waits: Vec<(i64, u64)> = Vec::new();
     // `DECISION.APPROVAL.REQUESTED`: when the person was asked, by request id. It can come
     // before the escalated audit; the earlier one starts the wait.
     let mut requested: HashMap<&str, (i64, String)> = evs
@@ -1419,6 +1428,9 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             Some(r) => (String::new(), r.to_owned()),
             None => (action.clone(), String::new()),
         };
+        if let Some(waited) = e.p.pointer("/routing/judge/delayMs").and_then(Value::as_u64) {
+            llm_judge_waits.push((e.ms, waited));
+        }
         let escalated = e.p.get("escalate").and_then(Value::as_bool) == Some(true);
         if escalated {
             let why = e.s("reason").or(e.s("reasonCode")).unwrap_or("asked");
@@ -1445,6 +1457,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                     audit_waits.push((subject, from, e.ms, answerer(decider)));
                 }
                 None if decider == "orchestrator" => orchestrator_answered.push(e.ms),
+                None if decider == "llm_judged" => llm_judged.push(e.ms),
                 None if decider == "rules" && e.s("choice") == Some("allow_once") => {
                     let n = u64_at(e.p, "count").unwrap_or(1) as u32;
                     auto_allowed.push((e.ms, n));
@@ -1706,6 +1719,14 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     for ms in orchestrator_answered {
         let i = phase_at(&phases, ms.max(start));
         phases[i].orchestrator_answered_tool_calls += 1;
+    }
+    for ms in llm_judged {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].llm_judged_tool_calls += 1;
+    }
+    for (ms, waited) in llm_judge_waits {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].llm_judge_ms = phases[i].llm_judge_ms.saturating_add(waited);
     }
 
     // ── sweep ──

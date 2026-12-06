@@ -33,7 +33,8 @@ use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
 use tamma_decide::decision::{
     ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
     DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
-    OrchestratorAnswer, ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    JudgeOutcome, OrchestratorAnswer, ReasonCode, RouteTo, Routing, ALWAYS_HUMAN,
+    DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -246,6 +247,9 @@ pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The registry's approvals listener, shared with each live turn.
 type ApprovalsListenerSlot = Arc<Mutex<Option<ApprovalsListener>>>;
+
+/// The Orchestrator's model for unclear asks, and how long an asking turn waits on it.
+type JudgeSlot = Arc<Mutex<Option<(Arc<dyn crate::orchestrator_judge::ApprovalJudge>, Duration)>>>;
 
 #[derive(Debug, Clone, Serialize)]
 struct PendingApproval {
@@ -477,6 +481,8 @@ struct LiveTurn {
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
     approvals_listener: ApprovalsListenerSlot,
+    /// The registry's judge for unclear asks.
+    judge: JudgeSlot,
     /// The registry's per-run local test server answers.
     local_servers: Arc<LocalServerAnswers>,
     /// The configuration each thread's turns last recorded, shared by the registry's turns.
@@ -629,6 +635,11 @@ impl LiveTurn {
     /// Returns the audit to record and the routing. When the Orchestrator answers, the audit
     /// is its decision (`decider: orchestrator`, its answer and reason); when it passes the
     /// ask to the person, the rules' audit stands with the routing added.
+    ///
+    /// An unclear ask is judged by the Orchestrator's model first
+    /// ([`crate::orchestrator_judge`]): this turn waits up to the deadline, nothing else does.
+    /// A clear yes is recorded as `decider: llm_judged` with the model and its reason; anything
+    /// else goes to the person, with `routing.judge` saying how the judge went.
     fn route_to_orchestrator(
         &self,
         policy: &crate::approvals::ReadPolicy,
@@ -648,10 +659,34 @@ impl LiveTurn {
             ask.level = level;
             ask.guard = ReasonCode::ExceedsDial;
         }
-        let routing = crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
+        let mut routing =
+            crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
+        if routing.to == RouteTo::Judge {
+            // Only this turn waits: the judge runs on its own thread and its own turn key.
+            let judge = self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let (judge, deadline) = judge.map_or((None, Duration::ZERO), |(j, d)| (Some(j), d));
+            let record = crate::orchestrator_judge::run(
+                judge,
+                &ask,
+                self.project_id.as_deref().unwrap_or(""),
+                deadline,
+                &|| self.control.is_cancelled() || self.lock().status != LiveTurnStatus::Running,
+            );
+            if record.outcome == JudgeOutcome::Allowed {
+                routing.to = RouteTo::Orchestrator;
+                routing.answer = Some(OrchestratorAnswer::Judged);
+            } else {
+                routing.to = RouteTo::Person;
+            }
+            routing.judge = Some(record);
+        }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
             let allow = answer != OrchestratorAnswer::ProjectWrite;
-            audit.decider = DeciderKind::Orchestrator;
+            audit.decider = if answer == OrchestratorAnswer::Judged {
+                DeciderKind::LlmJudged
+            } else {
+                DeciderKind::Orchestrator
+            };
             audit.escalate = false;
             audit.outcome = if allow {
                 DecisionOutcome::Proceed
@@ -664,6 +699,9 @@ impl LiveTurn {
                 ChoiceId::deny()
             });
             audit.reason = DecisionReason::orchestrator(answer);
+            if let Some(judge) = &routing.judge {
+                audit.reason = audit.reason.with_judge(judge);
+            }
         }
         audit.routing = Some(routing.clone());
         (audit, routing)
@@ -1515,6 +1553,8 @@ pub struct ActiveTurnRegistry {
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
     approvals_listener: ApprovalsListenerSlot,
+    /// The Orchestrator's model for unclear asks ([`Self::set_approval_judge`]).
+    judge: JudgeSlot,
     /// Each run's answer to "run a local test server", shared with its turns.
     local_servers: Arc<LocalServerAnswers>,
     act_seen: act_log::SharedSeen,
@@ -1538,9 +1578,22 @@ impl ActiveTurnRegistry {
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
+            judge: Arc::default(),
             local_servers: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
         }
+    }
+
+    /// Attaches the Orchestrator's model that judges unclear asks, and how long an asking
+    /// turn waits on it ([`crate::orchestrator_judge::JUDGE_DEADLINE`] in the daemon). The last
+    /// call wins; it applies to turns already running too. Without one, an unclear ask goes to
+    /// the person.
+    pub fn set_approval_judge(
+        &self,
+        judge: Arc<dyn crate::orchestrator_judge::ApprovalJudge>,
+        deadline: Duration,
+    ) {
+        *self.judge.lock().unwrap_or_else(|p| p.into_inner()) = Some((judge, deadline));
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved
@@ -1886,6 +1939,7 @@ impl ActiveTurnRegistry {
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
             approvals_listener: self.approvals_listener.clone(),
+            judge: self.judge.clone(),
             local_servers: self.local_servers.clone(),
             act_seen: self.act_seen.clone(),
         });

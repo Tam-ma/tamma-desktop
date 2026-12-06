@@ -128,6 +128,9 @@ pub enum DeciderKind {
     User,
     /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
     Orchestrator,
+    /// The Orchestrator's model allowed an ask the rules could not prove safe
+    /// ([`RouteRule::Unclear`]); the audit's `routing.judge` names the model and its reason.
+    LlmJudged,
 }
 
 impl DeciderKind {
@@ -138,6 +141,7 @@ impl DeciderKind {
             Self::FastDecisions => "fast_decisions",
             Self::User => "user",
             Self::Orchestrator => "orchestrator",
+            Self::LlmJudged => "llm_judged",
         }
     }
 }
@@ -194,6 +198,8 @@ pub enum ReasonCode {
     OrchestratorAllowed,
     /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
     OrchestratorRefused,
+    /// The Orchestrator's model allowed an ask the rules could not prove safe.
+    LlmJudgedAllowed,
 }
 
 impl ReasonCode {
@@ -236,6 +242,9 @@ impl ReasonCode {
             Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
             Self::OrchestratorRefused => {
                 "the Orchestrator refused it: the act does not fit the step"
+            }
+            Self::LlmJudgedAllowed => {
+                "the Orchestrator's model allowed it: the rules could not prove it safe"
             }
         }
     }
@@ -329,11 +338,27 @@ impl DecisionReason {
                 ReasonCode::OrchestratorAllowed,
                 "the Orchestrator allowed it from a decision remembered for this project",
             ),
+            OrchestratorAnswer::Judged => (
+                ReasonCode::LlmJudgedAllowed,
+                "the Orchestrator's model judged it safe to run",
+            ),
         };
         Self {
             code,
             message: message.to_owned(),
         }
+    }
+
+    /// The reason with the judge's model and its own reason added, for an ask the
+    /// Orchestrator's model judged.
+    pub fn with_judge(mut self, judge: &JudgeRecord) -> Self {
+        if let Some(model) = &judge.model {
+            self.message = format!("{} ({model})", self.message);
+        }
+        if let Some(reason) = &judge.reason {
+            self.message = format!("{}: {reason}", self.message);
+        }
+        self
     }
 
     /// Aggregated summary of auto-allowed read-only tool calls during a turn.
@@ -1234,6 +1259,8 @@ pub enum OrchestratorAnswer {
     ProjectWrite,
     /// Allowed: a decision remembered for this project covers it.
     Remembered,
+    /// Allowed: the rules could not prove it safe, and the Orchestrator's model said yes.
+    Judged,
 }
 
 /// The rule that bound the Orchestrator's routing of an agent's ask.
@@ -1253,6 +1280,10 @@ pub enum RouteRule {
     /// check, a policy that names the person, a revision or folder the run does not own): the
     /// person answers.
     GuardNeedsPerson,
+    /// The rules escalated it only because they could not prove it safe (a file written then
+    /// run, a structural disqualifier, an unknown action): the Orchestrator's model judges it,
+    /// and anything but a clear yes goes to the person.
+    Unclear,
 }
 
 /// Who answers an agent's ask.
@@ -1261,6 +1292,45 @@ pub enum RouteRule {
 pub enum RouteTo {
     Orchestrator,
     Person,
+    /// The Orchestrator's model judges it ([`RouteRule::Unclear`]). [`Routing::judge`] records
+    /// how that went, and the routing then names who answered.
+    Judge,
+}
+
+/// How the Orchestrator's model judged an unclear ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeOutcome {
+    /// A clear yes in the structured reply: the act runs.
+    Allowed,
+    /// A structured reply that did not say yes: the person answers.
+    Declined,
+    /// A reply that was not the structured answer: the person answers.
+    Unreadable,
+    /// No reply before the deadline: the person answers.
+    TimedOut,
+    /// The model turn failed (no account, out of usage, an error): the person answers.
+    Failed,
+    /// No judge is attached (no provider account): the person answers.
+    Unavailable,
+    /// The tool input is too large to show the model whole: the person answers.
+    TooLarge,
+}
+
+/// The Orchestrator's model's judgement of one unclear ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgeRecord {
+    pub outcome: JudgeOutcome,
+    /// The model that answered, when the reply named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The model's one-sentence reason, when it gave a structured reply (bounded, plain text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// How long the asking turn waited on the judge: the LLM path's delay, kept apart from the
+    /// rules' own (which decide within milliseconds and record none).
+    pub delay_ms: u64,
 }
 
 /// Which agent and step asked: role names and ids only.
@@ -1289,6 +1359,9 @@ pub struct Routing {
     pub answer: Option<OrchestratorAnswer>,
     #[serde(default)]
     pub asked_by: AskedBy,
+    /// For an unclear ask: how the Orchestrator's model judged it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeRecord>,
 }
 
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,

@@ -6,8 +6,17 @@
 //! - **At or below the dial**, a read-only step's guard: the Orchestrator answers at once. It
 //!   allows a write into the run's temp folder or a local run, and refuses a change to project
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
-//! - **Always-ask** actions (level 101), unknown actions and programs the command map does not
-//!   know go to the person ([`RouteRule::AlwaysAsk`]).
+//! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
+//!   the rules escalated them only because they could not prove the act safe, not by policy.
+//!   That is a tool the harness does not have, a program the command map does not know, or a
+//!   level above the dial that comes only from parts the rules could not read (a file written
+//!   then read or run, or a structural disqualifier such as `$(…)` naming the files a program
+//!   reads, which the rules place at `fs.read.outside`).
+//!   Nothing that is policy is ever unclear: a managed refusal (never an ask), turning the
+//!   sandbox off (`shell.run.unsandboxed`, level 101), an always-human action (level 101), an
+//!   always-ask rule, or a part whose own action is above the dial.
+//!   [`crate::orchestrator_judge`] runs the judge.
+//! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - **Above the dial**, the person answers unless a remembered decision covers it
 //!   ([`RouteRule::AboveDial`], [`RouteRule::Remembered`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
@@ -22,6 +31,7 @@ use std::path::Path;
 use tamma_decide::decision::{
     AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
 };
+use tamma_decide::matrix::{MapRejectionReason, PartDecision, ACTION_MISSING};
 
 /// One agent ask, as the rules left it: an escalation.
 #[derive(Debug)]
@@ -79,6 +89,7 @@ impl RouteMemory for NoMemory {
 }
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
+/// Pure and synchronous: a clear ask is decided here, with no model call.
 pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
     let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
@@ -87,12 +98,17 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         guard,
         answer,
         asked_by: ask.asked_by.clone(),
+        judge: None,
     };
+    // A tool the harness does not have, or a program the command map does not know whose
+    // other parts are all within the dial: the rules have no proof either way.
+    if guard == ReasonCode::UnknownAction
+        || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
+    {
+        return routing(RouteTo::Judge, RouteRule::Unclear, None);
+    }
     let always_ask = ask.level >= ALWAYS_HUMAN
-        || matches!(
-            guard,
-            ReasonCode::AlwaysHuman | ReasonCode::UnknownAction | ReasonCode::ActionMissing
-        );
+        || matches!(guard, ReasonCode::AlwaysHuman | ReasonCode::ActionMissing);
     if always_ask {
         return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
     }
@@ -100,6 +116,11 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         return routing(RouteTo::Orchestrator, RouteRule::Remembered, Some(answer));
     }
     if ask.level > ask.rules.dial {
+        // Above the dial only because of parts the rules could not read. Out of scope too, a
+        // guard of its own holds it, and the person answers.
+        if guard == ReasonCode::ExceedsDial && only_unread_parts_reach(ask) {
+            return routing(RouteTo::Judge, RouteRule::Unclear, None);
+        }
         return routing(RouteTo::Person, RouteRule::AboveDial, None);
     }
     if guard == ReasonCode::OutOfScope {
@@ -108,4 +129,27 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         }
     }
     routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+}
+
+/// A part the rules raised only because they could not prove it safe: a file the same line
+/// writes and then runs or reads (`write_then_read`), or a structural disqualifier (a shape the
+/// command map refuses to read, such as `$(…)` naming the files a program reads).
+fn unproven(part: &PartDecision) -> bool {
+    part.raised_by.as_deref() == Some("write_then_read")
+        || part.reason.strip_prefix("map.")
+            == Some(MapRejectionReason::StructuralDisqualifier.as_str())
+}
+
+/// A part the rules could not read: unproven, or a program the command map does not know.
+pub(crate) fn unread(part: &PartDecision) -> bool {
+    unproven(part) || part.reason == ACTION_MISSING
+}
+
+/// Whether only parts the rules could not read carry the ask's level: an unread part is at
+/// that level, and every part they read is at or below the dial. Any part whose own action is
+/// above the dial is policy, and the person answers.
+fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
+    let parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
+    let (unread, read): (Vec<_>, Vec<_>) = parts.partition(|p| unread(p));
+    unread.iter().any(|p| p.level >= ask.level) && read.iter().all(|p| p.level <= ask.rules.dial)
 }
