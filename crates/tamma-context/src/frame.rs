@@ -110,8 +110,9 @@ pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
 }
 
 /// Every whole frame of a damaged segment. Past a bad frame it searches for the next valid one.
+/// A damaged header is no reason to give up: the frames after it are checked on their own.
 pub fn salvage(bytes: &[u8]) -> Vec<Frame> {
-    if bytes.len() < HEADER_LEN as usize || bytes[..16] != header() {
+    if bytes.len() < HEADER_LEN as usize {
         return Vec::new();
     }
     let mut frames = Vec::new();
@@ -278,6 +279,15 @@ mod tests {
             vec![frames[0].offset, frames[2].offset, frames[3].offset]
         );
         assert!(salvage(b"not a segment at all").is_empty());
+        assert!(salvage(&seg[..10]).is_empty());
+
+        // Any header byte flipped: every frame is still found.
+        for byte in 0..HEADER_LEN as usize {
+            let mut head = seg.clone();
+            head[byte] ^= 0x01;
+            assert_eq!(scan(&head).valid_end, 0);
+            assert_eq!(offsets(&head), offsets(&seg), "header byte {byte}");
+        }
     }
 
     #[test]

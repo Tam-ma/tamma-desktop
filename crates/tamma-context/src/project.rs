@@ -388,8 +388,6 @@ impl Project {
         Ok(())
     }
 
-    /// A live segment damaged in the middle: a copy goes to `quarantine/<dir>/`, and the live
-    /// file is rebuilt from every frame that is still whole, so intact records stay readable.
     /// Copies a damaged segment to `quarantine/<thread_dir>/`, keeping the newest
     /// [`QUARANTINE_KEEP`] copies of the thread.
     fn keep_copy(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
@@ -410,6 +408,8 @@ impl Project {
         Ok(())
     }
 
+    /// A live segment damaged in the middle: a copy goes to `quarantine/<dir>/`, and the live
+    /// file is rebuilt from every frame that is still whole, so intact records stay readable.
     fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
         self.keep_copy(dir, first, seg, bytes)?;
         let frames = frame::salvage(bytes);

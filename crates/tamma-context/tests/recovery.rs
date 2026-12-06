@@ -450,15 +450,14 @@ async fn damage_in_the_middle_quarantines_and_keeps_the_intact_records() {
 }
 
 #[tokio::test]
-async fn a_segment_with_a_foreign_header_is_kept_aside_not_deleted() {
+async fn a_segment_with_no_frame_left_is_kept_aside_not_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let refs = {
         let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
         write_n(&store, "p", "t", 2).await
     };
     let seg = live_seg(&ctx(&dir), "p", "t");
-    let mut bytes = std::fs::read(&seg).unwrap();
-    bytes[0] = b'X';
+    let bytes = vec![b'X'; std::fs::metadata(&seg).unwrap().len() as usize];
     std::fs::write(&seg, &bytes).unwrap();
     let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
     assert!(!seg.exists());
@@ -673,4 +672,35 @@ async fn a_rolled_back_index_that_knows_the_thread_still_skips_sealed_seqs() {
         .await
         .unwrap();
     assert_eq!(next.seq, 4, "seqs 2 and 3 are named by the sealed file");
+}
+
+#[tokio::test]
+async fn a_damaged_header_keeps_every_record() {
+    for byte in 0..16 {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let original = bytes.clone();
+        bytes[byte] ^= 0x01;
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        for (i, r) in refs.iter().enumerate() {
+            let rec = store.read(&r.context_ref()).await.unwrap();
+            assert_eq!(rec.data["text"], format!("entry {i}"), "header byte {byte}");
+        }
+        // Rebuilt with a good header: the same bytes as before the damage.
+        assert_eq!(std::fs::read(&seg).unwrap(), original, "header byte {byte}");
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 4, "header byte {byte}");
+    }
 }
