@@ -801,6 +801,13 @@ pub enum DaemonOp {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    /// Whether a confirmed test command may run a local test server, and what this computer's
+    /// sandbox can give it.
+    SandboxLocalServerGet,
+    /// The person turns local test servers on or off (off restores the plain sandbox).
+    SandboxLocalServerSet {
+        enabled: bool,
+    },
     /// Drops a project's own Tamma chat model so it follows the global order again.
     ProjectTammaModelClear {
         project_id: String,
@@ -3104,6 +3111,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("auto_return_on_recovery".into(), json!(switch_back));
             put(&mut m, "expected_revision", *expected_revision);
             "provider.routing.switching.set"
+        }
+        DaemonOp::SandboxLocalServerGet => "provider.sandbox.local_server",
+        DaemonOp::SandboxLocalServerSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "provider.sandbox.local_server.set"
         }
         DaemonOp::ProjectTammaModelClear { project_id } => {
             let project = id("project_id", project_id)?;
