@@ -84,8 +84,8 @@
           daemon.pendingDecisions.find((d) => d.workflowId === completion.workflowId) ??
           daemon.pendingDecisions.find((d) => completion.projectId && d.projectId === completion.projectId) ??
           daemon.pendingDecisions[0];
-        if (pending) ui.focusDecision = pending.id;
-        ui.openRight("lawh");
+        if (pending) ui.openDecision(pending.id);
+        else ui.openRight("lawh");
         return;
       }
       if (step.action === "address_review" || step.action === "continue") {
@@ -98,8 +98,7 @@
         );
         if (pendingNotDone) {
           if (pendingNotDone.severity === "always_escalate") {
-            ui.focusDecision = pendingNotDone.id;
-            ui.openRight("lawh");
+            ui.openDecision(pendingNotDone.id);
             return;
           }
           const result = await daemon.answerDecision(pendingNotDone.id, "request_revision");
