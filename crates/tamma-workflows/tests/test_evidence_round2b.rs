@@ -33,7 +33,7 @@ fn red_only_counts_a_new_runner_failure_when_its_name_matches_the_added_test() {
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(),[name]);
         let baseline_failures=trusted::failing_tests(&first);
         let red=trusted::RedInput{baseline:&baseline,after:&later,baseline_failing:Some(&baseline_failures),baseline_ran:None,
-            after_failing:&names,added_markers:1,added_text:declaration,only_tests_changed:true,output_names_red_file:true};
+            after_failing:&names,added_markers:1,added_text:declaration,before_text:"",after_text:declaration,only_tests_changed:true,output_names_red_file:true};
         let counted=trusted::red_counts(&red);
         assert_eq!(counted,trusted::RedCounts::Counted{written:1,failed:1,reason:trusted::Counted::Assertion},"{later:?}");
         let wrong=trusted::red_counts(&trusted::RedInput{added_text:"fn totals() {}",..red});

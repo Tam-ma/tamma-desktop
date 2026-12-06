@@ -698,7 +698,7 @@ fn function_is_test(text: &str, at: usize, name: &str) -> bool {
     let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     let line = &text[line_start..line_end];
-    if name.starts_with("test_") && line.trim_start().split_whitespace().any(|w| w == "def") {
+    if name.starts_with("test_") && line.split_whitespace().any(|w| w == "def") {
         return true;
     }
     if name.starts_with("Test") && line.contains("*testing.T") {
