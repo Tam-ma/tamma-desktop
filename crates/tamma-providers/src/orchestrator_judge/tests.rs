@@ -116,6 +116,7 @@ fn the_prompt_fences_the_tool_call_as_data() {
     let audit = rules(&policy, root.path(), &req);
     let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
     let prompt = prompt(&ask).unwrap();
+    assert!(!prompt.contains("read-only"), "an editing step: {prompt}");
     let open = prompt.find("<tool_call untrusted=\"true\">").unwrap();
     let close = prompt.rfind("</tool_call>").unwrap();
     assert_eq!(prompt.matches("</tool_call>").count(), 1, "{prompt}");
@@ -132,7 +133,7 @@ fn an_input_too_large_to_show_whole_is_not_judged() {
     let req = bash(&format!("{UNKNOWN_PROGRAM} {}", "a".repeat(MAX_JUDGED_INPUT_BYTES)));
     let audit = rules(&policy, root.path(), &req);
     let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
-    assert_eq!(prompt(&ask), None);
+    assert_eq!(prompt(&ask), Err(JudgeOutcome::TooLarge));
     let judge = FakeJudge::answering(r#"{"verdict":"allow","reason":"Fine."}"#);
     let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
     assert_eq!(record.outcome, JudgeOutcome::TooLarge);
@@ -202,4 +203,42 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
 
     let record = run(None, &ask, "p", JUDGE_DEADLINE, &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
+}
+
+#[test]
+fn an_input_with_a_secret_or_hidden_characters_is_not_judged() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = policy();
+    let judge = FakeJudge::answering(r#"{"verdict":"allow","reason":"Fine."}"#);
+    for command in [
+        format!("{UNKNOWN_PROGRAM} --password=hunter2"),
+        format!("{UNKNOWN_PROGRAM} safe\u{202e}txt.sh"),
+    ] {
+        let req = bash(&command);
+        let audit = rules(&policy, root.path(), &req);
+        let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
+        assert_eq!(prompt(&ask), Err(JudgeOutcome::Withheld), "{command:?}");
+        let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+        assert_eq!(record.outcome, JudgeOutcome::Withheld);
+    }
+    assert!(judge.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_read_only_step_is_named_in_the_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = ReadPolicy {
+        worktree_edits: false,
+        ..policy()
+    };
+    let req = ApprovalRequest {
+        tool_name: "custom_frob_tool".into(),
+        input: json!({"arg": 1}),
+        ..bash("")
+    };
+    let audit = rules(&policy, root.path(), &req);
+    assert_eq!(audit.reason.code(), ReasonCode::UnknownAction, "{audit:?}");
+    let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
+    let prompt = prompt(&ask).unwrap();
+    assert!(prompt.contains("This step is read-only"), "{prompt}");
 }

@@ -86,6 +86,7 @@ impl DevPolicy for Policies {
         };
         let spec = StartSpec {
             labels: labels.to_vec(),
+            ..Default::default()
         };
         let a = backend(workflow_id)
             .start("srv", &ctx, &spec, now_ms as i64)

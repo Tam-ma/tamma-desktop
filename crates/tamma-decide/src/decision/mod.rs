@@ -334,10 +334,6 @@ impl DecisionReason {
                  files. Write scratch files under $TMPDIR instead, or leave the change to the \
                  implement step",
             ),
-            OrchestratorAnswer::Remembered => (
-                ReasonCode::OrchestratorAllowed,
-                "the Orchestrator allowed it from a decision remembered for this project",
-            ),
             OrchestratorAnswer::Judged => (
                 ReasonCode::LlmJudgedAllowed,
                 "the Orchestrator's model judged it safe to run",
@@ -1257,8 +1253,6 @@ pub enum OrchestratorAnswer {
     LocalRun,
     /// Refused: a read-only step tried to change project files.
     ProjectWrite,
-    /// Allowed: a decision remembered for this project covers it.
-    Remembered,
     /// Allowed: the rules could not prove it safe, and the Orchestrator's model said yes.
     Judged,
 }
@@ -1269,20 +1263,18 @@ pub enum OrchestratorAnswer {
 pub enum RouteRule {
     /// At or below the dial, a read-only step's guard fired: the Orchestrator answers.
     ReadOnlyStep,
-    /// A remembered decision covers it: the Orchestrator answers.
-    Remembered,
-    /// Above the dial, and nothing remembered covers it: the person answers.
+    /// Above the dial: the person answers.
     AboveDial,
     /// An always-ask action (level 101), an unknown action or a program the command map does
     /// not know: the person answers.
     AlwaysAsk,
     /// At or below the dial, a guard other than the read-only step fired (a changed project
     /// check, a policy that names the person, a revision or folder the run does not own): the
-    /// person answers.
+    /// person answers. The model is not asked: these are policy and scope guards.
     GuardNeedsPerson,
     /// The rules escalated it only because they could not prove it safe (a file written then
-    /// run, a structural disqualifier, an unknown action): the Orchestrator's model judges it,
-    /// and anything but a clear yes goes to the person.
+    /// read or run, a structural disqualifier, an unknown action): the Orchestrator's model
+    /// judges it, and anything but a clear yes goes to the person.
     Unclear,
 }
 
@@ -1315,6 +1307,9 @@ pub enum JudgeOutcome {
     Unavailable,
     /// The tool input is too large to show the model whole: the person answers.
     TooLarge,
+    /// The tool input holds a secret or hidden (control or direction) characters, so the
+    /// model would not see what runs: the person answers.
+    Withheld,
 }
 
 /// The Orchestrator's model's judgement of one unclear ask.
@@ -1363,6 +1358,10 @@ pub struct Routing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeRecord>,
 }
+
+/// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
+/// an automatic answer carries `delayMs`, from the request reaching the turn to the answer.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
 
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).

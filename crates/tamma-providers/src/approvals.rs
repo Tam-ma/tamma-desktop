@@ -1286,12 +1286,27 @@ impl ReadPolicy {
                 self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
             }
         };
+        // A shell line that writes nothing outside the temp folder and runs nothing (its parts
+        // are file actions, none executes) only writes scratch files.
+        let scratch_write = match req.tool_name.as_str() {
+            "Edit" | "Write" | "MultiEdit" | "apply_patch" => true,
+            _ => {
+                let parts = editing.classify_decision("", "", Some(&root), req);
+                let actions: Option<Vec<_>> = parts
+                    .action
+                    .all_entries()
+                    .map(|e| shipped_matrix().action_by_id(&e.action_id))
+                    .collect();
+                actions.is_some_and(|actions| {
+                    let verbs = || actions.iter().flat_map(|a| a.verb.iter());
+                    verbs().all(|v| *v != ActionVerb::Execute)
+                        && verbs().any(|v| matches!(v, ActionVerb::Write | ActionVerb::Delete))
+                })
+            }
+        };
         Some(if project_write {
             OrchestratorAnswer::ProjectWrite
-        } else if matches!(
-            req.tool_name.as_str(),
-            "Edit" | "Write" | "MultiEdit" | "apply_patch"
-        ) {
+        } else if scratch_write {
             OrchestratorAnswer::ScratchWrite
         } else {
             OrchestratorAnswer::LocalRun
@@ -1531,9 +1546,10 @@ impl ReadPolicy {
     }
 
     /// The run's validated scratch folder relative to a canonical run `root`: never a folder
-    /// that holds `root`.
+    /// that holds `root`, nor one inside it (that is project files).
     fn validated_scratch(&self, root: &Path) -> Option<PathBuf> {
-        self.scratch().filter(|s| !root.starts_with(s))
+        self.scratch()
+            .filter(|s| !root.starts_with(s) && !s.starts_with(root))
     }
 
     /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto

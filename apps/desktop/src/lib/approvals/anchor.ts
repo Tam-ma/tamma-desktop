@@ -1,3 +1,6 @@
+import { tick } from "svelte";
+import { ui } from "../stores/ui.svelte";
+
 /** One pending approval's card, as the main chat's approval strip marks it. */
 export function approvalAnchor(approval: { turnId: string; requestId: string }): string {
   return `${approval.turnId}/${approval.requestId}`;
@@ -23,4 +26,17 @@ export function openChatApprovalCard(root: ParentNode, approval: { turnId: strin
   if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
   card.focus({ preventScroll: true });
   return true;
+}
+
+/**
+ * The dock's link to the main chat's card. The chat's approval strip is not on screen when
+ * another view is open or the dock fills the canvas: switch to the chat and restore the dock
+ * first, then open the card.
+ */
+export async function showChatApprovalCard(approval: { turnId: string; requestId: string }): Promise<boolean> {
+  if (openChatApprovalCard(document, approval)) return true;
+  if (ui.view !== "orc") ui.openView("orc");
+  if (ui.dockMode === "maximized") ui.setDockMode("open");
+  await tick();
+  return openChatApprovalCard(document, approval);
 }

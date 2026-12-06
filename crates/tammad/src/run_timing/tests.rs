@@ -888,7 +888,10 @@ fn asks_the_orchestrator_answers_are_its_decisions_not_waits_on_the_person() {
         .iter_mut()
         .filter(|e| asked.contains(&e["seq"].as_str().unwrap().to_owned()))
     {
+        // One answered within the accepted delay (100 ms), one over it.
+        let delay = if e["seq"] == "767" { 3 } else { 250 };
         let p = e["payload"].as_object_mut().unwrap();
+        p.insert("delayMs".into(), json!(delay));
         p.insert("escalate".into(), json!(false));
         p.insert("decider".into(), json!("orchestrator"));
         p.insert("choice".into(), json!("allow_once"));
@@ -914,6 +917,9 @@ fn asks_the_orchestrator_answers_are_its_decisions_not_waits_on_the_person() {
         .map(|p| p.orchestrator_answered_tool_calls)
         .sum();
     assert_eq!(answered, 2);
+    // An automatic answer over the accepted delay is a defect the timing view counts.
+    let slow: u32 = t.phases.iter().map(|p| p.slow_auto_approvals).sum();
+    assert_eq!(slow, 1);
     // As recorded, nothing was the Orchestrator's.
     let recorded: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
     let before = build(GRIDCALC_46_WF, &recorded).unwrap();

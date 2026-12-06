@@ -6,7 +6,7 @@ decides, bound by rules, whether it answers itself or needs the person. When the
 the card is in the **main chat**, not in the agent's thread. The agent's turn waits on the
 Orchestrator either way.
 
-Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`, `RouteMemory`), called from
+Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 `LiveTurn::approval` in `crates/tamma-providers/src/turns.rs`. Types (`Routing`, `RouteRule`,
 `RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
 
@@ -18,30 +18,57 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`, `RouteMemory`
 |---|---|---|---|
 | 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have), or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model, else the person |
 | 2 | `always_ask` | level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
-| 3 | `remembered` | a remembered decision for the project covers the ask (`RouteMemory::recall`) | the Orchestrator |
-| 4 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model, else the person |
-| 5 | `above_dial` | any other ask above the dial | the person |
-| 6 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 7 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the person |
+| 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model, else the person |
+| 4 | `above_dial` | any other ask above the dial | the person |
+| 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
+| 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own): policy and scope guards | the person |
 
-A clear ask (every rule but `unclear`) is decided by `route` alone: pure, synchronous, no model
-call, within milliseconds. The owner's ruling: "after you know its an action under the threshold it
-should never be dealyed".
+Rule 5 answers by rule. The Orchestrator:
 
-Rule 6 answers by rule. The Orchestrator:
-
-- **allows** a write inside the run's temp folder (`scratch_write`), or a command that changes
-  nothing outside it (`local_run`);
+- **allows** a write inside the run's temp folder (`scratch_write`: a file tool's write there, or
+  a shell line that only writes there and runs nothing), or a command that runs something and
+  changes nothing outside it (`local_run`). A temp folder inside the run folder is project files,
+  not the temp folder;
 - **refuses** a change to project files (`project_write`). The agent gets the reason "this step is
   read-only and may not change project files. Write scratch files under $TMPDIR instead, or leave
   the change to the implement step", and the turn continues.
 
-Rule 3 is a seam. This change ships `NoMemory`, which remembers nothing. Remembered decisions per
-project, keyed by the normalised shape (`shape` in the audit), plug in there. An always-ask action
-is never answered from memory.
+Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
+remembered decision may answer an ask above the dial, but never an always-ask action or an ask
+the rules could not prove safe (`unclear`).
 
-Rule 7 keeps the person on the hook for guards that are not about the step being read-only. Whether
-the Orchestrator should answer some of those too is an open owner decision.
+Every rule but `unclear` is a clear case: the decision engine settles it, with no model call,
+within the 100 ms budget. Rule 6 used to be called `unclear` (pending the model); it is policy
+and scope guards (an always-ask rule, a changed project check, a folder or revision the run does
+not own), which the model never judges, so it is `guard_needs_person` again. The unclear asks the
+model judges are rules 1 and 3; see below.
+
+## No delay under the threshold
+
+Under automation the accepted delay for an approval is 100 ms, and once an action is known to be
+under the threshold nothing may delay it (owner, 2026-12-06). So:
+
+1. The decision engine classifies the action.
+2. A known action under the dial that the rules allow runs at once. So does an ask the
+   Orchestrator answers itself (rule 3). Both are decided by the rules alone, synchronously on
+   the turn's approval path. No model is asked: neither the fast-decisions point (P4) nor its
+   acting decider. Nothing waits on the Orchestrator's session, another turn or another open
+   ask. The dispatch recheck below is a local path check, inside the same budget.
+3. The model may still review what the rules do not allow (above the dial). An unclear ask
+   (rules 1 and 3) goes to the Orchestrator's model, below.
+
+Every automatic answer of the rules or the Orchestrator's rules carries `delayMs`: the time from
+the request reaching the turn to the answer. An answer of the Orchestrator's model carries its own
+delay in `routing.judge.delayMs` instead, and is not held to the 100 ms budget. The read-only summary carries the slowest of the calls it batches. A delay over
+100 ms is logged, and `workflow.timing` counts it per phase as `slow_auto_approvals`, a defect.
+#552's request and answer events are to carry the same delay, with a `slow_auto_approval`
+reason, once it lands.
+
+## Checked again at dispatch
+
+The Orchestrator's allow is checked again when the tool call is dispatched, as the rules' own
+allow is. If the answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
+the new decision recorded: a refusal, or a card to the person.
 
 ## Unclear asks: the Orchestrator's model judges
 
@@ -61,9 +88,11 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   provider or model switch", and "any side quest that the orch need to do is a bg thread".
 - **A background thread.** The judge runs on its own thread. Only the asking agent's turn waits,
   for at most the deadline (`JUDGE_DEADLINE`, 20 s). Every other turn and the chat go on.
-- **Data, not instructions.** The prompt fences the tool call as `<tool_call untrusted="true">`,
-  with secrets redacted, control and direction characters stripped, and tag delimiters escaped.
-  A tool input over 16 KiB is not judged (the model must read it whole): the person answers.
+- **Data, not instructions.** The prompt fences the tool call, and the parts the rules could not
+  read, as `<tool_call untrusted="true">`, with tag delimiters escaped. The model must judge
+  exactly what runs, so nothing is cut, masked or stripped: an input over 16 KiB (`too_large`), or
+  one holding a secret or control or direction characters (`withheld`), is not judged, and the
+  person answers. In a read-only step the prompt says the step may not change project files.
 - **Only a clear yes.** The reply must be exactly `{"verdict":"allow","reason":"…"}` (optionally
   in one code fence). `"ask"`, any other verdict ("maybe"), prose, extra fields, a failed turn, no
   judge attached, or no reply by the deadline: the ask goes to the person in the main chat, as any
@@ -88,7 +117,7 @@ When the Orchestrator's model allows an unclear ask, the audit has `decider: "ll
 `routing.rule: "unclear"`, `routing.answer: "judged"`, and `routing.judge`:
 `{ outcome, model, reason, delayMs }`. Whenever the model was asked, `routing.judge` is there,
 whatever it answered (`allowed`, `declined`, `unreadable`, `timed_out`, `failed`, `unavailable`,
-`too_large`), so a card the person answers says why the model did not clear it.
+`too_large`, `withheld`), so a card the person answers says why the model did not clear it.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the

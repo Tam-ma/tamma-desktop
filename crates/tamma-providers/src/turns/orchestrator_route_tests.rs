@@ -20,6 +20,34 @@ struct Run {
     launchers: tempfile::TempDir,
     stored: Arc<Mutex<Vec<ProviderEvent>>>,
     registry: ActiveTurnRegistry,
+    /// The decision engine the turns use: the rules, or one that counts model calls.
+    engine: Arc<dyn tamma_decide::DecisionEngine>,
+}
+
+/// A decision engine with the fast-decisions point on (as with a saved key and consent): each
+/// `evaluate` is a model call, counted. It answers as the rules do.
+#[derive(Debug, Default)]
+struct CountsModelCalls(std::sync::atomic::AtomicUsize);
+
+impl CountsModelCalls {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tamma_decide::DecisionEngine for CountsModelCalls {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        point.mode = tamma_decide::DecisionMode::Act;
+    }
+
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tamma_decide::RulesEngine.evaluate(point, state)
+    }
 }
 
 impl Run {
@@ -45,6 +73,15 @@ impl Run {
             launchers: tempfile::tempdir().unwrap(),
             stored,
             registry,
+            engine: Arc::new(tamma_decide::RulesEngine),
+        }
+    }
+
+    /// A run whose turns use `engine`.
+    fn with_engine(engine: Arc<dyn tamma_decide::DecisionEngine>) -> Self {
+        Self {
+            engine,
+            ..Self::new()
         }
     }
 
@@ -101,7 +138,7 @@ impl Run {
         let (turn, exec) = self
             .registry
             .register(
-                Arc::new(tamma_decide::RulesEngine),
+                self.engine.clone(),
                 &spec,
                 Some(&format!("{workflow}:{stage}")),
                 true,
@@ -447,20 +484,19 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
         &rules,
         AskedBy::default(),
     );
-    let no = crate::orchestrator_route::NoMemory;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::ReadOnlyStep
     );
     ask.guard = ReasonCode::AlwaysHuman;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::AlwaysAsk
     );
     ask.guard = ReasonCode::OutOfScope;
     ask.level = 80;
     assert_eq!(
-        crate::orchestrator_route::route(&ask, &no).rule,
+        crate::orchestrator_route::route(&ask).rule,
         RouteRule::AboveDial
     );
 }
@@ -530,58 +566,6 @@ fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
     assert!(run.audits().iter().all(|a| a.get("routing").is_none()));
 }
 
-/// The Orchestrator's routing is one function a remembered decision sits in front of: a
-/// memory that covers an above-dial ask answers it, but never an always-ask one.
-#[test]
-fn a_remembered_decision_answers_above_the_dial_but_never_an_always_ask_action() {
-    struct Remembers;
-    impl crate::orchestrator_route::RouteMemory for Remembers {
-        fn recall(&self, _: &crate::orchestrator_route::Ask<'_>) -> Option<OrchestratorAnswer> {
-            Some(OrchestratorAnswer::Remembered)
-        }
-    }
-    let run = Run::new();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("n.txt"), "x").unwrap();
-    let policy = crate::approvals::ReadPolicy {
-        dial: 75,
-        scratch_dir: Some(run.scratch.path().to_path_buf()),
-        ..Default::default()
-    };
-    let read = ApprovalRequest {
-        request_id: "r".into(),
-        tool_name: "Read".into(),
-        input: json!({"file_path": outside.path().join("n.txt")}),
-        tool_use_id: None,
-        suggestions: None,
-        tool_set: Some(crate::tool_actions::ToolSet::Claude),
-    };
-    let ask_person = ApprovalRequest {
-        tool_name: "AskUserQuestion".into(),
-        input: json!({"questions": []}),
-        ..read.clone()
-    };
-    let route = |req: &ApprovalRequest, memory: &dyn crate::orchestrator_route::RouteMemory| {
-        let (_, rules) = policy.decide_with_audit("p", "r", Some(run.root.path()), req);
-        crate::orchestrator_route::route(
-            &crate::orchestrator_route::Ask::from_rules(
-                &policy,
-                Some(run.root.path()),
-                req,
-                &rules,
-                AskedBy::default(),
-            ),
-            memory,
-        )
-    };
-    let no = crate::orchestrator_route::NoMemory;
-    assert_eq!(route(&read, &no).rule, RouteRule::AboveDial);
-    let remembered = route(&read, &Remembers);
-    assert_eq!(remembered.rule, RouteRule::Remembered);
-    assert_eq!(remembered.to, RouteTo::Orchestrator);
-    assert_eq!(route(&ask_person, &Remembers).rule, RouteRule::AlwaysAsk);
-}
-
 /// A guard other than the read-only step below the dial (here a changed project check would
 /// be one; a cwd outside the run is the simplest) goes to the person.
 #[test]
@@ -601,7 +585,10 @@ fn another_guard_below_the_dial_goes_to_the_person() {
     assert!(carded(&turn, "cwd-out"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["routing"]["to"], "person", "{a}");
+    // A scope guard, not missing proof: the person answers and the model is not asked.
     assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+    assert_eq!(a["routing"].get("judge"), None, "{a}");
+    assert_eq!(a["guard"], "out_of_scope", "{a}");
 }
 
 /// A below-dial ask the read-only step is not the only guard on (an ambiguous backslash keeps
@@ -646,5 +633,280 @@ fn the_rules_alone_escalate_each_recorded_ask_as_the_benchmark_recorded_it() {
     }
 }
 
+/// The Orchestrator's allow is checked again when the tool call is dispatched, as the rules'
+/// own allow is: a scratch file swapped for a link out of the run after the answer is not
+/// written through. (Sonnet review of 263d967b.)
+#[cfg(unix)]
+#[test]
+fn an_orchestrator_allow_is_rechecked_when_the_call_is_dispatched() {
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    std::fs::write(&victim, "keep\n").unwrap();
+    let (turn, exec) = run.step("wf-recheck", "verify", false);
+    let target = run.scratch_path().join("t.txt");
+    let req = write("recheck", &target, "x\n");
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    let first = run.audits().pop().unwrap();
+    assert_eq!(first["routing"]["answer"], "scratch_write", "{first}");
+    std::os::unix::fs::symlink(&victim, &target).unwrap();
+    let decision = exec.decide(&req);
+    assert_ne!(decision, ApprovalDecision::AllowOnce);
+    assert!(carded(&turn, "recheck"));
+    let again = run.audits().pop().unwrap();
+    assert_ne!(again["routing"]["answer"], "scratch_write", "{again}");
+    assert_eq!(turn.lock().status, LiveTurnStatus::Running);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+}
+
+/// Claude's `NotebookEdit` of a notebook in the temp folder is a temp folder write the
+/// Orchestrator allows; it names its file `notebook_path`. (Sonnet review of 263d967b.)
+#[test]
+fn a_scratch_notebook_edit_is_allowed_as_a_temp_folder_write() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-notebook", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "notebook".into(),
+        tool_name: "NotebookEdit".into(),
+        input: json!({
+            "notebook_path": run.scratch_path().join("check.ipynb"),
+            "new_source": "x = 1",
+            "cell_id": "a",
+        }),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "notebook"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "scratch_write", "{a}");
+}
+
+/// A local run can still write a project file the line does not name: `node -e` writing
+/// `src/cli.js` is a local run the Orchestrator allows. The sandbox lets it write inside the
+/// run's worktree until it mounts the run folder read-only; the work run records the change
+/// (`tamma_workflows::read_only_watch`).
+#[test]
+fn an_inline_node_script_in_a_read_only_step_is_a_local_run_the_orchestrator_allows() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-node-e", "verify", false);
+    let req = bash(
+        "node-e",
+        r#"node -e "require('fs').writeFileSync('src/cli.js','')""#,
+    );
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "node-e"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "local_run", "{a}");
+    assert_eq!(a["decider"], "orchestrator", "{a}");
+}
+
+/// Under automation the accepted delay for an approval is 100 ms (owner, 2026-12-06). The
+/// Orchestrator's own answers are made by the rules, synchronously: no model is asked on that
+/// path, even with the fast-decisions point on. The model-call count is the gate; the time
+/// bound is generous so it holds on a loaded CI machine.
+#[test]
+fn the_orchestrators_own_answers_ask_no_model_and_return_at_once() {
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
+    let (turn, exec) = run.step("wf-auto", "verify", false);
+    let cases = [
+        (
+            write("auto-scratch", &run.scratch_path().join("check.mjs"), "x\n"),
+            "scratch_write",
+        ),
+        (
+            bash("auto-local", "npm run lint 2>&1 | tail -3"),
+            "local_run",
+        ),
+    ];
+    for (req, answer) in cases {
+        let started = Instant::now();
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce, "{answer}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "{answer} took {took:?}");
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["routing"]["answer"], answer, "{a}");
+        assert!(a["delayMs"].as_u64().is_some_and(|ms| ms < 1000), "{a}");
+    }
+    assert!(!carded(&turn, "auto-scratch") && !carded(&turn, "auto-local"));
+    assert_eq!(
+        counter.calls(),
+        0,
+        "a model was asked on the automated path"
+    );
+    // A known action under the dial that the rules allow outright runs at once too.
+    let edits = Run::with_engine(counter.clone());
+    let (_turn, exec) = edits.step("wf-auto-edit", "green", true);
+    let started = Instant::now();
+    assert_eq!(
+        exec.decide(&write("edit", &edits.root_path().join("src/cli.js"), "y\n")),
+        ApprovalDecision::AllowOnce
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let a = edits.audits().pop().unwrap();
+    assert_eq!(a["decider"], "rules", "{a}");
+    assert!(a["delayMs"].as_u64().is_some_and(|ms| ms < 1000), "{a}");
+    // The card path's two calls: the ask is published, then dispatched. The dispatch call
+    // runs the recheck, which stays within the bound.
+    let req = bash("auto-recheck", "npm run lint 2>&1 | tail -3");
+    exec_dispatch_after_publish(&run, "wf-auto-recheck", &req);
+    assert_eq!(
+        counter.calls(),
+        0,
+        "a model was asked on the automated path"
+    );
+    // The same engine is asked about an ask the rules do not allow (above the dial): the
+    // count above is zero because the path asks none, not because the engine is unused.
+    let outside = tempfile::tempdir().unwrap();
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(ApprovalRequest {
+            request_id: "above".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": outside.path().join("n.txt")}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        }));
+    assert!(counter.calls() > 0);
+}
+
+/// Publishes `req` in a new read-only step of `run`, then dispatches it: the second call
+/// rechecks the Orchestrator's allow. Both are answered within the bound, no card.
+fn exec_dispatch_after_publish(run: &Run, workflow: &str, req: &ApprovalRequest) {
+    let (turn, exec) = run.step(workflow, "verify", false);
+    let started = Instant::now();
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    assert_eq!(exec.decide(req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!carded(&turn, &req.request_id));
+}
+
+/// A known action under the dial is answered at once, with no model asked, while another ask
+/// is open and unanswered (owner, 2026-12-06: under the threshold it is never delayed).
+#[test]
+fn an_under_dial_action_is_not_delayed_by_another_open_ask() {
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
+    let outside = tempfile::tempdir().unwrap();
+    let above = |id: &str| ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("notes.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    // A read-only step (the Orchestrator answers) and a step that may edit (the rules run it).
+    let read_only = run.step("wf-open-ro", "verify", false);
+    let editing = run.step("wf-open-edit", "green", true);
+    let cases = [
+        (read_only, bash("ro-lint", "npm run lint 2>&1 | tail -3")),
+        (
+            editing,
+            write("edit-cli", &run.root_path().join("src/cli.js"), "y\n"),
+        ),
+    ];
+    for (i, ((turn, exec), req)) in cases.into_iter().enumerate() {
+        let open = format!("open-{i}");
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(above(&open)));
+        assert!(turn.lock().pending.contains_key(&open), "no open ask");
+        let before = counter.calls();
+        let started = Instant::now();
+        assert_eq!(
+            exec.decide(&req),
+            ApprovalDecision::AllowOnce,
+            "{}",
+            req.request_id
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            counter.calls(),
+            before,
+            "a model was asked for {}",
+            req.request_id
+        );
+        assert!(
+            turn.lock().pending.contains_key(&open),
+            "the open ask was answered first"
+        );
+        let a = run.audits().pop().unwrap();
+        assert!(a["delayMs"].as_u64().is_some(), "{a}");
+    }
+}
+
+/// An Orchestrator answer never waits behind another turn: the Orchestrator's own turn is busy
+/// (parked on a person's answer) while a read-only step's ask, and a known action a step that
+/// may edit runs, are answered at once with no model asked.
+#[test]
+fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
+    let (orc, orc_exec) = run.step("orc:proj", "orchestrator", true);
+    let outside = tempfile::tempdir().unwrap();
+    let busy = ApprovalRequest {
+        request_id: "orc-busy".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("notes.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let parked = std::thread::spawn(move || orc_exec.decide(&busy));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !orc.lock().pending.contains_key("orc-busy") {
+        assert!(
+            Instant::now() < deadline,
+            "the Orchestrator turn never parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = counter.calls();
+    let (_turn, exec) = run.step("wf-busy", "verify", false);
+    let started = Instant::now();
+    let req = bash("while-busy", "npm run lint 2>&1 | tail -3");
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let (_turn, exec) = run.step("wf-busy-edit", "green", true);
+    let started = Instant::now();
+    let req = write(
+        "while-busy-edit",
+        &run.root_path().join("src/cli.js"),
+        "y\n",
+    );
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        counter.calls(),
+        before,
+        "a model was asked while the Orchestrator was busy"
+    );
+    assert!(
+        orc.lock().pending.contains_key("orc-busy"),
+        "the busy turn moved on first"
+    );
+    // The parked ask ends at its own timeout, untouched by the answer above.
+    assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
+}
 
 mod judged;

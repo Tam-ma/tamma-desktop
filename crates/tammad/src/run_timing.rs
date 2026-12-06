@@ -242,6 +242,9 @@ pub struct Phase {
     /// How long asking turns waited on the Orchestrator's model in this phase, whatever it
     /// answered (`routing.judge.delayMs`): the LLM path's delay, apart from the rules' own.
     pub llm_judge_ms: u64,
+    /// Automatic answers (no person) that took longer than the accepted delay (100 ms, the
+    /// audit's `delayMs`): each is a defect.
+    pub slow_auto_approvals: u32,
     pub steps: Vec<Step>,
 }
 
@@ -696,6 +699,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             orchestrator_answered_tool_calls: 0,
             llm_judged_tool_calls: 0,
             llm_judge_ms: 0,
+            slow_auto_approvals: 0,
             steps: Vec::new(),
         });
         to
@@ -1405,6 +1409,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut orchestrator_answered: Vec<i64> = Vec::new();
     let mut llm_judged: Vec<i64> = Vec::new();
     let mut llm_judge_waits: Vec<(i64, u64)> = Vec::new();
+    let mut slow_auto: Vec<i64> = Vec::new();
     // `DECISION.APPROVAL.REQUESTED`: when the person was asked, by request id. It can come
     // before the escalated audit; the earlier one starts the wait.
     let mut requested: HashMap<&str, (i64, String)> = evs
@@ -1442,6 +1447,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             continue;
         }
         let decider = e.s("decider").unwrap_or("unknown");
+        // Only automatic answers carry `delayMs`.
+        if u64_at(e.p, "delayMs")
+            .is_some_and(|ms| ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS)
+        {
+            slow_auto.push(e.ms);
+        }
         let ask = e.s("requestId").and_then(|r| requested.remove(r));
         // Without a request id, Tamma's rules allowing another call of the same action do not
         // answer the person's pending ask.
@@ -1727,6 +1738,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     for (ms, waited) in llm_judge_waits {
         let i = phase_at(&phases, ms.max(start));
         phases[i].llm_judge_ms = phases[i].llm_judge_ms.saturating_add(waited);
+    }
+    for ms in slow_auto {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].slow_auto_approvals += 1;
     }
 
     // ── sweep ──

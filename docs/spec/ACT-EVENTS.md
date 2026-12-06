@@ -228,18 +228,24 @@ a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letter
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). In an unquoted delimiter's body a line
-ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so such a body runs to the end of the input. Only a space or a tab separates words, so
+ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so
+that next line doesn't end the body; a later delimiter line does. Lines that join into the
+delimiter (`EO\⏎F`) end the body in bash and zsh but not in dash, so such a body runs to the end
+of the input. Only a space or a tab separates words, so
 a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
 Every other character, a control or BiDi character included, is part of its word as it is to the
 shell, and such a word is never shown: it neither joins two words nor splits one
 (`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`). That
 includes a `\r`, so a heredoc opened by a `\n` line doesn't end at `EOF\r`, and two different
-control characters never spell the same delimiter. A line continuation (`\` then `\n` or
-`\r\n`) is removed before words and operators are read, inside an operator too (`<\⏎<EOF` is
-`<<EOF`).
+control characters never spell the same delimiter. A line continuation (`\` then `\n`) is
+removed before words and operators are read, inside an operator too (`<\⏎<EOF` is `<<EOF`). A
+`\` before a CRLF is none: it escapes the `\r` (bash, zsh and dash alike), so `<<EO\` CRLF opens
+a delimiter holding a backslash. Its author meant a continuation, though, so what the shell
+reads after it isn't what was meant (`curl -u \` CRLF `SECRET` runs `SECRET` as a program): no
+word after it is shown.
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
-heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
-`$"EOF"`. A
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or a `$` (`<<$EOF`, `$'EOF'`,
+`$"EOF"`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git

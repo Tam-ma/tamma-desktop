@@ -106,6 +106,8 @@ Each point can be set to:
 
 TypeSafe Jev can **only tighten permissions** on its own (for example, escalating a routine call to ask for your approval). It can **never** loosen or bypass Tamma's deterministic safety rules: if local policy says to ask or refuse, that policy always wins, and the **Recent decisions** list records that the safety rule was kept.
 
+A call Tamma's rules allow (a known action under your autonomy level) is never sent to Tool safety hints: it runs at once, with no model asked, so nothing delays it (owner's rule, 2026-12-06; see [AGENT-ASKS.md](../spec/AGENT-ASKS.md#no-delay-under-the-threshold)). Tool safety hints review only the calls the rules do not allow outright.
+
 ## Benchmark mode (benchmark data folders only)
 
 In a benchmark data folder (one marked with `tamma unattended init`; decided once when the daemon starts, never in a normal folder or one Tamma Desktop has opened), a run can start with its own Jev settings through the `orc.chat` `jev` parameter, next to its `run_id`:

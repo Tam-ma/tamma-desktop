@@ -17,19 +17,19 @@
 //!   always-ask rule, or a part whose own action is above the dial.
 //!   [`crate::orchestrator_judge`] runs the judge.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
-//! - **Above the dial**, the person answers unless a remembered decision covers it
-//!   ([`RouteRule::AboveDial`], [`RouteRule::Remembered`]).
+//! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
-//!   a revision or folder the run does not own) goes to the person
-//!   ([`RouteRule::GuardNeedsPerson`]).
+//!   a revision or folder the run does not own) is a policy or scope guard: the person
+//!   answers, and the model is not asked ([`RouteRule::GuardNeedsPerson`]).
 //!
-//! [`RouteMemory`] is where a remembered decision answers before the rules do; this module
-//! ships none.
+//! Every case but the unclear one is settled here, by the rules, with no model call.
+//! Remembered decisions are not consulted yet. When they are, they come after the guard
+//! rules, so a remembered decision never answers an always-ask action or an unclear ask.
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
 use tamma_decide::decision::{
-    AskedBy, AuditEvent, OrchestratorAnswer, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
+    AskedBy, AuditEvent, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
 };
 use tamma_decide::matrix::{MapRejectionReason, PartDecision, ACTION_MISSING};
 
@@ -72,25 +72,9 @@ impl<'a> Ask<'a> {
     }
 }
 
-/// Decisions remembered for a project, keyed by the normalised shape the matcher produces.
-/// Asked before the rules; `None` lets the rules decide.
-pub trait RouteMemory: Send + Sync {
-    fn recall(&self, ask: &Ask<'_>) -> Option<OrchestratorAnswer>;
-}
-
-/// No remembered decisions.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoMemory;
-
-impl RouteMemory for NoMemory {
-    fn recall(&self, _ask: &Ask<'_>) -> Option<OrchestratorAnswer> {
-        None
-    }
-}
-
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 /// Pure and synchronous: a clear ask is decided here, with no model call.
-pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
+pub fn route(ask: &Ask<'_>) -> Routing {
     let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
         to,
@@ -111,9 +95,6 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         || matches!(guard, ReasonCode::AlwaysHuman | ReasonCode::ActionMissing);
     if always_ask {
         return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
-    }
-    if let Some(answer) = memory.recall(ask) {
-        return routing(RouteTo::Orchestrator, RouteRule::Remembered, Some(answer));
     }
     if ask.level > ask.rules.dial {
         // Above the dial only because of parts the rules could not read. Out of scope too, a

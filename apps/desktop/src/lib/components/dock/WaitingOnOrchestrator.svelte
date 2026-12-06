@@ -4,7 +4,7 @@
   Orchestrator, with a link to that card, and offers no buttons.
 -->
 <script lang="ts">
-  import { openChatApprovalCard } from "../../approvals/anchor";
+  import { showChatApprovalCard } from "../../approvals/anchor";
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -19,7 +19,7 @@
     <span class="min-w-0 flex-1 truncate">
       {i18n.t("dock.waitingOnOrchestrator", { agent: ask.routing?.role ? `@${ask.routing.role}` : i18n.t("approval.askedBy.agent"), tool: ask.toolName })}
     </span>
-    <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" onclick={() => openChatApprovalCard(document, ask)} data-testid="agent-waiting-open-card">
+    <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" onclick={() => void showChatApprovalCard(ask)} data-testid="agent-waiting-open-card">
       {i18n.t("dock.waitingOnOrchestrator.open")}
     </button>
   </div>

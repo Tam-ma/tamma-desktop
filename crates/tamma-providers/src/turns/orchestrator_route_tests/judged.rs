@@ -60,6 +60,11 @@ impl ApprovalJudge for FakeJudge {
     }
 }
 
+/// The turn's own answer to `req` again, as at dispatch.
+fn turn_decide(turn: &LiveTurn, req: &ApprovalRequest) -> Disposition {
+    turn.approval(req, Some(Duration::from_secs(2)), false)
+}
+
 impl Run {
     fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
         self.registry.set_approval_judge(judge, deadline);
@@ -242,7 +247,14 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
         assert_eq!(a["routing"]["judge"]["outcome"], "allowed", "{a}");
         assert_eq!(a["routing"]["judge"]["model"], "orc-model", "{a}");
         assert!(a["routing"]["judge"]["delayMs"].is_u64(), "{a}");
+        // The LLM path's delay is the judge's, not the rules' 100 ms budget.
+        assert_eq!(a.get("delayMs"), None, "{a}");
         assert!(a["guard"].is_string(), "why it asked: {a}");
+        // Dispatched, the call is not judged again.
+        let calls = judge.calls();
+        let again = turn_decide(&turn, &req);
+        assert_eq!(again, Disposition::Run, "{}", req.request_id);
+        assert_eq!(judge.calls(), calls, "{}: judged again", req.request_id);
     }
     let seen = judge.seen.lock().unwrap();
     assert_eq!(seen.len(), 4);
@@ -422,7 +434,7 @@ fn the_recorded_unclear_asks_that_reach_the_judge() {
             &rules,
             AskedBy::default(),
         );
-        let routing = crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
+        let routing = crate::orchestrator_route::route(&ask);
         eprintln!(
             "seq {} {} {} {:?} -> {:?} {:?}",
             r.seq, r.action_id, r.level, r.reason_code, routing.to, routing.rule
