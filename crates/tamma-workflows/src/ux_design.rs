@@ -509,6 +509,21 @@ fn collect_design_paths(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The discovered project files, not among the cited ones, whose stylesheet rules ground the
+/// `selector property` token `name`.
+fn declaring_files(available: &[EvidenceFile], cited: &[EvidenceFile], name: &str) -> Vec<String> {
+    available
+        .iter()
+        .filter(|file| !cited.iter().any(|c| c.relative == file.relative))
+        .filter(|file| {
+            CitedMarkup::from_files([(file.relative.as_str(), file.content.as_str())])
+                .declared_values(name)
+                .is_some()
+        })
+        .map(|file| format!("`{}`", file.relative))
+        .collect()
+}
+
 fn discover_project_evidence(root: &Path) -> Vec<EvidenceFile> {
     let Ok(root) = tamma_core::paths::canonicalize(root) else {
         return Vec::new();
@@ -969,9 +984,18 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 format!("/designSystem/tokens/{index}/name"),
                 if plain_tokens {
-                    "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a cited stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property."
+                    let mut message = "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a cited stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property.".to_owned();
+                    // The pair is right but its stylesheet is not cited: say which file to cite.
+                    let uncited = declaring_files(&available, &cited, &name);
+                    if !uncited.is_empty() {
+                        message.push_str(&format!(
+                            " `{name}` is set in {}, which designSystem.sourceFiles does not list: add it there.",
+                            uncited.join(", ")
+                        ));
+                    }
+                    message
                 } else {
-                    "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key."
+                    "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key.".to_owned()
                 },
             )),
             Some(values) if !values.contains(&value) => out.push(violation(
@@ -2053,6 +2077,67 @@ mod vanilla_markup_tests {
             codes(root.path(), &body),
             vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]
         );
+    }
+
+    /// v0.1.46 tabby-currency: `input, select padding` = `.45rem` was sent back as not
+    /// grounded, though the template's stylesheet has `input, select { … padding: .45rem; … }`.
+    /// Grouped selectors, descendants, `>` and `:hover` ground like any other selector.
+    #[test]
+    fn grouped_and_combined_selectors_ground_tokens() {
+        let root = vanilla();
+        std::fs::write(
+            root.path().join("public/styles.css"),
+            "* { box-sizing: border-box; }\n\
+             header h1 { margin: 0; font-size: 1.6rem; }\n\
+             .card { background: #fff; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1rem;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }\n\
+             input, select { display: block; width: 100%; padding: .45rem; margin-top: .2rem; font: inherit; }\n\
+             button:hover { opacity: .9; }\n\
+             .rows > li { gap: 1rem; }\n\
+             .rows li { display: flex; padding: .4rem 0;\n  border-bottom: 1px solid #eef0f3; }\n",
+        )
+        .unwrap();
+        let mut body = retry_brief();
+        body["designSystem"]["components"] = json!(["card", "rows"]);
+        for (name, value) in [
+            ("input, select padding", ".45rem"),
+            ("select, input padding", ".45rem"),
+            ("input padding", ".45rem"),
+            ("header h1 font-size", "1.6rem"),
+            ("button:hover opacity", ".9"),
+            (".rows > li gap", "1rem"),
+            (".rows li padding", ".4rem 0"),
+            (".card box-shadow", "0 1px 3px rgba(0, 0, 0, .08)"),
+        ] {
+            body["designSystem"]["tokens"] = json!([{"name": name, "value": value}]);
+            assert_eq!(codes(root.path(), &body), Vec::<String>::new(), "{name}");
+        }
+        // Cited without the stylesheet, the message says which file sets the pair.
+        body["designSystem"]["sourceFiles"] = json!(["public/index.html"]);
+        body["designSystem"]["tokens"] =
+            json!([{"name": "input, select padding", "value": ".45rem"}]);
+        let found = messages(root.path(), &body);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "UX_DESIGN.TOKEN_NOT_GROUNDED");
+        assert!(
+            found[0].message.ends_with(
+                "`input, select padding` is set in `public/styles.css`, which designSystem.sourceFiles does not list: add it there."
+            ),
+            "{}",
+            found[0].message
+        );
+        body["designSystem"]["sourceFiles"] = json!(["public/styles.css", "public/index.html"]);
+        // Not over-lenient: a selector the rule does not have, or a property it does not set.
+        for (name, value) in [
+            ("input, textarea padding", ".45rem"),
+            ("input, select color", "#fff"),
+            ("button opacity", ".9"),
+        ] {
+            body["designSystem"]["tokens"] = json!([{"name": name, "value": value}]);
+            let found = messages(root.path(), &body);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_eq!(found[0].code, "UX_DESIGN.TOKEN_NOT_GROUNDED", "{name}");
+            assert!(!found[0].message.contains("does not list"), "{name}");
+        }
     }
 
     #[test]

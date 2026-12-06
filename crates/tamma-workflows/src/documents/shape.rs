@@ -90,6 +90,15 @@ pub enum Lit {
 }
 
 impl Lit {
+    /// The literal as JSON text (`true`, `3`, `"x"`).
+    pub fn json(&self) -> String {
+        match self {
+            Lit::Int(i) => i.to_string(),
+            Lit::Str(s) => format!("{s:?}"),
+            Lit::Bool(b) => b.to_string(),
+        }
+    }
+
     fn matches(&self, v: &Value) -> bool {
         match (self, v) {
             (Lit::Int(i), Value::Number(n)) => n.as_f64() == Some(*i as f64),
@@ -438,14 +447,54 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 scratch.is_empty()
             });
             if !any {
+                let forms: Vec<String> = options.iter().map(form).collect();
+                let got = match value {
+                    Value::Object(m) if m.is_empty() => "it has no members".to_owned(),
+                    Value::Object(m) => {
+                        let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                        format!("it has {}", keys.join(", "))
+                    }
+                    Value::Array(_) => "it is an array".to_owned(),
+                    Value::String(_) => "it is a string".to_owned(),
+                    Value::Number(_) => "it is a number".to_owned(),
+                    Value::Bool(_) => "it is a boolean".to_owned(),
+                    Value::Null => "it is null".to_owned(),
+                };
                 out.push(Violation::new(
                     "SHAPE.INVALID_UNION",
                     at(),
-                    "no union option matched",
+                    format!(
+                        "matches none of the forms allowed here: {}; {got}",
+                        forms.join(" or ")
+                    ),
                     true,
                 ));
             }
         }
+    }
+}
+
+/// One union option as a repair message names it: an object by its members (`?` when
+/// optional, a literal member with its value), anything else by its kind.
+fn form(s: &Shape) -> String {
+    match s {
+        Shape::Obj(fields) => {
+            let members: Vec<String> = fields
+                .iter()
+                .map(|f| match &f.shape {
+                    Shape::Lit(l) => format!("\"{}\": {}", f.name, l.json()),
+                    _ => format!("\"{}\"{}", f.name, if f.required { "" } else { "?" }),
+                })
+                .collect();
+            format!("{{{}}}", members.join(", "))
+        }
+        Shape::Str { .. } => "a string".into(),
+        Shape::Num { .. } => "a number".into(),
+        Shape::Bool => "a boolean".into(),
+        Shape::Enum(opts) => format!("one of {}", opts.join(" | ")),
+        Shape::Lit(l) => l.json(),
+        Shape::Arr { .. } => "an array".into(),
+        Shape::Union(opts) => opts.iter().map(form).collect::<Vec<_>>().join(" or "),
     }
 }
 

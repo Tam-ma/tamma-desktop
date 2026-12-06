@@ -651,10 +651,33 @@ fn describe(s: &shape::Shape) -> String {
         }
         Shape::Bool => "boolean".into(),
         Shape::Enum(opts) => format!("one of {}", opts.join(" | ")),
-        Shape::Lit(l) => format!("literal {l:?}"),
+        Shape::Lit(l) => format!("literal {}", l.json()),
         Shape::Arr { item, min, max } => format!("array[{min}..={max}] of {}", describe(item)),
         Shape::Obj(_) => "object".into(),
-        Shape::Union(opts) => opts.iter().map(describe).collect::<Vec<_>>().join(" or "),
+        // Each option in full: "object or object" named no member to write.
+        Shape::Union(opts) => opts.iter().map(inline).collect::<Vec<_>>().join(" or "),
+    }
+}
+
+/// A shape on one line, an object with its members (`render_shape` puts an object member's
+/// members on the lines below it; a union option has no line of its own).
+fn inline(s: &shape::Shape) -> String {
+    match s {
+        shape::Shape::Obj(fields) => {
+            let members: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}{}: {}",
+                        f.name,
+                        if f.required { "" } else { "?" },
+                        inline(&f.shape)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", members.join(", "))
+        }
+        _ => describe(s),
     }
 }
 
@@ -778,6 +801,71 @@ mod tests {
 
     /// The v0.1.46 gridcalc-sort diff review (Sonnet): the counts at the top, a lowercase
     /// decision, a summary object. Every violation is one the contract's mapping names.
+    /// v0.1.46 tabby-currency: the diff review (Sonnet) replied in the example shape of
+    /// `senior_developer/code-review.md` (pinned upstream, not editable here). Each member it
+    /// got wrong is mapped by a rule the contract states, and the mapped reply passes.
+    #[test]
+    fn the_tabby_review_reply_breaks_only_rules_the_contract_maps() {
+        let reply = serde_json::json!({
+            "issues": [{"severity": "major", "category": "bug", "file": "src/money.js", "line": "41",
+                "issue": "Rounds before converting.", "fix": "Convert, then round."}],
+            "summary": {"decision": "REQUEST_CHANGES", "text": "One rounding bug."}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        assert!(!report.violations.is_empty());
+        let contract = prompt_contract(DocumentTypeKey::Review);
+        for rule in [
+            "category bug → correctness",
+            "issue → description",
+            "fix → proposedAction",
+            "file → location {\"kind\": \"file\", \"ref\": file}",
+            "\"12\" → {\"start\": 12, \"end\": 12}",
+            "REQUEST_CHANGES or request_changes → request_changes",
+            "summary.text → summary, a string",
+            "number the issues R1, R2, … as id",
+        ] {
+            assert!(contract.contains(rule), "{rule}");
+        }
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "a2e1b4b"},
+            "verdict": "request_changes",
+            "summary": "One rounding bug.",
+            "issues": [{"id": "R1", "severity": "major", "category": "correctness",
+                "description": "Rounds before converting.", "proposedAction": "Convert, then round.",
+                "location": {"kind": "file", "ref": "src/money.js", "lines": {"start": 41, "end": 41}}}]
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+
+    /// v0.1.46 tabby-currency: every ux-spec screen state was `{"design": "…"}` (8 ×
+    /// SHAPE.INVALID_UNION). The contract rendered the state as "object or object", naming no
+    /// member, and the repair was told only "no union option matched".
+    #[test]
+    fn a_union_names_the_members_of_each_form_in_the_contract_and_the_repair() {
+        let contract = prompt_contract(DocumentTypeKey::UxSpec);
+        assert!(!contract.contains("object or object"), "{contract}");
+        assert!(
+            contract.contains("{description: string(")
+                && contract.contains("or {notApplicable: literal true, reason: string("),
+            "{contract}"
+        );
+        let mut body = examples::prompt_example(DocumentTypeKey::UxSpec).clone();
+        body["screens"][0]["states"]["empty"] = serde_json::json!({"design": "An empty list."});
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        let union: Vec<&Violation> = report
+            .violations
+            .iter()
+            .filter(|v| v.code == "SHAPE.INVALID_UNION")
+            .collect();
+        assert_eq!(union.len(), 1, "{:?}", report.violations);
+        assert_eq!(union[0].pointer, "/screens/0/states/empty");
+        assert_eq!(
+            union[0].message,
+            "matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has design"
+        );
+    }
+
     #[test]
     fn the_v0146_review_reply_breaks_only_rules_the_contract_states() {
         let reply = serde_json::json!({
