@@ -190,14 +190,19 @@ impl Forge for WorkflowForge {
             .as_deref()
             .filter(|h| tamma_git::runner::is_full_oid(h))
             .ok_or_else(|| PortError::fatal("missing reviewed commit"))?;
-        if git
+        // `-q`: a detached HEAD prints nothing and exits 1, rather than git's own error.
+        let on = git
             .cmd(&wt)
-            .args(["symbolic-ref", "HEAD"])
-            .run()
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run_allow_fail()
             .map_err(git_error)?
-            .text()
-            != branch
-        {
+            .text();
+        if on.is_empty() {
+            return Err(PortError::fatal(
+                "implementation worktree is on a detached HEAD, not the run's branch",
+            ));
+        }
+        if on != branch {
             return Err(PortError::fatal(
                 "implementation worktree switched branches",
             ));
@@ -742,6 +747,49 @@ mod tests {
             git.head(&fx.repo).unwrap().as_deref(),
             Some(fx.base_oid.as_str())
         );
+    }
+
+    /// An agent may check out any commit in its own worktree (`git.switch.ref`). Work it
+    /// commits on a detached `HEAD` is on no branch, so the merge step refuses to merge until
+    /// the worktree is back on the run's branch: nothing off the branch is merged or dropped.
+    #[test]
+    fn a_merge_refuses_a_worktree_left_off_its_branch() {
+        let fx = setup_forge_fixture(false);
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        git.cmd(&wt)
+            .args(["checkout", "-q", "--detach", &fx.base_oid])
+            .run()
+            .unwrap();
+        std::fs::write(wt.join("detached.txt"), "work on no branch\n").unwrap();
+        git.cmd(&wt).args(["add", "-A"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-q", "--no-verify", "-m", "detached work"])
+            .run()
+            .unwrap();
+        let detached = git.head(&wt).unwrap().unwrap();
+        for head in [detached, fx.head_oid.clone()] {
+            let result = fx.forge.perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(head.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: true,
+            });
+            let err = result.expect_err(&head).to_string();
+            assert!(err.contains("detached HEAD"), "{head}: {err}");
+            let main = git.resolve_commit(&fx.repo, "refs/heads/main").unwrap().oid;
+            assert_eq!(main, fx.base_oid);
+            let run_branch = git.resolve_commit(&fx.repo, &fx.branch).unwrap().oid;
+            assert_eq!(run_branch, fx.head_oid);
+        }
     }
 
     #[test]
