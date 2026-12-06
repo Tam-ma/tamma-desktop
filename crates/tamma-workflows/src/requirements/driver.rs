@@ -971,11 +971,23 @@ impl Workflows {
                         &set,
                     )
                 })?;
+                // The work run's policy (the global dial, no worktree edits): a read under the
+                // dial is decided by the rules, never sent to the person. Without the work row
+                // (as in the devruns driver), the global dial alone: never the default dial 0.
+                let approval_policy = match work.as_ref() {
+                    Some(work) => self.approval_policy(work)?,
+                    None => tamma_providers::approvals::ReadPolicy {
+                        dial: self.read(crate::policy::load_policy)?.global_dial,
+                        net: self.net_hosts_for(&row.project_id),
+                        ..Default::default()
+                    },
+                };
                 let turn = RequirementsTurn {
                     op_id,
                     workflow_id,
                     project_id: row.project_id.clone(),
                     cwd: repo,
+                    approval_policy,
                     stage: row.stage.clone(),
                     action: action.into(),
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),

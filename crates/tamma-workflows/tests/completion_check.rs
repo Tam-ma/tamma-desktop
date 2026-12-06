@@ -2985,3 +2985,142 @@ fn an_unreadable_reply_on_a_read_only_run_names_the_request() {
         "Tamma's completion check reply could not be read. Not verified: \"Plan pagination fix.\"."
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// #594 (v0.1.48 gridcalc-sort): turns under a work run took the default approval policy,
+// dial 0, so a level-1 read asked the person while the global dial was 75. Owner rule: a
+// known under-dial action is never delayed and never asks. The completion check is a chat
+// turn with every tool and the project folder as its root: it must carry the run's policy
+// (the global dial) and stay read-only.
+// ---------------------------------------------------------------------------------------
+
+/// [`CompletionChat`], keeping every request it was sent.
+#[derive(Debug)]
+struct RecordingChat {
+    inner: Arc<CompletionChat>,
+    calls: Mutex<Vec<ChatRequest>>,
+}
+
+impl RecordingChat {
+    fn new(inner: Arc<CompletionChat>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ChatModel for RecordingChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        self.calls.lock().unwrap().push(req.clone());
+        self.inner.reply(req)
+    }
+}
+
+/// Every completion check turn runs the recorded gridcalc reads (the `grep … | sort -u … |
+/// head` pipe, fs.read 1, and `mcp__tamma__tamma_workflow_status`, data.read 1) without the
+/// person, under the global dial of 75, and never edits the project folder.
+fn assert_completion_reads_under_the_dial_never_ask(calls: &[ChatRequest]) {
+    let checks: Vec<&ChatRequest> = calls
+        .iter()
+        .filter(|c| c.text == "Completion check")
+        .collect();
+    assert!(!checks.is_empty(), "no completion check turn ran");
+    let request = |v: Value| -> tamma_providers::driver::ApprovalRequest {
+        serde_json::from_value(v).unwrap()
+    };
+    let grep = request(
+        json!({"request_id": "r1", "tool_name": "Bash", "input": {"command":
+        "grep -nE 'sort|order' src/grid.js README.md | sort -u -t: -k1,1 | head ; grep -nE 'cell' src/grid.js README.md | head"}}),
+    );
+    let status = request(json!({"request_id": "r2",
+        "tool_name": "mcp__tamma__tamma_workflow_status", "input": {}}));
+    let edit = request(json!({"request_id": "r3", "tool_name": "Edit",
+        "input": {"file_path": "src/grid.js", "old_string": "a", "new_string": "b"}}));
+    for check in checks {
+        let policy = &check.approval_policy;
+        let root = check.cwd.as_deref();
+        assert!(
+            root.is_some(),
+            "the completion check runs in the project folder"
+        );
+        assert_eq!(
+            policy.dial, 75,
+            "the completion check's dial is the global dial"
+        );
+        assert!(
+            policy.allows(root, &grep),
+            "a level-1 shell read in the completion check went to the person"
+        );
+        assert!(
+            policy.allows(root, &status),
+            "a level-1 Tamma MCP read in the completion check went to the person"
+        );
+        assert!(!policy.worktree_edits, "the completion check is read-only");
+        assert!(
+            !policy.allows(root, &edit),
+            "the completion check never edits the project folder"
+        );
+    }
+}
+
+/// Accepts whatever the run asks the person for until it stops waiting.
+fn accept_until_done(wf: &Workflows, id: &str) -> Value {
+    let mut st = common::status(wf, id);
+    for _ in 0..32 {
+        if st["status"] != "waiting" {
+            break;
+        }
+        let task = common::pending_task(wf, id);
+        common::respond(wf, &task, "accept", json!({}));
+        st = common::status(wf, id);
+    }
+    st
+}
+
+#[test]
+fn gridcalc_completion_check_of_merged_code_reads_under_the_dial_never_ask() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = RecordingChat::new(CompletionChat::all_done());
+    let wf = open_with_local_forge(&h, None, Some(chat.clone()));
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/grid.js", "export function sortRows() {}\n")],
+    );
+    h.runner.outcomes(&[false, true, true]);
+
+    let started = start_local_adl(&wf, &repo, "shop", "Sort the grid rows by any column.");
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let st = accept_until_done(&wf, &id);
+    assert_ended(&st);
+    assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
+    assert_completion_reads_under_the_dial_never_ask(&chat.calls.lock().unwrap());
+}
+
+#[test]
+fn gridcalc_completion_check_of_a_plan_reads_under_the_dial_never_ask() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = RecordingChat::new(Arc::new(CompletionChat {
+        landing_goal: "document".into(),
+        missing_item: None,
+        fail_task_index: None,
+    }));
+    let wf = open_with_local_forge(&h, None, Some(chat.clone()));
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "shop",
+                "repo_path": repo.to_string_lossy(), "brief": "Plan sorting the grid rows.",
+                "input": {"original_request": "Sort the grid rows by any column."}}),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let st = accept_until_done(&wf, &id);
+    assert_ended(&st);
+    assert_eq!(st["completion_check"]["summary"], "Plan accepted", "{st}");
+    assert_completion_reads_under_the_dial_never_ask(&chat.calls.lock().unwrap());
+}

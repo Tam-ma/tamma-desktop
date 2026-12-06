@@ -2878,3 +2878,178 @@ fn requirements_turns_record_the_product_owner_who_does_them() {
         "not the planner routing role: {recorded:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// v0.1.48 gridcalc-sort (wf-01a24d4b-…): two level-1 reads in the requirements steps went to
+// the person with `reasonCode: dial`, while the global dial was 75 (POLICY.AUTONOMY.CHANGED
+// value 75; every other step of the run decided with `dial: 75`). Their audits say
+// `"dial": 0, "reason": "level 1 exceeds dial 0"`:
+// - seq 4392/4393, step assess-4 (score-ambiguity), role product_owner: Bash
+//   `grep -n<arg> <arg> <arg> | sort -u -t<arg> -k<arg> | head ; grep -n<arg> <arg> <arg> | head`
+//   (fs.read 1 in every part).
+// - seq 4728/4729, step write-5 (define-acceptance-criteria), role product_owner:
+//   `mcp__tamma__tamma_workflow_status` (data.read 1).
+// Owner rule: a known under-dial action is never delayed and never asks.
+// ---------------------------------------------------------------------------------------
+
+/// [`scripted_hub`], also handing back the scripted factory so a turn can ask for a tool.
+fn scripted_hub_and_factory(
+    dir: &std::path::Path,
+) -> (
+    Arc<tamma_providers::ProviderHub>,
+    Arc<tamma_providers::drivers::ScriptedFactory>,
+) {
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
+    let mut config = tamma_providers::HubConfig::new(dir.join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(tamma_providers::clock::SystemClock);
+    config.ambient =
+        tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    for role in ["planner", "implementer"] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": role, "scope": {"role": role},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    }
+    (hub, factory)
+}
+
+#[test]
+fn gridcalc_requirements_reads_under_the_dial_never_ask_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/grid.js"), "export function sortRows() {}\n").unwrap();
+    let model = Model::new();
+    let (hub, factory) = scripted_hub_and_factory(&h.base);
+    let account = factory.account("a");
+    // assess (score-ambiguity): the recorded grep pipe, values filled in.
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("Bash".into()),
+        approval_input: Some(json!({"command":
+            "grep -nE 'sort|order' src/grid.js README.md | sort -u -t: -k1,1 | head ; grep -nE 'cell' src/grid.js README.md | head"})),
+        ..Default::default()
+    });
+    // write (define-acceptance-criteria): the recorded Tamma MCP read.
+    account.next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+        approval_tool: Some("mcp__tamma__tamma_workflow_status".into()),
+        approval_input: Some(json!({})),
+        ..Default::default()
+    });
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(ThroughHub {
+        scripted: model.clone(),
+        hub: tamma_workflows::ports::HubRequirements::new(hub, turns.clone()),
+    });
+    cfg.requirements.gate_work = true;
+    let wf = Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap());
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    set_dial(&wf, 75);
+
+    let started = {
+        let wf = wf.clone();
+        let repo = repo.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            wf.workflow_start(
+                json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                    "repo_path": repo, "brief": "Sort the grid rows by any column",
+                    "input": {"original_request": "Sort the grid rows by any column"},
+                    "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+                "local:test",
+            )
+        })
+    };
+    // A read under the dial is decided by the rules at once. A card for the person shows up
+    // as a pending approval on the running turn: that is the defect.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut asked = None;
+    while !started.is_finished() && std::time::Instant::now() < deadline {
+        if let Some(t) = turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["pending_approvals"].as_u64().unwrap_or(0) > 0)
+        {
+            asked = Some(t.clone());
+            turns.cancel_all();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        asked.is_none(),
+        "a level-1 read in a requirements step at dial 75 went to the person: {}",
+        asked.unwrap_or_default()
+    );
+    let started = started.join().unwrap().unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(
+        account.decisions(),
+        [
+            tamma_providers::driver::ApprovalDecision::AllowOnce,
+            tamma_providers::driver::ApprovalDecision::AllowOnce
+        ],
+        "both reads run without the person"
+    );
+}
+
+/// A requirements run whose work row cannot be read (as the devruns driver allows) still runs
+/// its turns under the global dial, read-only: never the default dial 0.
+#[test]
+fn a_requirements_turn_without_its_work_row_still_takes_the_global_dial() {
+    let h = Harness::new();
+    let model = Model::new();
+    let mut cfg = h.config();
+    cfg.ports.requirements = model.clone();
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    h.seed_finished_tutorial();
+    wf.set_kicker(Arc::new(|_| {}));
+    set_dial(&wf, 75);
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Grid sort",
+                "brief": "Sort the grid rows by any column", "wait": false,
+                "input": {"original_request": "Sort the grid rows by any column"},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET work_workflow_id = NULL WHERE run_id = ?1",
+        [&run],
+    )
+    .unwrap();
+    wf.requirements_drive(&run).unwrap();
+    let turns = model.turns.lock().unwrap();
+    assert!(!turns.is_empty(), "no requirements turn ran");
+    for turn in turns.iter() {
+        assert_eq!(turn.approval_policy.dial, 75, "{}: {turn:?}", turn.stage);
+        assert!(!turn.approval_policy.worktree_edits, "{}", turn.stage);
+    }
+}
