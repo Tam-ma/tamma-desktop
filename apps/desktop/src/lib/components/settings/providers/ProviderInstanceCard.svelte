@@ -47,7 +47,8 @@
     onUpdateDisplayName: (displayName: string) => Promise<void>;
     onUpdateAccentColor: (accentColor: string) => Promise<void>;
     onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
-    onRefreshDetection: () => Promise<void>;
+    /** Detects the tool again; `strict` (after Install) throws when the check itself fails. */
+    onRefreshDetection: (opts?: { strict?: boolean }) => Promise<void>;
     onRefreshModels: () => Promise<void>;
     onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
     onRemove: () => Promise<void>;
@@ -515,6 +516,7 @@
           toolLabel={meta?.shortLabel ?? instance.displayName}
           disabled={daemonOffline || busy === "binary"}
           onChooseFile={() => void chooseBinaryFile()}
+          onInstalled={() => onRefreshDetection!({ strict: true })}
         />
       {:else if detection?.otherAppCopy}
         <p class="text-xs text-warn" data-testid="provider-other-app-copy">{t("provider.tool.otherAppCopy")}</p>
