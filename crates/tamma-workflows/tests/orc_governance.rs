@@ -431,7 +431,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
     assert_eq!(
         r["tool_results"][0]["reason"],
-        "Commands must be lists of arguments."
+        "`lint_command` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
     );
 
     h.chat.push(ChatReply {
@@ -943,4 +943,76 @@ fn a_start_without_a_folder_has_its_own_code() {
         h.events_of("ORC.TOOL.FAILED").last().unwrap()["code"],
         "ORC.START.NO_FOLDER"
     );
+}
+
+/// The rest of the refusal reasons: a document's unknown field, a `context` that is not an
+/// object, a command that is not a list, and a long list of problems cut at 16.
+#[test]
+fn every_bad_start_argument_is_named_and_the_list_is_capped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |args: serde_json::Value| {
+        let mut base = json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        ToolCall {
+            tool: "workflow.start".into(),
+            args: base,
+        }
+    };
+    let many: serde_json::Map<String, serde_json::Value> = (1..=20)
+        .map(|n| (format!("extra{n:02}"), json!("v")))
+        .collect();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"context": {"documents": [{"title": "A", "content": "a", "note": "SECRET"}]}})),
+            start(json!({"context": "SECRET"})),
+            start(json!({"test_command": "npm test"})),
+            start(json!({"context": many})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    let reasons: Vec<&str> = results
+        .iter()
+        .map(|t| {
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.documents[0].note` is not a field there"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`test_command` must be a list of arguments"),
+        "{}",
+        reasons[2]
+    );
+    assert_eq!(
+        reasons[3].matches("is not a context field").count(),
+        16,
+        "{}",
+        reasons[3]
+    );
+    assert!(reasons[3].contains("and 4 more"), "{}", reasons[3]);
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+    }
 }

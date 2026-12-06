@@ -196,10 +196,10 @@ export function seqGreater(a: string, b: string): boolean {
 }
 
 /** The cards of a failed start by the daemon's closed code (`ORC.START.*`). */
-const START_FAILURES: Record<string, { label: MessageKey; detail: MessageKey }> = {
-  "ORC.START.BAD_ARGUMENTS": { label: "chat.startRefused.label", detail: "chat.startRefused.detail" },
-  "ORC.START.NO_FOLDER": { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" },
-};
+const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }>([
+  ["ORC.START.BAD_ARGUMENTS", { label: "chat.startRefused.label", detail: "chat.startRefused.detail" }],
+  ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
+]);
 
 const TOOL_ACTIVITY: Record<string, string> = {
   "workflow.list": "Tamma looked up available flows",
@@ -1103,7 +1103,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // A start refused for its argument shape, or for a missing project folder, says what it
       // means by its closed code; every other failure keeps the general card.
       const startCard = ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start"
-        ? START_FAILURES[String(p["code"])] : undefined;
+        ? START_FAILURES.get(String(p["code"])) : undefined;
       if (startCard) {
         pushThread(state, projectId, {
           kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t(startCard.label), projectId,

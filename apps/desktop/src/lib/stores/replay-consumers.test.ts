@@ -69,6 +69,12 @@ it("a start with no project folder asks the person to choose one, not the shape 
   expect(JSON.stringify(card)).not.toContain("The work did not start");
 });
 
+it("a code that names an object property is not a start card", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", code: "constructor", refusedArgs: [] });
+  expect(state.threads["work"]).toMatchObject([{ kind: "activity", label: "Tamma could not complete the action", details: [] }]);
+});
+
 it("any other failed start keeps the general card", () => {
   const { emit, state } = replay();
   emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", reason: "engine error", refusedArgs: [] });

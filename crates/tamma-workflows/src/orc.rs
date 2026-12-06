@@ -1021,6 +1021,13 @@ fn context_refusal(context: &Value) -> String {
             .iter()
             .any(|c| k == c || v.get(c).is_some())
     });
+    // Capped like `refused_start_keys`: a context of many bad keys stays a short reason.
+    const SHOWN: usize = 16;
+    let more = problems.len().saturating_sub(SHOWN);
+    problems.truncate(SHOWN);
+    if more > 0 {
+        problems.push(format!("and {more} more"));
+    }
     format!(
         "{}. {CONTEXT_SHAPE}{}",
         problems.join("; "),
@@ -1097,7 +1104,9 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
                     })
             });
             if !valid {
-                return Err(bad_arguments("Commands must be lists of arguments."));
+                return Err(bad_arguments(format!(
+                    "`{key}` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
+                )));
             }
         }
     }
