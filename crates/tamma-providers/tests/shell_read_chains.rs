@@ -648,10 +648,21 @@ fn a_move_in_the_persons_own_checkout_asks() {
         &["worktree", "add", "-q", "-b", "own", own.to_str().unwrap()],
     );
     let own = tamma_core::paths::canonicalize(&own).unwrap();
+    // A real folder inside it, so the run root is found from there, not walked up to from a
+    // missing path.
+    let own_src = own.join("src");
+    std::fs::create_dir_all(&own_src).unwrap();
     let in_own = ReadPolicy {
         project_root: Some(own.clone()),
         ..edits.clone()
     };
+    // A run in another linked worktree of the same repository still moves without asking.
+    let d = in_own.classify_decision("", "", Some(&run.worktree), &bash("git switch main"));
+    assert_eq!(d.action.primary.action_id, "git.switch.ref");
+    assert!(
+        DecisionModule::with_rules(75).decide(&d).is_proceed(),
+        "a run in its own worktree asked with a linked-worktree project root"
+    );
     for line in [
         "git switch main",
         "git switch -",
@@ -661,7 +672,7 @@ fn a_move_in_the_persons_own_checkout_asks() {
     ] {
         let line = run.fill(line);
         // Rooted at the checkout or at a folder inside it.
-        for root in [own.clone(), own.join("src")] {
+        for root in [own.clone(), own_src.clone()] {
             let d = in_own.classify_decision("", "", Some(&root), &bash(&line));
             let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
             assert!(asks, "{line} in {root:?}: {}", d.action.primary.action_id);
