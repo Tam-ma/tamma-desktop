@@ -3400,8 +3400,8 @@ fn plain_relative_glob(pattern: &str) -> bool {
 /// Whether a pattern can climb out of its folder through `..`: a `..` part, or a folder part
 /// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
 /// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
-/// `.[.]/x`, `.@(.)/x`). Shells, libc and minimatch match `.` and `..` only from a literal
-/// leading `.`. Both readings of `\` are checked: a separator (Windows) and an escape
+/// `.[.]/x`, `.@(.)/x`), or that opens with an extglob group, whose body may hold that `.`
+/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`. Both readings of `\` are checked: a separator (Windows) and an escape
 /// (POSIX, where `.\./x` is `../x`).
 pub(crate) fn climbs_out(pattern: &str) -> bool {
     let unescape = |part: &str| {
@@ -3423,6 +3423,7 @@ pub(crate) fn climbs_out(pattern: &str) -> bool {
                 matches!(
                     p.as_bytes(),
                     [b'.', b'.' | b'?' | b'*' | b'[' | b'@' | b'!' | b'+', ..]
+                        | [b'@' | b'!' | b'+' | b'*' | b'?', b'(', ..]
                 )
             })
     })
