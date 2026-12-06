@@ -433,6 +433,26 @@ impl Workspace {
         .ok_or_else(|| GitError::NotFound(format!("checkpoint for turn {turn_id}")))
     }
 
+    /// How many checkpoints each repository holds (by its Git common dir), including those of
+    /// worktrees whose checkout was removed but whose checkpoints were kept.
+    pub fn checkpoint_counts(&self) -> std::collections::BTreeMap<std::path::PathBuf, u64> {
+        self.read(|m| {
+            let mut out = std::collections::BTreeMap::new();
+            for cp in &m.checkpoints {
+                let repo = m
+                    .worktrees
+                    .iter()
+                    .find(|w| w.worktree_id == cp.worktree_id)
+                    .map(|w| &w.repo_common_dir)
+                    .or_else(|| m.archived_repos.get(&cp.worktree_id));
+                if let Some(repo) = repo {
+                    *out.entry(repo.clone()).or_insert(0) += 1;
+                }
+            }
+            out
+        })
+    }
+
     pub fn checkpoints(&self, worktree_id: &str) -> Vec<TurnCheckpoint> {
         self.read(|m| {
             m.checkpoints
