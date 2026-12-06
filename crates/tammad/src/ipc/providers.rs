@@ -246,10 +246,6 @@ struct EventsParams {
     wait_ms: Option<u64>,
 }
 
-fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HubError> {
-    serde_json::to_value(v).map_err(|e| HubError::internal(e.to_string()))
-}
-
 fn call(
     state: &ServerState,
     hub: &Arc<ProviderHub>,
@@ -309,10 +305,7 @@ fn call(
             // The completion input is written while the approval is still pending, so a
             // failed write leaves the approval to be answered again instead of consuming it.
             let record_answer = |decision: &tamma_providers::driver::ApprovalDecision| {
-                let decision = to_value(decision)?;
-                let decision = decision["decision"]
-                    .as_str()
-                    .ok_or_else(|| HubError::internal("missing tool approval decision"))?;
+                let decision = approval_decision_name(decision);
                 let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(reason) => format!("Tool approval: {decision} — {reason}"),
                     None => format!("Tool approval: {decision}"),
@@ -463,7 +456,7 @@ fn call(
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
             hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
-                .and_then(|h| to_value(&h))
+                .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {
             hub.budget_status(params::<BudgetStatusParams>(raw)?.scope.as_deref())
@@ -663,3 +656,33 @@ mod diagnostics_tests;
 #[cfg(test)]
 #[path = "providers/tests/waiting_work.rs"]
 mod waiting_work_tests;
+
+/// The name a completion input records for a tool approval: the decision's serde tag.
+fn approval_decision_name(decision: &tamma_providers::driver::ApprovalDecision) -> &'static str {
+    use tamma_providers::driver::ApprovalDecision;
+    match decision {
+        ApprovalDecision::AllowOnce => "allow_once",
+        ApprovalDecision::AllowSession => "allow_session",
+        ApprovalDecision::Deny { .. } => "deny",
+    }
+}
+
+#[cfg(test)]
+mod approval_decision_name_tests {
+    use tamma_providers::driver::ApprovalDecision;
+
+    #[test]
+    fn every_decision_records_its_serde_tag() {
+        for d in [
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowSession,
+            ApprovalDecision::deny("no"),
+        ] {
+            let tag = serde_json::to_value(&d).unwrap()["decision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(super::approval_decision_name(&d), tag);
+        }
+    }
+}
