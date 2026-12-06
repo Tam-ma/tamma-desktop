@@ -7,26 +7,27 @@
 //!   allows a write into the run's temp folder or a local run, and refuses a change to project
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
 //! - The agent's question to the person (`agent.ask.person`: Claude's AskUserQuestion) is its
-//!   own kind ([`RouteRule::AgentQuestion`]): not a risk the rules weigh, not always-ask though
-//!   its level is 101, and not unclear, which is only for asks a model judges (tabby 104). The
-//!   Orchestrator is to decide whether a person is needed (follow-up); the person answers
-//!   until then.
+//!   own kind ([`RouteRule::AgentQuestion`], `kind: agent_question`): not a risk the rules
+//!   weigh, not always-ask though its level is 101, and not unclear, which is only for asks a
+//!   model judges (#587). The Orchestrator is to decide whether a person is needed
+//!   (follow-up); the person answers until then.
 //! - **Always-ask** actions (level 101), unknown actions and programs the command map does not
-//!   know go to the person ([`RouteRule::AlwaysAsk`]).
+//!   know go to the person ([`RouteRule::AlwaysAsk`], `kind: always_ask`).
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
-//!   a revision or folder the run does not own) is not clear to the rules
-//!   ([`RouteRule::Unclear`]). The Orchestrator's model is to judge these; until that lands
-//!   they go to the person, recorded as unclear.
+//!   a revision or folder the run does not own) goes to the person
+//!   ([`RouteRule::GuardNeedsPerson`]): these are policy and scope guards, which no model
+//!   judges.
 //!
-//! The clear cases above are settled here, by the rules, with no model call. Remembered
-//! decisions are not consulted yet. When they are, they come after the guard rules, so a
-//! remembered decision never answers an always-ask action or an unclear ask.
+//! Every routing records its `rule`; the two kinds above also record their `kind`, the
+//! contract #587 extends. The cases above are settled here, by the rules, with no model call.
+//! Remembered decisions are not consulted yet. When they are, they come after the guard rules,
+//! so a remembered decision never answers an always-ask action.
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
 use tamma_decide::decision::{
-    AskedBy, AuditEvent, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
+    AskedBy, AuditEvent, ReasonCode, RouteKind, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
 };
 
 /// One agent ask, as the rules left it: an escalation.
@@ -80,6 +81,11 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         guard,
         answer,
         asked_by: ask.asked_by.clone(),
+        kind: match rule {
+            RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
+            RouteRule::AgentQuestion => Some(RouteKind::AgentQuestion),
+            RouteRule::ReadOnlyStep | RouteRule::AboveDial | RouteRule::GuardNeedsPerson => None,
+        },
     };
     if ask.rules.action_id == ASK_PERSON_ACTION {
         return routing(RouteTo::Person, RouteRule::AgentQuestion, None);
@@ -100,5 +106,5 @@ pub fn route(ask: &Ask<'_>) -> Routing {
             return routing(RouteTo::Orchestrator, RouteRule::ReadOnlyStep, Some(answer));
         }
     }
-    routing(RouteTo::Person, RouteRule::Unclear, None)
+    routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
 }

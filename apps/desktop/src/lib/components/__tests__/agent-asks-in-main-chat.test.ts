@@ -153,6 +153,17 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يستطع Tamma حسم هذا بقواعده، لذا يسألك");
   });
 
+  it("an ask a project or scope rule sends to the person says so, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("a project or scope rule says to ask you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("قاعدة في المشروع أو نطاقه تطلب سؤالك");
+  });
+
   it("the agent's own question says so, in English and Arabic", () => {
     daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "agent_question" }), projectId: "p", subThreadId: "wf:verify" }];
     render(Approvals, { props: { projectId: "p" } });

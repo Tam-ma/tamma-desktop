@@ -4010,6 +4010,14 @@
       "file": "crates/tamma-providers/src/turns/store_writer.rs",
       "function": "open",
       "kind": "fs_write",
+      "site": ".and_then(|(temp, file)| std::fs::rename(&temp, path).map(|()| file))"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns/store_writer.rs",
+      "function": "open",
+      "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
     },
     {
@@ -4032,7 +4040,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/turns/store_writer.rs",
-      "function": "rewrite",
+      "function": "temp_for",
       "kind": "fs_write",
       "site": "let mut options = std::fs::OpenOptions::new();"
     },
@@ -4040,9 +4048,17 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/turns/store_writer.rs",
-      "function": "rewrite",
+      "function": "temp_for",
       "kind": "fs_write",
-      "site": "std::fs::rename(&temp, path)"
+      "site": "match std::fs::remove_file(&temp) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns/store_writer.rs",
+      "function": "tidy_with",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&temp, &j.path)?;"
     },
     {
       "count": 1,

@@ -981,6 +981,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.askedBy.currentStep": "طلب {agent} ذلك في الخطوة الحالية",
   "approval.route.above_dial": "أعلى من مستوى الاستقلالية لديك، لذا يسألك Tamma",
   "approval.route.always_ask": "هذا الإجراء يسألك دائمًا",
+  "approval.route.guard_needs_person": "قاعدة في المشروع أو نطاقه تطلب سؤالك",
   "approval.route.unclear": "لم يستطع Tamma حسم هذا بقواعده، لذا يسألك",
   "approval.route.agent_question": "الوكيل يطرح عليك سؤالًا",
   "dock.waitingOnOrchestrator": "{agent} بانتظار Tamma ({tool})",

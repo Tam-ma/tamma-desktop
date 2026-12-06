@@ -1243,9 +1243,8 @@ pub enum RouteRule {
     AlwaysAsk,
     /// At or below the dial, a guard other than the read-only step fired (a changed project
     /// check, a policy that names the person, a revision or folder the run does not own): the
-    /// rules cannot settle it. The Orchestrator's model is to judge these (a follow-up); until
-    /// it does, the person answers.
-    Unclear,
+    /// person answers. The model is not asked: these are policy and scope guards.
+    GuardNeedsPerson,
     /// The agent's own question (`agent.ask.person`: Claude's AskUserQuestion). Not a risk
     /// the rules weigh, nor one a model judged. The owner's rule: the agent asks the
     /// Orchestrator, which decides whether a person is needed and asks in the main chat (a
@@ -1278,10 +1277,10 @@ pub struct AskedBy {
 /// The Orchestrator's routing of one agent ask: who answers, the rule that bound it, and the
 /// guard (the rules' own reason code) that made the request an ask.
 ///
-/// Serialized with the rule twice: as `rule`, which the desktop reads, and as `kind`, the name
-/// the routing kind has in the supervisor's ruling and in #587 (`routing.kind`). Both come from
-/// the one field, so they never disagree.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Every ask records its `rule`; an ask of a kind the router tells apart by what it is (not by
+/// its level) also records its `kind` ([`RouteKind`]). The same shape as #587, which adds the
+/// model's `judge` record and more kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Routing {
     pub to: RouteTo,
@@ -1291,31 +1290,21 @@ pub struct Routing {
     pub answer: Option<OrchestratorAnswer>,
     #[serde(default)]
     pub asked_by: AskedBy,
+    /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
+    /// rather than by level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RouteKind>,
 }
 
-impl Serialize for Routing {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Written<'a> {
-            to: RouteTo,
-            rule: RouteRule,
-            kind: RouteRule,
-            guard: ReasonCode,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            answer: Option<OrchestratorAnswer>,
-            asked_by: &'a AskedBy,
-        }
-        Written {
-            to: self.to,
-            rule: self.rule,
-            kind: self.rule,
-            guard: self.guard,
-            answer: self.answer,
-            asked_by: &self.asked_by,
-        }
-        .serialize(serializer)
-    }
+/// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
+/// ruling). This branch builds two; #587 adds `unclear` and `unseeable_value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers.
+    AlwaysAsk,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]).
+    AgentQuestion,
 }
 
 /// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
@@ -1617,15 +1606,16 @@ mod audit_sink;
 mod routing_tests {
     use super::*;
 
-    /// `routing.kind` is the rule, for every rule, and a written routing reads back the same.
+    /// `routing.kind` is written as recorded (the router sets it for the kinds it tells apart;
+    /// the other rules carry none), and a written routing reads back the same.
     #[test]
     fn a_routing_is_written_with_its_kind_and_reads_back() {
-        for rule in [
-            RouteRule::ReadOnlyStep,
-            RouteRule::AboveDial,
-            RouteRule::AlwaysAsk,
-            RouteRule::Unclear,
-            RouteRule::AgentQuestion,
+        for (rule, kind) in [
+            (RouteRule::ReadOnlyStep, None),
+            (RouteRule::AboveDial, None),
+            (RouteRule::GuardNeedsPerson, None),
+            (RouteRule::AlwaysAsk, Some(RouteKind::AlwaysAsk)),
+            (RouteRule::AgentQuestion, Some(RouteKind::AgentQuestion)),
         ] {
             let routing = Routing {
                 to: RouteTo::Person,
@@ -1633,9 +1623,14 @@ mod routing_tests {
                 guard: ReasonCode::AlwaysHuman,
                 answer: None,
                 asked_by: AskedBy::default(),
+                kind,
             };
             let written = serde_json::to_value(&routing).unwrap();
-            assert_eq!(written["kind"], written["rule"], "{written}");
+            assert_eq!(
+                written.get("kind").cloned(),
+                kind.map(|k| serde_json::to_value(k).unwrap()),
+                "{written}"
+            );
             assert_eq!(written["rule"], serde_json::to_value(rule).unwrap());
             assert!(written.get("answer").is_none(), "{written}");
             let read: Routing = serde_json::from_value(written).unwrap();

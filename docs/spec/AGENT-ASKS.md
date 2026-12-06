@@ -8,19 +8,26 @@ Orchestrator either way.
 
 Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 `LiveTurn::approval` in `crates/tamma-providers/src/turns.rs`. Types (`Routing`, `RouteRule`,
-`RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
+`RouteKind`, `RouteTo`, `AskedBy`, `OrchestratorAnswer`) are in `crates/tamma-decide/src/decision/mod.rs`.
 
 ## The rules
 
 `route` checks these in order. The first that applies decides.
 
-| order | rule (`routing.rule`) | when | who answers |
-|---|---|---|---|
-| 0 | `agent_question` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the Orchestrator decides whether a person is needed (follow-up); the person until then |
-| 1 | `always_ask` | level 101, or the guard is `always_human`, `unknown_action` or `action_missing` | the person |
-| 2 | `above_dial` | the action's level is above the dial | the person |
-| 3 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 4 | `unclear` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the Orchestrator's model (follow-up); the person until then |
+| order | rule (`routing.rule`) | kind (`routing.kind`) | when | who answers |
+|---|---|---|---|---|
+| 0 | `agent_question` | `agent_question` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the Orchestrator decides whether a person is needed (follow-up); the person until then |
+| 1 | `always_ask` | `always_ask` | level 101, or the guard is `always_human`, `unknown_action` or `action_missing` | the person |
+| 2 | `above_dial` | none | the action's level is above the dial | the person |
+| 3 | `read_only_step` | none | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
+| 4 | `guard_needs_person` | none | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the person |
+
+Every routing records its `rule`. `kind` is written only for the kinds the router tells apart by
+what an ask is rather than by its level; the other rules have no `kind` field. This is #587's
+contract: #587 adds the kinds `unclear` and `unseeable_value` (and the rule `unclear` for asks
+the rules could not read), and `routing.judge`, the record of how the Orchestrator's model judged
+an unclear ask. Neither is written by this branch. The desktop already reads and labels
+`unclear`.
 
 Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for
 the person, but it is not a risk the rules weigh, so it is not always-ask; and `unclear` is only
@@ -41,14 +48,13 @@ Rule 3 is the only rule that answers today. The Orchestrator:
 
 Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
 remembered decision may answer an ask above the dial, but never an always-ask action or an ask
-the rules cannot settle (`unclear`).
+a guard sends to the person (`guard_needs_person`).
 
-Rules 1 to 3 are the clear cases: the decision engine settles them, with no model call, within the
-100 ms budget. Rule 4 is the unclear case: a guard fired that is not about the step being
-read-only, and the rules cannot tell whether it matters. The owner's rule (2026-12-06) is that the
-Orchestrator's model judges these, as automation: it answers, or decides a person is needed and
-asks in the main chat. That path is a follow-up. Until it lands, an unclear ask goes to the person,
-and its audit says `rule: unclear`, so every one is on record as the model path's.
+Rules 1 to 4 are settled by the decision engine, with no model call, within the 100 ms budget.
+Rule 4 is a policy or scope guard (a changed project check, a policy that names the person, a
+revision or folder the run does not own): the person answers, and no model is asked (the
+shepherd's call on #578, the same rule as #587's `guard_needs_person`). Asks the rules could
+not read at all are #587's `unclear`, which the Orchestrator's model judges.
 
 ## No delay under the threshold
 
@@ -62,8 +68,8 @@ below, is the supervisor's option-A ruling on #578, not the owner's. So:
    the turn's approval path. No model is asked: neither the fast-decisions point (P4) nor its
    acting decider. Nothing waits on the Orchestrator's session, another turn or another open
    ask. The dispatch recheck below is a local path check, inside the same budget.
-3. The model may still review what the rules do not allow (above the dial). The unclear case
-   (rule 4) is for the Orchestrator's model, a follow-up.
+3. The model may still review what the rules do not allow (above the dial). Asks the rules
+   could not read (`unclear`) are for the Orchestrator's model, with #587.
 
 Every automatic answer's audit carries `delayMs`: the time from the request reaching the turn
 to the answer. The read-only summary carries the slowest of the calls it batches. A delay over

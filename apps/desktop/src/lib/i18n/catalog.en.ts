@@ -936,6 +936,7 @@ export const en = {
   "approval.askedBy.currentStep": "{agent} asked in the current step",
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
+  "approval.route.guard_needs_person": "a project or scope rule says to ask you",
   "approval.route.unclear": "Tamma could not settle this by its rules, so it asks you",
   "approval.route.agent_question": "the agent asks you a question",
   "dock.waitingOnOrchestrator": "{agent} is waiting on Tamma ({tool})",

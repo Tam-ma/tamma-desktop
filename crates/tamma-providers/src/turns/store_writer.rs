@@ -13,14 +13,16 @@
 //!   is recognised when it is replayed.
 //! - **The journal stays small and whole.** A line cut short (a kill or a full disk mid-write)
 //!   is skipped, and every line starts on a line of its own. The file is rewritten atomically
-//!   (a temporary file, fsync, rename) when it is opened and whenever its finished lines
-//!   outweigh the open ones, and emptied once nothing is open.
+//!   (a temporary file, fsync, rename) when it is opened and, on the writer thread, whenever
+//!   its finished lines outweigh the open ones; it is emptied once nothing is open. An answer
+//!   only ever appends a line: it never waits on an fsync or a rewrite.
 //! - **A failed append is retried** with bounded backoff. One that still fails stays queued and is
 //!   retried while the daemon runs; [`StoreWriter::pending`] and the failure hook report it. A
 //!   store or a failure hook that panics does not end the writer.
-//! - **A flush is bounded.** Once a flush waits, each record is tried once, with no backoff.
-//!   Past [`FLUSH_DEADLINE`], the first failure ends it: what is left stays in the journal for
-//!   the next start. A store that keeps taking records is not cut off.
+//! - **A flush is bounded.** Once a flush waits, each record is tried once, with no backoff,
+//!   until [`FLUSH_DEADLINE`]; the caller waits a little longer at most, even for an append that
+//!   hangs. What is left stays in the journal: the writer keeps trying it, and the next start
+//!   replays it.
 //! - A journal that cannot be written does not hold up the answer (the owner's rule: a known
 //!   action under the dial is never delayed); the failure hook and [`StoreWriter::journal_trouble`]
 //!   say that a kill could now lose a record.
@@ -31,6 +33,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,12 +44,16 @@ use tamma_core::CommandId;
 
 use crate::events::ProviderEvent;
 
-/// How long a flush tries the records in front of it before a failure leaves the rest to the
+/// How long a flush tries the records in front of it before it leaves the rest to the
 /// journal.
 pub const FLUSH_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Finished lines a journal holds before it may be rewritten without them (bytes).
 const COMPACT_AT: usize = 8 * 1024;
+
+/// How many finished running records the journal remembers (to drop one journaled late); past
+/// it, the oldest is forgotten. A late running record comes within a turn's last moments.
+const FINISHED_KEPT: usize = 1024;
 
 /// One record for the store, as the journal keeps it: what the store keeps, nothing more.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,13 +124,20 @@ impl Default for Retry {
 
 /// The journal: records written before their answer, and which are in the store.
 ///
-/// One JSON line per record (`{"s":<seq>,"i":<receipt>,"r":<record>}`) and per record stored
-/// (`{"d":<seq>}`). The file is the owner's only.
+/// One JSON line per record (`{"s":<seq>,"i":<receipt>,"r":<record>}`, with `"x":<seq>` when it
+/// replaces a running record) and per record stored (`{"d":<seq>}`). The file is the owner's
+/// only.
+///
+/// The answering threads only append plain lines to it. Rewriting it (a temporary file,
+/// fsync, rename) happens when it is opened and on the writer thread, never on an answer's way.
 #[derive(Debug)]
 pub struct Journal {
     file: Mutex<JournalFile>,
     /// What a previous run journaled and never stored, for the writer to store first.
     leftovers: Mutex<Vec<(u64, StoreRecord)>>,
+    /// Why opening could not tidy the file (it is still used as it was), for the writer to
+    /// report.
+    trouble: Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -137,7 +151,18 @@ struct JournalFile {
     live: usize,
     dead: usize,
     /// A turn's running record kept only in the journal (a read-only summary), by its key.
-    provisional: HashMap<String, u64>,
+    provisional: HashMap<String, Running>,
+    /// The keys marked [`Running::Finished`], oldest first, at most [`FINISHED_KEPT`].
+    finished: VecDeque<String>,
+}
+
+/// The running record under one key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Running {
+    /// Its line, and its rank (a running count: a lower one never replaces a higher one).
+    At { seq: u64, rank: u64 },
+    /// Its final record was sent: a running record journaled late is not kept.
+    Finished,
 }
 
 #[derive(Deserialize)]
@@ -149,14 +174,19 @@ struct Line {
     #[serde(default)]
     r: Option<StoreRecord>,
     #[serde(default)]
+    x: Option<u64>,
+    #[serde(default)]
     d: Option<u64>,
 }
 
-fn entry_line(seq: u64, receipt: CommandId, record: &StoreRecord) -> Vec<u8> {
+fn entry_line(seq: u64, receipt: CommandId, record: &StoreRecord, replaces: Option<u64>) -> Vec<u8> {
     let mut line = Map::new();
     line.insert("s".into(), Value::from(seq));
     line.insert("i".into(), Value::String(receipt.to_string()));
     line.insert("r".into(), record.to_value());
+    if let Some(replaced) = replaces {
+        line.insert("x".into(), Value::from(replaced));
+    }
     let mut bytes = Value::Object(line).to_string().into_bytes();
     bytes.push(b'\n');
     bytes
@@ -197,28 +227,45 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Replaces `path` with `lines`, atomically: a temporary file beside it, fsynced, renamed over.
-fn rewrite<'a>(path: &Path, lines: impl Iterator<Item = &'a Vec<u8>>) -> std::io::Result<()> {
+/// The temporary file a rewrite of `path` writes, opened (new, owner-only) for appending.
+fn temp_for(path: &Path) -> std::io::Result<(PathBuf, File)> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".tmp");
     let temp = path.with_file_name(name);
+    match std::fs::remove_file(&temp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
+    let file = options.open(&temp)?;
+    Ok((temp, file))
+}
+
+/// Writes `lines` to a new temporary file beside `path` and fsyncs it.
+fn write_temp<'a>(
+    path: &Path,
+    lines: impl Iterator<Item = &'a Vec<u8>>,
+) -> std::io::Result<(PathBuf, File)> {
+    let (temp, mut file) = temp_for(path)?;
     for line in lines {
         file.write_all(line)?;
     }
     file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path)
+    Ok((temp, file))
 }
 
 impl Journal {
     /// Opens the journal at `path` (made owner-only), returning the records a previous run
     /// journaled and never stored, in order. They stay in the journal until the writer has
-    /// stored them; the file is rewritten (atomically) without the lines that are done.
+    /// stored them. The file is rewritten (atomically) without the lines that are done; when
+    /// that fails, the records are still returned and replayed, the file is appended to as it
+    /// is, and the writer reports why.
+    ///
+    /// The records are returned (not just counted) so a caller, and the tests, can see what
+    /// will be replayed; the writer replays its own copies, which carry their receipts.
     pub fn open(path: &Path) -> std::io::Result<(Self, Vec<StoreRecord>)> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -242,12 +289,16 @@ impl Journal {
                             s: Some(s),
                             r: Some(r),
                             i,
+                            x,
                             ..
                         } => {
                             next = next.max(s + 1);
                             let receipt = i
                                 .and_then(|i| CommandId::parse(&i).ok())
                                 .unwrap_or_else(|| derived_receipt(s, &r));
+                            if let Some(replaced) = x {
+                                left.remove(&replaced);
+                            }
                             left.insert(s, (receipt, r));
                         }
                         Line { d: Some(d), .. } => {
@@ -263,10 +314,22 @@ impl Journal {
         }
         let open: BTreeMap<u64, Vec<u8>> = left
             .iter()
-            .map(|(s, (receipt, r))| (*s, entry_line(*s, *receipt, r)))
+            .map(|(s, (receipt, r))| (*s, entry_line(*s, *receipt, r, None)))
             .collect();
-        rewrite(path, open.values())?;
-        let file = open_append(path)?;
+        let (file, trouble) = match write_temp(path, open.values())
+            .and_then(|(temp, file)| std::fs::rename(&temp, path).map(|()| file))
+        {
+            Ok(file) => {
+                restrict(path, false)?;
+                (file, None)
+            }
+            Err(e) => (
+                open_append(path)?,
+                Some(format!(
+                    "could not rewrite the approval journal ({e}); it is used as it was"
+                )),
+            ),
+        };
         let live = open.values().map(Vec::len).sum();
         let given: Vec<StoreRecord> = left.values().map(|(_, r)| r.clone()).collect();
         let leftovers = left
@@ -286,8 +349,10 @@ impl Journal {
                     live,
                     dead: 0,
                     provisional: HashMap::new(),
+                    finished: VecDeque::new(),
                 }),
                 leftovers: Mutex::new(leftovers),
+                trouble: Mutex::new(trouble),
             },
             given,
         ))
@@ -299,30 +364,61 @@ impl Journal {
 
     /// Journals `record` under `receipt` before it is answered; its sequence number.
     fn add(&self, receipt: CommandId, record: &StoreRecord) -> Result<u64, String> {
-        self.lock().add(receipt, record)
+        self.lock().add(receipt, record, None)
     }
 
-    /// Journals `record` as the running record under `key`, in place of the one before it.
-    fn provisional(
+    /// Journals `record` under `receipt`, replacing the running record under `key` in the same
+    /// line: a kill after it replays the record, never both.
+    fn add_replacing(
         &self,
         key: &str,
         receipt: CommandId,
         record: &StoreRecord,
+    ) -> Result<u64, String> {
+        let mut j = self.lock();
+        let replaced = match j.provisional.get(key) {
+            Some(Running::At { seq, .. }) => Some(*seq),
+            _ => None,
+        };
+        let seq = j.add(receipt, record, replaced)?;
+        if j.provisional.insert(key.to_owned(), Running::Finished) != Some(Running::Finished) {
+            j.finished.push_back(key.to_owned());
+            if j.finished.len() > FINISHED_KEPT {
+                if let Some(oldest) = j.finished.pop_front() {
+                    j.provisional.remove(&oldest);
+                }
+            }
+        }
+        if let Some(old) = replaced {
+            j.forget(old);
+        }
+        Ok(seq)
+    }
+
+    /// Journals `record` as the running record under `key`, in place of the one before it,
+    /// unless the one before has a higher `rank` or the final record was sent (it was
+    /// journaled late).
+    fn provisional(
+        &self,
+        key: &str,
+        rank: u64,
+        receipt: CommandId,
+        record: &StoreRecord,
     ) -> Result<(), String> {
         let mut j = self.lock();
-        let seq = j.add(receipt, record)?;
-        if let Some(old) = j.provisional.insert(key.to_owned(), seq) {
+        let before = j.provisional.get(key).copied();
+        match before {
+            Some(Running::Finished) => return Ok(()),
+            Some(Running::At { rank: held, .. }) if held > rank => return Ok(()),
+            _ => {}
+        }
+        let seq = j.add(receipt, record, None)?;
+        j.provisional
+            .insert(key.to_owned(), Running::At { seq, rank });
+        if let Some(Running::At { seq: old, .. }) = before {
             j.retire(old);
         }
         Ok(())
-    }
-
-    /// The running record under `key` is no longer needed (its final record was journaled).
-    fn settle(&self, key: &str) {
-        let mut j = self.lock();
-        if let Some(seq) = j.provisional.remove(key) {
-            j.retire(seq);
-        }
     }
 
     /// `seq` is in the store.
@@ -332,6 +428,60 @@ impl Journal {
 
     fn take_leftovers(&self) -> Vec<(u64, StoreRecord)> {
         std::mem::take(&mut *self.leftovers.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn take_trouble(&self) -> Option<String> {
+        self.trouble
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// Empties the file once nothing is open, or rewrites it without the finished lines once
+    /// they outweigh the open ones. Runs on the writer thread. The temporary file is written
+    /// and fsynced outside the lock; the lock is held only to copy the lines appended since,
+    /// rename and switch to the new file.
+    fn tidy(&self) -> std::io::Result<()> {
+        self.tidy_with(|| {})
+    }
+
+    /// [`Self::tidy`], running `meanwhile` while the new file is written (the tests journal a
+    /// record there).
+    fn tidy_with(&self, meanwhile: impl FnOnce()) -> std::io::Result<()> {
+        let (lines, mark, path) = {
+            let mut j = self.lock();
+            if j.open.is_empty() {
+                if j.dead > 0 {
+                    j.file.set_len(0)?;
+                    j.dead = 0;
+                }
+                return Ok(());
+            }
+            if j.dead < COMPACT_AT || j.dead <= j.live {
+                return Ok(());
+            }
+            let lines: Vec<Vec<u8>> = j.open.values().cloned().collect();
+            (lines, j.file.metadata()?.len(), j.path.clone())
+        };
+        let (temp, mut file) = write_temp(&path, lines.iter())?;
+        let mut written: usize = lines.iter().map(Vec::len).sum();
+        meanwhile();
+        let mut j = self.lock();
+        let now = j.file.metadata()?.len();
+        if now > mark {
+            use std::io::{Read as _, Seek as _};
+            let mut since = vec![b'\n'];
+            let mut old = File::open(&j.path)?;
+            old.seek(std::io::SeekFrom::Start(mark))?;
+            old.take(now - mark).read_to_end(&mut since)?;
+            file.write_all(&since)?;
+            written += since.len();
+        }
+        std::fs::rename(&temp, &j.path)?;
+        j.file = file;
+        // The new file holds the open lines and whatever was finished since the snapshot.
+        j.dead = written.saturating_sub(j.live);
+        Ok(())
     }
 
     /// Journals `record` with a fresh receipt (tests).
@@ -352,8 +502,10 @@ impl Journal {
                 live: 0,
                 dead: 0,
                 provisional: HashMap::new(),
+                finished: VecDeque::new(),
             }),
             leftovers: Mutex::default(),
+            trouble: Mutex::default(),
         }
     }
 }
@@ -367,34 +519,35 @@ impl JournalFile {
         self.file.write_all(&bytes)
     }
 
-    fn add(&mut self, receipt: CommandId, record: &StoreRecord) -> Result<u64, String> {
+    fn add(
+        &mut self,
+        receipt: CommandId,
+        record: &StoreRecord,
+        replaces: Option<u64>,
+    ) -> Result<u64, String> {
         let seq = self.next;
         self.next += 1;
-        let line = entry_line(seq, receipt, record);
+        let line = entry_line(seq, receipt, record, replaces);
         self.write(&line).map_err(|e| e.to_string())?;
         self.live += line.len();
         self.open.insert(seq, line);
         Ok(seq)
     }
 
-    /// `seq` is no longer needed. Once nothing is open the file is emptied; once the finished
-    /// lines outweigh the open ones it is rewritten without them.
+    /// `seq` is no longer open; nothing is written (a line already says so).
+    fn forget(&mut self, seq: u64) {
+        if let Some(line) = self.open.remove(&seq) {
+            self.live -= line.len();
+            self.dead += line.len();
+        }
+    }
+
+    /// `seq` is no longer needed: a plain line says so. The writer thread tidies the file.
     fn retire(&mut self, seq: u64) {
-        let Some(line) = self.open.remove(&seq) else {
-            return;
-        };
-        self.live -= line.len();
-        self.dead += line.len();
-        self.provisional.retain(|_, s| *s != seq);
-        if self.open.is_empty() {
-            match self.file.set_len(0) {
-                Ok(()) => self.dead = 0,
-                Err(e) => {
-                    tracing::warn!(error = %e, path = %self.path.display(), "could not empty the approval journal")
-                }
-            }
+        if !self.open.contains_key(&seq) {
             return;
         }
+        self.forget(seq);
         let done = done_line(seq);
         match self.write(&done) {
             Ok(()) => self.dead += done.len() + 1,
@@ -403,19 +556,6 @@ impl JournalFile {
                 tracing::warn!(error = %e, path = %self.path.display(), "could not mark a record done in the approval journal")
             }
         }
-        if self.dead >= COMPACT_AT && self.dead > self.live {
-            if let Err(e) = self.compact() {
-                tracing::warn!(error = %e, path = %self.path.display(), "could not compact the approval journal");
-            }
-        }
-    }
-
-    /// Rewrites the file with the open lines only.
-    fn compact(&mut self) -> std::io::Result<()> {
-        rewrite(&self.path, self.open.values())?;
-        self.file = open_append(&self.path)?;
-        self.dead = 0;
-        Ok(())
     }
 }
 
@@ -442,8 +582,9 @@ enum Write {
     Record(Entry),
     /// The journal could not be written: told to the failure hook.
     JournalFailed(String),
-    /// Answered, once every record sent before it has been tried, with how many still wait.
-    Flush(mpsc::Sender<usize>),
+    /// Answered once every record sent before it has been tried (the caller stops waiting at
+    /// its deadline).
+    Flush(mpsc::Sender<()>),
 }
 
 /// Writes records to the store on a thread of its own, after their answers.
@@ -451,6 +592,8 @@ pub struct StoreWriter {
     tx: Mutex<mpsc::Sender<Write>>,
     journal: Option<Arc<Journal>>,
     pending: Arc<Mutex<usize>>,
+    /// Records sent (or left by a previous run) and not yet in the store.
+    unstored: Arc<AtomicUsize>,
     journal_trouble: Mutex<Option<String>>,
 }
 
@@ -461,6 +604,10 @@ impl std::fmt::Debug for StoreWriter {
             .finish_non_exhaustive()
     }
 }
+
+/// How much longer than [`FLUSH_DEADLINE`] a flush waits for the writer to answer: the attempt
+/// it is in when the deadline passes may end within it; one that does not is not waited for.
+const FLUSH_MARGIN: Duration = Duration::from_millis(500);
 
 impl StoreWriter {
     /// Starts the writer thread for `append`. With a journal, each record is journaled before
@@ -474,7 +621,9 @@ impl StoreWriter {
     ) -> Self {
         let (tx, rx) = mpsc::channel::<Write>();
         let journal = journal.map(Arc::new);
+        let unstored = Arc::new(AtomicUsize::new(0));
         for (seq, record) in journal.iter().flat_map(|j| j.take_leftovers()) {
+            unstored.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(Write::Record(Entry {
                 seq: Some(seq),
                 record,
@@ -490,16 +639,21 @@ impl StoreWriter {
             retry,
             on_failure,
             pending: pending.clone(),
-            deadline: None,
-            flush_failed: false,
+            unstored: unstored.clone(),
+            flushing: false,
         };
         std::thread::spawn(move || worker.run());
-        Self {
+        let writer = Self {
             tx: Mutex::new(tx),
             journal,
             pending,
+            unstored,
             journal_trouble: Mutex::default(),
+        };
+        if let Some(error) = writer.journal.as_ref().and_then(|j| j.take_trouble()) {
+            writer.trouble(error);
         }
+        writer
     }
 
     fn post(&self, write: Write) {
@@ -510,15 +664,39 @@ impl StoreWriter {
             .send(write);
     }
 
-    /// The journal could not be written: kept for the health check until the daemon restarts,
-    /// and told to the failure hook.
+    /// The journal could not be written (or tidied when opened): kept for the health check
+    /// until the daemon restarts, and told to the failure hook.
     fn trouble(&self, error: String) {
-        tracing::error!(%error, "the approval journal could not be written; a process kill could lose a record");
+        tracing::error!(%error, "the approval journal is in trouble; a process kill could lose a record");
         *self
             .journal_trouble
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
         self.post(Write::JournalFailed(error));
+    }
+
+    /// Journals `record`, replacing the running record under `replacing` in the same line,
+    /// and queues it.
+    fn journal_and_post(&self, mut record: StoreRecord, replacing: Option<&str>) {
+        let receipt = *record.receipt.get_or_insert_with(CommandId::generate);
+        let seq = match &self.journal {
+            Some(journal) => {
+                let added = match replacing {
+                    Some(key) => journal.add_replacing(key, receipt, &record),
+                    None => journal.add(receipt, &record),
+                };
+                match added {
+                    Ok(seq) => Some(seq),
+                    Err(error) => {
+                        self.trouble(error);
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        self.unstored.fetch_add(1, Ordering::SeqCst);
+        self.post(Write::Record(Entry { seq, record }));
     }
 
     /// Journals `event` and queues it; it does not wait for the store.
@@ -527,55 +705,39 @@ impl StoreWriter {
     }
 
     /// [`Self::send`] for a record already in the journal's form.
-    pub fn send_record(&self, mut record: StoreRecord) {
-        let receipt = *record.receipt.get_or_insert_with(CommandId::generate);
-        let seq = match &self.journal {
-            Some(journal) => match journal.add(receipt, &record) {
-                Ok(seq) => Some(seq),
-                Err(error) => {
-                    self.trouble(error);
-                    None
-                }
-            },
-            None => None,
-        };
-        self.post(Write::Record(Entry { seq, record }));
+    pub fn send_record(&self, record: StoreRecord) {
+        self.journal_and_post(record, None);
     }
 
-    /// Journals `event` as the running record under `key`, replacing the one before: it is
-    /// stored only if the process ends before [`Self::settle`] (a turn's read-only summary,
-    /// which is stored when the turn finishes). Without a journal it does nothing.
-    pub fn provisional(&self, key: &str, event: ProviderEvent) {
+    /// Journals `event` as the running record under `key`, replacing the one before unless
+    /// that one's `rank` is higher (it was journaled late): it is stored only if the process
+    /// ends before [`Self::send_final`] (a turn's read-only summary, which is stored when the
+    /// turn finishes). Without a journal it does nothing.
+    pub fn provisional(&self, key: &str, rank: u64, event: ProviderEvent) {
         if let Some(journal) = &self.journal {
             let record = StoreRecord::from(event);
-            if let Err(error) = journal.provisional(key, CommandId::generate(), &record) {
+            if let Err(error) = journal.provisional(key, rank, CommandId::generate(), &record) {
                 self.trouble(error);
             }
         }
     }
 
-    /// The running record under `key` is no longer needed: its final record was sent.
-    pub fn settle(&self, key: &str) {
-        if let Some(journal) = &self.journal {
-            journal.settle(key);
-        }
+    /// [`Self::send`] for the final record of the running record under `key`: one journal
+    /// line holds it and retires the running one, and a running record journaled after it is
+    /// not kept.
+    pub fn send_final(&self, key: &str, event: ProviderEvent) {
+        self.journal_and_post(StoreRecord::from(event), Some(key));
     }
 
     /// Waits until every record sent before has been tried, for at most about
-    /// [`FLUSH_DEADLINE`]; how many still wait for the store (they stay in the journal).
+    /// [`FLUSH_DEADLINE`] (an attempt that hangs is not waited for); how many are not yet in
+    /// the store (they stay in the journal, and the writer keeps trying them).
     pub fn flush(&self) -> usize {
         let (done, tried) = mpsc::channel();
-        let sent = self
-            .tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .send(Write::Flush(done))
-            .is_ok();
-        if sent {
-            tried.recv().unwrap_or(0)
-        } else {
-            0
-        }
+        self.post(Write::Flush(done));
+        // Answered, past the deadline, or the writer has ended: either way, count what is left.
+        let _ = tried.recv_timeout(FLUSH_DEADLINE + FLUSH_MARGIN);
+        self.unstored.load(Ordering::SeqCst)
     }
 
     /// How many records failed and wait to be tried again.
@@ -583,7 +745,7 @@ impl StoreWriter {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Why a journal write failed, once one has (until the daemon restarts).
+    /// Why the journal was in trouble, once it has been (until the daemon restarts).
     pub fn journal_trouble(&self) -> Option<String> {
         self.journal_trouble
             .lock()
@@ -603,10 +765,10 @@ struct Worker {
     retry: Retry,
     on_failure: StoreFailure,
     pending: Arc<Mutex<usize>>,
-    /// Set once a flush waits: until it is answered each record is tried once, with no backoff.
-    deadline: Option<Instant>,
-    /// An attempt failed while a flush waited: past the deadline, no more are made.
-    flush_failed: bool,
+    unstored: Arc<AtomicUsize>,
+    /// A flush waits: until it is answered each record is tried once, with no backoff. The
+    /// caller stops waiting at its deadline (and a little after), whatever the writer is doing.
+    flushing: bool,
 }
 
 impl Worker {
@@ -635,55 +797,49 @@ impl Worker {
                 Write::JournalFailed(error) => self.report(&error),
                 Write::Flush(done) => {
                     self.retry_failed();
-                    let waiting = self.failed.len();
+                    let waiting = self.unstored.load(Ordering::SeqCst);
                     if waiting > 0 {
                         tracing::warn!(
                             waiting,
                             "records not yet in the store are left in the approval journal"
                         );
                     }
-                    let _ = done.send(waiting);
-                    if !self.inbox.iter().any(|w| matches!(w, Write::Flush(_))) {
-                        self.deadline = None;
-                        self.flush_failed = false;
-                    }
+                    let _ = done.send(());
+                    self.flushing = self.inbox.iter().any(|w| matches!(w, Write::Flush(_)));
                 }
             }
         }
     }
 
-    /// Queues `write`; a flush starts the deadline.
+    /// Queues `write`; a flush makes the writer skip backoff until it is answered.
     fn take(&mut self, write: Write) {
-        if matches!(write, Write::Flush(_)) && self.deadline.is_none() {
-            self.deadline = Some(Instant::now() + FLUSH_DEADLINE);
+        if matches!(write, Write::Flush(_)) {
+            self.flushing = true;
         }
         self.inbox.push_back(write);
     }
 
-    /// A flush waits, its deadline has passed and the store has failed during it: no more
-    /// attempts until it is answered.
-    fn giving_up(&self) -> bool {
-        self.flush_failed && self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
     fn attempt(&mut self, record: &StoreRecord) -> Result<(), String> {
-        let result = match catch_unwind(AssertUnwindSafe(|| (self.append)(record))) {
+        match catch_unwind(AssertUnwindSafe(|| (self.append)(record))) {
             Ok(result) => result,
             Err(panic) => Err(panic
                 .downcast_ref::<&str>()
                 .map(|s| (*s).to_owned())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "the store panicked".to_owned())),
-        };
-        if result.is_err() && self.deadline.is_some() {
-            self.flush_failed = true;
         }
-        result
     }
 
+    /// The record is in the store: marked done in the journal, which is tidied if it needs it.
     fn stored(&self, seq: Option<u64>) {
-        if let (Some(seq), Some(journal)) = (seq, self.journal.as_ref()) {
-            journal.done(seq);
+        self.unstored.fetch_sub(1, Ordering::SeqCst);
+        if let Some(journal) = self.journal.as_ref() {
+            if let Some(seq) = seq {
+                journal.done(seq);
+            }
+            if let Err(error) = journal.tidy() {
+                tracing::warn!(%error, "could not tidy the approval journal; it is tidied when it is next opened");
+            }
         }
     }
 
@@ -708,7 +864,7 @@ impl Worker {
             match self.rx.recv_timeout(left) {
                 Ok(write) => {
                     self.take(write);
-                    if self.deadline.is_some() {
+                    if self.flushing {
                         return true;
                     }
                 }
@@ -722,15 +878,9 @@ impl Worker {
         if !self.failed.is_empty() {
             self.retry_failed();
         }
-        if self.giving_up() {
-            // Left for the next start: it is in the journal.
-            self.failed.push_back(entry);
-            self.set_pending();
-            return;
-        }
         let mut result = self.attempt(&entry.record);
         for wait in self.retry.backoff.clone() {
-            if result.is_ok() || self.deadline.is_some() || self.pause(wait) {
+            if result.is_ok() || self.flushing || self.pause(wait) {
                 break;
             }
             result = self.attempt(&entry.record);
@@ -746,14 +896,10 @@ impl Worker {
         }
     }
 
-    /// One more try at each record that failed, in order, while the deadline allows.
+    /// One more try at each record that failed, in order.
     fn retry_failed(&mut self) {
         let mut left = VecDeque::new();
         while let Some(entry) = self.failed.pop_front() {
-            if self.giving_up() {
-                left.push_back(entry);
-                continue;
-            }
             match self.attempt(&entry.record) {
                 Ok(()) => self.stored(entry.seq),
                 Err(_) => left.push_back(entry),
@@ -968,10 +1114,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
-    /// A store that fails slowly: past the deadline, the first failure ends the flush, and
-    /// the records behind it are left untried (in the journal).
+    /// A store that fails slowly: the flush returns near its deadline with every record left
+    /// (in the journal), and no record waits out a backoff while it waits.
     #[test]
-    fn a_flush_gives_up_after_the_deadline_once_the_store_fails() {
+    fn a_flush_returns_at_its_deadline_while_the_store_fails_slowly() {
         let tries = Arc::new(AtomicUsize::new(0));
         let t = tries.clone();
         let writer = StoreWriter::spawn(
@@ -990,35 +1136,78 @@ mod tests {
         for i in 0..4 {
             writer.send(event(i));
         }
+        let started = Instant::now();
         assert_eq!(writer.flush(), 4);
-        // Failures take it past the deadline: the records behind are not tried. (Two attempts
-        // when the flush is seen before the first, three when the first attempt starts before
-        // it; every record tried once would be four or more.)
+        assert!(started.elapsed() < FLUSH_DEADLINE + FLUSH_MARGIN + Duration::from_millis(200));
+        // Two attempts fit in the wait (three when the first starts before the flush is
+        // sent); the caller does not wait for the rest.
         let tries = tries.load(Ordering::SeqCst);
         assert!((2..=3).contains(&tries), "{tries} attempts");
     }
 
-    /// A store that keeps taking records is not cut off by the deadline.
+    /// A store that keeps taking records, but more slowly than the deadline allows for the
+    /// queue in front of the flush: the flush ends near its deadline, every record is then in
+    /// the store or still open in the journal, and the next start stores the rest, each once.
     #[test]
-    fn a_flush_does_not_cut_off_a_store_that_keeps_taking_records() {
-        let written = Arc::new(AtomicUsize::new(0));
-        let w = written.clone();
+    fn a_flush_that_cuts_off_a_slow_store_leaves_the_rest_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let stored = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive = Arc::new(());
+        let (journal, _) = Journal::open(&path).unwrap();
+        let (sink, shut, held) = (stored.clone(), closed.clone(), alive.clone());
         let writer = StoreWriter::spawn(
-            Arc::new(move |_: &StoreRecord| {
+            Arc::new(move |r: &StoreRecord| {
+                let _ = &held;
+                // The daemon closes the store once its flush is over.
+                if shut.load(Ordering::SeqCst) {
+                    return Err("the store is closed".into());
+                }
                 std::thread::sleep(Duration::from_millis(25));
-                w.fetch_add(1, Ordering::SeqCst);
+                sink.lock().unwrap().push(n(r));
                 Ok(())
             }),
-            None,
+            Some(journal),
             quick(),
             quiet(),
         );
-        let records = (FLUSH_DEADLINE.as_millis() / 25 + 20) as u64;
+        let records = (FLUSH_DEADLINE.as_millis() / 25 + 40) as u64;
         for i in 0..records {
             writer.send(event(i));
         }
+        let started = Instant::now();
+        let left = writer.flush();
+        let took = started.elapsed();
+        closed.store(true, Ordering::SeqCst);
+        assert!(left > 0, "{records} records at 25 ms each all fit in the deadline");
+        assert!(took < FLUSH_DEADLINE + FLUSH_MARGIN + Duration::from_millis(200), "{took:?}");
+        // The writer ends once it has tried what it holds; then the journal is read.
+        drop(writer);
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&alive) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&alive), 1, "the writer thread still runs");
+        let first = stored.lock().unwrap().clone();
+        let (journal, open) = Journal::open(&path).unwrap();
+        assert_eq!(first.len() + open.len(), records as usize, "{} stored, {} open", first.len(), open.len());
+        // The next start.
+        closed.store(false, Ordering::SeqCst);
+        let sink = stored.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                sink.lock().unwrap().push(n(r));
+                Ok(())
+            }),
+            Some(journal),
+            quick(),
+            quiet(),
+        );
         assert_eq!(writer.flush(), 0);
-        assert_eq!(written.load(Ordering::SeqCst) as u64, records);
+        let mut all = stored.lock().unwrap().clone();
+        all.sort_unstable();
+        assert_eq!(all, (0..records).collect::<Vec<_>>(), "every record stored once");
     }
 
     /// A writer dropped while it backs off a failing record stops: no more attempts are made
@@ -1060,9 +1249,9 @@ mod tests {
     }
 
     /// A running record replaces the one before it under its key, is not sent to the store,
-    /// comes back after a kill (the latest only), and is gone once settled.
+    /// comes back after a kill (the latest only), and is gone once its final record is sent.
     #[test]
-    fn a_running_record_is_kept_only_in_the_journal_until_settled() {
+    fn a_running_record_is_kept_only_in_the_journal_until_its_final_record() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("j.jsonl");
         let stored = Arc::new(AtomicUsize::new(0));
@@ -1081,8 +1270,8 @@ mod tests {
         };
         let (journal, _) = Journal::open(&path).unwrap();
         let w = writer(journal);
-        w.provisional("turn/read", event(1));
-        w.provisional("turn/read", event(2));
+        w.provisional("turn/read", 1, event(1));
+        w.provisional("turn/read", 2, event(2));
         assert_eq!(w.flush(), 0);
         assert_eq!(
             stored.load(Ordering::SeqCst),
@@ -1094,17 +1283,138 @@ mod tests {
         let (journal, left) = Journal::open(&path).unwrap();
         assert_eq!(left, vec![StoreRecord::from(event(2))]);
         drop(journal);
-        // Not killed: the final record is sent, and the running one settled.
+        // Not killed: the final record is sent in place of the running one.
         std::fs::write(&path, "").unwrap();
         let (journal, _) = Journal::open(&path).unwrap();
         let w = writer(journal);
-        w.provisional("turn/read", event(3));
-        w.send(event(4));
-        w.settle("turn/read");
+        w.provisional("turn/read", 3, event(3));
+        w.send_final("turn/read", event(4));
         assert_eq!(w.flush(), 0);
         drop(w);
         let (_, left) = Journal::open(&path).unwrap();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A running record with a lower rank than the one journaled before it (it was counted
+    /// first but journaled late) does not replace it.
+    #[test]
+    fn a_running_record_ranked_below_the_one_before_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        let w = StoreWriter::spawn(Arc::new(|_: &StoreRecord| Ok(())), Some(journal), quick(), quiet());
+        w.provisional("turn/read", 2, event(2));
+        w.provisional("turn/read", 1, event(1));
+        // An equal rank replaces it (the same count, journaled again).
+        w.provisional("other", 1, event(10));
+        w.provisional("other", 1, event(11));
+        drop(w);
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![StoreRecord::from(event(2)), StoreRecord::from(event(11))]);
+    }
+
+    /// The final record and the running one it replaces are one journal line: a kill right
+    /// after it replays the final record only, and a running record journaled after it (late)
+    /// is not kept.
+    #[test]
+    fn a_final_record_replaces_the_running_one_in_the_same_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        // A store that never takes anything: what a kill leaves is what the journal holds.
+        let w = StoreWriter::spawn(
+            Arc::new(|_: &StoreRecord| Err("down".into())),
+            Some(journal),
+            Retry { backoff: Vec::new(), later: Duration::from_secs(60) },
+            quiet(),
+        );
+        w.provisional("turn/read", 1, event(1));
+        w.send_final("turn/read", event(2));
+        w.provisional("turn/read", 3, event(3));
+        let lines = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(lines.lines().filter(|l| !l.is_empty()).count(), 2, "{lines}");
+        drop(w);
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![StoreRecord::from(event(2))]);
+    }
+
+    /// The journal remembers at most [`FINISHED_KEPT`] finished running records, the latest:
+    /// past it the oldest is forgotten.
+    #[test]
+    fn the_finished_running_records_remembered_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        let record = StoreRecord::from(event(1));
+        for turn in 0..FINISHED_KEPT + 10 {
+            let key = format!("turn-{turn}");
+            journal.provisional(&key, 1, CommandId::generate(), &record).unwrap();
+            journal.add_replacing(&key, CommandId::generate(), &record).unwrap();
+            // Finishing it twice does not count it twice.
+            journal.add_replacing(&key, CommandId::generate(), &record).unwrap();
+        }
+        let j = journal.lock();
+        assert_eq!(j.finished.len(), FINISHED_KEPT);
+        assert_eq!(j.provisional.len(), FINISHED_KEPT);
+        let latest = format!("turn-{}", FINISHED_KEPT + 9);
+        assert_eq!(j.provisional.get(&latest), Some(&Running::Finished));
+        assert!(!j.provisional.contains_key("turn-0"));
+    }
+
+    /// The writer thread rewrites the journal once its finished lines outweigh the open ones,
+    /// and keeps the lines journaled while it wrote the new file.
+    #[test]
+    fn the_writer_tidies_the_journal_and_keeps_what_was_journaled_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        let journal = Arc::new(journal);
+        let stuck = StoreRecord::from(event(0));
+        journal.append(&stuck).unwrap();
+        for i in 1..200 {
+            let seq = journal.append(&StoreRecord::from(event(i))).unwrap();
+            journal.done(seq);
+        }
+        let before = std::fs::metadata(&path).unwrap().len();
+        // One record journaled while the new file is written, one after the switch.
+        let meanwhile = StoreRecord::from(event(500));
+        journal
+            .tidy_with(|| {
+                journal.append(&meanwhile).unwrap();
+            })
+            .unwrap();
+        let after = StoreRecord::from(event(501));
+        journal.append(&after).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < before / 4, "{before} bytes before, {size} after");
+        drop(journal);
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![stuck, meanwhile, after]);
+    }
+
+    /// A journal that could not be tidied when it was opened is reported, and still used.
+    #[test]
+    fn a_journal_whose_rewrite_failed_at_open_is_reported_and_still_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        std::fs::create_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (journal, _) = Journal::open(&path).unwrap();
+        let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = reported.clone();
+        let w = StoreWriter::spawn(
+            Arc::new(|_: &StoreRecord| Err("down".into())),
+            Some(journal),
+            Retry { backoff: Vec::new(), later: Duration::from_secs(60) },
+            Arc::new(move |error: &str, _| sink.lock().unwrap().push(error.to_owned())),
+        );
+        w.send(event(7));
+        assert!(w.journal_trouble().is_some_and(|t| t.contains("rewrite")), "{:?}", w.journal_trouble());
+        w.flush();
+        assert!(reported.lock().unwrap().iter().any(|e| e.contains("rewrite")), "{:?}", reported.lock().unwrap());
+        drop(w);
+        std::fs::remove_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![StoreRecord::from(event(7))]);
     }
 }
 
