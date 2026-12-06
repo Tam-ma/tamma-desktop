@@ -124,6 +124,8 @@ pub enum ArgKind {
     PositiveInt,
     /// Strictly bounded non-negative ASCII decimal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`), e.g. `read -t`.
     NonNegDecimal,
+    /// A `date` output format: `+` and then text. Any other `date` operand sets the clock.
+    DateFormat,
     /// Exact literal token equality.
     Literal { value: String },
     /// Exact literal match against a small allowlisted set.
@@ -134,6 +136,10 @@ pub enum ArgKind {
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
     BranchName,
+    /// What `git switch` or `git checkout --detach` moves `HEAD` to: `-` (where it was before),
+    /// or a branch name or commit id ([`ArgKind::BranchName`], with no part that starts with
+    /// `.`, so never `.`). Judged by spelling alone: neither command reads the word as a path.
+    CheckoutTarget,
     /// Configured git remote with safe effective URL (after repo/global/system/env `insteadOf`)
     /// and no shadowing local file/dir in cwd.
     RemoteName,
@@ -208,6 +214,9 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
+    /// its HEAD never moves the person's own checkout.
+    RequiresLinkedWorktree,
 }
 
 /// One option specification inside a [`CommandFormSpec`].
@@ -754,6 +763,8 @@ impl FormValidationHost for LexicalHost {
                 is_non_neg_int(value) && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
             ArgKind::NonNegDecimal => is_non_neg_decimal(value),
+            ArgKind::DateFormat => is_date_format(value),
+            ArgKind::CheckoutTarget => is_checkout_target(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
@@ -1131,6 +1142,36 @@ pub fn awk_var_assign_name_ok(value: &str) -> Option<(&str, &str)> {
 /// Strictly bounded non-negative ASCII integer (`^[0-9]{1,12}$`).
 pub fn is_non_neg_int(value: &str) -> bool {
     !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A safe local branch name: `[A-Za-z0-9._/-]+`, not `HEAD`, no `..`, no leading `-`.
+pub fn is_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value != "HEAD"
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+/// What `git switch` or `git checkout --detach` moves to, by its spelling: `-` (where `HEAD` was
+/// before), or a branch name or commit id no part of which starts with `.` (git refuses such a
+/// branch name). Neither command reads the word as a path, so nothing on disk is consulted.
+pub fn is_checkout_target(value: &str) -> bool {
+    value == "-"
+        || is_branch_name(value)
+            && value
+                .split('/')
+                .all(|p| !p.is_empty() && !p.starts_with('.'))
+}
+
+/// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
+/// character. Without the `+` the word is a time to set the clock to.
+pub fn is_date_format(value: &str) -> bool {
+    value
+        .strip_prefix('+')
+        .is_some_and(|f| !f.chars().any(char::is_control))
 }
 
 /// Strictly bounded non-negative ASCII decimal literal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`).
