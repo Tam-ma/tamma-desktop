@@ -8595,10 +8595,17 @@ impl ProviderHub {
             inst.clone()
         };
         let driver = self.factory.driver(&inst);
+        // Only the error's kind is kept: what an agent says (its RPC error text, its stderr)
+        // can name the person, their account or a session, and never reaches the log or the
+        // reason the account shows.
         let result = self
             .quiet_context(&inst)
-            .map_err(|_| ErrorKind::Unavailable)
-            .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
+            .map_err(|_| DiscoveryFailure::NotPrepared)
+            .and_then(|ctx| {
+                driver
+                    .discover_models(&ctx)
+                    .map_err(|e| DiscoveryFailure::Call(e.kind))
+            });
         let result = result.map(|models| {
             let mut models = sanitize_catalog(&models);
             if scope.is_some() {
@@ -8609,17 +8616,9 @@ impl ProviderHub {
         let (mut models, error) = match result {
             Ok(models) if !models.is_empty() => (models, None),
             result => {
-                let reason = match result {
-                    Ok(_) => "the provider returned no models",
-                    Err(ErrorKind::AuthExpired) => "not signed in",
-                    Err(ErrorKind::CannotRun) => {
-                        "this account can't run with the installed version"
-                    }
-                    Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
-                    Err(ErrorKind::RateLimited) => "too many requests",
-                    Err(_) => "the provider is unavailable",
-                };
-                tracing::warn!(reason, "model discovery failed");
+                let failure = result.err().unwrap_or(DiscoveryFailure::Empty);
+                let reason = failure.reason();
+                tracing::warn!(?failure, reason, "model discovery failed");
                 (
                     known_models(&inst.driver)
                         .iter()
@@ -9327,6 +9326,36 @@ fn account_label(inst: &ProviderInstance) -> String {
     tamma_core::redact::redact(label)
 }
 
+/// Why a model list is missing. It carries only what Tamma knows (the error's kind), so the
+/// log and the account's reason are always Tamma's own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryFailure {
+    /// The list call answered with no model Tamma keeps.
+    Empty,
+    /// The account's environment could not be prepared; no list call ran.
+    NotPrepared,
+    /// The list call failed with this kind.
+    Call(ErrorKind),
+}
+
+impl DiscoveryFailure {
+    /// As the account shows it: "no model list" only for a tool that has none (`Unsupported`).
+    fn reason(self) -> &'static str {
+        match self {
+            DiscoveryFailure::Empty => "the provider returned no models",
+            DiscoveryFailure::NotPrepared => "the account could not be prepared",
+            DiscoveryFailure::Call(kind) => match kind {
+                ErrorKind::AuthExpired => "not signed in",
+                ErrorKind::CannotRun => "this account can't run with the installed version",
+                ErrorKind::Unsupported => "the tool does not provide a model list",
+                ErrorKind::RateLimited => "too many requests",
+                ErrorKind::Unavailable => "the provider is unavailable",
+                _ => "the list call failed",
+            },
+        }
+    }
+}
+
 fn contains_location(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || "=()[]{}\"',;".contains(c))
         .any(|part| {
@@ -9345,7 +9374,7 @@ fn safe_model_metadata(model: &str) -> bool {
 
 #[cfg(test)]
 mod model_metadata_tests {
-    use super::{contains_location, safe_model_metadata};
+    use super::{contains_location, safe_model_metadata, DiscoveryFailure};
 
     #[test]
     fn wrapped_or_prefixed_paths_are_filtered_from_account_metadata() {
@@ -9368,6 +9397,41 @@ mod model_metadata_tests {
         assert!(!contains_location("Work / Personal"));
         for model in ["vendor/model", "vendor/model:tag", "vendor/model:v1.2"] {
             assert!(safe_model_metadata(model), "{model}");
+        }
+    }
+
+    /// "No model list" only for a tool that has none; a failed call or a failed preparation
+    /// says so, signed out says so.
+    #[test]
+    fn a_missing_model_list_says_why() {
+        use crate::driver::ErrorKind;
+        let call = |kind| DiscoveryFailure::Call(kind).reason();
+        assert_eq!(
+            DiscoveryFailure::Empty.reason(),
+            "the provider returned no models"
+        );
+        assert_eq!(
+            DiscoveryFailure::NotPrepared.reason(),
+            "the account could not be prepared"
+        );
+        assert_eq!(
+            call(ErrorKind::Unsupported),
+            "the tool does not provide a model list"
+        );
+        assert_eq!(call(ErrorKind::AuthExpired), "not signed in");
+        assert_eq!(
+            call(ErrorKind::CannotRun),
+            "this account can't run with the installed version"
+        );
+        assert_eq!(call(ErrorKind::RateLimited), "too many requests");
+        assert_eq!(call(ErrorKind::Unavailable), "the provider is unavailable");
+        for kind in [
+            ErrorKind::Unknown,
+            ErrorKind::QuotaExhausted,
+            ErrorKind::InvalidRequest,
+            ErrorKind::Cancelled,
+        ] {
+            assert_eq!(call(kind), "the list call failed", "{kind:?}");
         }
     }
 }
