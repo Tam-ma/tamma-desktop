@@ -1764,8 +1764,10 @@ impl CliVersions {
         program: &Path,
         read: impl FnOnce() -> Option<String> + Send + 'static,
     ) -> (Option<String>, Option<VersionRead>) {
-        let (real, stamp) = Self::key(program);
+        // Stamped under the lock, as `finish` looks: a stamp taken before it can be older than
+        // what the entry already holds, and would move the entry back to it.
         let mut kept = self.lock();
+        let (real, stamp) = Self::key(program);
         let entry = kept.get_mut(&real);
         let version = entry
             .as_ref()
@@ -3760,6 +3762,54 @@ example   small-model  16K      4K       no        no";
             version.as_deref(),
             Some("2.0.0"),
             "the old build's reading replaced the new build's kept one"
+        );
+    }
+
+    /// REVIEW: `known` stats the file before it takes the lock. A turn that stamped the old build,
+    /// then waits on the lock while a new build lands and its reading is kept, moves the entry back
+    /// to the old stamp and drops the new build's kept version: the new build records `unknown`
+    /// until it is read yet again.
+    #[cfg(unix)]
+    #[test]
+    fn rev586r4_a_turn_that_stamped_an_older_build_does_not_drop_a_newer_builds_reading() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::from_secs(3600));
+        let (real, _) = CliVersions::key(&bin);
+        let guard = versions.lock();
+        let stale = {
+            let versions = std::sync::Arc::clone(&versions);
+            let bin = bin.clone();
+            std::thread::spawn(move || versions.known(&bin, || Some("1.0.0".into())).1)
+        };
+        // Time for the thread to stamp the old build and wait on the lock.
+        std::thread::sleep(Duration::from_millis(500));
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# the new build, a longer file\necho 2.0.0\n",
+        )
+        .unwrap();
+        let (_, new_stamp) = CliVersions::key(&bin);
+        let mut guard = guard;
+        guard.insert(
+            real,
+            KeptVersion {
+                stamp: new_stamp,
+                version: Some("2.0.0".into()),
+                read_at: Instant::now(),
+                reading: false,
+            },
+        );
+        drop(guard);
+        if let Some(job) = stale.join().unwrap() {
+            job();
+        }
+        let (version, _) = versions.known(&bin, || Some("2.0.0".into()));
+        assert_eq!(
+            version.as_deref(),
+            Some("2.0.0"),
+            "a turn that stamped the old build dropped the new build's kept version"
         );
     }
 
