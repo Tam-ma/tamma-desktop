@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
+import { ar } from "../../i18n/catalog.ar";
 import { en } from "../../i18n/catalog.en";
 import { daemon } from "../../stores/daemon.svelte";
 import DevRunCard from "../canvas/DevRunCard.svelte";
@@ -169,6 +170,16 @@ describe("DevRunCard", () => {
     expect(asked).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
     expect(asked).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
     expect(asked).not.toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    // The step limit stops red with the same wait reason, after any mix of results: the hint
+    // claims no count and no repeated result, so it is true at either wait.
+    const stepLimit = {
+      ...asking,
+      wait: { ...asking.wait, wait_id: "wait-red-2", question: "Writing failing tests: the run took 40 steps without finishing. Tamma stopped instead of going on the same way." },
+    };
+    await rerender({ run: normalizeRun(stepLimit)! });
+    expect(screen.getByTestId("devrun-red-refused")).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(en["devruns.coding.redRefusedAsked"]).not.toMatch(/three|3|same result/i);
+    expect(ar["devruns.coding.redRefusedAsked"]).not.toMatch(/ثلاث|3|النتيجة نفسها/);
     // Accepted, or past red: nothing to explain.
     await rerender({ run: normalizeRun({ ...run, summary: { tests_written: 72, tests_failed: 72 } })! });
     expect(screen.queryByTestId("devrun-red-refused")).toBeNull();

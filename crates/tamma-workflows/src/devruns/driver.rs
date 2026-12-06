@@ -2017,21 +2017,18 @@ impl Workflows {
                     output_names_red_file,
                 });
                 let c = receipt.coding.get_or_insert_with(Default::default);
-                c.tests_written = rc.tests_written;
-                c.tests_failed = rc.tests_failed;
-                // The receipt's reasons are a closed set; the specific one reaches the next
-                // attempt as a note.
-                match trusted::refusal_note(&rc) {
-                    Some(note) => {
-                        c.fail_reason = Some("test_error".into());
-                        facts.notes = Some(note);
-                    }
-                    None => c.fail_reason = Some(rc.fail_reason.into()),
+                c.tests_written = rc.tests_written();
+                c.tests_failed = rc.tests_failed();
+                // The receipt's reasons are a closed set; a refusal's own reason reaches the
+                // next attempt as a note.
+                c.fail_reason = Some(rc.receipt_reason().into());
+                if let Some(note) = trusted::refusal_note(&rc) {
+                    facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
-                facts.tests_written = rc.tests_written;
-                facts.tests_failed = rc.tests_failed;
+                facts.tests_written = rc.tests_written();
+                facts.tests_failed = rc.tests_failed();
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
@@ -2045,17 +2042,14 @@ impl Workflows {
                         docs.push((DocKind::TestReport, report));
                     }
                 }
-                // The card says what the agent's next attempt is told: the verdict on this
-                // receipt (its documents are these `docs`).
-                let verdict = coding::red_verdict(
-                    c.tests_written,
-                    c.tests_failed,
-                    c.fail_reason.as_deref(),
+                // The card says what the agent's next attempt is told, on this receipt (its
+                // documents are these `docs`).
+                facts.red_refused = trusted::red_refusal(
+                    &rc,
                     c.red_tests_sha256.is_some(),
                     docs.iter()
                         .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
                 );
-                facts.red_refused = trusted::red_refusal(&rc, verdict);
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;

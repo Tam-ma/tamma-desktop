@@ -301,27 +301,37 @@ const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change t
 /// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedVerdict {
+    /// No counts: the run could not be read.
+    NoRunEvidence,
+    /// A reason other than a failing assertion or missing code: Tamma's run refused the
+    /// tests (its failing count is then 0, which says nothing about whether they pass).
+    WrongReason,
+    /// Counted tests, judged by [`counted_verdict`].
+    Counted(CountedVerdict),
+}
+
+/// The verdict on red's counted tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountedVerdict {
     Accepted {
         written: u32,
         failed: u32,
     },
-    /// No counts, or no changed test file or test report to check them against.
-    NoRunEvidence,
-    /// The run shows no new tests.
+    /// The run shows no new tests (red may have changed no file, so there is nothing to hash).
     NoNewTests,
     AlreadyPassing {
         written: u32,
         failed: u32,
     },
-    WrongReason,
+    /// The counts cannot be checked: no changed test file Tamma hashed, no test report, or more
+    /// failing new tests than new tests.
+    Unchecked,
 }
 
 /// Red counts only when the tests ran and every new test failed for the right reason. The one
 /// ordering both the agent's next attempt ([`judge_red`]) and the card
 /// ([`super::trusted::red_refusal`]) are judged by: a run that cannot be read, then a reason
-/// other than a failing assertion or missing code (Tamma's run refused the tests; its failing
-/// count is then 0, which says nothing about whether they pass), then no new tests (red may
-/// have changed no file, so there is nothing to hash), then the evidence, then the counts.
+/// other than a failing assertion or missing code, then the counts ([`counted_verdict`]).
 pub fn red_verdict(
     written: Option<u32>,
     failed: Option<u32>,
@@ -335,16 +345,21 @@ pub fn red_verdict(
     if !matches!(reason, Some("assertion" | "missing_code")) {
         return RedVerdict::WrongReason;
     }
+    RedVerdict::Counted(counted_verdict(written, failed, hashed, reported))
+}
+
+/// Counted tests: no new tests, then the evidence, then whether every new test fails.
+pub fn counted_verdict(written: u32, failed: u32, hashed: bool, reported: bool) -> CountedVerdict {
     if written == 0 {
-        return RedVerdict::NoNewTests;
+        return CountedVerdict::NoNewTests;
     }
     if failed > written || !hashed || !reported {
-        return RedVerdict::NoRunEvidence;
+        return CountedVerdict::Unchecked;
     }
     if failed < written {
-        return RedVerdict::AlreadyPassing { written, failed };
+        return CountedVerdict::AlreadyPassing { written, failed };
     }
-    RedVerdict::Accepted { written, failed }
+    CountedVerdict::Accepted { written, failed }
 }
 
 /// [`red_verdict`] on a red receipt.
@@ -616,13 +631,13 @@ impl State {
                     return next.go(GREEN);
                 }
                 match judge_red(receipt) {
-                    RedVerdict::Accepted { written, failed } => {
+                    RedVerdict::Counted(CountedVerdict::Accepted { written, failed }) => {
                         next.red_tests_sha256 = c.red_tests_sha256;
                         next.tests_written = written;
                         next.red_tests_failed = failed;
                         next.go(GREEN)
                     }
-                    RedVerdict::AlreadyPassing { written, failed } => {
+                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
                         let passing = written - failed;
                         next.red_rewrites += 1;
                         let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done.");
@@ -633,8 +648,9 @@ impl State {
                         let note = format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported"));
                         next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
-                    RedVerdict::NoNewTests => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
+                    RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
                     RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
+                    RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failing than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
                 }
             }
             GREEN => {
@@ -1045,6 +1061,7 @@ impl State {
             "tests_already_pass" => "some of the new tests already passed".to_owned(),
             "no_run_evidence" => "the reply did not show a test run".to_owned(),
             "no_new_tests" => "the test run had no new tests".to_owned(),
+            "no_evidence" => "there was no changed test file or test report to check".to_owned(),
             "receipt_unreadable" => format!("the reply at {place} could not be read"),
             "step_failed" => format!(
                 "{place} failed: the agent reported it failed, or its turn ended with an error"
@@ -1365,8 +1382,14 @@ mod tests {
         );
         let mut no_report = red(2, 2, "assertion");
         no_report.documents.clear();
-        assert_eq!(judge_red(&no_report), RedVerdict::NoRunEvidence);
-        assert_eq!(judge_red(&red(0, 0, "assertion")), RedVerdict::NoNewTests);
+        assert_eq!(
+            judge_red(&no_report),
+            RedVerdict::Counted(CountedVerdict::Unchecked)
+        );
+        assert_eq!(
+            judge_red(&red(0, 0, "assertion")),
+            RedVerdict::Counted(CountedVerdict::NoNewTests)
+        );
         // A refusal measured with no new tests is still the refusal (red removed an old test).
         assert_eq!(judge_red(&red(0, 0, "test_error")), RedVerdict::WrongReason);
         // Red changed no file: nothing to hash, and the run shows no new tests.
@@ -1374,18 +1397,26 @@ mod tests {
         if let Some(c) = unchanged.coding.as_mut() {
             c.red_tests_sha256 = None;
         }
-        assert_eq!(judge_red(&unchanged), RedVerdict::NoNewTests);
+        assert_eq!(
+            judge_red(&unchanged),
+            RedVerdict::Counted(CountedVerdict::NoNewTests)
+        );
         assert_eq!(
             judge_red(&red(3, 3, "assertion")),
-            RedVerdict::Accepted {
+            RedVerdict::Counted(CountedVerdict::Accepted {
                 written: 3,
                 failed: 3
-            }
+            })
         );
         assert_eq!(
             judge_red(&red(2, 3, "assertion")),
-            RedVerdict::NoRunEvidence
+            RedVerdict::Counted(CountedVerdict::Unchecked)
         );
+        let mut no_counts = red(0, 0, "assertion");
+        if let Some(c) = no_counts.coding.as_mut() {
+            c.tests_written = None;
+        }
+        assert_eq!(judge_red(&no_counts), RedVerdict::NoRunEvidence);
     }
 
     #[test]
@@ -1593,6 +1624,10 @@ mod tests {
             ),
             ("red:no_run_evidence", "the reply did not show a test run"),
             ("red:no_new_tests", "the test run had no new tests"),
+            (
+                "red:no_evidence",
+                "there was no changed test file or test report to check",
+            ),
         ] {
             assert_eq!(s.failure_text(code), text);
         }
@@ -1603,38 +1638,39 @@ mod tests {
     /// can measure, with or without a changed test file and a test report, the two agree.
     #[test]
     fn the_card_and_the_agent_agree_on_every_measured_result() {
-        use super::super::trusted::{red_refusal, refusal_note, RedCounts, RedRefusal};
-        let counted =
-            |w: Option<u32>, f: Option<u32>, reason: &'static str, undeclared: &[&str]| RedCounts {
-                tests_written: w,
-                tests_failed: f,
-                fail_reason: reason,
-                undeclared: undeclared.iter().map(|n| (*n).to_owned()).collect(),
-            };
+        use super::super::trusted::{red_refusal, Counted, RedCounts, RedRefusal, Refusal};
+        let refused = |written, reason| RedCounts::Refused { written, reason };
+        let counted = |written, failed, reason| RedCounts::Counted {
+            written,
+            failed,
+            reason,
+        };
         let at_red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         for rc in [
-            counted(Some(3), Some(3), "assertion", &[]),
-            counted(Some(2), Some(2), "missing_code", &[]),
-            counted(Some(3), Some(1), "assertion", &[]),
-            counted(Some(0), Some(0), "assertion", &[]),
-            counted(Some(0), Some(0), "old_test_missing", &[]),
-            counted(Some(2), Some(0), "old_test_missing", &[]),
-            counted(Some(2), Some(0), "old_test_broke", &["totals"]),
-            counted(Some(2), Some(0), "unnamed", &[]),
-            counted(None, None, "test_error", &[]),
+            counted(3, 3, Counted::Assertion),
+            counted(2, 2, Counted::MissingCode),
+            counted(3, 1, Counted::Assertion),
+            counted(2, 3, Counted::Assertion),
+            counted(0, 0, Counted::Assertion),
+            refused(0, Refusal::OldTestMissing),
+            refused(2, Refusal::OldTestMissing),
+            refused(
+                2,
+                Refusal::OldTestBroke {
+                    undeclared: vec!["totals".into()],
+                },
+            ),
+            refused(2, Refusal::Unnamed),
+            RedCounts::Unread,
         ] {
             for (hashed, reported) in [(true, true), (false, true), (true, false), (false, false)] {
                 // The receipt as the driver builds it from the counts.
-                let reason = if refusal_note(&rc).is_some() {
-                    "test_error"
-                } else {
-                    rc.fail_reason
-                };
+                let reason = rc.receipt_reason();
                 let mut receipt = ok(
                     RED,
                     CodingReceipt {
-                        tests_written: rc.tests_written,
-                        tests_failed: rc.tests_failed,
+                        tests_written: rc.tests_written(),
+                        tests_failed: rc.tests_failed(),
                         fail_reason: Some(reason.into()),
                         red_tests_sha256: hashed.then(|| SHA.into()),
                         ..CodingReceipt::default()
@@ -1646,16 +1682,7 @@ mod tests {
                         .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
                 }
                 // What the driver puts on the card.
-                let card = red_refusal(
-                    &rc,
-                    red_verdict(
-                        rc.tests_written,
-                        rc.tests_failed,
-                        Some(reason),
-                        hashed,
-                        reported,
-                    ),
-                );
+                let card = red_refusal(&rc, hashed, reported);
                 let next = at_red.advance(Some(&receipt), 0);
                 let told = next
                     .failures
@@ -1666,7 +1693,8 @@ mod tests {
                     None => None,
                     Some(RedRefusal::NoNewTests) => Some("no_new_tests"),
                     Some(RedRefusal::TestsAlreadyPass { .. }) => Some("tests_already_pass"),
-                    Some(RedRefusal::TestError | RedRefusal::NoEvidence) => Some("no_run_evidence"),
+                    Some(RedRefusal::TestError) => Some("no_run_evidence"),
+                    Some(RedRefusal::NoEvidence) => Some("no_evidence"),
                     Some(
                         RedRefusal::OldTestBroke { .. }
                         | RedRefusal::OldTestMissing

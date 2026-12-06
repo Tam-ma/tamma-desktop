@@ -3583,7 +3583,7 @@ fn a_red_step_that_changes_no_file_is_told_what_the_card_says() {
 /// A revision that adds no tests skips red's verdict and goes on to green: the "no new tests"
 /// measured at red is not left on the summary for the rest of the run.
 #[test]
-fn a_revision_that_adds_no_tests_leaves_no_refusal_behind() {
+fn a_revision_that_adds_no_tests_leaves_no_red_refusal_behind() {
     let f = fx();
     let wf = f.open();
     design_ok(&f.agent);

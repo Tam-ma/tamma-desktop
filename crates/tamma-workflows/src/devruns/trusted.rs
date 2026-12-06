@@ -752,19 +752,105 @@ fn fits_template(template: &str, name: &str) -> bool {
     !middle.is_empty()
 }
 
-/// What red's test run shows against the run before it: how many tests red added and how many
-/// of them fail, and why: `assertion`, or `missing_code` when they do not build because what
-/// they test does not exist yet. Otherwise the reason red is refused: `old_test_broke` (a
-/// test that was there before now fails), `old_test_missing` (one is gone), `unnamed` (the
-/// run does not name its failing tests, so new and old cannot be told apart) or
-/// `test_error`. Without a readable run before red there is no verdict at all.
+/// Why red's new tests fail, when every one of them does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    /// They fail on an assertion.
+    Assertion,
+    /// They do not build because what they test does not exist yet.
+    MissingCode,
+}
+
+/// Why red is refused before its tests are counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RedCounts {
-    pub tests_written: Option<u32>,
-    pub tests_failed: Option<u32>,
-    pub fail_reason: &'static str,
-    /// For `old_test_broke`: the newly failing tests red's added lines do not declare.
-    pub undeclared: Vec<String>,
+pub enum Refusal {
+    /// A test that was there before now fails: the newly failing tests red's added lines do
+    /// not declare.
+    OldTestBroke { undeclared: Vec<String> },
+    /// Fewer of the existing tests ran.
+    OldTestMissing,
+    /// The run does not name every failing test, so new and old cannot be told apart.
+    Unnamed,
+}
+
+/// What red's test run shows against the run before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedCounts {
+    /// No readable run before or after red: nothing to measure.
+    Unread,
+    /// Red added `written` tests and `failed` of them fail, for `reason`.
+    Counted {
+        written: u32,
+        failed: u32,
+        reason: Counted,
+    },
+    /// Red added `written` tests (by the totals) and was refused; none of its tests count.
+    Refused { written: u32, reason: Refusal },
+}
+
+impl RedCounts {
+    pub fn tests_written(&self) -> Option<u32> {
+        match self {
+            RedCounts::Unread => None,
+            RedCounts::Counted { written, .. } | RedCounts::Refused { written, .. } => {
+                Some(*written)
+            }
+        }
+    }
+
+    pub fn tests_failed(&self) -> Option<u32> {
+        match self {
+            RedCounts::Unread => None,
+            RedCounts::Counted { failed, .. } => Some(*failed),
+            RedCounts::Refused { .. } => Some(0),
+        }
+    }
+
+    /// The receipt's reason, from its closed set ([`super::coding::FAIL_REASONS`]): a
+    /// refusal is `test_error`, and its own reason reaches the next attempt as a note
+    /// ([`refusal_note`]).
+    pub fn receipt_reason(&self) -> &'static str {
+        match self {
+            RedCounts::Counted {
+                reason: Counted::Assertion,
+                ..
+            } => "assertion",
+            RedCounts::Counted {
+                reason: Counted::MissingCode,
+                ..
+            } => "missing_code",
+            RedCounts::Unread | RedCounts::Refused { .. } => "test_error",
+        }
+    }
+
+    /// The reason as a label (for logs and tests).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            RedCounts::Unread => "test_error",
+            RedCounts::Counted { .. } => self.receipt_reason(),
+            RedCounts::Refused { reason, .. } => match reason {
+                Refusal::OldTestBroke { .. } => "old_test_broke",
+                Refusal::OldTestMissing => "old_test_missing",
+                Refusal::Unnamed => "unnamed",
+            },
+        }
+    }
+
+    /// The newly failing tests red did not declare (for an old test it broke).
+    pub fn undeclared(&self) -> &[String] {
+        match self {
+            RedCounts::Refused {
+                reason: Refusal::OldTestBroke { undeclared },
+                ..
+            } => undeclared,
+            RedCounts::Unread
+            | RedCounts::Counted { .. }
+            | RedCounts::Refused {
+                reason: Refusal::OldTestMissing | Refusal::Unnamed,
+                ..
+            } => &[],
+        }
+    }
 }
 
 /// What red is judged on, all measured here.
@@ -789,26 +875,26 @@ pub struct RedInput<'a> {
 /// How many undeclared failing tests a note names before it says how many more there are.
 const NAMED_IN_NOTE: usize = 10;
 
-/// Why red was refused, for the next attempt, when [`red_counts`] gives a reason beyond the
-/// receipt's closed set (the receipt says `test_error`).
+/// Why red was refused, for the next attempt (the receipt says `test_error`).
 pub fn refusal_note(rc: &RedCounts) -> Option<String> {
-    Some(match rc.fail_reason {
-        "old_test_broke" => {
-            let mut names: Vec<String> = rc
-                .undeclared
+    let RedCounts::Refused { reason, .. } = rc else {
+        return None;
+    };
+    Some(match reason {
+        Refusal::OldTestBroke { undeclared } => {
+            let mut names: Vec<String> = undeclared
                 .iter()
                 .take(NAMED_IN_NOTE)
                 .map(|n| format!("`{n}`"))
                 .collect();
-            let more = rc.undeclared.len().saturating_sub(NAMED_IN_NOTE);
+            let more = undeclared.len().saturating_sub(NAMED_IN_NOTE);
             if more > 0 {
                 names.push(format!("and {more} more"));
             }
             format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", names.join(", "))
         }
-        "old_test_missing" => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
-        "unnamed" => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
-        _ => return None,
+        Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
+        Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
     })
 }
 
@@ -857,33 +943,38 @@ impl RedRefusal {
             RedRefusal::OldTestMissing => "fewer of the existing tests ran after the new tests were added".into(),
             RedRefusal::Unnamed => "Tamma could not name every failing test in the run, so it could not tell the new tests from the old ones".into(),
             RedRefusal::TestError => "Tamma could not read how many tests ran and failed".into(),
-            RedRefusal::NoEvidence => "Tamma found no changed test file or no test report to check the new tests against".into(),
+            RedRefusal::NoEvidence => "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added".into(),
         }
     }
 }
 
-/// Why red's measured result is not accepted, or `None` when it is, from the verdict the
-/// agent's next attempt is judged by ([`super::coding::red_verdict`]) on the receipt the driver
-/// built from `rc`: the card, the event and the agent always agree.
-pub fn red_refusal(rc: &RedCounts, verdict: super::coding::RedVerdict) -> Option<RedRefusal> {
-    use super::coding::RedVerdict;
-    Some(match verdict {
-        RedVerdict::Accepted { .. } => return None,
-        RedVerdict::NoNewTests => RedRefusal::NoNewTests,
-        RedVerdict::AlreadyPassing { written, failed } => RedRefusal::TestsAlreadyPass {
-            passing: written - failed,
-            written,
-        },
-        // No counts: the run could not be read.
-        RedVerdict::NoRunEvidence if rc.tests_written.is_none() => RedRefusal::TestError,
-        RedVerdict::NoRunEvidence => RedRefusal::NoEvidence,
-        // The reasons [`refusal_note`] explains to the agent.
-        RedVerdict::WrongReason => match rc.fail_reason {
-            "old_test_broke" => RedRefusal::OldTestBroke {
-                undeclared: rc.undeclared.len(),
+/// Why red's measured result is not accepted, or `None` when it is. The agent's next attempt
+/// is judged by [`super::coding::red_verdict`] on the receipt built from `rc`: no counts is
+/// "no run evidence", a refusal is a wrong reason, and counted tests get
+/// [`super::coding::counted_verdict`], the same function this reads, so the card, the event and
+/// the agent always agree. `hashed` and `reported`: red changed a file Tamma hashed, and the
+/// run left a test report.
+pub fn red_refusal(rc: &RedCounts, hashed: bool, reported: bool) -> Option<RedRefusal> {
+    use super::coding::{counted_verdict, CountedVerdict};
+    Some(match rc {
+        RedCounts::Unread => RedRefusal::TestError,
+        RedCounts::Refused { reason, .. } => match reason {
+            Refusal::OldTestBroke { undeclared } => RedRefusal::OldTestBroke {
+                undeclared: undeclared.len(),
             },
-            "old_test_missing" => RedRefusal::OldTestMissing,
-            _ => RedRefusal::Unnamed,
+            Refusal::OldTestMissing => RedRefusal::OldTestMissing,
+            Refusal::Unnamed => RedRefusal::Unnamed,
+        },
+        RedCounts::Counted {
+            written, failed, ..
+        } => match counted_verdict(*written, *failed, hashed, reported) {
+            CountedVerdict::Accepted { .. } => return None,
+            CountedVerdict::NoNewTests => RedRefusal::NoNewTests,
+            CountedVerdict::AlreadyPassing { written, failed } => RedRefusal::TestsAlreadyPass {
+                passing: written - failed,
+                written,
+            },
+            CountedVerdict::Unchecked => RedRefusal::NoEvidence,
         },
     })
 }
@@ -900,32 +991,25 @@ fn complete(names: Option<&BTreeSet<String>>, failed: Option<u32>) -> Option<&BT
 
 pub fn red_counts(inp: &RedInput) -> RedCounts {
     let (baseline, after) = (inp.baseline, inp.after);
-    let none = RedCounts {
-        tests_written: None,
-        tests_failed: None,
-        fail_reason: "test_error",
-        undeclared: Vec::new(),
-    };
+    let none = RedCounts::Unread;
     // No readable run before red: nothing to measure against.
     let (Some(before_total), Some(_)) = (baseline.total, baseline.failed) else {
         return none;
     };
     if let (Some(total), Some(_)) = (after.total, after.failed) {
-        let refuse = |reason| RedCounts {
-            tests_written: Some(total.saturating_sub(before_total)),
-            tests_failed: Some(0),
-            fail_reason: reason,
-            undeclared: Vec::new(),
+        let refuse = |reason| RedCounts::Refused {
+            written: total.saturating_sub(before_total),
+            reason,
         };
         if total < before_total {
-            return refuse("old_test_missing");
+            return refuse(Refusal::OldTestMissing);
         }
         let written = total - before_total;
         let (Some(before), Some(now)) = (
             complete(inp.baseline_failing, baseline.failed),
             complete(Some(inp.after_failing), after.failed),
         ) else {
-            return refuse("unnamed");
+            return refuse(Refusal::Unnamed);
         };
         // By name: every test failing now that did not before must be one red declared.
         let declared = declared_tests(inp.added_text);
@@ -938,20 +1022,16 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
             .map(|n| (*n).clone())
             .collect();
         if !undeclared.is_empty() {
-            return RedCounts {
-                undeclared,
-                ..refuse("old_test_broke")
-            };
+            return refuse(Refusal::OldTestBroke { undeclared });
         }
         let ours = u32::try_from(new.len()).unwrap_or(u32::MAX);
         if ours > written {
-            return refuse("old_test_missing");
+            return refuse(Refusal::OldTestMissing);
         }
-        return RedCounts {
-            tests_written: Some(written),
-            tests_failed: Some(ours),
-            fail_reason: "assertion",
-            undeclared: Vec::new(),
+        return RedCounts::Counted {
+            written,
+            failed: ours,
+            reason: Counted::Assertion,
         };
     }
     // The tests do not build: missing code only when the build was fine before red, the
@@ -963,11 +1043,10 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         && !baseline.compile_error
         && (inp.only_tests_changed || inp.output_names_red_file)
     {
-        return RedCounts {
-            tests_written: Some(inp.added_markers),
-            tests_failed: Some(inp.added_markers),
-            fail_reason: "missing_code",
-            undeclared: Vec::new(),
+        return RedCounts::Counted {
+            written: inp.added_markers,
+            failed: inp.added_markers,
+            reason: Counted::MissingCode,
         };
     }
     none
@@ -1330,11 +1409,10 @@ mod tests {
         inp.added_text = "fn adds() {}\nfn subtracts() {}\nfn rejects_empty() {}";
         assert_eq!(
             red_counts(&inp),
-            RedCounts {
-                tests_written: Some(3),
-                tests_failed: Some(3),
-                fail_reason: "assertion",
-                undeclared: Vec::new(),
+            RedCounts::Counted {
+                written: 3,
+                failed: 3,
+                reason: Counted::Assertion,
             }
         );
         // A run that does not name its failing tests cannot tell new from old: the counts
@@ -1345,27 +1423,27 @@ mod tests {
             ..input(&base, &after, None, &unnamed)
         };
         let rc = red_counts(&inp);
-        assert_eq!((rc.fail_reason, rc.tests_failed), ("unnamed", Some(0)));
+        assert_eq!((rc.reason(), rc.tests_failed()), ("unnamed", Some(0)));
 
         let gone = missing();
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &gone, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        assert_eq!(red_counts(&inp).reason(), "missing_code");
         // A build that fails for another reason (a test that does not parse) is not.
         let broken = counts(None, None, true);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
         let unreadable = counts(None, None, false);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base, &unreadable, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
     }
 
     /// Scenario B: no readable run before red. It used to count as zero tests, so every test
@@ -1379,19 +1457,13 @@ mod tests {
             added_text: "fn a() {}\nfn b() {}\nfn c() {}",
             ..input(&unread, &after, None, &failing)
         };
-        let none = RedCounts {
-            tests_written: None,
-            tests_failed: None,
-            fail_reason: "test_error",
-            undeclared: Vec::new(),
-        };
-        assert_eq!(red_counts(&inp), none);
+        assert_eq!(red_counts(&inp), RedCounts::Unread);
         let gone = missing();
         let inp = RedInput {
             added_markers: 2,
             ..input(&unread, &gone, None, &failing)
         };
-        assert_eq!(red_counts(&inp), none);
+        assert_eq!(red_counts(&inp), RedCounts::Unread);
     }
 
     #[test]
@@ -1407,7 +1479,7 @@ mod tests {
             ..input(&base, &after, None, &failing)
         });
         assert_eq!(
-            (rc.fail_reason, rc.tests_failed),
+            (rc.reason(), rc.tests_failed()),
             ("old_test_broke", Some(0))
         );
         // Red removes an old test and adds a failing one: the total does not move.
@@ -1417,11 +1489,11 @@ mod tests {
             added_text: added,
             ..input(&base, &after, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "old_test_missing");
+        assert_eq!(rc.reason(), "old_test_missing");
         // Fewer tests ran than before.
         let after = counts(Some(9), Some(0), false);
         let rc = red_counts(&input(&base, &after, None, &BTreeSet::new()));
-        assert_eq!(rc.fail_reason, "old_test_missing");
+        assert_eq!(rc.reason(), "old_test_missing");
         // A test that already failed before red is not red's either way.
         let base = counts(Some(10), Some(1), false);
         let after = counts(Some(11), Some(2), false);
@@ -1431,13 +1503,13 @@ mod tests {
             added_text: added,
             ..input(&base, &after, Some(&before), &failing)
         });
-        assert_eq!((rc.fail_reason, rc.tests_failed), ("assertion", Some(1)));
+        assert_eq!((rc.reason(), rc.tests_failed()), ("assertion", Some(1)));
         // The list before red must be complete too.
         let rc = red_counts(&RedInput {
             added_text: added,
             ..input(&base, &after, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "unnamed");
+        assert_eq!(rc.reason(), "unnamed");
     }
 
     #[test]
@@ -1451,19 +1523,19 @@ mod tests {
             only_tests_changed: false,
             ..input(&base, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
         let inp = RedInput {
             output_names_red_file: true,
             ..inp
         };
-        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        assert_eq!(red_counts(&inp).reason(), "missing_code");
         // The build was already broken before red.
         let base_broken = counts(Some(0), Some(0), true);
         let inp = RedInput {
             added_markers: 2,
             ..input(&base_broken, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).reason(), "test_error");
     }
 
     #[test]
@@ -1504,11 +1576,10 @@ mod tests {
         });
         assert_eq!(
             rc,
-            RedCounts {
-                tests_written: Some(2),
-                tests_failed: Some(2),
-                fail_reason: "assertion",
-                undeclared: Vec::new(),
+            RedCounts::Counted {
+                written: 2,
+                failed: 2,
+                reason: Counted::Assertion,
             }
         );
     }
@@ -1537,7 +1608,7 @@ mod tests {
                 added_text: added,
                 ..input(&b, &c, Some(&bf), &failing)
             });
-            assert_eq!(rc.fail_reason, "old_test_broke", "{text}");
+            assert_eq!(rc.reason(), "old_test_broke", "{text}");
         }
         // Subtests inside a test count the parent as a test too: the names cannot cover the
         // count, so red is refused rather than guessed.
@@ -1550,7 +1621,7 @@ mod tests {
             added_text: added,
             ..input(&base, &c, None, &failing)
         });
-        assert_eq!(rc.fail_reason, "unnamed");
+        assert_eq!(rc.reason(), "unnamed");
     }
 
     #[test]
@@ -1777,21 +1848,7 @@ mod tests {
     /// What the driver puts on the card for `rc`: the verdict on the receipt built from it,
     /// with a changed test file and a report unless `evidence` says otherwise.
     fn card_with(rc: &RedCounts, evidence: bool) -> Option<RedRefusal> {
-        let reason = if refusal_note(rc).is_some() {
-            "test_error"
-        } else {
-            rc.fail_reason
-        };
-        red_refusal(
-            rc,
-            super::super::coding::red_verdict(
-                rc.tests_written,
-                rc.tests_failed,
-                Some(reason),
-                evidence,
-                evidence,
-            ),
-        )
+        red_refusal(rc, evidence, evidence)
     }
 
     fn card(rc: &RedCounts) -> Option<RedRefusal> {
@@ -1823,10 +1880,10 @@ mod tests {
             ..input(&b, &a, Some(&bf), &failing)
         });
         assert_eq!(
-            (rc.tests_written, rc.tests_failed, rc.fail_reason),
+            (rc.tests_written(), rc.tests_failed(), rc.reason()),
             (Some(5), Some(5), "assertion")
         );
-        assert!(rc.undeclared.is_empty());
+        assert!(rc.undeclared().is_empty());
         assert_eq!(card(&rc), None);
     }
 
@@ -1901,8 +1958,8 @@ mod tests {
             baseline_ran: Some(&ran),
             ..input(&b, &a, Some(&bf), &failing)
         });
-        assert_eq!(rc.fail_reason, "old_test_broke");
-        assert_eq!(rc.undeclared, ["parser should throw an error"]);
+        assert_eq!(rc.reason(), "old_test_broke");
+        assert_eq!(rc.undeclared(), ["parser should throw an error"]);
         // Cargo prints every test it ran, too.
         let cargo = out(0, "test totals::adds ... ok\ntest totals::rounds ... ignored\ntest result: ok. 1 passed; 0 failed; 1 ignored");
         assert_eq!(
@@ -1924,11 +1981,11 @@ mod tests {
             ..input(&b, &a, Some(&bf), &failing)
         });
         assert_eq!(
-            (rc.fail_reason, rc.tests_failed),
+            (rc.reason(), rc.tests_failed()),
             ("old_test_broke", Some(0))
         );
         assert_eq!(
-            rc.undeclared,
+            rc.undeclared(),
             [
                 "ac20_old_data_file_still_works (array file)",
                 "ac20_old_data_file_still_works ({bookings} file)"
@@ -1952,23 +2009,23 @@ mod tests {
 
     #[test]
     fn every_refused_red_result_has_a_reason_for_the_person() {
-        let counted = |written, failed, reason| RedCounts {
-            tests_written: Some(written),
-            tests_failed: Some(failed),
-            fail_reason: reason,
-            undeclared: Vec::new(),
+        let counted = |written, failed, reason| RedCounts::Counted {
+            written,
+            failed,
+            reason,
         };
-        let refused = |rc: RedCounts| {
+        let refused = |written, reason| RedCounts::Refused { written, reason };
+        let said = |rc: RedCounts| {
             let r = card(&rc);
             (
                 r.as_ref().map(RedRefusal::code),
                 r.as_ref().map(RedRefusal::text),
             )
         };
-        assert_eq!(refused(counted(3, 3, "assertion")), (None, None));
-        assert_eq!(refused(counted(2, 2, "missing_code")), (None, None));
+        assert_eq!(said(counted(3, 3, Counted::Assertion)), (None, None));
+        assert_eq!(said(counted(2, 2, Counted::MissingCode)), (None, None));
         assert_eq!(
-            refused(counted(3, 1, "assertion")),
+            said(counted(3, 1, Counted::Assertion)),
             (
                 Some("tests_already_pass"),
                 Some(
@@ -1978,37 +2035,31 @@ mod tests {
             )
         );
         assert_eq!(
-            refused(counted(0, 0, "assertion")),
+            said(counted(0, 0, Counted::Assertion)),
             (
                 Some("no_new_tests"),
                 Some("the test run has no new tests".into())
             )
         );
         assert_eq!(
-            refused(counted(1, 0, "old_test_missing")),
+            said(refused(1, Refusal::OldTestMissing)),
             (
                 Some("old_test_missing"),
                 Some("fewer of the existing tests ran after the new tests were added".into())
             )
         );
         assert_eq!(
-            refused(counted(1, 0, "unnamed")),
+            said(refused(1, Refusal::Unnamed)),
             (Some("unnamed"), Some("Tamma could not name every failing test in the run, so it could not tell the new tests from the old ones".into()))
         );
-        let unread = RedCounts {
-            tests_written: None,
-            tests_failed: None,
-            fail_reason: "test_error",
-            undeclared: Vec::new(),
-        };
         assert_eq!(
-            refused(unread),
+            said(RedCounts::Unread),
             (
                 Some("test_error"),
                 Some("Tamma could not read how many tests ran and failed".into())
             )
         );
-        let unchecked = card_with(&counted(3, 3, "assertion"), false).unwrap();
+        let unchecked = card_with(&counted(3, 3, Counted::Assertion), false).unwrap();
         assert_eq!(
             (unchecked.code(), unchecked.text().as_str()),
             (
