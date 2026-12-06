@@ -1607,9 +1607,6 @@ fn suspension(
     }
 }
 
-/// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, and the account
-/// and model that actually did it (and its place in the ranking). Metadata only.
 /// `COST.TURN.RECORDED` for one turn's usage record, tagged with its account, run and project.
 fn usage_recorded(
     record: &crate::turn_usage::TurnUsageRecord,
@@ -1627,6 +1624,9 @@ fn usage_recorded(
     recorded
 }
 
+/// The structured fail-closed error for a restricted turn no account can enforce.
+/// Run history for one completed turn: the role, the work role it belongs to, and the account
+/// and model that actually did it (and its place in the ranking). Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
