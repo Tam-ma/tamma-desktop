@@ -12,10 +12,19 @@
   import { requirements } from "../../requirements/requirements.svelte";
   import DevRunCard from "./DevRunCard.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
+  import { completionAwaitsPerson, orderForPerson } from "../../workflows/completion";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
-  const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
+  const items = $derived(orderForPerson(daemon.activeThread, streamItems));
+  // Cards that wait on the person end the thread. The newest one's time: a card arriving or
+  // checked again raises it and scrolls back to the tail; a card that stops waiting never does.
+  const revealAt = $derived(
+    items.reduce(
+      (newest, item) => (item.kind === "completion" && completionAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
+      -Infinity,
+    ),
+  );
   const gathering = $derived(requirements.inProject(projectId));
   const hunting = $derived(devruns.inProject(projectId));
   const DEFAULT_COMPOSER_HEIGHT = 96;
@@ -71,6 +80,7 @@
         estimateSize={52}
         bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
+        {revealAt}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
       >
