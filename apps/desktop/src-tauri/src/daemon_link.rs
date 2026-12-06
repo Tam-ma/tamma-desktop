@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tamma_core::spawn_retry::SpawnRetry as _;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::{mpsc, Mutex};
 
@@ -766,7 +767,8 @@ fn spawn_tammad_bin(
     }
 
     // The message never names the binary's path: it is shown as a detail.
-    let mut child = cmd.spawn().map_err(|e| SpawnError {
+    // An update may have just replaced the service binary.
+    let mut child = cmd.spawn_retrying().map_err(|e| SpawnError {
         code: start_code::LAUNCH_FAILED,
         message: format!("failed to start the Tamma service: {e}"),
     })?;

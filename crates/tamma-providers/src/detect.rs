@@ -1914,14 +1914,12 @@ example   small-model  16K      4K       no        no";
     #[cfg(unix)]
     #[test]
     fn a_program_planted_in_the_project_is_never_found() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = neutral_tempdir().unwrap();
         let project = tmp.path().canonicalize().unwrap().join("project");
         for rel in ["claude", "bin/claude", "node_modules/.bin/claude"] {
             let p = project.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, "#!/bin/sh\necho 9.9.9\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tamma_core::spawn_retry::write_executable(&p, "#!/bin/sh\necho 9.9.9\n").unwrap();
         }
         let path = format!(
             ".:bin:node_modules/.bin:{}",
@@ -1966,7 +1964,6 @@ example   small-model  16K      4K       no        no";
     #[cfg(unix)]
     #[test]
     fn claude_agy_and_codex_in_local_bin_are_found_with_the_bare_gui_path() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = neutral_tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let local_bin = home.join(".local/bin");
@@ -1974,12 +1971,11 @@ example   small-model  16K      4K       no        no";
         for name in ["claude", "agy", "codex"] {
             let p = local_bin.join(name);
             // Answers `--version`; anything else (a status check) fails without writing.
-            std::fs::write(
+            tamma_core::spawn_retry::write_executable(
                 &p,
                 "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
             )
             .unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let env = vec![
             ("HOME".to_owned(), home.display().to_string()),
@@ -2023,8 +2019,7 @@ example   small-model  16K      4K       no        no";
         let open = tmp.path().canonicalize().unwrap().join("open-bin");
         std::fs::create_dir_all(&open).unwrap();
         let claude = open.join("claude");
-        std::fs::write(&claude, "#!/bin/sh\necho 9.9.9\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tamma_core::spawn_retry::write_executable(&claude, "#!/bin/sh\necho 9.9.9\n").unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let env = vec![("PATH".to_owned(), open.display().to_string())];
         assert_eq!(resolve_executable_in_env("claude", &env, false), None);
@@ -2396,16 +2391,13 @@ example   small-model  16K      4K       no        no";
     #[cfg(unix)]
     #[test]
     fn detects_real_script_binary_version_and_json_auth() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = neutral_tempdir().unwrap();
         let bin = tmp.path().join("claude");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &bin,
             "#!/bin/sh\necho \"session=$TAMMA_AGENT_SESSION\" >> \"$HOME/seen\"\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.3.4 (Claude Code)\"\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"dev@example.com\"}'\n  exit 0\nfi\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let env = vec![
             ("PATH".into(), tmp.path().to_string_lossy().into_owned()),

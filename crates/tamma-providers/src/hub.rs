@@ -9572,12 +9572,11 @@ mod own_sign_in_tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let agy = home.join("agy");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &agy,
             "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(
@@ -9705,7 +9704,7 @@ mod own_sign_in_tests {
         let home = temp.path().canonicalize().unwrap();
         let agy = home.join("agy");
         let runs = home.join("runs.log");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &agy,
             format!(
                 "#!/bin/sh\necho \"${{{DISABLE_AUTO_UPDATE_ENV}:-unset}} $*\" >> '{}'\n\
@@ -9715,7 +9714,6 @@ mod own_sign_in_tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(

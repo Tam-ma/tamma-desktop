@@ -8,7 +8,7 @@
 //! only on [`io::ErrorKind::ExecutableFileBusy`], and for at most one second in total.
 
 use std::io;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::time::Duration;
 
 /// The waits between attempts: doubling, with the last trimmed so they add up to one second.
@@ -28,6 +28,8 @@ pub trait SpawnRetry {
     fn spawn_retrying(&mut self) -> io::Result<Child>;
     /// [`Command::output`], tried again while the program is busy.
     fn output_retrying(&mut self) -> io::Result<Output>;
+    /// [`Command::status`], tried again while the program is busy.
+    fn status_retrying(&mut self) -> io::Result<ExitStatus>;
 }
 
 impl SpawnRetry for Command {
@@ -37,6 +39,10 @@ impl SpawnRetry for Command {
 
     fn output_retrying(&mut self) -> io::Result<Output> {
         retry_with(|| self.output(), std::thread::sleep)
+    }
+
+    fn status_retrying(&mut self) -> io::Result<ExitStatus> {
+        retry_with(|| self.status(), std::thread::sleep)
     }
 }
 
@@ -76,8 +82,6 @@ pub fn write_executable(path: &std::path::Path, contents: impl AsRef<[u8]>) -> i
         let mut writer = Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\"", "sh"])
             .arg(path)
-            // A test may have pointed `PATH` at its own stand-ins.
-            .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -200,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn spawning_and_capturing_output_start_the_program() {
+    fn spawning_capturing_output_and_waiting_start_the_program() {
         #[cfg(unix)]
         let command = || {
             let mut c = Command::new("/bin/sh");
@@ -221,6 +225,11 @@ mod tests {
             .spawn_retrying()
             .unwrap()
             .wait()
+            .unwrap();
+        assert!(status.success());
+        let status = command()
+            .stdout(std::process::Stdio::null())
+            .status_retrying()
             .unwrap();
         assert!(status.success());
     }
@@ -255,13 +264,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing").join("tool");
         let err = write_executable(&path, "#!/bin/sh\n").unwrap_err();
-        // The shell's complaint on Unix; the system's error on Windows.
-        let expected = if cfg!(unix) {
-            "No such file"
-        } else {
-            "cannot find the path"
-        };
-        assert!(err.to_string().contains(expected), "{err}");
+        // On Unix, the writer's own failure, whatever the shell's wording.
+        #[cfg(unix)]
+        assert!(
+            err.to_string()
+                .starts_with(&format!("could not write {}: ", path.display())),
+            "{err}"
+        );
+        #[cfg(windows)]
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         assert!(!path.exists());
     }
 }

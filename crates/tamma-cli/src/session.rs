@@ -284,6 +284,8 @@ async fn bootstrap_with_auth_timeout(
     if Instant::now() >= deadline {
         return Err(bootstrap_timed_out(root, timeout));
     }
+    // Blocks this task: only while the daemon binary is busy being replaced, for at most a
+    // second, and the command has nothing else to run until the daemon is up.
     spawn_daemon(root)?;
     let mut session = wait_for_daemon_until(root, deadline, timeout, auth).await?;
     session.bootstrapped = true;

@@ -1072,6 +1072,23 @@ fn ssh_and_proxy_programs_from_the_environment_are_dropped() {
             .run_allow_fail();
     }
     assert!(!marker.exists(), "the environment's program ran");
+    // Control: handed to git directly, the same program does run.
+    for (var, url) in [
+        ("GIT_SSH", "ssh://git@example.invalid/x.git"),
+        ("GIT_PROXY_COMMAND", "git://example.invalid/x.git"),
+    ] {
+        // Another test in this process may set `GIT_ALLOW_PROTOCOL` meanwhile.
+        let out = Command::new("git")
+            .current_dir(&fx.repo)
+            .args(["-c", "protocol.allow=always", "ls-remote", "--", url])
+            .env(var, &script)
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_ALLOW_PROTOCOL")
+            .output()
+            .unwrap();
+        assert!(marker.exists(), "{var} did not run the fixture: {out:?}");
+        std::fs::remove_file(&marker).unwrap();
+    }
 }
 
 /// Old, loose, unreachable objects, enough that `gc.auto=1` asks for maintenance (three of
@@ -1209,6 +1226,13 @@ fn a_git_protocol_url_with_a_proxy_set_is_refused() {
     );
     assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     assert!(!marker.exists());
+    // Control: git itself does start the proxy for that remote.
+    let out = Command::new("git")
+        .current_dir(&fx.repo)
+        .args(["ls-remote", "origin"])
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "the proxy fixture did not run: {out:?}");
 }
 
 /// After a push with hooks off, updating the tracking branch runs no `reference-transaction`
@@ -1217,23 +1241,33 @@ fn a_git_protocol_url_with_a_proxy_set_is_refused() {
 #[test]
 fn no_hook_runs_around_a_push_unless_asked() {
     let fx = Fx::new().with_remote();
-    let marker = fx.base.join("hook-ran");
-    let touch = format!("touch '{}'", marker.to_string_lossy());
+    let own = fx.base.join("own-hook-ran");
+    let own_touch = format!("touch '{}'", own.to_string_lossy());
+    let remote = fx.base.join("remote-hook-ran");
     write(&fx.repo, "a.txt", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "a"]);
     // After the commit: `--no-verify` doesn't stop `reference-transaction`.
-    fx.hook("reference-transaction", &touch);
+    fx.hook("reference-transaction", &own_touch);
+    fx.hook("pre-push", &own_touch);
     let remote_hooks = fx.base.join("remote.git/hooks");
     for name in ["pre-receive", "update", "post-receive", "post-update"] {
-        write_executable(&remote_hooks.join(name), format!("#!/bin/sh\n{touch}\n")).unwrap();
+        write_executable(
+            &remote_hooks.join(name),
+            format!("#!/bin/sh\ntouch '{}'\n", remote.to_string_lossy()),
+        )
+        .unwrap();
     }
     let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, fx.off(), &fx.empty).unwrap(),
         Ran::Done(())
     );
-    assert!(!marker.exists(), "a hook ran with hooks off");
+    assert!(!own.exists(), "the project's hook ran with hooks off");
+    assert!(
+        !remote.exists(),
+        "the remote folder's hook ran with hooks off"
+    );
     assert_eq!(
         git(&fx.repo, &["rev-parse", "refs/remotes/origin/main"]),
         target.tip
@@ -1243,18 +1277,33 @@ fn no_hook_runs_around_a_push_unless_asked() {
         target.tip
     );
 
-    // Hooks approved: the project's own run, the remote folder's still don't.
+    // Hooks approved: the project's own (`pre-push`) run, the remote folder's still don't.
+    // `reference-transaction` goes, since the commit itself would run it.
     std::fs::remove_file(fx.repo.join(".git/hooks/reference-transaction")).unwrap();
     write(&fx.repo, "b.txt", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "b"]);
-    assert!(!marker.exists());
+    assert!(!own.exists());
     let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, Hooks::Run, &fx.empty).unwrap(),
         Ran::Done(())
     );
-    assert!(!marker.exists(), "the remote folder's hook ran");
+    assert!(
+        own.exists(),
+        "the project's hook did not run with hooks approved"
+    );
+    assert!(!remote.exists(), "the remote folder's hook ran");
+
+    // Control: a plain git push does run the remote folder's hooks.
+    write(&fx.repo, "c.txt", "x");
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "c"]);
+    git(&fx.repo, &["push", "-q", "origin", "HEAD:main"]);
+    assert!(
+        remote.exists(),
+        "the remote folder's hook fixture did not run"
+    );
 }
 
 /// `GIT_ALLOW_PROTOCOL` would override `protocol.*.allow` (`ext::` included): dropped.
