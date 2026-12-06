@@ -646,6 +646,52 @@ pub struct PartDecision {
     /// URL, value, header name or HMAC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<crate::netscan::NetFacts>,
+    /// The part's option names as its [`CommandShape`] reads them (no values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// The kind of each argument in order, as its [`CommandShape`] reads it: `option`,
+    /// `positional` or `double_dash` (never a value). The shape key writes each as a word
+    /// (`<option>`), beside the option names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_kinds: Vec<String>,
+}
+
+/// The normalised shape of a request, one key both the approval request and a remembered
+/// decision read: per shell part its program, subcommand, option names (sorted, once each;
+/// a count flag such as `-3` as `-<n>`), the kinds of its arguments (sorted) and its action
+/// id, parts joined with ` | `; a request with no shell parts is its action id. Names and
+/// kinds only: never a value, path or URL.
+pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
+    if parts.is_empty() {
+        return action_id.to_owned();
+    }
+    parts
+        .iter()
+        .map(|p| {
+            let mut words = vec![p.command.clone()];
+            words.extend(p.subcommand.clone());
+            // A count flag (`head -3`) is a value: every count is one shape.
+            let options: BTreeSet<&str> = p
+                .options
+                .iter()
+                .map(|o| {
+                    let count = o.len() > 1 && o[1..].bytes().all(|b| b.is_ascii_digit());
+                    if o.starts_with('-') && count {
+                        "-<n>"
+                    } else {
+                        o.as_str()
+                    }
+                })
+                .collect();
+            words.extend(options.into_iter().map(str::to_owned));
+            // The kinds as a sorted multiset, so option order makes no other shape.
+            let mut kinds: Vec<&String> = p.arg_kinds.iter().collect();
+            kinds.sort();
+            words.extend(kinds.into_iter().map(|k| format!("<{k}>")));
+            format!("{}={}", words.join(" "), p.action_id)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 impl Classification {
@@ -5307,6 +5353,8 @@ fn classify_bash(
                 reason: "empty".to_owned(),
                 raised_by: None,
                 net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
             }];
             return cls;
         }
@@ -5331,6 +5379,8 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         }];
         return cls;
     }
@@ -5395,6 +5445,8 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         }];
         return cls;
     }
@@ -5436,6 +5488,8 @@ fn classify_bash(
                             reason: "rule".to_owned(),
                             raised_by: None,
                             net: None,
+                            options: Vec::new(),
+                            arg_kinds: Vec::new(),
                         });
                     }
                     continue;
@@ -5544,6 +5598,8 @@ fn classify_bash(
             reason,
             raised_by,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
     whole.part_decisions = parts;
@@ -6081,6 +6137,8 @@ fn redirect_parts(
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
 }
@@ -6232,6 +6290,8 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         reason,
         raised_by: raised,
         net: cls.net.clone(),
+        options: shape.options,
+        arg_kinds: shape.arg_kinds,
     }
 }
 
@@ -20116,6 +20176,77 @@ mod tests {
         assert_eq!(step.action_id, "fs.read.secrets");
         assert_eq!(step.level, 101);
         assert_eq!(step.parts, 3);
+    }
+
+    /// A part keeps its option names and argument kinds, never the values; the shape key
+    /// groups calls by command, subcommand, sorted options, argument kinds and action.
+    #[test]
+    fn a_shape_key_names_the_shape_never_the_values() {
+        let m = shipped_matrix();
+        let parts = |command: &str| {
+            classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.into(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .part_decisions
+        };
+        let a = parts("git log --oneline -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a[0].options.contains(&"--oneline".to_owned()), "{a:?}");
+        assert!(!a[0].arg_kinds.is_empty(), "{a:?}");
+        let key = shape_key("shell.run", &a);
+        assert!(key.starts_with("git log "), "{key}");
+        assert!(key.contains(" | head "), "{key}");
+        for value in ["secret_name", "/workspace", "5", "3"] {
+            assert!(!key.contains(value), "{value} in {key}");
+        }
+        // The same shape with other values, and options in another order, has the same key.
+        let b = parts("git log -n 9 --oneline /workspace/lib/other.rs | head -7");
+        assert_eq!(shape_key("shell.run", &b), key);
+        assert!(key.contains("head -<n>"), "{key}");
+        // Another option is another shape.
+        let c = parts("git log --stat -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_ne!(shape_key("shell.run", &c), key);
+        // A call with no shell parts is keyed by its action.
+        assert_eq!(shape_key("fs.write", &[]), "fs.write");
+    }
+
+    /// A credential or a long hex string in a name position (program, subcommand, long option)
+    /// is never part of a shape or its key. Tokens are built at run time.
+    #[test]
+    fn a_shape_never_names_a_credential_or_a_hash() {
+        let m = shipped_matrix();
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let lower = token.to_ascii_lowercase();
+        let key_id = format!("{}{}", ["AK", "IA"].concat(), "QWERTYUIOPASDFGH");
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        for (command, hidden) in [
+            (format!("{token} --help"), token.clone()),
+            (format!("git {lower}"), lower.clone()),
+            (format!("git log --{key_id}"), key_id.clone()),
+            (format!("git {hex}"), hex.clone()),
+            (format!("{hex} run"), hex.clone()),
+        ] {
+            let cls = classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.clone(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            let parts = &cls.part_decisions;
+            assert!(!parts.is_empty(), "{command}");
+            let key = shape_key(&cls.action_id, parts);
+            let shown = serde_json::to_string(parts).unwrap() + &key;
+            assert!(!shown.contains(&hidden), "{command}: {shown}");
+        }
     }
 
     #[test]
