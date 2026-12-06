@@ -664,3 +664,104 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
+    use crate::approvals::{narrow_session_grant, session_grant_key};
+    use crate::driver::ApprovalDecision;
+    // A delete is the exact `rm` line it equals, never the tool's name or free-text title.
+    let delete = req("delete: Remove file", json!({"path": "a.txt"}));
+    let rm = req("Bash", json!({"command": "rm -- a.txt"}));
+    assert!(session_grant_key(&delete).is_some());
+    assert_eq!(session_grant_key(&delete), session_grant_key(&rm));
+    assert_eq!(
+        narrow_session_grant(&delete, ApprovalDecision::AllowSession),
+        ApprovalDecision::AllowOnce
+    );
+    let other = req("delete: Remove file", json!({"path": "b.txt"}));
+    assert_ne!(session_grant_key(&delete), session_grant_key(&other));
+    // An ACP shell tool is keyed by its command line too.
+    let run = req("execute: Run tests", json!({"command": "cargo test"}));
+    let bash = req("shell", json!({"command": "cargo test"}));
+    assert_eq!(session_grant_key(&run), session_grant_key(&bash));
+}
+
+#[test]
+fn the_git_guard_sees_the_command_an_acp_or_repeated_tool_runs() {
+    use crate::shell_git_guard::commits_or_pushes;
+    let acp = req("execute: Save", json!({"command": "git commit -m x"}));
+    assert!(commits_or_pushes(&acp));
+    let repeat = req(
+        "doom_loop",
+        json!({"metadata": {"tool": "bash", "input": {"command": "git push"}}}),
+    );
+    assert!(commits_or_pushes(&repeat));
+    assert!(!commits_or_pushes(&req(
+        "execute: List",
+        json!({"command": "ls"})
+    )));
+}
+
+#[test]
+fn a_search_that_names_more_than_one_folder_or_filter_is_judged_outside() {
+    let unseen = |name: &str, input: Value| {
+        assert!(
+            matches!(
+                resolve(&req(name, input.clone())),
+                ToolAction::Unseen("fs.read.outside")
+            ),
+            "{name} {input}"
+        );
+    };
+    // A second folder under another spelling is never dropped.
+    unseen(
+        "grep",
+        json!({"pattern": "x", "path": "src", "dir_path": "/etc"}),
+    );
+    unseen(
+        "grep",
+        json!({"pattern": "x", "targetDirectories": ["src", "/etc"]}),
+    );
+    unseen(
+        "search: Find",
+        json!({"query": "x", "locations": [{"path": "src"}, {"path": "/etc"}]}),
+    );
+    // A second file-name pattern is never dropped.
+    unseen("glob", json!({"pattern": "*.rs", "globPattern": "/etc/*"}));
+    unseen(
+        "grep",
+        json!({"pattern": "x", "include": "*.rs", "glob": "/etc/*"}),
+    );
+    // One folder under two spellings is still one folder.
+    let one = req(
+        "grep",
+        json!({"pattern": "x", "path": "src", "directory": "src"}),
+    );
+    let one = resolve(&one);
+    let ToolAction::Request(r) = one else {
+        panic!("one folder is a search: {one:?}")
+    };
+    assert_eq!(r.tool_name, "Grep");
+    assert_eq!(r.input["path"], "src");
+}
+
+#[test]
+fn an_edit_with_a_change_list_judges_every_file_it_names() {
+    let edit = req(
+        "edit",
+        json!({"changes": [{"path": "a.txt", "diff": ""}], "filePath": "/etc/passwd"}),
+    );
+    let ToolAction::Request(r) = resolve(&edit) else {
+        panic!("an edit is a request")
+    };
+    assert_eq!(r.tool_name, "apply_patch");
+    let named: Vec<&str> = r.input["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(named, ["a.txt", "/etc/passwd"]);
+    let run = Run::new();
+    assert_eq!(run.decide(&edit), (false, "fs.write.outside".to_owned()));
+}

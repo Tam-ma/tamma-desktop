@@ -2307,6 +2307,8 @@ fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> b
 /// has no command text or asks for more than the run's folder gives ([`shell_forces_human`]):
 /// the grant then covers only this one request. Other tools keep their name.
 pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
+    // Keyed as the gate judges it: a delete or move is the exact `rm`/`mv` line it equals.
+    let req = &*crate::tool_actions::canonical(req);
     if !crate::env_access::is_shell(req) {
         return Some(req.tool_name.clone());
     }
@@ -2335,6 +2337,7 @@ pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
 /// harness hears a single allow; Tamma's own drivers remember the exact command
 /// ([`session_grant_key`]).
 pub fn narrow_session_grant(req: &ApprovalRequest, decision: ApprovalDecision) -> ApprovalDecision {
+    let req = &*crate::tool_actions::canonical(req);
     if decision == ApprovalDecision::AllowSession && crate::env_access::is_shell(req) {
         ApprovalDecision::AllowOnce
     } else {

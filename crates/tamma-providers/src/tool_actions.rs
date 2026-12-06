@@ -260,16 +260,27 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             many => shell_line(req, "cat", many),
         },
         Shape::Edit => {
-            if input["changes"].is_array() {
-                return request(req, "apply_patch", json!({ "changes": input["changes"] }));
+            // Every target counts: a `changes` list and any path named beside it.
+            let mut changes: Vec<Value> = input["changes"].as_array().cloned().unwrap_or_default();
+            let listed = !changes.is_empty();
+            for p in paths(input, true) {
+                if !changes
+                    .iter()
+                    .any(|c| c["path"].as_str() == Some(p.as_str()))
+                {
+                    changes.push(json!({ "path": p }));
+                }
             }
-            match paths(input, true).as_slice() {
+            match changes.as_slice() {
                 [] => ToolAction::Unseen("fs.write.outside"),
-                [one] => request(req, "Edit", with_cwd(input, json!({ "file_path": one }))),
-                many => request(
+                [one] if !listed => {
+                    let path = one["path"].as_str().unwrap_or_default();
+                    request(req, "Edit", with_cwd(input, json!({ "file_path": path })))
+                }
+                _ => request(
                     req,
                     "apply_patch",
-                    json!({ "changes": many.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>() }),
+                    with_cwd(input, json!({ "changes": changes })),
                 ),
             }
         }
@@ -357,36 +368,74 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 
 /// A search: Claude's `Grep` (`path` + `glob`) or `Glob` (`path` + `pattern`). A search that
 /// names neither a pattern nor a folder shows nothing to judge; one with a pattern and no
-/// folder searches the working folder, as every harness's search does.
+/// folder searches the working folder, as every harness's search does. Every spelling of the
+/// folder and of the file filter is read: a search that names more than one of either shows
+/// no single target, so a person decides.
 fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     let input = &req.input;
-    let dir = first_str(input, &["path", "dir_path", "targetDirectory", "directory"])
-        .or_else(|| meta_str(input, "path"))
-        .or_else(|| input["targetDirectories"][0].as_str().map(str::to_owned))
-        .or_else(|| input["locations"][0]["path"].as_str().map(str::to_owned));
-    let pattern = first_str(input, &["pattern", "globPattern", "query", "regex"])
-        .or_else(|| meta_str(input, "pattern"))
-        .or_else(|| first_pattern(input));
-    if dir.is_none() && pattern.is_none() {
+    let dirs = distinct(
+        [
+            "path",
+            "dir_path",
+            "targetDirectory",
+            "directory",
+            "targetDirectories",
+        ]
+        .iter()
+        .flat_map(|k| strings(&input[*k]))
+        .chain(strings(&input["metadata"]["path"]))
+        .chain(
+            input["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|l| strings(&l["path"])),
+        ),
+    );
+    let patterns = distinct(
+        ["pattern", "globPattern", "query", "regex", "patterns"]
+            .iter()
+            .flat_map(|k| strings(&input[*k]))
+            .chain(strings(&input["metadata"]["pattern"])),
+    );
+    let filters = distinct(
+        ["include", "glob"]
+            .iter()
+            .flat_map(|k| strings(&input[*k]))
+            .chain(strings(&input["metadata"]["include"])),
+    );
+    // A content search's pattern is text to find; a file-name search's is a path.
+    let targets = if shape == Shape::Glob {
+        &patterns
+    } else {
+        &filters
+    };
+    if (dirs.is_empty() && patterns.is_empty()) || dirs.len() > 1 || targets.len() > 1 {
         return ToolAction::Unseen("fs.read.outside");
     }
     let mut out = Map::new();
-    if let Some(dir) = dir {
+    if let Some(dir) = dirs.into_iter().next() {
         out.insert("path".into(), Value::String(dir));
     }
-    if shape == Shape::Glob {
-        if let Some(p) = pattern {
-            out.insert("pattern".into(), Value::String(p));
-        }
-        request(req, "Glob", with_cwd(input, Value::Object(out)))
+    let (tool, key) = if shape == Shape::Glob {
+        ("Glob", "pattern")
     } else {
-        if let Some(filter) =
-            first_str(input, &["include", "glob"]).or_else(|| meta_str(input, "include"))
-        {
-            out.insert("glob".into(), Value::String(filter));
-        }
-        request(req, "Grep", with_cwd(input, Value::Object(out)))
+        ("Grep", "glob")
+    };
+    if let Some(t) = targets.first() {
+        out.insert(key.into(), Value::String(t.clone()));
     }
+    request(req, tool, with_cwd(input, Value::Object(out)))
+}
+
+fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in found {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// `program -- path…` as a POSIX command line, judged by the command map's per-path rules.
@@ -422,13 +471,6 @@ fn with_cwd(input: &Value, mut out: Value) -> Value {
 fn first_str(input: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|k| input[*k].as_str().filter(|s| !s.is_empty()))
-        .map(str::to_owned)
-}
-
-fn meta_str(input: &Value, key: &str) -> Option<String> {
-    input["metadata"][key]
-        .as_str()
-        .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
