@@ -70,7 +70,20 @@ fn a_cancelled_store_open_releases_the_startup_lock_before_publishing_the_pid() 
         .unwrap();
     assert!(matches!(result, Err(StartError::Lock(_))));
     assert!(crate::lock::read_pid_info(&root).is_none());
-    let _next_start = InstanceLock::acquire(&root).unwrap();
+    // A child another test forks meanwhile holds an inherited copy of the lock's descriptor
+    // until its own exec, so the released `flock` can read as held for a moment. A lock that
+    // was never released still fails here, once the deadline passes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let _next_start = loop {
+        match InstanceLock::acquire(&root) {
+            Err(crate::lock::LockError::Held { holder: None })
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other.unwrap(),
+        }
+    };
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

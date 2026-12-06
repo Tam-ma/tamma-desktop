@@ -26,6 +26,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2646,7 +2647,7 @@ pub fn start_preview_command_with_timeout(
         .ensure_sealed()
         .map_err(|e| format!("refused: cannot close unattended setup: {e}"))?;
     let child = cmd
-        .spawn()
+        .spawn_retrying()
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
     // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
