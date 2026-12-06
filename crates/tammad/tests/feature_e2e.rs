@@ -440,6 +440,56 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
             Some("the provider continued past the request"),
             "{command}"
         );
+        // Research is read-only, yet its turn left `approved.txt` in the run folder: recorded
+        // as an event naming the step and the path.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let changed = loop {
+            let mut after = json!("0");
+            let mut found = None;
+            let mut seen = Vec::new();
+            while found.is_none() {
+                let page = call(
+                    &mut c,
+                    "events.replay",
+                    json!({"after_seq": after, "limit": 128}),
+                )
+                .await;
+                seen.extend(
+                    page["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["type"].as_str().unwrap_or_default().to_owned()),
+                );
+                found = page["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| {
+                        e["type"] == "STEP.WORKTREE.CHANGED"
+                            && e["payload"]["workflowId"] == id.as_str()
+                    })
+                    .cloned();
+                if page["has_more"] != true {
+                    break;
+                }
+                after = page["next_after_seq"].clone();
+            }
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command}: no change recorded in {seen:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(changed["payload"]["stage"], "research", "{changed}");
+        assert_eq!(
+            changed["payload"]["paths"],
+            json!(["approved.txt"]),
+            "{changed}"
+        );
     } else {
         assert_eq!(marker, None, "{command}: the refused call must not run");
         let decisions = call(

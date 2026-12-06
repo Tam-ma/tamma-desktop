@@ -65,6 +65,35 @@ When the person answers, the audit keeps the rules' decider and reason code, and
 
 An ask the Orchestrator answered shows no card anywhere.
 
+## A read-only step that changes the run folder
+
+A `local_run` the Orchestrator allows runs code (`node "$TMPDIR/check.mjs"`, `npm run lint`).
+Until the sandbox mounts the run folder read-only for read-only steps, that code can still write
+inside the run's worktree. This was the supervisor's ruling on #578, not the owner's: keep the
+Orchestrator's answer, and record any such change.
+
+Tamma diffs the worktree around every read-only step's turn: research and the other stages of a
+workflow that do not implement, and the coding and debugging stages that do not edit (design,
+red review, verify, self-review, ...). Code: `crates/tamma-workflows/src/read_only_watch.rs`.
+What counts is what git sees: new, edited, deleted or reverted tracked and untracked files, and
+a moved `HEAD`. Ignored files (dependencies, build output) are not compared.
+
+A change is recorded as `STEP.WORKTREE.CHANGED`, an event and not an ask:
+
+| field | value |
+|---|---|
+| `workflowId`, `projectId` | the work run (also tags) |
+| `stage` | the step's stage id (`research`, `design`, `verify`, ...) |
+| `devRunId` | the coding or debugging run, when the step is one of its stages |
+| `readOnly` | `true` |
+| `paths` | changed paths relative to the worktree, sorted, at most 20, each secret-redacted and cut to 200 bytes |
+| `pathCount` | how many paths changed in all |
+| `headMoved` | whether the branch's last commit changed |
+
+The coding run's verify and self-review briefs list every change recorded for the work run
+("Changes a read-only step made to the run folder"), and ask the step to report each one and say
+whether it belongs in the work.
+
 ## Timing
 
 An Orchestrator answer is a decision, not a person wait. A timing view (#552 / #556) counts a person
