@@ -1096,7 +1096,7 @@ fn an_ordinary_acp_text_query_runs() {
         "%d",
         "$var",
         "${x}",
-        ".*/api/",
+        "foo.*/api/",
         "foo.*bar",
         "a..b",
     ] {
@@ -1130,6 +1130,11 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "\n/etc/passwd", "path": "src"}),
         json!({"query": "../x", "path": "src"}),
         json!({"query": "~/x", "path": "src"}),
+        json!({"query": ".?/x", "path": "src"}),
+        json!({"query": ".*/x", "path": "src"}),
+        json!({"query": "@(/etc)/*", "path": "src"}),
+        json!({"query": "[/]etc/*", "path": "src"}),
+        json!({"query": "[.][.]/x", "path": "src"}),
         json!({"globPattern": "[/]etc/*", "path": "src"}),
         json!({"globPattern": ".?/x", "path": "src"}),
     ] {
