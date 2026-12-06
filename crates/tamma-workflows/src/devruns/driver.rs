@@ -2059,9 +2059,9 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 // New tests that already pass are named in the note that sends red back.
                 c.already_passing = match rc {
-                    trusted::RedCounts::Counted { written, failed, .. } if failed < written => {
-                        Some(trusted::passing_new_tests(&red_input))
-                    }
+                    trusted::RedCounts::Counted {
+                        written, failed, ..
+                    } if failed < written => Some(trusted::passing_new_tests(&red_input)),
                     _ => None,
                 };
                 c.tests_written = rc.tests_written();

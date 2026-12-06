@@ -1078,7 +1078,8 @@ pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
             names: BTreeSet::from([d.to_owned()]),
             templates: BTreeSet::new(),
         };
-        inp.baseline_ran.is_some_and(|r| r.iter().any(|n| one.exact(n)))
+        inp.baseline_ran
+            .is_some_and(|r| r.iter().any(|n| one.exact(n)))
     };
     let names = declared.names.iter().filter(|d| {
         let one = Declared {
@@ -1474,7 +1475,10 @@ mod tests {
         // ac1 and ac3 fail; old_rename_kept ran before red, so it is not a new test.
         assert_eq!(
             passing_new_tests(&inp),
-            vec!["ac2_keeps_the_length".to_owned(), "ac4 series overlap ${n}".to_owned()]
+            vec![
+                "ac2_keeps_the_length".to_owned(),
+                "ac4 series overlap ${n}".to_owned()
+            ]
         );
     }
 
@@ -2158,7 +2162,8 @@ mod tests {
     /// The gridcalc red of v0.1.46, by shape: 20 old tests pass before red; red adds 47, of
     /// which 45 fail. `failing` new tests fail, the rest pass; `broken` old tests fail too.
     fn gridcalc_run(failing: usize, broken: &[usize]) -> (CommandOutcome, CommandOutcome) {
-        const ESCAPED: &str = "the page sorts the selection by the active cell's column through change()";
+        const ESCAPED: &str =
+            "the page sorts the selection by the active cell's column through change()";
         let summary = |tests: usize, fail: usize| {
             format!("ℹ tests {tests}\nℹ suites 0\nℹ pass {}\nℹ fail {fail}\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n", tests - fail)
         };
@@ -2171,7 +2176,11 @@ mod tests {
         }
         before.push_str(&summary(20, 0));
         for k in 0..47 {
-            let name = if k == 0 { ESCAPED.to_owned() } else { format!("selection sort case {k}") };
+            let name = if k == 0 {
+                ESCAPED.to_owned()
+            } else {
+                format!("selection sort case {k}")
+            };
             let mark = if k < failing { '✖' } else { '✔' };
             after.push_str(&format!("{mark} {name} (0.3ms)\n"));
         }
@@ -2205,7 +2214,11 @@ mod tests {
         );
         let (before, after) = gridcalc_run(45, &[]);
         let (b, a) = (parse_counts(&before), parse_counts(&after));
-        let (bf, failing, ran) = (failing_tests(&before), failing_tests(&after), ran_tests(&before));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
         let added = gridcalc_added("");
         let rc = red_counts(&RedInput {
             added_text: &added,
@@ -2213,7 +2226,10 @@ mod tests {
             ..input(&b, &a, Some(&bf), &failing)
         });
         assert!(rc.undeclared().is_empty(), "{rc:?}");
-        assert_eq!((rc.tests_written(), rc.tests_failed()), (Some(47), Some(45)));
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed()),
+            (Some(47), Some(45))
+        );
     }
 
     /// A title an old test already has names that old test: red declaring it again does not
@@ -2222,7 +2238,11 @@ mod tests {
     fn a_declared_title_that_ran_before_red_is_an_old_test() {
         let (before, after) = gridcalc_run(45, &[3]);
         let (b, a) = (parse_counts(&before), parse_counts(&after));
-        let (bf, failing, ran) = (failing_tests(&before), failing_tests(&after), ran_tests(&before));
+        let (bf, failing, ran) = (
+            failing_tests(&before),
+            failing_tests(&after),
+            ran_tests(&before),
+        );
         assert!(ran.contains("sorts column 3 ascending"), "{ran:?}");
         let added = gridcalc_added("test('sorts column 3 ascending', () => {});\n");
         let rc = red_counts(&RedInput {

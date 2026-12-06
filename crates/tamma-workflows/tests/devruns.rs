@@ -4548,7 +4548,7 @@ fn a_red_test_titled_with_an_escaped_quote_is_counted_as_new() {
     const NODE_SUMMARY: &str = "ℹ suites 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n";
     let f = fx();
     let wf = f.open();
-    script_coding_design_red(&f.agent);
+    design_ok(&f.agent);
     f.agent.on_with_files(
         Kind::Coding,
         coding::RED,
@@ -4646,7 +4646,10 @@ fn red_is_told_which_new_tests_already_pass() {
         reds[1]
     );
     assert!(
-        kept["output"].as_str().unwrap().contains("5 passed; 1 failed"),
+        kept["output"]
+            .as_str()
+            .unwrap()
+            .contains("5 passed; 1 failed"),
         "{kept}"
     );
 }

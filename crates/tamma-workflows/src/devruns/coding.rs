@@ -1517,8 +1517,14 @@ mod tests {
                  each one so it checks what this task changes and fails until that change is made."
             )
         );
-        assert!(red1.brief().contains("`ac25_package_json_unchanged_constraints`"));
-        let red2 = back(54, 53, &["ac2_free_utc_hour_on_fall_back_night_is_accepted"]);
+        assert!(red1
+            .brief()
+            .contains("`ac25_package_json_unchanged_constraints`"));
+        let red2 = back(
+            54,
+            53,
+            &["ac2_free_utc_hour_on_fall_back_night_is_accepted"],
+        );
         let note = red2.last_notes.unwrap_or_default();
         assert!(
             note.starts_with("1 of the 54 new tests already passes before any code change: `ac2_free_utc_hour_on_fall_back_night_is_accepted`. A red test must fail"),
