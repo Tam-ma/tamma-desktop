@@ -838,10 +838,11 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
 /// or BiDi character hidden whole, home folders as `~`, the line through the shared scrubs, at
 /// most `max` characters.
 pub(crate) fn shown_command(command: &str, max: usize) -> String {
-    // A `\` before a CRLF still continues the line. Any other control or BiDi character (a
-    // lone `\r` too) stays in its word, which is then not plain and never shown (`ls x\x1bsecret`
-    // is `ls <arg>`, as in #532), and a heredoc's `EOF\r` line doesn't end its body.
-    let line = rendered(&command.trim().replace("\\\r\n", "\\\n"));
+    // A control or BiDi character, a `\r` too, stays in its word, which is then not plain and
+    // never shown (`ls x\x1bsecret` is `ls <arg>`, as in #532). A `\` before a CRLF escapes the
+    // `\r`, as in the shell, so a heredoc's `EOF\r` line or a `<<EO\` CRLF opener ends no body
+    // early.
+    let line = rendered(command.trim());
     let line = tamma_core::homes::scrub_with_homes(&line, &[]);
     clip_chars(&redact_personal(&redact(&line)), max)
 }
@@ -1215,13 +1216,30 @@ mod tests {
             (format!("cat a\u{0}{pw}"), "cat <arg>"),
             (format!("git checkout main\u{1b}feature/{pw}"), "git checkout <arg>"),
             (format!("ls src\u{202e}{pw}"), "ls <arg>"),
-            // Only a `\` before a CRLF is folded: an `EOF\r` line doesn't end the body.
+            // A `\r` is a character, as in the shell: an `EOF\r` line doesn't end the body, a
+            // `\` escapes it rather than continuing the line, and a delimiter followed by a
+            // control character has no earlier end.
             (format!("cat <<EOF\nEOF\r\n{pw}\nEOF"), "cat << EOF"),
-            // A CRLF line break still continues a line after `\`.
             (
                 format!("curl -u \\\r\n  user:{pw} https://x.example"),
-                "curl -u <arg> https://x.example/",
+                "curl -u <arg> ; <arg> <arg>",
             ),
+            (
+                format!("cat <<EO\\\r\nF\nEOF\n{pw}\nEO\r\nls"),
+                "cat << <arg>",
+            ),
+            (format!("cat <<EOF\u{1b}\nEOF\n{pw}"), "cat << <arg>"),
+            // Two heredocs on one line: both bodies are left out.
+            (
+                format!("{{ cat <&3; cat <&4; }} 3<<A 4<<B\nx\nA\n{pw}\nB\nls"),
+                "<arg> <arg> <& 3 ; cat <& 4 ; <arg> 3<< A 4<< B ; ls",
+            ),
+            // An operator is at most three characters (`<<<-x` is a here-string of `-x`), and
+            // `;` takes nothing after it.
+            (format!("cat <<<-{pw}"), "cat <<< <arg>"),
+            ("ls;>f".into(), "ls ; > f"),
+            // More than one `@`: a password may hold one.
+            (format!("ssh u@{pw}@h.example"), "ssh <arg>"),
             // A number given as an option is shown only as `head`'s or `tail`'s count.
             (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
             (format!("tool -{pin}"), "tool -<arg>"),

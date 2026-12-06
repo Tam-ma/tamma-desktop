@@ -3,8 +3,9 @@
 //! so the record (and the next account, and the `continues` event) never carries a credential
 //! or a personal detail the attempt saw.
 //!
-//! Besides the shared scrubs (tokens and `key=value` secrets, home folders and contacts, control
-//! and BiDi characters), a command line loses, failing closed:
+//! Besides the shared scrubs (tokens and `key=value` secrets, home folders and contacts), a
+//! command line loses, failing closed:
+//! - every word holding a control or BiDi character, whole (`--token=\rx`, `A=\u{200e}x`);
 //! - the user and password of a URL (`https://user:pw@host` → `https://<hidden>@host`);
 //! - every value set on the command line (`NAME=value` → `NAME=<hidden>`), whatever the name,
 //!   also inside a path (`dir/NAME=value`);
@@ -79,31 +80,48 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
 /// A heredoc delimiter no line matches (a line holds no newline).
 const NO_LINE: &str = "\n";
 
-/// The heredoc a line opens (`<<EOF`, `<<-EOF`, `<< 'EOF'`), not a here-string: the line that
-/// ends it, and whether `<<-` opened it (its lines lose their leading tabs). A delimiter the
-/// shell's reading can't be told from (a backslash, a `$`, quotes inside it) is ended by no
-/// line: the rest is body (fail closed).
-fn heredoc(line: &str) -> Option<(String, bool)> {
-    heredoc_in(line, true)
+/// The heredocs a line opens (`<<EOF`, `<<-EOF`, `<< 'EOF'`, several on one line: `3<<A 4<<B`),
+/// in order, not here-strings: for each, the line that ends it and whether `<<-` opened it (its
+/// lines lose their leading tabs). A control or BiDi character after the delimiter is part of
+/// it, as in the shell, so only a line holding it too ends the body. A delimiter the shell's
+/// reading can't be told from (a backslash, a `$`, quotes inside it) is ended by no line: the
+/// rest is body (fail closed).
+fn heredocs(line: &str) -> Vec<(String, bool)> {
+    heredocs_in(line, true)
 }
 
-/// [`heredoc`] on `text`, which starts the line when `line_start`; otherwise its first
+/// [`heredocs`] on `text`, which starts the line when `line_start`; otherwise its first
 /// character is the one before any `<<` it may hold, so a `<<<` cut in two is not read as `<<`.
-fn heredoc_in(text: &str, line_start: bool) -> Option<(String, bool)> {
-    static AT_START: OnceLock<Regex> = OnceLock::new();
-    static INSIDE: OnceLock<Regex> = OnceLock::new();
+fn heredocs_in(text: &str, line_start: bool) -> Vec<(String, bool)> {
+    static OPENER: OnceLock<Regex> = OnceLock::new();
     // The delimiter ends at a space, a tab or an operator, as in the shell; any other blank (a
-    // no-break space) is part of it.
-    let (re, pattern) = if line_start {
-        (&AT_START, r"(?:^|[^<])<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
-    } else {
-        (&INSIDE, r"[^<]<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
-    };
-    let caps = re
-        .get_or_init(|| Regex::new(pattern).expect("constant regex compiles"))
-        .captures(text)?;
-    let tabs = !caps[1].is_empty();
-    let raw = &caps[2];
+    // no-break space) or a control character is part of it.
+    let opener = OPENER.get_or_init(|| {
+        Regex::new(r"^<<(-?)[ \t]*([^ \t\n<>|;&()]+)").expect("constant regex compiles")
+    });
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = if line_start { 0 } else { 1 };
+    while i + 1 < bytes.len() {
+        let starts = bytes[i] == b'<' && bytes[i + 1] == b'<';
+        // `<<` with no `<` right before it (after it, a `<` starts no delimiter): `<<<` is a
+        // here-string.
+        if !starts || i > 0 && bytes[i - 1] == b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(caps) = opener.captures(&text[i..]) else {
+            i += 2;
+            continue;
+        };
+        found.push(delimiter(&caps[2], !caps[1].is_empty()));
+        i += caps[0].len();
+    }
+    found
+}
+
+/// The line that ends a heredoc opened with `raw` as its delimiter word.
+fn delimiter(raw: &str, tabs: bool) -> (String, bool) {
     let special = |t: &str| t.contains(['\'', '"', '\\', '$', '`']);
     let quoted = raw.len() >= 2
         && (raw.starts_with('\'') && raw.ends_with('\'')
@@ -115,7 +133,14 @@ fn heredoc_in(text: &str, line_start: bool) -> Option<(String, bool)> {
     } else {
         raw.to_owned()
     };
-    Some((delim, tabs))
+    (delim, tabs)
+}
+
+/// A control character (other than a line break or a tab) or a BiDi control: a word holding one
+/// is never shown, since splitting or dropping it would read the word differently from the shell.
+fn hidden_char(c: char) -> bool {
+    let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    bidi || c.is_control() && c != '\n' && c != '\t'
 }
 
 /// Hides what a pipeline feeds an option that reads a credential from stdin
@@ -200,14 +225,16 @@ fn scrub_command_line(text: &str) -> String {
         // what it feeds, are read together.
         let mut joined = all[at].to_owned();
         at += 1;
-        // A line that opens a heredoc is followed by its body, never by more of the command.
-        // Only the newly joined text is searched for one, keeping the join linear in the input.
-        // A `<<` split over the join starts at most one character before it (a `<<` ending the
+        // Each decision reads only the newly joined line, keeping the join linear in the input.
+        // A line that opens a heredoc is followed by its body, never by more of the command. A
+        // `<<` split over the join starts at most one character before it (a `<<` ending the
         // earlier text opened a heredoc there, `<<\`), so the search starts two characters
         // back: that `<<` and the character before it.
-        let mut opens_heredoc = heredoc(&joined).is_some();
-        while at < all.len() && !opens_heredoc && continues(&joined) {
-            if continued_word(&joined) {
+        let mut opens_heredoc = !heredocs(&joined).is_empty();
+        let mut piped = false;
+        let mut word_goes_on = ends_in_continuation(&joined, &mut piped);
+        while at < all.len() && !opens_heredoc && (word_goes_on || piped) {
+            if word_goes_on {
                 // The shell drops `\` and the line break: the two halves are one word.
                 joined.pop();
             } else {
@@ -218,15 +245,16 @@ fn scrub_command_line(text: &str) -> String {
                 from -= 1;
             }
             joined.push_str(all[at]);
+            word_goes_on = ends_in_continuation(all[at], &mut piped);
             at += 1;
-            opens_heredoc = heredoc_in(&joined[from..], from == 0).is_some();
+            opens_heredoc = !heredocs_in(&joined[from..], from == 0).is_empty();
         }
         let line = joined.as_str();
         let mut hide_next = false;
         let mut words_out = Vec::new();
         for word in words(line) {
             let word = word.as_str();
-            if std::mem::take(&mut hide_next) {
+            if std::mem::take(&mut hide_next) || word.chars().any(hidden_char) {
                 words_out.push(HIDDEN.to_owned());
                 continue;
             }
@@ -274,8 +302,9 @@ fn scrub_command_line(text: &str) -> String {
         }
         hide_piped_secret(&mut words_out);
         lines.push(words_out.join(" "));
-        // A heredoc's body is content the command was given: only its size is kept.
-        if let Some((delim, tabs)) = heredoc(line) {
+        // A heredoc's body is content the command was given: only its size is kept. The bodies
+        // of a line's heredocs follow it in order.
+        for (delim, tabs) in heredocs(line) {
             // Only a line that is exactly the delimiter ends it (`<<-`: after leading tabs).
             let body = all[at..]
                 .iter()
@@ -295,33 +324,18 @@ fn scrub_command_line(text: &str) -> String {
     lines.join("\n")
 }
 
-/// `text` with each control character (other than a line break or a tab) and each BiDi
-/// control replaced by a space: removing one would join two words into one (`--password\x0bx`
-/// would become a single option name), and these scrubs read words. (A command a tool ran keeps
-/// such a word whole instead, and hides it: see `record_command::shown_command`.)
-fn spaced_controls(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            if bidi || c.is_control() && c != '\n' && c != '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// Whether a line goes on into the next: it ends in an unescaped `\`, or in `|`, `&&` or `||`.
-fn continues(line: &str) -> bool {
-    let trimmed = line.trim_end();
-    continued_word(line) || trimmed.ends_with('|') || trimmed.ends_with("&&")
-}
-
-/// Whether a line ends in an unescaped `\` (a line continuation).
-fn continued_word(line: &str) -> bool {
+/// Whether a line, joined onto a command, makes it go on into the next line: it ends in an
+/// unescaped `\` (returned: the word goes on), or, with `piped` set, in `|`, `&&` or `||`. A
+/// line with nothing else on it leaves `piped` as it was (the shell reads on past blank lines
+/// after a pipe), so only `line` is read, never the text joined before it.
+fn ends_in_continuation(line: &str, piped: &mut bool) -> bool {
     let backslashes = line.len() - line.trim_end_matches('\\').len();
-    backslashes % 2 == 1
+    let word_goes_on = backslashes % 2 == 1;
+    let rest = line[..line.len() - usize::from(word_goes_on)].trim_end();
+    if !rest.is_empty() {
+        *piped = rest.ends_with('|') || rest.ends_with("&&");
+    }
+    word_goes_on
 }
 
 /// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
@@ -335,12 +349,12 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
 }
 
 /// `text` as a handoff record may keep it: credentials and personal details removed (see the
-/// module docs), control characters stripped, line breaks shown as ` ⏎ `, at most `max`
-/// characters.
+/// module docs), line breaks shown as ` ⏎ `, at most `max` characters.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    // A `\` before a CRLF still continues the line. Any other `\r` stays (as a space), so a
-    // heredoc's `EOF\r` line doesn't end a body the shell reads on.
-    let clean = spaced_controls(&text.trim().replace("\\\r\n", "\\\n"));
+    // A `\` before a CRLF still continues the line. Any other `\r`, like any control or BiDi
+    // character, stays in its word, which is then hidden (and a heredoc's `EOF\r` line doesn't
+    // end a body the shell reads on).
+    let clean = text.trim().replace("\\\r\n", "\\\n");
     let scrubbed = scrub_command_line(&clean);
     let redacted = redact(&scrubbed);
     let personal = redact_personal(&redacted);
@@ -483,11 +497,49 @@ mod tests {
                 format!("see _https://u:{fake}@h.example"),
                 "see _https://<hidden>@h.example",
             ),
-            // A control character is a space, never a join.
+            // A word holding a control character is hidden whole, never split.
+            (format!("tool --password\u{b}{fake}"), "tool <hidden>"),
+            (format!("A=\u{200e}{fake} make"), "<hidden> make"),
+            (format!("tool --token=\r{fake}"), "tool <hidden>"),
+            // A delimiter followed by a control or BiDi character: no plain line ends it.
             (
-                format!("tool --password\u{b}{fake}"),
-                "tool --password <hidden>",
+                format!("cat <<EOF\u{1b}\nEOF\n{fake}"),
+                "cat <hidden> ⏎ <heredoc: 2 line(s) hidden>",
             ),
+            (
+                format!("cat <<EOF\u{200e}\nEOF\n{fake}"),
+                "cat <hidden> ⏎ <heredoc: 2 line(s) hidden>",
+            ),
+            (
+                format!("cat <<EOF\r\nEOF\n{fake}"),
+                "cat <hidden> ⏎ <heredoc: 2 line(s) hidden>",
+            ),
+            (
+                format!("cat <<EOF\u{b}\nEOF\n{fake}"),
+                "cat <hidden> ⏎ <heredoc: 2 line(s) hidden>",
+            ),
+            (
+                format!("cat <<EOF\u{c}\nEOF\n{fake}"),
+                "cat <hidden> ⏎ <heredoc: 2 line(s) hidden>",
+            ),
+            // Two heredocs on one line: both bodies are hidden, in order.
+            (
+                format!("{{ cat <&3; cat <&4; }} 3<<A 4<<B\nx\nA\n{fake}\nB\nls"),
+                "{ cat <&3; cat <&4; } 3<<A 4<<B ⏎ <heredoc: 1 line(s) hidden> ⏎ A ⏎ \
+                 <heredoc: 1 line(s) hidden> ⏎ B ⏎ ls",
+            ),
+            // Blank lines after a `|` don't end the pipeline; after a lone `\` they do.
+            (
+                format!("echo {fake} |\n\n\ndocker login --password-stdin"),
+                "echo <hidden> | docker login --password-stdin",
+            ),
+            (
+                format!("echo {fake} |\\\n\ndocker login --password-stdin"),
+                "echo <hidden> | docker login --password-stdin",
+            ),
+            ("ls \\\n\nrm x".into(), "ls ⏎ rm x"),
+            // An even run of backslashes is escaped backslashes, not a continuation.
+            ("echo a\\\\\nls src".into(), "echo a\\\\ ⏎ ls src"),
             // A delimiter followed by a no-break space ends only at that exact line.
             (
                 format!("cat <<EOF\u{a0}\nEOF\n{fake}\nEOF\u{a0}\nls src"),
@@ -573,19 +625,26 @@ mod tests {
 
     #[test]
     fn a_long_chain_of_continued_lines_is_read_in_linear_time() {
-        // Each `|` at a line's end joins the next line: 1 MiB of them. Searching the whole
-        // joined text for a heredoc after each join took over a minute for 2 MiB (and 5 s for
-        // 128 KiB); one pass takes a few seconds at most, so the bound catches only the
-        // quadratic form.
-        let text = "a |\n".repeat(256 * 1024);
-        let started = std::time::Instant::now();
-        let got = shown(&text, 100);
-        assert!(got.starts_with("a | a |"));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
-            "reading the chain took {:?}",
-            started.elapsed()
-        );
+        // 1 MiB of each form that joins lines: `|` at each line's end, blank lines after a `|`,
+        // and lines of three backslashes (an escaped one, then a continuation). Rereading the
+        // joined text on each join took over a minute for 64 KiB of the last two; one pass takes
+        // a few seconds at most, so the bound catches only the quadratic form.
+        let blank_lines = format!("a |{}", "\n".repeat(1024 * 1024));
+        for (text, start) in [
+            ("a |\n".repeat(256 * 1024), "a | a |"),
+            (blank_lines, "a |"),
+            ("\\\\\\\n".repeat(256 * 1024), "\\\\"),
+        ] {
+            let started = std::time::Instant::now();
+            let got = shown(&text, 100);
+            assert!(got.starts_with(start), "not joined");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "reading {:?}… took {:?}",
+                &text[..4],
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

@@ -175,25 +175,29 @@ pub(crate) fn run_bounded(
 
 /// Text saying the account cannot serve the requested model (lowercase input). What counts:
 /// - a vendor's own sentence or error name (Claude Code's plan, deployment and selected-model
-///   messages, OpenCode's, OpenAI's and Anthropic's errors);
+///   messages; OpenCode's `ProviderModelNotFoundError` as an error's name; OpenAI's, Codex's and
+///   Anthropic's errors, their codes only as JSON keys spell them);
 /// - a short message that is the whole text ("Model is unavailable.");
-/// - a short phrase followed, on the same line, by a word shaped like a model id: letters and a
-///   digit, not a file name (`model not found: qwen3-coder`, `unknown model 'gpt-9'`,
-///   `unknown model gpt-4o`).
+/// - a short phrase, then on the same line a model id: quoted (`unknown model 'gpt-9'`), or bare
+///   when the phrase opens a short one-line text (`Error: model not found: qwen3-coder`). An id
+///   has two letters in a row, a digit and a `-`, `/` or `.`, and is not a file name.
 ///
-/// A tool's own output after it ran is not the account refusing a model: "unknown model flag
-/// --foo", "model not found in registry.json", "invalid model: expected struct Foo",
-/// "unknown model 3", "unknown model: user-profile", "invalid model src/lib.rs:3:1", a test
-/// named `model_not_found`, or a test log with a line "Model is unavailable" in it.
+/// A false match moves the work to the next account and sets the model aside, so a tool's own
+/// output after it ran is not the account refusing a model: "unknown model flag --foo",
+/// "invalid model v2", "unknown model v3.1.4", "invalid model src/lib.rs:3:1", a log line that
+/// mentions `"model_not_found"`, a test named after it, or a test log with a line "Model is
+/// unavailable" in it.
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     use std::sync::OnceLock;
     static NAMED: OnceLock<regex::Regex> = OnceLock::new();
     static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
     static FILE: OnceLock<regex::Regex> = OnceLock::new();
-    // The phrase, a colon or a blank (never a line break), maybe a quote, then the word after it.
+    static CODE: OnceLock<regex::Regex> = OnceLock::new();
+    static OPENCODE: OnceLock<regex::Regex> = OnceLock::new();
+    // The phrase, a colon or a blank (never a line break), maybe a quote, then the word.
     let named = NAMED.get_or_init(|| {
         regex::Regex::new(
-            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::[ \t]*|[ \t]+)['"`]?([a-z0-9][a-z0-9._:/\-]*)"#,
+            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::[ \t]*|[ \t]+)(['"`]?)([a-z0-9][a-z0-9._:/\-]*)"#,
         )
         .expect("constant regex compiles")
     });
@@ -202,31 +206,57 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         regex::Regex::new(r"\.[a-z][a-z0-9]{0,5}(?::[0-9]+)*[.,;:]*$")
             .expect("constant regex compiles")
     });
-    let model_shaped = |id: &str| {
-        id.contains(|c: char| c.is_ascii_alphabetic())
+    let model_id = |id: &str| {
+        let letters = id
+            .as_bytes()
+            .windows(2)
+            .any(|w| w.iter().all(u8::is_ascii_lowercase));
+        letters
             && id.contains(|c: char| c.is_ascii_digit())
+            && id.contains(['-', '/', '.'])
             && !file.is_match(id)
+    };
+    // The phrase opens a short one-line text, maybe after `error:`.
+    let trimmed = lc.trim();
+    let opens = |phrase_at: usize| {
+        matches!(lc[..phrase_at].trim(), "" | "error:")
+            && !trimmed.contains('\n')
+            && trimmed.len() <= 120
+    };
+    let refused = |c: &regex::Captures| {
+        let quoted = !c[1].is_empty();
+        model_id(&c[2]) && (quoted || opens(c.get(0).map_or(0, |m| m.start())))
     };
     let anthropic = ANTHROPIC.get_or_init(|| {
         regex::Regex::new(r#""message"\s*:\s*"model:"#).expect("constant regex compiles")
     });
+    let code = CODE.get_or_init(|| {
+        regex::Regex::new(r#""(?:code|type)"\s*:\s*"(?:model_not_found|invalid_model)""#)
+            .expect("constant regex compiles")
+    });
+    let opencode = OPENCODE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?m)^providermodelnotfounderror:|"name"\s*:\s*"providermodelnotfounderror""#,
+        )
+        .expect("constant regex compiles")
+    });
     let whole = matches!(
-        lc.trim().trim_end_matches(['.', '!']),
+        trimmed.trim_end_matches(['.', '!']),
         "model is unavailable" | "model not found" | "model not available on your plan"
     );
     [
         // OpenCode.
         "request failed: model is unavailable",
-        "providermodelnotfounderror",
         // Claude Code (its own text, from the CLI's bundle).
         "there's an issue with the selected model",
-        "it may not exist or you may not have access to it",
         "api model not found:",
-        // OpenAI's and Codex's error code, as their JSON spells it.
-        "\"model_not_found\"",
     ]
     .iter()
     .any(|m| lc.contains(m))
+        // OpenCode's error, by its name.
+        || opencode.is_match(lc)
+        // OpenAI's and Codex's error code, as a JSON key holds it.
+        || code.is_match(lc)
         // Claude Code: "Claude Opus is not available with the Claude Pro plan. … run /logout
         // and /login for the plan to take effect." (a model the plan lacks, not a lost login).
         || (lc.contains("is not available with the claude") && lc.contains(" plan"))
@@ -237,7 +267,7 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         || (lc.contains("not_found_error") && anthropic.is_match(lc))
         // OpenAI's API: "The model `gpt-x` does not exist or you do not have access to it."
         || (lc.contains("the model ") && lc.contains("does not exist or you do not have access"))
-        || named.captures_iter(lc).any(|c| model_shaped(&c[1]))
+        || named.captures_iter(lc).any(|c| refused(&c))
         || whole
 }
 
@@ -972,10 +1002,15 @@ mod tests {
             "The model `gpt-x` does not exist or you do not have access to it.",
             "Error: model not found: qwen3-coder",
             "error: unknown model 'gpt-9'",
+            // Quoted, the id counts anywhere in the text.
+            "request failed: unknown model `gpt-9` (see the log)\nretrying",
             // Claude Code's own message, whatever the model's name.
             "API model not found: sonnet",
             // The error code in OpenAI's and Codex's JSON.
             r#"{"error":{"code":"model_not_found"}}"#,
+            r#"{"error":{"type":"invalid_model","message":"x"}}"#,
+            // OpenCode's error, by its name.
+            r#"{"name":"ProviderModelNotFoundError","data":{}}"#,
             "ProviderModelNotFoundError: unknown model",
             "Upstream request failed: Model is unavailable.",
             // Short messages that are the whole text.
@@ -1007,8 +1042,29 @@ mod tests {
             "invalid model src/v2.rs.",
             // The phrase ends its line: the next line's word is not its model.
             "invalid model\nstep-2 done",
-            // A test named after the error code.
+            // A test named after the error code, or a log line that names it.
             "test api::model_not_found ... ok",
+            r#"the client maps "model_not_found" is returned to a retry"#,
+            "the test checks ProviderModelNotFoundError handling",
+            // A version, an arch, a word with a digit: no separator, or not two letters in a row.
+            "invalid model v2",
+            "unknown model x86_64",
+            "unknown model e2e",
+            "unknown model utf8",
+            "unknown model s3",
+            "unknown model sm80",
+            "model not found: user2",
+            "unknown model v3.1.4",
+            // A bare id that doesn't open a short one-line text.
+            "warning: unknown model gpt-4o in the cache",
+            "running 2 tests\nunknown model gpt-4o",
+            "unknown model gpt-4o\nrunning 2 tests",
+            "unknown model gpt-4o-mini, said the third test of the suite, which then went on to \
+             print far more than any error message would",
+            // The Claude Code and OpenAI sentences, without what makes them about a model.
+            "Thinking is not available with the Claude Haiku model",
+            "This command is not available on your system",
+            "The directory /x does not exist or you do not have access to it.",
         ];
         // Every row is checked; a failure lists each wrong one.
         let wrong: Vec<String> = unavailable
