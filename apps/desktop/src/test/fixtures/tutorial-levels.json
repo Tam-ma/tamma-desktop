@@ -1231,6 +1231,12 @@
       "locked": false
     },
     {
+      "about": "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run.",
+      "id": "net.listen.local",
+      "level": 80,
+      "locked": false
+    },
+    {
       "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
       "id": "repo.untrack",
       "level": 85,

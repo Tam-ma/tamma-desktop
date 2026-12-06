@@ -267,6 +267,10 @@ struct HubState {
     /// not be deleted yet; retried on start and on every account change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// The person turned the local test server (`net.listen.local`) off: the confirmed test
+    /// command never gets one, and nothing asks or watches for a refused listen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_test_server_off: bool,
 }
 
 #[derive(Debug)]
@@ -2990,6 +2994,8 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
+    local_test_server_off: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -3103,6 +3109,7 @@ impl ProviderHub {
             tracing::warn!(error = %e.message, "ignoring the price override file");
             crate::pricing::Pricing::shipped()
         });
+        let local_test_server_off = std::sync::atomic::AtomicBool::new(state.local_test_server_off);
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -3130,6 +3137,7 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            local_test_server_off,
         };
         {
             let mut inner = hub.lock();
@@ -5985,6 +5993,45 @@ impl ProviderHub {
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
     }
 
+    /// `provider.sandbox.local_server`: whether the confirmed test command may be given a local
+    /// test server (`net.listen.local`) once the person allows it, and what one reaches on
+    /// this computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no
+    /// sandbox passed its self-test).
+    pub fn local_test_server(&self) -> Value {
+        let reach = self.sandbox().map_or("none", |sb| sb.local_server().code());
+        json!({"enabled": self.local_test_server_enabled(), "reach": reach})
+    }
+
+    /// Whether a turn whose sandbox reaches `reach` may give the confirmed test command a local
+    /// test server: the setting is on, and only where the allowance needs the person (in a
+    /// private network, bwrap, a test server already works confined).
+    fn turn_local_server(&self, reach: tamma_sandbox::LocalServerReach) -> bool {
+        self.local_test_server_enabled() && reach == tamma_sandbox::LocalServerReach::HostLoopback
+    }
+
+    fn local_test_server_enabled(&self) -> bool {
+        !self
+            .local_test_server_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.sandbox.local_server.set`: turns the local test server on or off. Off restores
+    /// the sandbox as it was before `net.listen.local`: no ticket, no card, no listen watch.
+    /// Applies from the next turn.
+    pub fn set_local_test_server(&self, enabled: bool) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let previous = inner.state.local_test_server_off;
+        inner.state.local_test_server_off = !enabled;
+        if let Err(error) = self.save(&inner) {
+            inner.state.local_test_server_off = previous;
+            return Err(error);
+        }
+        self.local_test_server_off
+            .store(!enabled, std::sync::atomic::Ordering::SeqCst);
+        drop(inner);
+        Ok(self.local_test_server())
+    }
+
     /// The daemon's startup-verified OS command sandbox, if available on this host.
     pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
         self.sandbox
@@ -7046,12 +7093,14 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
+                                let local_server = self.turn_local_server(sb.local_server());
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
                                         policy,
                                         read_only,
                                         receipt,
+                                        local_server,
                                     },
                                 );
                             }
@@ -7515,7 +7564,14 @@ impl ProviderHub {
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        completed.payload["actualModel"] = json!(record.model);
+        // `actualModel` is only what the tool reported; the requested model is `model`. The
+        // record's model, which may come from the selection, the account default, the catalog
+        // or a placeholder, is `resolvedModel`, with `modelSource` saying which.
+        if record.model_source == crate::turn_usage::ModelSource::Reported {
+            completed.payload["actualModel"] = json!(record.model);
+        }
+        completed.payload["resolvedModel"] = json!(record.model);
+        completed.payload["modelSource"] = json!(record.model_source);
         // Judged on the model that actually ran (a driver may resolve or change it).
         let ran = Selection {
             model: record.model.clone(),
@@ -9422,6 +9478,20 @@ mod account_reuse_tests {
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
         hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    #[test]
+    fn a_turn_gets_a_local_test_server_only_with_the_setting_on_and_a_shared_network() {
+        use tamma_sandbox::LocalServerReach::{HostLoopback, Private, Unsupported};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        assert!(hub.turn_local_server(HostLoopback));
+        assert!(!hub.turn_local_server(Private) && !hub.turn_local_server(Unsupported));
+        // The off switch: no turn is prepared with the files, so nothing changes from today.
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.turn_local_server(HostLoopback));
+        hub.set_local_test_server(true).unwrap();
+        assert!(hub.turn_local_server(HostLoopback));
     }
 
     #[test]

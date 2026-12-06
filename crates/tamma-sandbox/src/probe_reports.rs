@@ -38,6 +38,7 @@ fn backend_arguments_reach_the_probe_and_leave_command_arguments_intact() {
         canary: root.join("canary"),
         write_canary: root.join("write"),
         sentinel_port: 4242,
+        loopback_open: false,
         backend_args: vec![],
         mode: Mode::Run(vec![
             root.join("tool").into(),
