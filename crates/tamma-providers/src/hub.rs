@@ -9679,7 +9679,7 @@ mod account_reuse_tests {
         // The new account's own check (its background model refresh) offers it to the
         // rankings. It is held until the old account's late sign-in and offer were checked.
         let (release, held) = std::sync::mpsc::channel::<()>();
-        factory.account("claude").during_next_call(move || {
+        factory.account("claude").during_next_discovery(move || {
             let _ = held.recv_timeout(std::time::Duration::from_secs(30));
         });
         hub.remove("claude", None).unwrap();
@@ -9769,14 +9769,26 @@ mod account_reuse_tests {
         hub.lock().state.registry.live(id).unwrap().clone()
     }
 
-    /// Remove `claude` and add it again from inside a driver call that is still out.
-    fn replace_during_next_call(factory: &crate::drivers::ScriptedFactory, hub: &Arc<ProviderHub>) {
+    /// Remove `claude` and add it again from inside the next driver call of the kind `during`
+    /// arms, while that call is still out. The returned flag says whether it ran.
+    fn replace_during_next(
+        factory: &crate::drivers::ScriptedFactory,
+        hub: &Arc<ProviderHub>,
+        during: fn(&crate::drivers::scripted::ScriptedAccount, Box<dyn FnOnce() + Send>),
+    ) -> Arc<std::sync::atomic::AtomicBool> {
         let weak = Arc::downgrade(hub);
-        factory.account("claude").during_next_call(move || {
-            let hub = weak.upgrade().unwrap();
-            hub.remove("claude", None).unwrap();
-            add(&hub, "claude");
-        });
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        during(
+            &factory.account("claude"),
+            Box::new(move || {
+                let hub = weak.upgrade().unwrap();
+                hub.remove("claude", None).unwrap();
+                add(&hub, "claude");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        ran
     }
 
     /// A pinned turn (no route) is fenced too, and nothing of it can settle on a new account.
@@ -9908,7 +9920,7 @@ mod account_reuse_tests {
                 expires_at_ms: None,
             }];
         }
-        replace_during_next_call(&factory, &hub);
+        let replaced = replace_during_next(&factory, &hub, |a, f| a.during_next_redeem(f));
         let result = hub.redeem(
             serde_json::from_value(json!({
                 "command_id": "7d3f6f0e-4a8b-4d2c-9e1f-0a1b2c3d4e5f",
@@ -9917,6 +9929,7 @@ mod account_reuse_tests {
             .unwrap(),
         );
         assert!(result.is_err(), "{result:?}");
+        assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
         let inner = hub.lock();
         assert!(inner.state.credits.by_command.is_empty());
         assert!(inner
@@ -9938,7 +9951,7 @@ mod account_reuse_tests {
         factory
             .account("claude")
             .set_probe(Err(ProviderError::unsupported("no usage read")));
-        replace_during_next_call(&factory, &hub);
+        let replaced = replace_during_next(&factory, &hub, |a, f| a.during_next_probe(f));
         // Either the read's own check or the re-check before stamping stops it; the new
         // account is never stamped and never reported as back.
         let tried = hub.limit_try_again("claude");
@@ -9946,6 +9959,7 @@ mod account_reuse_tests {
             tried.as_ref().map_or(true, |v| v["status"] != "back"),
             "{tried:?}"
         );
+        assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
         let inner = hub.lock();
         assert!(inner
             .state
