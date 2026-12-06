@@ -93,6 +93,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             brief: "Plan the work.".into(),
             inputs: Vec::new(),
             previous: None,
+            previous_cut: false,
             violations: Vec::new(),
             review_notes: Vec::new(),
             subject: None,

@@ -652,6 +652,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         brief: "Prepare a design brief.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,
@@ -814,8 +815,7 @@ fn non_json_replies_request_plain_repairs_until_valid() {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            msg.contains("JSON object closes before the reply ends")
-                || msg.contains("The reply has no JSON object"),
+            msg.contains("closed too early") || msg.contains("The reply has no JSON object"),
             "{msg}"
         );
         assert!(!msg.contains("Fix: ."), "{msg}");
