@@ -210,8 +210,6 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
-    } else if mentions_model_unavailable(&t) {
-        ErrorKind::ModelUnavailable
     } else if t.contains("usage limit")
         || t.contains("limit reached")
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
@@ -222,7 +220,11 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("out of credits")
         || t.contains("credit balance")
     {
+        // Before the model phrases: "usage limit reached. The model is not available on your
+        // plan" is the plan's limit, not a model this account can never use.
         ErrorKind::QuotaExhausted
+    } else if mentions_model_unavailable(&t) {
+        ErrorKind::ModelUnavailable
     } else if t.contains("rate limit")
         || t.contains("rate_limit")
         || t.contains("429")
@@ -931,6 +933,11 @@ mod tests {
         assert_eq!(
             classify_text("error: src/model.rs does not exist").kind,
             ErrorKind::Unknown
+        );
+        // A plan's limit that also mentions the model is the limit.
+        assert_eq!(
+            classify_text("usage limit reached. The model is not available on your plan").kind,
+            ErrorKind::QuotaExhausted
         );
     }
 

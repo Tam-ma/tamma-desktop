@@ -6885,6 +6885,7 @@ impl ProviderHub {
                 // conversation, whichever account it lands on — even when the caller named no
                 // authors (any reviewer-role turn). So does a turn that asks for one, except
                 // that it is handed what an attempt at the same step did before it stopped.
+                // Any other turn gets the lineage, with only this request's stopped attempts.
                 let lineage = if !is_review(&spec) {
                     match inner
                         .state
@@ -6893,7 +6894,7 @@ impl ProviderHub {
                         Ok(l) if spec.fresh_session => {
                             l.pending_interruptions(spec.stage_id.as_deref())
                         }
-                        Ok(l) => l.clone(),
+                        Ok(l) => l.for_request(&crate::handoff::request_key(&spec.input)),
                         Err(err) => {
                             let _ = inner.attempts.finish(&fence);
                             inner.state.cost.release(&fence.attempt_id);
@@ -7126,9 +7127,15 @@ impl ProviderHub {
                 result
             };
             // A tool-using attempt that stopped partway: what it did, read before the hub lock
-            // (Git runs here), for whichever account takes the request next.
+            // (Git runs here), for whichever account takes the request next. Not when a person
+            // cancelled it, or it failed for a reason nobody knows: nothing continues those.
             let mut interruption = match &result {
-                Err(err) if tool_activity && !is_review(&spec) && !spec.ephemeral => {
+                Err(err)
+                    if tool_activity
+                        && !is_review(&spec)
+                        && !spec.ephemeral
+                        && !matches!(err.kind, ErrorKind::Cancelled | ErrorKind::Unknown) =>
+                {
                     let tools = exec
                         .map(TurnExecutionContext::take_tool_log)
                         .unwrap_or_default();
@@ -7136,15 +7143,16 @@ impl ProviderHub {
                         .as_deref()
                         .map(|dir| crate::continuation::workspace(dir, step_base.as_deref()))
                         .unwrap_or_default();
-                    let mut i = Interruption::new(
-                        err.kind,
-                        spec.stage_id.clone(),
-                        workspace.files_changed,
-                        tools,
-                    );
-                    i.branch = workspace.branch;
-                    i.base.clone_from(&step_base);
-                    Some(i)
+                    Some(
+                        Interruption::new(
+                            err.kind,
+                            spec.stage_id.clone(),
+                            workspace.files_changed,
+                            tools,
+                        )
+                        .with_workspace(workspace.branch, step_base.clone())
+                        .for_request(&spec.input),
+                    )
                 }
                 _ => None,
             };
@@ -7433,7 +7441,6 @@ impl ProviderHub {
             at_ms: now,
             handoff_id: None,
             interrupted: None,
-            fresh_session: spec.fresh_session,
         };
         // Reviews have their own lineage and always start a fresh session.
         let review = is_review(spec);
@@ -7751,7 +7758,6 @@ impl ProviderHub {
             at_ms: now,
             handoff_id: None,
             interrupted: Some(interruption),
-            fresh_session: spec.fresh_session,
         };
         inner
             .state

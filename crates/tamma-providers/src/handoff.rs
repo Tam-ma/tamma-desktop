@@ -25,6 +25,8 @@ const INTERRUPTION_TEXT_BUDGET: usize = 6 * 1024;
 /// Changed files and tool calls an interruption names (the rest are counted).
 const INTERRUPTION_FILES_MAX: usize = 40;
 const INTERRUPTION_TOOLS_MAX: usize = 20;
+/// Longest changed-file line or branch name kept.
+const INTERRUPTION_NAME_MAX: usize = 300;
 
 /// Optional, untrusted reference material provided by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +183,8 @@ impl SuppliedContext {
 
 /// What an attempt that stopped partway had already done, for the account that continues it.
 /// Recorded as a run of its own ([`CanonicalRun::interrupted`]) so every later handoff can
-/// carry it; the request itself is sent again in full, so the run keeps no copy of it.
+/// carry it; the request itself is sent again in full, so the run keeps no copy of it, only
+/// its [`request_key`]. Every text field is redacted ([`crate::record_text::shown`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interruption {
     /// Why the account stopped (the error kind's wire name: `quota_exhausted`,
@@ -205,26 +208,42 @@ pub struct Interruption {
     /// The tools the attempt used, oldest first (the newest [`INTERRUPTION_TOOLS_MAX`]).
     #[serde(default)]
     pub tools: Vec<crate::driver::ToolLogEntry>,
-    /// Tool calls before the ones kept in `tools`.
+    /// Tool calls before the ones kept in `tools` (not listed).
     #[serde(default)]
     pub more_tools: usize,
+    /// Which request the attempt was working on ([`request_key`]): a later, different request
+    /// is never told this one was "already started".
+    #[serde(default)]
+    pub request: Option<String>,
+}
+
+/// A short fingerprint of a request's text (sha256, first 16 hex characters), so a lineage
+/// can tell which request an interruption belongs to without keeping the text.
+pub fn request_key(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(input.as_bytes())[..8])
 }
 
 impl Interruption {
     pub fn new(
         reason: crate::driver::ErrorKind,
         stage_id: Option<String>,
-        mut files_changed: Vec<String>,
-        mut tools: Vec<crate::driver::ToolLogEntry>,
+        files_changed: Vec<String>,
+        tools: crate::driver::ToolLog,
     ) -> Self {
         let reason = serde_json::to_value(reason)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
         let more_files = files_changed.len().saturating_sub(INTERRUPTION_FILES_MAX);
-        files_changed.truncate(INTERRUPTION_FILES_MAX);
-        let more_tools = tools.len().saturating_sub(INTERRUPTION_TOOLS_MAX);
-        tools.drain(..more_tools);
+        let files_changed = files_changed
+            .iter()
+            .take(INTERRUPTION_FILES_MAX)
+            .map(|line| crate::record_text::shown(line, INTERRUPTION_NAME_MAX))
+            .collect();
+        let mut calls = tools.calls;
+        let over = calls.len().saturating_sub(INTERRUPTION_TOOLS_MAX);
+        calls.drain(..over);
         Interruption {
             reason,
             stage_id,
@@ -232,9 +251,27 @@ impl Interruption {
             base: None,
             files_changed,
             more_files,
-            tools,
-            more_tools,
+            tools: calls,
+            more_tools: tools.dropped + over,
+            request: None,
         }
+    }
+
+    /// Where the attempt worked: its branch (redacted like every other text) and the commit
+    /// the request started from (kept only when it is a commit id).
+    pub fn with_workspace(mut self, branch: Option<String>, base: Option<String>) -> Self {
+        self.branch = branch
+            .map(|b| crate::record_text::shown(&b, INTERRUPTION_NAME_MAX))
+            .filter(|b| !b.is_empty());
+        self.base = base
+            .filter(|b| (7..=64).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_hexdigit()));
+        self
+    }
+
+    /// The request the attempt was working on (its [`request_key`]).
+    pub fn for_request(mut self, input: &str) -> Self {
+        self.request = Some(request_key(input));
+        self
     }
 
     /// Commands a shell tool ran (the tool log's shell calls).
@@ -248,7 +285,9 @@ impl Interruption {
     }
 
     /// The account that continues is told this (inside the quoted handoff block).
-    pub fn describe(&self, account: &str, model: &str) -> String {
+    /// `instance_id` is the provider instance that ran the attempt (its id, never its folder
+    /// or credentials).
+    pub fn describe(&self, instance_id: &str, model: &str) -> String {
         use std::fmt::Write;
         let why = match self.reason.as_str() {
             "quota_exhausted" => "the account ran out of usage",
@@ -261,7 +300,7 @@ impl Interruption {
             format!(" ({model})")
         };
         let mut out = format!(
-            "This same request was already started by {account}{model}, which stopped before it \
+            "This same request was already started by {instance_id}{model}, which stopped before it \
              finished: {why}. Continue the task from where it stopped, in the same working folder. \
              Do not start over and do not redo work that is already done: check the files and \
              the results below first.\n"
@@ -290,7 +329,11 @@ impl Interruption {
         } else {
             let _ = writeln!(out, "Tools it used, oldest first:");
             if self.more_tools > 0 {
-                let _ = writeln!(out, "  … {} earlier call(s)", self.more_tools);
+                let _ = writeln!(
+                    out,
+                    "  … {} earlier call(s), not listed here: check the files before redoing anything",
+                    self.more_tools
+                );
             }
             for tool in &self.tools {
                 let target = if tool.target.is_empty() {
@@ -299,7 +342,10 @@ impl Interruption {
                     format!(" {}", tool.target)
                 };
                 let result = match &tool.outcome {
-                    None => " → did not finish".to_owned(),
+                    None => {
+                        " → did not finish: its effect may have applied, check before repeating it"
+                            .to_owned()
+                    }
                     Some(o) if o.is_error => format!(" → failed: {}", o.first_line),
                     Some(o) if o.first_line.is_empty() => " → done".to_owned(),
                     Some(o) => format!(" → {}", o.first_line),
@@ -337,10 +383,6 @@ pub struct CanonicalRun {
     /// The attempt stopped partway; `output` says what it had done (see [`Interruption`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<Interruption>,
-    /// The turn asked for a fresh session (a workflow step): the next one on this lineage
-    /// starts fresh too, with only what [`Lineage::pending_interruptions`] carries.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fresh_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,10 +565,28 @@ impl Lineage {
         }
     }
 
-    /// The lineage's turns start fresh sessions (its newest run asked for one): a preview of a
-    /// switch plans the way the next such turn will.
-    pub fn uses_fresh_sessions(&self) -> bool {
-        self.runs.last().is_some_and(|r| r.fresh_session)
+    /// What a turn on `request` (its [`request_key`]) is handed: every finished run, and only
+    /// the stopped attempts at this same request since the last finished run. An interruption
+    /// that a later run finished, or that belongs to another request, is left out, so the next
+    /// account is never told an older request was "already started".
+    pub fn for_request(&self, request: &str) -> Lineage {
+        let last_finished = self
+            .runs
+            .iter()
+            .rposition(|r| r.interrupted.is_none())
+            .map_or(0, |i| i + 1);
+        let mut out = self.clone();
+        out.runs = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| match &r.interrupted {
+                None => true,
+                Some(int) => *i >= last_finished && int.request.as_deref() == Some(request),
+            })
+            .map(|(_, r)| r.clone())
+            .collect();
+        out
     }
 
     /// Missed canonical runs for a thread (exact set difference, gaps included).
@@ -738,7 +798,6 @@ mod tests {
             at_ms: 0,
             handoff_id: None,
             interrupted: None,
-            fresh_session: false,
         }
     }
 
@@ -930,19 +989,27 @@ mod tests {
         }
     }
 
+    fn log(calls: Vec<crate::driver::ToolLogEntry>, dropped: usize) -> crate::driver::ToolLog {
+        crate::driver::ToolLog { calls, dropped }
+    }
+
     fn interrupted(instance: &str, stage: &str) -> CanonicalRun {
+        interrupted_on(instance, stage, "the request")
+    }
+
+    fn interrupted_on(instance: &str, stage: &str, request: &str) -> CanonicalRun {
         let i = Interruption::new(
             crate::driver::ErrorKind::QuotaExhausted,
             Some(stage.into()),
             vec!["M\tsrc/lib.rs".into()],
-            vec![tool("Bash", "cargo test", Some((false, "ok")))],
-        );
+            log(vec![tool("Bash", "cargo test", Some((false, "ok")))], 0),
+        )
+        .for_request(request);
         CanonicalRun {
             native_thread_id: None,
             input: String::new(),
             output: i.describe(instance, "m"),
             interrupted: Some(i),
-            fresh_session: true,
             ..run(instance, "", stage)
         }
     }
@@ -955,42 +1022,97 @@ mod tests {
             .collect();
         tools.push(tool("bash", "make", Some((true, "error: boom"))));
         tools.push(tool("Edit", "", Some((false, ""))));
-        let mut i = Interruption::new(
+        // The tool log itself dropped 3 calls past its cap; 6 more do not fit the record.
+        let i = Interruption::new(
             crate::driver::ErrorKind::ModelUnavailable,
             Some("implement".into()),
             files,
-            tools,
-        );
-        i.branch = Some("feature".into());
-        i.base = Some("0123456789abcdef0123".into());
+            log(tools, 3),
+        )
+        .with_workspace(Some("feature".into()), Some("0123456789abcdef0123".into()));
         assert_eq!(
             (i.reason.as_str(), i.file_count(), i.commands()),
             ("model_unavailable", 45, 1)
         );
         assert_eq!((i.files_changed.len(), i.more_files), (40, 5));
-        assert_eq!((i.tools.len(), i.more_tools), (20, 6));
+        assert_eq!((i.tools.len(), i.more_tools), (20, 9));
         let text = i.describe("work", "opus");
         for told in [
             "started by work (opus)",
             "the account could not use its model",
             "Branch: feature",
             "(against commit 0123456789ab):",
-            "  M\tf39\n  … and 5 more",
-            "  … 6 earlier call(s)",
-            "  - Read r6 → did not finish",
+            "  M f39\n  … and 5 more",
+            "  … 9 earlier call(s), not listed here",
+            "  - Read r9 → did not finish: its effect may have applied, check before repeating it",
             "  - bash make → failed: error: boom",
             "  - Edit → done",
         ] {
-            assert!(text.contains(told), "missing {told:?} in:\n{text}");
+            assert!(text.contains(told), "missing {told:?}");
         }
 
-        let bare = Interruption::new(crate::driver::ErrorKind::Unknown, None, vec![], vec![]);
+        let bare = Interruption::new(
+            crate::driver::ErrorKind::Unknown,
+            None,
+            vec![],
+            log(vec![], 0),
+        );
         let text = bare.describe("work", "");
-        assert!(text.contains("started by work, which stopped"), "{text}");
-        assert!(text.contains("the account stopped."), "{text}");
+        assert!(text.contains("started by work, which stopped"));
+        assert!(text.contains("the account stopped."));
         assert!(text.contains("Files changed since the request started: none found."));
         assert!(text.contains("Tools it used: none recorded."));
         assert!(!text.contains("Branch:"));
+    }
+
+    #[test]
+    fn an_interruption_keeps_no_credential_or_home_in_its_file_names_or_branch() {
+        // Dummy values built at run time, so no literal credential sits in the source.
+        let fake = format!("pw{}", "Qe4".repeat(5));
+        let i = Interruption::new(
+            crate::driver::ErrorKind::QuotaExhausted,
+            None,
+            vec![
+                format!("??\tscratch/NPM_AUTH={fake}"),
+                format!("M\tconfig/token={fake}.txt"),
+            ],
+            log(vec![], 0),
+        )
+        .with_workspace(
+            Some(format!("fix/password={fake}")),
+            Some("not a sha".into()),
+        );
+        let text = i.describe("work", "m");
+        assert!(!text.contains(&fake), "a dummy value reached the record");
+        assert_eq!(i.base, None, "a base that is not a commit id is dropped");
+        if let Ok(home) = std::env::var("HOME") {
+            let i = Interruption::new(
+                crate::driver::ErrorKind::QuotaExhausted,
+                None,
+                vec![format!("M\t{home}/elsewhere/a.rs")],
+                log(vec![], 0),
+            );
+            assert!(
+                home.len() < 2 || !i.files_changed[0].contains(&home),
+                "the home folder is still in the file name"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_request_is_never_told_an_older_one_was_already_started() {
+        let mut l = Lineage::new("chat");
+        l.record_run(interrupted_on("a", "s", "first"), 1, None);
+        // The same request, handed over: its stopped attempt is carried.
+        let same = l.for_request(&request_key("first"));
+        assert_eq!(same.runs.len(), 1);
+        // Another request: it is not.
+        assert!(l.for_request(&request_key("second")).runs.is_empty());
+        // Once a run finished after it, the stopped attempt is history for every request.
+        l.record_run(run("b", "t-b", "first"), 1, None);
+        let next = l.for_request(&request_key("first"));
+        assert_eq!(next.runs.len(), 1);
+        assert!(next.runs[0].interrupted.is_none());
     }
 
     #[test]
@@ -999,11 +1121,9 @@ mod tests {
         l.record_run(interrupted("a", "implement"), 1, None);
         l.record_run(run("b", "t-b", "plan"), 1, None);
         assert!(l.pending_interruptions(Some("implement")).runs.is_empty());
-        assert!(!l.uses_fresh_sessions());
 
         l.record_run(interrupted("b", "review-fix"), 1, None);
         l.record_run(interrupted("b", "implement"), 1, None);
-        assert!(l.uses_fresh_sessions());
         let pending = l.pending_interruptions(Some("implement"));
         assert_eq!(pending.runs.len(), 1);
         assert_eq!(pending.runs[0].ordinal, 4);

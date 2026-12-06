@@ -637,13 +637,10 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         prompt.contains("Never replay a prior tool-using turn"),
         "{prompt}"
     );
-    // The failed attempt is recorded: the next account is told what it did, not what it was
-    // asked (that request is not sent again here).
-    assert!(prompt.contains("stopped before it finished"), "{prompt}");
-    assert!(
-        prompt.contains("- bash echo hi → did not finish"),
-        "{prompt}"
-    );
+    // A failure nobody can explain records no stopped attempt, and this is another request
+    // anyway: the next account is never told the earlier one was "already started".
+    assert!(!prompt.contains("stopped before it finished"), "{prompt}");
+    assert!(!prompt.contains("already started"), "{prompt}");
     assert!(!prompt.contains("Edit the file."));
 }
 
@@ -736,8 +733,8 @@ fn assert_told_to_continue(prompt: &str) {
         "Continue the task from where it stopped, in the same working folder",
         "Do not start over",
         "Branch: step-2",
-        "M\tlib.rs",
-        "??\tb.rs",
+        "M lib.rs",
+        "?? b.rs",
         "- Edit ",
         "- Bash cargo test → test result: ok. 3 passed",
     ] {
@@ -921,7 +918,7 @@ fn a_model_that_goes_away_mid_work_hands_the_task_over_too() {
         prompt.contains("the account could not use its model"),
         "{prompt}"
     );
-    assert!(prompt.contains("M\tlib.rs"), "{prompt}");
+    assert!(prompt.contains("M lib.rs"), "{prompt}");
 }
 
 #[test]

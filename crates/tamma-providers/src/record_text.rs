@@ -1,0 +1,253 @@
+//! Text a handoff record keeps about what an attempt did: commands, paths, the first line of a
+//! tool's output, file names, the branch. All of it goes through [`shown`] before it is stored,
+//! so the record (and the next account, and the `continues` event) never carries a credential
+//! or a personal detail the attempt saw.
+//!
+//! Besides the shared scrubs (tokens and `key=value` secrets, home folders and contacts, control
+//! and BiDi characters), a command line loses, failing closed:
+//! - the user and password of a URL (`https://user:pw@host` → `https://<hidden>@host`);
+//! - every value set on the command line (`NAME=value` → `NAME=<hidden>`), whatever the name,
+//!   also inside a path (`dir/NAME=value`);
+//! - the value of a long option named like a credential (`--password x`, `--token=x`,
+//!   `--user x`, `--header x`), attached or not;
+//! - the value of `-u`, `-p`, `-H` and `-a` (curl's user, a database password, a header,
+//!   redis' password), attached (`-pPW`) or not (`-u user:pw`). Other programs give those
+//!   letters other meanings; their value is hidden all the same.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
+
+/// What a hidden value is shown as.
+pub(crate) const HIDDEN: &str = "<hidden>";
+
+/// Short options whose value is hidden.
+const SECRET_SHORT: &[char] = &['u', 'p', 'H', 'a'];
+
+/// Words that make a long option a credential option.
+const SECRET_WORDS: &[&str] = &[
+    "pass", "secret", "token", "auth", "user", "key", "cred", "cookie", "header", "login",
+    "private", "session",
+];
+
+fn url_userinfo() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@]+@").expect("constant regex compiles")
+    })
+}
+
+/// `NAME=value` at the start of a word or of one of its path parts (`a/NAME=value`).
+fn assignment() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(^|[/:])([A-Za-z_][A-Za-z0-9_]*)=[^/\s]+").expect("constant regex compiles")
+    })
+}
+
+fn secret_long(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    SECRET_WORDS.iter().any(|w| name.contains(w))
+}
+
+/// A line's words: split on spaces and tabs outside quotes, a quoted part staying in its word
+/// (quotes kept), so a quoted value is hidden whole.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == ' ' || c == '\t' => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                word.push(c);
+            }
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// Hides the credentials a command line carries (see the module docs). Words are joined back
+/// with one space; line breaks are kept.
+fn scrub_command_line(text: &str) -> String {
+    let text = url_userinfo().replace_all(text, format!("${{1}}{HIDDEN}@"));
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut hide_next = false;
+        let mut words_out = Vec::new();
+        for word in words(line) {
+            let word = word.as_str();
+            if std::mem::take(&mut hide_next) {
+                words_out.push(HIDDEN.to_owned());
+                continue;
+            }
+            if let Some(long) = word.strip_prefix("--") {
+                match long.split_once('=') {
+                    Some((name, _)) if secret_long(name) => {
+                        words_out.push(format!("--{name}={HIDDEN}"));
+                    }
+                    Some(_) => words_out.push(word.to_owned()),
+                    None => {
+                        hide_next = secret_long(long);
+                        words_out.push(word.to_owned());
+                    }
+                }
+                continue;
+            }
+            if let Some(short) = word.strip_prefix('-') {
+                let mut chars = short.chars();
+                if let Some(letter) = chars.next().filter(|c| SECRET_SHORT.contains(c)) {
+                    if chars.as_str().is_empty() {
+                        hide_next = true;
+                        words_out.push(word.to_owned());
+                    } else {
+                        words_out.push(format!("-{letter}{HIDDEN}"));
+                    }
+                    continue;
+                }
+            }
+            words_out.push(
+                assignment()
+                    .replace_all(word, format!("${{1}}${{2}}={HIDDEN}"))
+                    .into_owned(),
+            );
+        }
+        lines.push(words_out.join(" "));
+    }
+    lines.join("\n")
+}
+
+/// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// `text` as a handoff record may keep it: credentials and personal details removed (see the
+/// module docs), control characters stripped, line breaks shown as ` ⏎ `, at most `max`
+/// characters.
+pub(crate) fn shown(text: &str, max: usize) -> String {
+    let clean = strip_control_and_bidi(text.trim());
+    let scrubbed = scrub_command_line(&clean);
+    let redacted = redact(&scrubbed);
+    let personal = redact_personal(&redacted);
+    let one_line = personal
+        .split('\n')
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" ⏎ ");
+    clip_chars(&one_line, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dummy secret built at run time, so no literal credential sits in the source.
+    fn secret(tag: &str) -> String {
+        format!("{tag}{}", "Zq7".repeat(5))
+    }
+
+    #[test]
+    fn a_command_line_keeps_no_credential_in_any_of_its_usual_forms() {
+        let fake = secret("pw");
+        let home = dirs_home();
+        let cases = [
+            (
+                format!("git clone https://bot:{fake}@example.com/r.git"),
+                "git clone https://<hidden>@example.com/r.git",
+            ),
+            (
+                // curl's user flag, put together at run time like the value.
+                format!(
+                    "curl {} admin:{fake} https://example.com",
+                    ["-", "u"].concat()
+                ),
+                "curl -u <hidden> https://example.com",
+            ),
+            (format!("mysql -p{fake} -h db"), "mysql -p<hidden> -h db"),
+            (
+                format!("psql --password {fake} app"),
+                "psql --password <hidden> app",
+            ),
+            // Hidden here, then marked by the shared token scrub.
+            (
+                format!("tool --token={fake} run"),
+                "tool --token=[REDACTED] run",
+            ),
+            (
+                format!("cat scratch/NPM_AUTH={fake}/x"),
+                "cat scratch/NPM_AUTH=<hidden>/x",
+            ),
+            (
+                format!("NPM_AUTH={fake} npm publish"),
+                "NPM_AUTH=<hidden> npm publish",
+            ),
+            (
+                format!("curl -H 'X-Api: {fake}' https://example.com"),
+                "curl -H <hidden> https://example.com",
+            ),
+            (
+                format!("redis-cli -a \"{fake} x\" ping"),
+                "redis-cli -a <hidden> ping",
+            ),
+        ];
+        for (i, (command, want)) in cases.iter().enumerate() {
+            let got = shown(command, 500);
+            assert!(
+                !got.contains(&fake),
+                "case {i}: the dummy value is still there"
+            );
+            assert!(got == *want, "case {i}: not shown as {want:?}");
+        }
+        // A home folder becomes `~`.
+        if let Some(home) = home {
+            let got = shown(&format!("cat {home}/notes/plan.md"), 500);
+            assert!(!got.contains(&home), "the home folder is still there");
+        }
+    }
+
+    #[test]
+    fn plain_commands_and_paths_stay_readable() {
+        // `-p` names a package here; its value is hidden all the same (failing closed).
+        assert_eq!(
+            shown("cargo test -p tamma-core --lib", 500),
+            "cargo test -p <hidden> --lib"
+        );
+        assert_eq!(shown("git status --short", 500), "git status --short");
+        assert_eq!(shown("src/lib.rs", 500), "src/lib.rs");
+        assert_eq!(
+            shown("echo one\necho two", 500),
+            "echo one ⏎ echo two",
+            "lines are joined, none dropped"
+        );
+        let long = "x".repeat(50);
+        assert_eq!(shown(&long, 10).chars().count(), 10);
+    }
+
+    fn dirs_home() -> Option<String> {
+        std::env::var("HOME").ok().filter(|h| h.len() > 1)
+    }
+}

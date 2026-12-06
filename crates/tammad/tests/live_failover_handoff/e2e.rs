@@ -741,17 +741,29 @@ async fn s1(rig: &mut Rig, codename: &str, checks: &mut Checks) -> Value {
 /// S3: A is cut off after its first tool ran.
 async fn s3(env: &Env, rig: &mut Rig, codename: &str, checks: &mut Checks) -> Value {
     rig.trip("mid");
+    // A's first tool call creates a file whose name only A knows (the request never names it),
+    // so B can learn it only from what it is told about A's attempt.
     let thread = rig
         .turn(&format!(
-            "Use your tools for each step. First create the file notes.txt containing exactly \
-             one line: step1. Then append a second line: {codename}. Then reply DONE."
+            "Use your tools for each step. First make up a short random lowercase name of your \
+             own and create the file scratch/<that name>.txt containing exactly one line: step1. \
+             Then create notes.txt with that same line followed by a second line: {codename}. \
+             Then reply DONE."
         ))
         .await;
     let all = attempts(&thread);
     let last = all.last().cloned().unwrap_or_default();
-    // What B was sent: on stdin (Claude) or as arguments (OpenCode).
+    // What B was sent: on stdin (Claude, Codex) or as arguments (OpenCode). B's input is logged
+    // before B runs anything, so a scratch file named in it was A's.
     let b_stdin = rig.log("b-stdin.log") + &rig.log("b-argv.log");
     let notes = rig.notes();
+    let scratch: Vec<String> = std::fs::read_dir(rig.worktree.join("scratch"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     let cut = rig.log("a-cut.log");
     checks.check(!cut.is_empty(), "A was cut off after a tool ran");
     if env.expect_gap {
@@ -774,8 +786,12 @@ async fn s3(env: &Env, rig: &mut Rig, codename: &str, checks: &mut Checks) -> Va
             "B was told to continue, not restart",
         );
         checks.check(
-            b_stdin.contains("notes.txt"),
-            "B was told which file A touched",
+            scratch.iter().any(|name| b_stdin.contains(name.as_str())),
+            "B was told the scratch file A created (a name its request never gave)",
+        );
+        checks.check(
+            scratch.len() == 1,
+            "only A's scratch file exists (B did not redo A's step)",
         );
         checks.check(
             notes.lines().filter(|l| l.trim() == "step1").count() == 1 && notes.contains(codename),
@@ -791,6 +807,7 @@ async fn s3(env: &Env, rig: &mut Rig, codename: &str, checks: &mut Checks) -> Va
         "thread_state": thread["thread"]["state"],
         "reply": last_reply(&thread),
         "notes": notes,
+        "scratch": scratch,
         "a_cut_after": cut.lines().next().unwrap_or_default().chars().take(300).collect::<String>(),
         "b_told_to_continue": b_stdin.contains("Continue the task from where it stopped"),
     })
