@@ -109,7 +109,19 @@ impl Lexer {
 
     /// The net brace count of the next line.
     pub fn braces(&mut self, line: &str) -> i64 {
+        self.scan(line).0
+    }
+
+    /// The next line with the contents of strings, char literals and comments blanked, so what
+    /// is left is code.
+    #[allow(dead_code)] // Used by act_sites, not by every test that shares this module.
+    pub fn code(&mut self, line: &str) -> String {
+        self.scan(line).1
+    }
+
+    fn scan(&mut self, line: &str) -> (i64, String) {
         let chars: Vec<char> = line.chars().collect();
+        let mut code = vec![' '; chars.len()];
         let mut n = 0;
         let mut i = 0;
         while i < chars.len() {
@@ -169,14 +181,20 @@ impl Lexer {
                             i += 2;
                         }
                     }
-                    '{' => n += 1,
-                    '}' => n -= 1,
-                    _ => {}
+                    '{' => {
+                        n += 1;
+                        code[i] = c;
+                    }
+                    '}' => {
+                        n -= 1;
+                        code[i] = c;
+                    }
+                    _ => code[i] = c,
                 }
             }
             i += 1;
         }
-        n
+        (n, code.into_iter().collect())
     }
 }
 

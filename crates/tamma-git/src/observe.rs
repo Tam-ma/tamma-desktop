@@ -4,15 +4,21 @@
 //! modification-time fingerprint (one `git status`), every ref (`git for-each-ref`), the length
 //! of the `HEAD` and stash reflogs, `FETCH_HEAD`'s size and time, and the linked worktrees.
 //! [`RepoSnapshot::changes_since`] compares two snapshots and names what happened: files created,
-//! modified, deleted, renamed or restored; commits (sha, parents, branch, subject line); branch
+//! modified, deleted, renamed or restored; commits (sha, parents, branch); branch
 //! create, delete and switch; merge, rebase, reset, tag, stash; fetch, pull and push; worktree
 //! add and remove. Nothing here parses a command: a change made by any program is seen the same
 //! way. Never content: no diffs, no file contents, no reflog author names or emails, and remote
 //! refs are named by remote and branch, never by URL.
 //!
-//! The checkout belongs to an agent, so its own git settings are untrusted: every git command a
-//! snapshot runs goes through [`guarded`] (no file-system monitor, filter driver, signature
-//! program, replace refs or maintenance), and `git status` skips submodules.
+//! The checkout belongs to an agent, so it is untrusted:
+//! - its git folders must be the checkout's own: `.git` is a real folder, or a linked worktree's
+//!   `.git` file whose worktree registration points back at it; no link anywhere on that path.
+//!   Every command is then pinned to those folders (`--git-dir`, `--work-tree`);
+//! - every git command goes through [`guarded`] (no file-system monitor, filter driver,
+//!   signature program, replace refs or maintenance), and `git status` skips submodules;
+//! - git metadata files are read with a size bound, never through a link, and their text is
+//!   never recorded (a linked worktree's path is taken only when it points back);
+//! - commit messages are never read.
 //!
 //! What a snapshot cannot see is documented in `docs/spec/ACT-EVENTS.md` ("Git: what can't be
 //! detected").
@@ -30,6 +36,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_STATUS_BYTES: usize = 8 * 1024 * 1024;
 /// Most new commits listed per moved branch.
 const MAX_COMMITS: usize = 50;
+/// Largest `for-each-ref` output read; a checkout with more refs isn't read at all (a partial
+/// ref list would look like deleted branches).
+const MAX_REFS_BYTES: usize = 4 * 1024 * 1024;
+/// Most of a reflog read after the previous read (its tail).
+const MAX_REFLOG_BYTES: u64 = 1024 * 1024;
+/// Largest git metadata file read whole (`gitdir`, a worktree's `.git` file, the stash log).
+const MAX_META_BYTES: u64 = 64 * 1024;
 
 /// One changed path as `git status` reports it, with a fingerprint of the file on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +70,9 @@ pub struct RepoSnapshot {
     dirty: BTreeMap<String, Dirty>,
     /// The status output was larger than read.
     pub truncated: bool,
-    head_log: usize,
-    stash_log: usize,
+    /// Byte lengths of the `HEAD` and stash reflogs.
+    head_log: u64,
+    stash_log: u64,
     fetch_head: Option<(u64, SystemTime)>,
     worktrees: BTreeSet<String>,
 }
@@ -114,9 +128,11 @@ pub enum RepoChange {
         sha: String,
         parents: Vec<String>,
         branch: Option<String>,
-        subject: String,
         /// `commit`, `amend`, `merge`, `cherry-pick`, `revert`, `rebase` or `pull`.
         via: &'static str,
+        /// More new commits on this branch than [`MAX_COMMITS`]: this, the first (oldest)
+        /// listed, has older new commits before it that aren't listed.
+        truncated: bool,
     },
     BranchCreated {
         branch: String,
@@ -155,7 +171,8 @@ pub enum RepoChange {
     Stashed {
         /// `push` or `drop` (a pop is a drop plus the files it brings back).
         op: &'static str,
-        count: usize,
+        /// Entries left (`None` when the stash log is too large to count).
+        count: Option<usize>,
     },
     Fetched {
         refs: Vec<RemoteRef>,
@@ -190,6 +207,20 @@ fn guarded(git: &Git, root: &Path) -> Option<Git> {
     )
 }
 
+/// [`guarded`] git pinned to the checkout's own folders, after checking they are its own
+/// ([`own_git_dirs`]). `None` when they aren't.
+fn pinned(git: &Git, root: &Path, git_dir: &Path, common_dir: &Path) -> Option<Git> {
+    let top = top_of(root)?;
+    if !own_git_dirs(&top, git_dir, common_dir) {
+        return None;
+    }
+    let mut dir_arg = std::ffi::OsString::from("--git-dir=");
+    dir_arg.push(git_dir);
+    let mut tree_arg = std::ffi::OsString::from("--work-tree=");
+    tree_arg.push(&top);
+    Some(guarded(git, root)?.with_defaults([dir_arg, tree_arg]))
+}
+
 fn git_path(git: &Git, root: &Path, what: &str) -> Option<PathBuf> {
     let out = git
         .cmd(root)
@@ -200,10 +231,122 @@ fn git_path(git: &Git, root: &Path, what: &str) -> Option<PathBuf> {
     (out.success() && !out.text().is_empty()).then(|| PathBuf::from(out.text()))
 }
 
-fn lines_in(path: &Path) -> usize {
-    std::fs::read(path)
-        .map(|b| b.iter().filter(|c| **c == b'\n').count())
-        .unwrap_or(0)
+/// A regular file's length, never through a link (a link counts as absent).
+fn file_len(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map_or(0, |m| m.len())
+}
+
+/// A small regular file's text, never through a link and never past [`MAX_META_BYTES`].
+fn read_meta(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_META_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Whether `path` is a real folder (not a link to one).
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (
+        tamma_core::paths::canonicalize(a),
+        tamma_core::paths::canonicalize(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The checkout's top folder: `root` or the nearest folder above it with a `.git` entry.
+fn top_of(root: &Path) -> Option<PathBuf> {
+    root.ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .map(Path::to_path_buf)
+}
+
+/// Whether `git_dir` and `common_dir` are the checkout's own: `top/.git` is a real folder that
+/// is both, or `top/.git` is a small file and `git_dir` is a worktree registration
+/// (`<common_dir>/worktrees/<name>`) whose `gitdir` points back at that file. No link on the way.
+fn own_git_dirs(top: &Path, git_dir: &Path, common_dir: &Path) -> bool {
+    let dot = top.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return same_path(&dot, git_dir) && same_path(&dot, common_dir);
+    }
+    if !meta.is_file() || meta.len() > MAX_META_BYTES {
+        return false;
+    }
+    let registered = git_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"));
+    let Some(worktrees) = registered else {
+        return false;
+    };
+    real_dir(common_dir)
+        && real_dir(worktrees)
+        && real_dir(git_dir)
+        && worktrees.parent().is_some_and(|c| same_path(c, common_dir))
+        && read_meta(&git_dir.join("gitdir"))
+            .is_some_and(|back| same_path(Path::new(back.trim()), &dot))
+}
+
+/// The linked worktrees registered in `common_dir`: each one's folder, taken only when its
+/// registration points at a `.git` file that points back at the registration. Anything else
+/// (a link, a large or unrelated file) is skipped and none of its text is read out.
+fn linked_worktrees(common_dir: &Path) -> BTreeSet<String> {
+    let dir = common_dir.join("worktrees");
+    if !real_dir(&dir) {
+        return BTreeSet::new();
+    }
+    std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| real_dir(&e.path()))
+        .filter_map(|e| {
+            let registration = e.path();
+            let gitdir = read_meta(&registration.join("gitdir"))?;
+            let dot = PathBuf::from(gitdir.trim());
+            let back = read_meta(&dot)?;
+            let points = back.trim().strip_prefix("gitdir:")?.trim().to_owned();
+            if !same_path(Path::new(&points), &registration) {
+                return None;
+            }
+            Some(dot.parent()?.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The newline-terminated lines of a file's bytes from `since` on, at most the last
+/// [`MAX_REFLOG_BYTES`]; never through a link.
+fn tail_lines(path: &Path, since: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file_len(path);
+    // A shorter log than before was rewritten: read its tail.
+    let start = if since > len { 0 } else { since }.max(len.saturating_sub(MAX_REFLOG_BYTES));
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(len - start).read_to_end(&mut buf).is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    // Started inside a line (the tail cut): its first part isn't a whole entry.
+    if start != since && start > 0 {
+        lines.drain(..1.min(lines.len()));
+    }
+    lines
 }
 
 fn fingerprint(path: &Path) -> Option<(u64, u128)> {
@@ -270,8 +413,9 @@ impl RepoSnapshot {
     /// Reads the checkout at `root`. `None` when `root` is not inside a git checkout or git
     /// cannot read it.
     pub fn capture(git: &Git, root: &Path) -> Option<RepoSnapshot> {
-        let git_dir = git_path(git, root, "--git-dir")?;
-        let common_dir = git_path(git, root, "--git-common-dir").unwrap_or_else(|| git_dir.clone());
+        let top = top_of(root)?;
+        let git_dir = git_path(git, &top, "--git-dir")?;
+        let common_dir = git_path(git, &top, "--git-common-dir")?;
         Self::capture_with(git, root, git_dir, common_dir)
     }
 
@@ -291,8 +435,8 @@ impl RepoSnapshot {
         git_dir: PathBuf,
         common_dir: PathBuf,
     ) -> Option<RepoSnapshot> {
-        // Read again on every capture: the agent may have added a filter since the last one.
-        let git = &guarded(git, root)?;
+        // Checked again on every capture: the agent may have replaced `.git` or added a filter.
+        let git = &pinned(git, root, &git_dir, &common_dir)?;
         let (status, truncated) = git
             .cmd(root)
             .args([
@@ -310,37 +454,29 @@ impl RepoSnapshot {
             return None;
         }
         let (head, branch, dirty) = parse_status(&status.stdout, root);
-        let refs_out = git
+        let (refs_out, refs_cut) = git
             .cmd(root)
             .args(["for-each-ref", "--format=%(objectname) %(refname)"])
             .timeout(READ_TIMEOUT)
-            .run_allow_fail()
+            .run_allow_fail_bounded(MAX_REFS_BYTES)
             .ok()?;
+        if refs_cut || !refs_out.success() {
+            return None;
+        }
         let refs = String::from_utf8_lossy(&refs_out.stdout)
             .lines()
             .filter_map(|l| l.split_once(' '))
             .map(|(oid, name)| (name.to_owned(), oid.to_owned()))
             .collect();
-        let fetch_head = std::fs::metadata(common_dir.join("FETCH_HEAD"))
+        let fetch_head = std::fs::symlink_metadata(common_dir.join("FETCH_HEAD"))
             .ok()
+            .filter(std::fs::Metadata::is_file)
             .and_then(|m| Some((m.len(), m.modified().ok()?)));
-        let worktrees = std::fs::read_dir(common_dir.join("worktrees"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path().join("gitdir")).ok())
-            .map(|p| {
-                let p = p.trim();
-                p.strip_suffix("/.git")
-                    .or_else(|| p.strip_suffix("\\.git"))
-                    .unwrap_or(p)
-                    .to_owned()
-            })
-            .collect();
+        let worktrees = linked_worktrees(&common_dir);
         Some(RepoSnapshot {
             root: root.to_path_buf(),
-            head_log: lines_in(&git_dir.join("logs/HEAD")),
-            stash_log: lines_in(&common_dir.join("logs/refs/stash")),
+            head_log: file_len(&git_dir.join("logs/HEAD")),
+            stash_log: file_len(&common_dir.join("logs/refs/stash")),
             git_dir,
             common_dir,
             head,
@@ -360,10 +496,9 @@ impl RepoSnapshot {
 
     /// The `HEAD` reflog operations (`commit`, `reset`, `rebase`, …) after `since` lines, with
     /// the commit each one landed on. Names and emails in the reflog are never read out.
-    fn reflog_ops(&self, since: usize) -> Vec<(String, String)> {
-        let text = std::fs::read_to_string(self.git_dir.join("logs/HEAD")).unwrap_or_default();
-        text.lines()
-            .skip(since)
+    fn reflog_ops(&self, since: u64) -> Vec<(String, String)> {
+        tail_lines(&self.git_dir.join("logs/HEAD"), since)
+            .iter()
             .filter_map(|line| {
                 let (head, message) = line.split_once('\t')?;
                 let new = head.split(' ').nth(1)?.to_owned();
@@ -373,52 +508,54 @@ impl RepoSnapshot {
             .collect()
     }
 
+    /// The commits reachable from `tip` and from none of `before`, oldest first, at most
+    /// [`MAX_COMMITS`]; the flag says more exist. The revisions go to git on stdin, so any number
+    /// of refs fits. Commit messages are never read.
     fn new_commits(
         &self,
         git: &Git,
         tip: &str,
         before: &[&String],
-    ) -> Vec<(String, Vec<String>, String)> {
-        let Some(git) = guarded(git, &self.root) else {
-            return Vec::new();
-        };
-        let mut cmd = git
-            .cmd(&self.root)
-            .args(["log", "-z", "--format=%H%x1f%P%x1f%s"])
-            .arg(format!("--max-count={MAX_COMMITS}"))
-            .arg("--end-of-options")
-            .arg(tip);
+    ) -> (Vec<(String, Vec<String>)>, bool) {
+        let mut revs = format!("{tip}\n");
         for old in before {
-            cmd = cmd.arg(format!("^{old}"));
+            revs.push('^');
+            revs.push_str(old);
+            revs.push('\n');
         }
-        let Ok(out) = cmd.timeout(READ_TIMEOUT).run_allow_fail() else {
-            return Vec::new();
+        let out = git
+            .cmd(&self.root)
+            .args(["log", "-z", "--format=%H%x1f%P", "--stdin"])
+            .arg(format!("--max-count={}", MAX_COMMITS + 1))
+            .stdin(revs.into_bytes())
+            .timeout(READ_TIMEOUT)
+            .run_allow_fail();
+        let Ok(out) = out
+            .map_err(|_| ())
+            .and_then(|o| if o.success() { Ok(o) } else { Err(()) })
+        else {
+            return (Vec::new(), false);
         };
         let mut commits: Vec<_> = split_nul(&out.stdout)
             .filter_map(|raw| {
                 let rec = String::from_utf8_lossy(raw);
-                let mut parts = rec.trim_start_matches('\n').splitn(3, '\u{1f}');
-                let sha = parts.next()?.to_owned();
-                let parents = parts
-                    .next()
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-                let subject = tamma_core::act_events::clip(
-                    parts.next().unwrap_or_default(),
-                    tamma_core::act_events::MAX_NAME_CHARS,
-                );
-                Some((sha, parents, subject))
+                let (sha, parents) = rec.trim_start_matches('\n').split_once('\u{1f}')?;
+                let parents = parents.split_whitespace().map(str::to_owned).collect();
+                Some((sha.to_owned(), parents))
             })
             .collect();
+        let more = commits.len() > MAX_COMMITS;
+        commits.truncate(MAX_COMMITS);
         commits.reverse();
-        commits
+        (commits, more)
     }
 
     /// What happened between `before` and this snapshot.
     pub fn changes_since(&self, before: &RepoSnapshot, git: &Git) -> Vec<RepoChange> {
         let mut out = Vec::new();
+        let Some(git) = &pinned(git, &self.root, &self.git_dir, &self.common_dir) else {
+            return out;
+        };
         let ops = self.reflog_ops(before.head_log.min(self.head_log));
         let op_of = |sha: &str| {
             ops.iter()
@@ -448,7 +585,8 @@ impl RepoSnapshot {
                 Some(_) => {}
             }
             let from = old_heads.get(branch).cloned();
-            for (sha, parents, subject) in self.new_commits(git, sha, &old_tips) {
+            let (commits, more) = self.new_commits(git, sha, &old_tips);
+            for (i, (sha, parents)) in commits.into_iter().enumerate() {
                 committed = true;
                 let via = match op_of(&sha) {
                     Some(op) if op.starts_with("commit (amend)") => "amend",
@@ -466,8 +604,8 @@ impl RepoSnapshot {
                     sha,
                     parents,
                     branch: Some(branch.clone()),
-                    subject,
                     via,
+                    truncated: more && i == 0,
                 });
             }
             let Some(old) = from else { continue };
@@ -575,10 +713,10 @@ impl RepoSnapshot {
             } else {
                 "drop"
             };
-            out.push(RepoChange::Stashed {
-                op,
-                count: self.stash_log,
-            });
+            let count = read_meta(&self.common_dir.join("logs/refs/stash"))
+                .map(|t| t.lines().count())
+                .or((self.stash_log == 0).then_some(0));
+            out.push(RepoChange::Stashed { op, count });
         }
 
         // Remotes: a fetch rewrites FETCH_HEAD; a push moves a tracking ref without it.

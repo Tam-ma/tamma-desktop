@@ -84,6 +84,12 @@ fn assert_contract(events: &[ProviderEvent]) {
             e.payload
         );
         assert!(
+            e.payload.get("dropped").is_none(),
+            "the recorder emits only contract fields: {} {}",
+            e.event_type,
+            e.payload
+        );
+        assert!(
             act::content_keys(&e.payload).is_empty(),
             "{} {}",
             e.event_type,
@@ -197,10 +203,10 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(starts[0]["actionId"], "fs.write");
     assert_eq!(starts[1]["kind"], "shell");
     assert_eq!(starts[1]["program"], "sed");
-    assert!(starts[1]["command"]
-        .as_str()
-        .unwrap()
-        .contains("SECRET_TOKEN=[REDACTED]"));
+    assert_eq!(
+        starts[1]["command"], "SECRET_TOKEN=<arg> sed -i <arg> <arg> <arg>",
+        "the command's shape, never its values"
+    );
     assert_eq!(starts[1]["cwd"], ".");
     assert_eq!(starts[2]["kind"], "file_read");
     assert_eq!(starts[2]["paths"], json!(["a.txt"]));
@@ -230,7 +236,10 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     let parent = git(&root, &["rev-parse", "HEAD~1"]);
     assert_eq!(commits[0]["toolCallId"], "t-c1");
     assert_eq!(commits[0]["sha"], parent);
-    assert_eq!(commits[0]["subject"], "one");
+    assert!(
+        commits[0].get("subject").is_none(),
+        "never the commit message"
+    );
     assert_eq!(commits[0]["actionId"], "git.commit");
     assert_eq!(commits[1]["toolCallId"], "t-c2");
     assert_eq!(commits[1]["sha"], head);
@@ -304,7 +313,10 @@ fn a_cut_off_turn_still_records_what_it_changed() {
     );
     let commits = of_type(&events, act::GIT_COMMITTED);
     assert_eq!(commits.len(), 1);
-    assert_eq!(commits[0]["subject"], "mid-turn");
+    assert!(
+        commits[0].get("subject").is_none(),
+        "never the commit message"
+    );
     assert_eq!(
         of_type(&events, act::SESSION_ENDED)[0]["status"],
         "cancelled"
@@ -434,7 +446,12 @@ fn every_tool_of_every_driver_and_every_tamma_tool_emits_its_events() {
             .iter()
             .find(|e| e["toolCallId"] == id.as_str())
             .unwrap();
-        assert!(s["toolName"].as_str().is_some(), "{name}");
+        // An identifier, or null for an ACP harness's free-text title.
+        assert_eq!(
+            s["toolName"].as_str(),
+            (!name.contains(' ')).then_some(name.as_str()),
+            "{name}"
+        );
         assert!(
             s["actionId"].as_str().is_some_and(|a| !a.is_empty()),
             "{name}"
