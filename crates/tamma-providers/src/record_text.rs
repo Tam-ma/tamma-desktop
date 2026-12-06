@@ -16,9 +16,13 @@
 //!   those letters other meanings; their value is hidden all the same;
 //! - a heredoc's body (only its line count is kept) and a here-string's word (`<<< x`);
 //! - what is piped into an option that reads a credential from stdin
-//!   (`echo x | docker login --password-stdin`, `echo x | sudo -S ls`).
+//!   (`echo x | docker login --password-stdin`, `echo x | sudo -S ls`), across line breaks,
+//!   blank lines and comment lines.
 //!
-//! A command a tool ran is kept more strictly still, default deny
+//! A word that is one quoted part is read as what it quotes (`"--password" x`, `"session=x"`).
+//! These are blacklist scrubs, so they find only these forms: a quoted part that spans lines is
+//! read line by line, and a value only some option or program treats as secret is not hidden.
+//! A command a tool ran is kept default deny instead
 //! ([`crate::record_command::shown_command`]); this is for the rest: paths, names, a tool's
 //! first output line, the values in a tool input's summary.
 
@@ -86,13 +90,13 @@ const NO_LINE: &str = "\n";
 /// it, as in the shell, so only a line holding it too ends the body. A delimiter the shell's
 /// reading can't be told from (a backslash, a `$`, quotes inside it) is ended by no line: the
 /// rest is body (fail closed).
-fn heredocs(line: &str) -> Vec<(String, bool)> {
+fn heredocs(line: &str) -> Vec<Heredoc> {
     heredocs_in(line, true)
 }
 
 /// [`heredocs`] on `text`, which starts the line when `line_start`; otherwise its first
 /// character is the one before any `<<` it may hold, so a `<<<` cut in two is not read as `<<`.
-fn heredocs_in(text: &str, line_start: bool) -> Vec<(String, bool)> {
+fn heredocs_in(text: &str, line_start: bool) -> Vec<Heredoc> {
     static OPENER: OnceLock<Regex> = OnceLock::new();
     // The delimiter ends at a space, a tab or an operator, as in the shell; any other blank (a
     // no-break space) or a control character is part of it.
@@ -103,10 +107,8 @@ fn heredocs_in(text: &str, line_start: bool) -> Vec<(String, bool)> {
     let mut found = Vec::new();
     let mut i = if line_start { 0 } else { 1 };
     while i + 1 < bytes.len() {
-        let starts = bytes[i] == b'<' && bytes[i + 1] == b'<';
-        // `<<` with no `<` right before it (after it, a `<` starts no delimiter): `<<<` is a
-        // here-string.
-        if !starts || i > 0 && bytes[i - 1] == b'<' {
+        // A `<<` (in `<<<`, a here-string, the `<` after it starts no delimiter).
+        if !(bytes[i] == b'<' && bytes[i + 1] == b'<') {
             i += 1;
             continue;
         }
@@ -120,27 +122,36 @@ fn heredocs_in(text: &str, line_start: bool) -> Vec<(String, bool)> {
     found
 }
 
-/// The line that ends a heredoc opened with `raw` as its delimiter word.
-fn delimiter(raw: &str, tabs: bool) -> (String, bool) {
-    let special = |t: &str| t.contains(['\'', '"', '\\', '$', '`']);
+/// A heredoc a line opens: the line that ends it, whether `<<-` opened it (its lines lose their
+/// leading tabs), and whether its body reads `\` (an unquoted delimiter: a body line ending in
+/// an odd run of `\` goes on into the next, which then can't end it).
+struct Heredoc {
+    delim: String,
+    tabs: bool,
+    joins: bool,
+}
+
+/// The heredoc opened with `raw` as its delimiter word.
+fn delimiter(raw: &str, tabs: bool) -> Heredoc {
+    let special = |t: &str| t.contains(['\'', '"', '\\', '$']);
     let quoted = raw.len() >= 2
         && (raw.starts_with('\'') && raw.ends_with('\'')
             || raw.starts_with('"') && raw.ends_with('"'));
-    let delim = if quoted && !special(&raw[1..raw.len() - 1]) {
-        raw[1..raw.len() - 1].to_owned()
+    let (delim, joins) = if quoted && !special(&raw[1..raw.len() - 1]) {
+        (raw[1..raw.len() - 1].to_owned(), false)
     } else if special(raw) {
-        NO_LINE.to_owned()
+        (NO_LINE.to_owned(), false)
     } else {
-        raw.to_owned()
+        (raw.to_owned(), true)
     };
-    (delim, tabs)
+    Heredoc { delim, tabs, joins }
 }
 
-/// A control character (other than a line break or a tab) or a BiDi control: a word holding one
+/// A control character (other than a tab; lines are split first) or a BiDi control: a word holding one
 /// is never shown, since splitting or dropping it would read the word differently from the shell.
 fn hidden_char(c: char) -> bool {
     let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    bidi || c.is_control() && c != '\n' && c != '\t'
+    bidi || c.is_control() && c != '\t'
 }
 
 /// Hides what a pipeline feeds an option that reads a credential from stdin
@@ -212,6 +223,18 @@ fn words(line: &str) -> Vec<String> {
     out
 }
 
+/// `word` without the quotes around it when it is one quoted part (`"x"`, `'x'`).
+fn unquoted(word: &str) -> &str {
+    let quoted = word.len() >= 2
+        && (word.starts_with('"') && word.ends_with('"')
+            || word.starts_with('\'') && word.ends_with('\''));
+    if quoted {
+        &word[1..word.len() - 1]
+    } else {
+        word
+    }
+}
+
 /// Hides the credentials a command line carries (see the module docs). Words are joined back
 /// with one space; line breaks are kept.
 fn scrub_command_line(text: &str) -> String {
@@ -237,7 +260,13 @@ fn scrub_command_line(text: &str) -> String {
             if word_goes_on {
                 // The shell drops `\` and the line break: the two halves are one word.
                 joined.pop();
+            } else if all[at].trim_start().starts_with('#') {
+                // A comment line after a pipe: the shell reads on past it.
+                at += 1;
+                continue;
             } else {
+                // Blanks before the line break (a CRLF's `\r`) are not a word.
+                joined.truncate(joined.trim_end().len());
                 joined.push(' ');
             }
             let mut from = joined.len().saturating_sub(2);
@@ -252,12 +281,14 @@ fn scrub_command_line(text: &str) -> String {
         let line = joined.as_str();
         let mut hide_next = false;
         let mut words_out = Vec::new();
-        for word in words(line) {
-            let word = word.as_str();
+        for written in words(line) {
+            let word = written.as_str();
             if std::mem::take(&mut hide_next) {
                 words_out.push(HIDDEN.to_owned());
                 continue;
             }
+            // A quoted word is read as what it quotes: `"--password" x`, `"session=x"`.
+            let word = unquoted(word);
             if word.chars().any(hidden_char) {
                 // It may be an option or a key whose value follows (`--password\x0b x`): that
                 // goes too.
@@ -301,23 +332,29 @@ fn scrub_command_line(text: &str) -> String {
                     continue;
                 }
             }
-            words_out.push(
-                assignment()
-                    .replace_all(word, format!("${{1}}${{2}}={HIDDEN}"))
-                    .into_owned(),
-            );
+            let scrubbed = assignment().replace_all(word, format!("${{1}}${{2}}={HIDDEN}"));
+            // Nothing hidden: the word as written, quotes and all.
+            words_out.push(if scrubbed == word {
+                written.clone()
+            } else {
+                scrubbed.into_owned()
+            });
         }
         hide_piped_secret(&mut words_out);
         lines.push(words_out.join(" "));
         // A heredoc's body is content the command was given: only its size is kept. The bodies
         // of a line's heredocs follow it in order.
-        for (delim, tabs) in heredocs(line) {
-            // Only a line that is exactly the delimiter ends it (`<<-`: after leading tabs).
+        for Heredoc { delim, tabs, joins } in heredocs(line) {
+            // Only a line that is exactly the delimiter ends it (`<<-`: after leading tabs), and
+            // not one a continuation joined onto the line before.
+            let mut continued = false;
             let body = all[at..]
                 .iter()
                 .position(|l| {
-                    let l = if tabs { l.trim_start_matches('\t') } else { l };
-                    l == delim
+                    let ends =
+                        !continued && delim == if tabs { l.trim_start_matches('\t') } else { l };
+                    continued = joins && odd_backslashes(l);
+                    ends
                 })
                 .unwrap_or(all.len() - at);
             lines.push(format!("<heredoc: {body} line(s) hidden>"));
@@ -341,13 +378,17 @@ fn scrub_command_line(text: &str) -> String {
 /// line with nothing else on it leaves `piped` as it was (the shell reads on past blank lines
 /// after a pipe), so only `line` is read, never the text joined before it.
 fn ends_in_continuation(line: &str, piped: &mut bool) -> bool {
-    let backslashes = line.len() - line.trim_end_matches('\\').len();
-    let word_goes_on = backslashes % 2 == 1;
+    let word_goes_on = odd_backslashes(line);
     let rest = line[..line.len() - usize::from(word_goes_on)].trim_end();
     if !rest.is_empty() {
         *piped = rest.ends_with('|') || rest.ends_with("&&");
     }
     word_goes_on
+}
+
+/// Whether a line ends in an odd run of `\` (the last one escapes the line break).
+fn odd_backslashes(line: &str) -> bool {
+    (line.len() - line.trim_end_matches('\\').len()) % 2 == 1
 }
 
 /// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
@@ -560,6 +601,68 @@ mod tests {
                 "echo <hidden> | docker login --password-stdin",
             ),
             ("ls \\\n\nrm x".into(), "ls ⏎ rm x"),
+            // A body line ending in a continuation (unquoted delimiter) joins the next, which
+            // then doesn't end the body; quoted, the body reads no `\`.
+            (
+                format!("cat <<EOF\nfoo\\\nEOF\n{fake}\nEOF\nls"),
+                "cat <<EOF ⏎ <heredoc: 3 line(s) hidden> ⏎ EOF ⏎ ls",
+            ),
+            (
+                format!("cat <<-EOF\n\tfoo\\\n\tEOF\n{fake}\n\tEOF\nls"),
+                "cat <<-EOF ⏎ <heredoc: 3 line(s) hidden> ⏎ EOF ⏎ ls",
+            ),
+            (
+                "cat <<'EOF'\nfoo\\\nEOF\nls src".into(),
+                "cat <<'EOF' ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // Quotes inside the delimiter: the shell drops them, so the line spelled with them
+            // doesn't end the body (fail closed). A lone quote is not a quoted delimiter.
+            (
+                format!("cat <<E'O'F\nE'O'F\n{fake}\nEOF"),
+                "cat <<E'O'F ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            (
+                format!("cat <<E\"O\"F\nE\"O\"F\n{fake}\nEOF"),
+                "cat <<E\"O\"F ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            (
+                format!("cat <<'\n{fake}"),
+                "cat <<' ⏎ <heredoc: 1 line(s) hidden>",
+            ),
+            // A tab inside quotes is part of the word, not a control character.
+            ("tool \"a\tb\"".into(), "tool \"a\tb\""),
+            // A pipe with no command before it.
+            (
+                "x ; | docker login --password-stdin".into(),
+                "x ; | docker login --password-stdin",
+            ),
+            // A continuation after a multi-byte character.
+            ("echo x€\\\ny".into(), "echo x€y"),
+            // Blanks after the `|`, a CRLF, or a comment line before the next command.
+            (
+                format!("echo {fake} | \ndocker login --password-stdin"),
+                "echo <hidden> | docker login --password-stdin",
+            ),
+            (
+                format!("echo {fake} |\r\ndocker login --password-stdin"),
+                "echo <hidden> | docker login --password-stdin",
+            ),
+            (
+                format!("echo {fake} |\n# log in\ndocker login --password-stdin"),
+                "echo <hidden> | docker login --password-stdin",
+            ),
+            // A quoted word is read as what it quotes.
+            (
+                format!("tool \"--password\" {fake} x"),
+                "tool --password <hidden> x",
+            ),
+            (
+                format!("curl -b \"session={fake}\""),
+                "curl -b session=<hidden>",
+            ),
+            (format!("tool '--token' {fake}"), "tool --token <hidden>"),
+            // A lone quote is not a quoted word.
+            ("echo a \"".into(), "echo a \""),
             // An even run of backslashes is escaped backslashes, not a continuation.
             ("echo a\\\\\nls src".into(), "echo a\\\\ ⏎ ls src"),
             // A delimiter followed by a no-break space ends only at that exact line.
@@ -650,22 +753,25 @@ mod tests {
         // 1 MiB of each form that joins lines: `|` at each line's end, blank lines after a `|`,
         // and lines of three backslashes (an escaped one, then a continuation). Rereading the
         // joined text on each join took over a minute for 64 KiB of the last two; one pass takes
-        // a few seconds at most, so the bound catches only the quadratic form.
+        // a few seconds at most. Each runs on its own thread against the deadline, so the
+        // quadratic form fails at the deadline rather than when it finally ends.
         let blank_lines = format!("a |{}", "\n".repeat(1024 * 1024));
-        for (text, start) in [
+        for (i, (text, start)) in [
             ("a |\n".repeat(256 * 1024), "a | a |"),
             (blank_lines, "a |"),
             ("\\\\\\\n".repeat(256 * 1024), "\\\\"),
-        ] {
-            let started = std::time::Instant::now();
-            let got = shown(&text, 100);
-            assert!(got.starts_with(start), "not joined");
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "reading {:?}… took {:?}",
-                &text[..4],
-                started.elapsed()
-            );
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(shown(&text, 100).starts_with(start));
+            });
+            let joined = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("form {i} took over 30 s"));
+            assert!(joined, "form {i} was not joined");
         }
     }
 

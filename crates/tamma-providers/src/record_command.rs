@@ -9,6 +9,8 @@
 //! - an operator keeps its fd number (`3<<EOF`, `10<<EOF`, `0<<<x` are a heredoc or here-string),
 //!   and a line continuation inside it is dropped (`<\⏎<EOF` is a heredoc);
 //! - a heredoc delimiter holding `$` (`<<$'EOF'`) has no end, like one holding `\`;
+//! - with an unquoted delimiter, a body line ending in an odd run of `\` joins the next, so
+//!   that next line doesn't end the body;
 //! - only a space or a tab separates words (a no-break space stays in its word).
 //!
 //! Shown: each program, operators and redirections, option names, an environment variable's
@@ -53,7 +55,7 @@ fn tokens(command: &str) -> Vec<Token> {
         /// That heredoc was opened with `<<-`: its lines lose their leading tabs.
         delim_tabs: bool,
         /// Delimiters whose bodies start after the current line, and whether `<<-` opened them.
-        heredocs: Vec<(String, bool)>,
+        heredocs: Vec<(String, bool, bool)>,
     }
     impl Words {
         fn flush(&mut self) {
@@ -70,7 +72,8 @@ fn tokens(command: &str) -> Vec<Token> {
                     } else {
                         text.clone()
                     };
-                    self.heredocs.push((delim, self.delim_tabs));
+                    // Unquoted, a body line ending in an odd run of `\` goes on into the next.
+                    self.heredocs.push((delim, self.delim_tabs, !self.quoted));
                 }
                 self.out.push(Token::Word {
                     text,
@@ -163,7 +166,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.out.push(Token::Op(";".into()));
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
-                for (delim, tabs) in std::mem::take(&mut w.heredocs) {
+                for (delim, tabs, joins) in std::mem::take(&mut w.heredocs) {
+                    // Not in #532's copy yet: after a line ending in a continuation (unquoted
+                    // delimiter), the next line can't end the body.
+                    let mut continued = false;
                     while pos < chars.len() {
                         let end = chars[pos..]
                             .iter()
@@ -173,12 +179,16 @@ fn tokens(command: &str) -> Vec<Token> {
                         pos = end + 1;
                         // The line must be the delimiter exactly, as the shell compares it;
                         // `<<-` drops only leading tabs.
-                        let line = if tabs {
-                            line.trim_start_matches('\t')
-                        } else {
-                            line.as_str()
-                        };
-                        if line == delim {
+                        let ends = !continued
+                            && delim
+                                == if tabs {
+                                    line.trim_start_matches('\t')
+                                } else {
+                                    line.as_str()
+                                };
+                        let backslashes = line.len() - line.trim_end_matches('\\').len();
+                        continued = joins && backslashes % 2 == 1;
+                        if ends {
                             break;
                         }
                     }
@@ -1238,6 +1248,18 @@ mod tests {
             // `;` takes nothing after it.
             (format!("cat <<<-{pw}"), "cat <<< <arg>"),
             ("ls;>f".into(), "ls ; > f"),
+            // A body line ending in a continuation (unquoted delimiter) joins the next, which
+            // then doesn't end the body; quoted, the body reads no `\`.
+            (format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls"), "cat << EOF ; ls"),
+            (
+                format!("cat <<-EOF\n\tfoo\\\n\tEOF\n{pw}\n\tEOF\nls"),
+                "cat <<- EOF ; ls",
+            ),
+            ("cat <<'EOF'\nfoo\\\nEOF\nls src".into(), "cat << EOF ; ls src"),
+            // A here-string opens no heredoc: the next line is a command.
+            ("cat <<<w\nls src".into(), "cat <<< <arg> ; ls src"),
+            // A quoted number is a word, not the operator's fd.
+            (format!("cat \"3\"<<EOF\n{pw}\nEOF\nls"), "cat 3 << EOF ; ls"),
             // More than one `@`: a password may hold one.
             (format!("ssh u@{pw}@h.example"), "ssh <arg>"),
             // A number given as an option is shown only as `head`'s or `tail`'s count.
