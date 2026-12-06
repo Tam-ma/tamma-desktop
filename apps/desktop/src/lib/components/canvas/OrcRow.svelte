@@ -206,7 +206,7 @@
       <p class="text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
       {#if item.quota}<QuotaSwitchOffer offer={item.quota} />{/if}
     {:else if item.failure}
-      <p class="text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
+      <p class="text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}
       <MarkdownText text={item.text} streaming={item.streaming} />
     {/if}

@@ -521,6 +521,12 @@ pub enum Exclusion {
     CannotRun {
         code: String,
     },
+    /// The turn's prompt and reply do not fit this model's context window
+    /// ([`crate::suggestions::context_tokens`]; an unknown size counts as small).
+    ContextTooSmall {
+        needed_tokens: u64,
+        window_tokens: u64,
+    },
 }
 
 impl Exclusion {
@@ -564,6 +570,11 @@ pub trait Oracle {
     /// for an unrestricted turn).
     fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
         true
+    }
+    /// Tokens the turn needs from a model's context window: its prompt and room for the reply.
+    /// `None` when the selection is not for a turn (nothing to fit).
+    fn context_needed(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -630,6 +641,15 @@ pub fn evaluate(
                     }
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
+                    }
+                    if let Some(needed) = oracle.context_needed() {
+                        let window = crate::suggestions::context_tokens(inst, &e.model);
+                        if needed > window {
+                            ex.push(Exclusion::ContextTooSmall {
+                                needed_tokens: needed,
+                                window_tokens: window,
+                            });
+                        }
                     }
                     // A built-in catalog is a suggestion, not an account entitlement list.
                     if !inst.catalog_builtin

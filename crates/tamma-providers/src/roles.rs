@@ -717,7 +717,6 @@ pub fn reviewer_order(
             .is_some_and(|account| crate::suggestions::listed_model(account, &e.model))
     };
     let mut out = entries;
-    let mut added: Vec<(String, String)> = Vec::new();
     if !out
         .iter()
         .any(|e| class(e) == ReviewerIndependence::CrossModel && listed(e))
@@ -753,23 +752,12 @@ pub fn reviewer_order(
                 });
             }
         }
-        added = extra
-            .iter()
-            .map(|e| (e.instance_id.clone(), e.model.clone()))
-            .collect();
         out.extend(extra);
     }
-    let was_added = |e: &ChainEntry| {
-        added
-            .iter()
-            .any(|(id, model)| *id == e.instance_id && *model == e.model)
-    };
-    order_by_standing(
-        registry,
-        &mut out,
-        |e| named(e) && !was_added(e),
-        |e| (class(e), authors.wrote_with(&e.instance_id)),
-    );
+    // An added model is one the ranking does not hold, so the ranking never names it.
+    order_by_standing(registry, &mut out, named, |e| {
+        (class(e), authors.wrote_with(&e.instance_id))
+    });
     out
 }
 

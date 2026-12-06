@@ -76,9 +76,22 @@ describe("a held step (v0.1.40 roombook n=209)", () => {
     expect(screen.getByTestId("devrun-retrying")).toBeInTheDocument();
   });
 
+  // #540: only a much weaker model was left. Tamma holds the step and says why; the person runs
+  // it again once a stronger account is back.
+  it("says why when only a much weaker model was left, and lets the person run it again", async () => {
+    const sent: DaemonOp[] = [];
+    serve(sent);
+    render(DevRunCard, { props: { run: normalizeRun(heldRun({ last_error: "Only a much weaker model is left.", last_error_code: "weaker_model_only" }))! } });
+    expect(screen.getByTestId("devrun-held")).toHaveTextContent(i18n.t("devruns.weaker.title"));
+    expect(screen.getByTestId("devrun-held")).not.toHaveTextContent(i18n.t("devruns.held.title"));
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("devruns.held.runAgain") }));
+    await waitFor(() => expect(sent.some((op) => op.op === "devruns_retry")).toBe(true));
+  });
+
   it.each(["en", "ar"] as const)("has the wording in %s", (locale) => {
     i18n.setLocale(locale);
-    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain"] as const) {
+    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain", "devruns.weaker.title", "devruns.weaker.body", "chat.weakerModelOnly", "dock.error.weakerModelOnly"] as const) {
       expect(i18n.t(key)).not.toBe(key);
     }
   });

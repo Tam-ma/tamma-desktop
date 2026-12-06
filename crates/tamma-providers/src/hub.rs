@@ -162,6 +162,11 @@ pub struct WorkflowRoute {
     /// turn only: that turn keeps it, and the one after starts from the ranking again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub picked: bool,
+    /// The person accepted Tamma's offer of the current entry ([`ProviderHub::accept_switch`]):
+    /// it is their choice, so it keeps running there, even on a weak model, until routing
+    /// moves off it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
     pub workflow_id: String,
     pub request: RoutingRequest,
     pub task: String,
@@ -1138,6 +1143,9 @@ struct EpisodeInput<'a> {
     /// When the current account ran out, offer the next one instead of switching
     /// ([`QuotaSwitch::Offer`]).
     offer_switch: bool,
+    /// The offer the person accepted ([`ProviderHub::accept_switch`]): landing on it is their
+    /// choice, so a weak model they accepted runs.
+    accepted: Option<&'a Selection>,
     /// A strict pin ([`TurnSpec::strict_pin`] with a model): the one-entry pinned chain is
     /// authoritative; no other chain or role policy adds to it or filters it.
     strict: bool,
@@ -1193,6 +1201,14 @@ impl Oracle for StateOracle<'_> {
     }
     fn now_ms(&self) -> i64 {
         self.now
+    }
+    fn context_needed(&self) -> Option<u64> {
+        (self.input_tokens > 0).then(|| {
+            self.input_tokens
+                + self
+                    .max_output_tokens
+                    .unwrap_or(crate::suggestions::REPLY_RESERVE_TOKENS)
+        })
     }
 }
 
@@ -1494,6 +1510,80 @@ fn quota_exclusion(d: &CandidateDecision) -> Option<(Option<String>, Option<i64>
     })
 }
 
+/// Marks `inst` out after a quota error from it: the block every later selection sees, with
+/// the best reset time known. Recorded on the first such error, whether or not the turn may
+/// have done work, so the next turn never goes to an account that just said it is out.
+fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &ProviderError, now: i64) {
+    let u = inner.state.usage_mut(inst);
+    let trial_used = u.hard_block.is_some();
+    // An estimate read from error text never replaces a reading the provider
+    // gave exactly; with no time at all, the stored window's own reset is used.
+    use crate::limits::ResetSource;
+    // An error that names no window (Codex's "usage limit") is the window the
+    // provider's own rate-limit report shows used up.
+    let (window_id, window_kind) = match &err.window_id {
+        Some(w) => (Some(w.clone()), err.window_kind),
+        None => match u.used_up_window(now) {
+            Some((w, k)) => (Some(w), Some(k)),
+            None => (None, err.window_kind),
+        },
+    };
+    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
+    let parsed = err
+        .resets_at_ms
+        .filter(|r| *r > now)
+        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
+    // The block this error replaces may already hold the provider's exact time.
+    let held = u.hard_block.as_ref().and_then(|b| {
+        b.resets_at_ms
+            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
+            .map(|r| (r, ResetSource::Exact))
+    });
+    let stored = match (stored, held) {
+        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
+        (_, Some(h)) => Some(h),
+        (other, None) => other,
+    };
+    let (resets, source) = match (parsed, stored) {
+        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
+        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
+        (Some((r, src)), _) => (Some(r), src),
+        (None, Some((r, src))) => (Some(r), src),
+        (None, None) => (None, ResetSource::Unknown),
+    };
+    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
+    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
+    if let Some(b) = &mut u.hard_block {
+        b.recovery_trial_used = trial_used;
+        b.reset_source = Some(source);
+        b.last_trial_ms = last_trial;
+    }
+}
+
+/// A reply with no content: nothing but whitespace, or an empty JSON value (`{}`, `[]`,
+/// `""`, `null`), as an out-of-quota agent may return in place of an error.
+fn contentless(output: &str) -> bool {
+    let text = output.trim();
+    text.is_empty()
+        || serde_json::from_str::<Value>(text).is_ok_and(|v| match v {
+            Value::Object(m) => m.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::String(t) => t.trim().is_empty(),
+            Value::Null => true,
+            _ => false,
+        })
+}
+
+/// Whether a candidate was passed over for its limits: out of usage or nearly used up.
+fn limits_exclusion(d: &CandidateDecision) -> bool {
+    d.exclusions.iter().any(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. } | Exclusion::OverThreshold { .. }
+        )
+    })
+}
+
 /// The record of work moving off a used-up account: account ids, model, window and reset time
 /// only (never an account label or email).
 fn fell_back_event(
@@ -1502,12 +1592,19 @@ fn fell_back_event(
     to: &Selection,
     mode: &str,
 ) -> ProviderEvent {
-    let (window, resets_at) = quota_exclusion(from).unwrap_or_default();
+    let quota = quota_exclusion(from);
+    // Why the work left: the account ran out, or its usage passed the switching threshold.
+    let reason = if quota.is_some() {
+        "out_of_usage"
+    } else {
+        "nearly_used_up"
+    };
+    let (window, resets_at) = quota.unwrap_or_default();
     ProviderEvent::new(
         ev::QUOTA_FELL_BACK,
         json!({
             "workflowId": e.workflow_id, "role": e.role, "mode": mode,
-            "fromAccountId": from.instance_id, "fromModel": from.model,
+            "fromAccountId": from.instance_id, "fromModel": from.model, "fromReason": reason,
             "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
             "window": window, "resetsAt": resets_at,
             "chainId": e.chain_id, "chainRevision": e.chain_revision,
@@ -1559,6 +1656,12 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
         Exclusion::CannotRun { .. } => "cannot_run".into(),
+        Exclusion::ContextTooSmall {
+            needed_tokens,
+            window_tokens,
+        } => format!(
+            "the prompt needs about {needed_tokens} tokens; its context holds {window_tokens}"
+        ),
     }
 }
 
@@ -2657,7 +2760,19 @@ impl HubState {
         // did not rank by name; other work asks only when something stronger was ranked.
         let weak = |sel: &Selection| standing[sel.position] == Standing::Weak;
         let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
-        let chosen_by_person = manual.is_some() || started_here;
+        let same = |a: &Selection, b: &Selection| {
+            a.instance_id.eq_ignore_ascii_case(&b.instance_id) && a.model == b.model
+        };
+        let accepted_before = prev
+            .as_ref()
+            .filter(|r| r.accepted)
+            .and_then(|r| r.current.clone());
+        let accepted_by_person = |sel: &Selection| {
+            inp.accepted.is_some_and(|a| same(a, sel))
+                || accepted_before.as_ref().is_some_and(|a| same(a, sel))
+        };
+        let chosen_by_person =
+            |sel: &Selection| manual.is_some() || started_here || accepted_by_person(sel);
         let landed = match &outcome {
             Outcome::Kept { selection, .. } => Some(selection.clone()),
             Outcome::Switched(s) => s.to.clone(),
@@ -2665,7 +2780,7 @@ impl HubState {
         };
         if let Some(sel) = landed.filter(|sel| {
             weak(sel)
-                && !chosen_by_person
+                && !chosen_by_person(sel)
                 && (plans_or_codes(inp.request.role.as_deref()) || ranked_stronger)
         }) {
             outcome = Outcome::Suspended {
@@ -2674,6 +2789,11 @@ impl HubState {
                 blocked: stood.filter(|s| !weak(s)),
             };
         }
+        let on_accepted = match &outcome {
+            Outcome::Kept { selection, .. } => accepted_by_person(selection),
+            Outcome::Switched(s) => s.to.as_ref().is_some_and(accepted_by_person),
+            Outcome::Suspended { .. } => false,
+        };
 
         if let Outcome::Suspended {
             suspension: offer,
@@ -2715,6 +2835,7 @@ impl HubState {
                 review_author_models: Vec::new(),
                 one_turn: false,
                 picked: false,
+                accepted: false,
                 workflow_id: inp.workflow_id.to_owned(),
                 request: inp.request.clone(),
                 task: String::new(),
@@ -2738,6 +2859,7 @@ impl HubState {
         // A person's pick is never pinned: it does the next turn, then the ranking decides.
         route.one_turn = started_here || picked;
         route.picked = inp.manual.is_some();
+        route.accepted = on_accepted;
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
         route.project_id = inp.project_id.map(str::to_owned);
@@ -2862,6 +2984,39 @@ impl HubState {
 
     /// Events for an episode (`announce_recovery` turns a switch-back into the projected
     /// `PROVIDER.QUOTA.RECOVERED` with `switchedFrom`).
+    /// The account a first selection that landed on `to` moved work away from: of the
+    /// accounts ranked ahead that were passed over for their limits, the one that ran this
+    /// ranking's work last (another route on the same ranking stands on it), else one only
+    /// nearly used up (the threshold moved the work; a used-up account was not taking it),
+    /// else the first.
+    fn work_left<'e>(&self, e: &'e Episode, to: &Selection) -> Option<&'e CandidateDecision> {
+        let passed: Vec<&CandidateDecision> = e
+            .decisions
+            .iter()
+            .filter(|d| d.position < to.position && !d.eligible && limits_exclusion(d))
+            .collect();
+        let ran_last = |d: &&CandidateDecision| {
+            self.routes.iter().any(|(id, r)| {
+                *id != e.workflow_id
+                    && r.chain_id == e.chain_id
+                    && r.current.as_ref().is_some_and(|c| {
+                        c.instance_id.eq_ignore_ascii_case(&d.instance_id) && c.model == d.model
+                    })
+            })
+        };
+        passed
+            .iter()
+            .copied()
+            .find(ran_last)
+            .or_else(|| {
+                passed
+                    .iter()
+                    .copied()
+                    .find(|d| quota_exclusion(d).is_none())
+            })
+            .or(passed.first().copied())
+    }
+
     fn episode_events(&self, e: &Episode, now: i64, announce_recovery: bool) -> Vec<ProviderEvent> {
         let mut out = Vec::new();
         let wf = e.workflow_id.as_str();
@@ -2904,15 +3059,11 @@ impl HubState {
                             .tag(ev::TAG_WORKFLOW, wf)
                             .tag(ev::TAG_INSTANCE, &to.instance_id),
                         );
-                        // Routing passed over a used-up account ranked ahead: a fallback.
+                        // Routing passed over an account ranked ahead for its limits (used
+                        // up, or nearly): a fallback, from the account the work left.
                         if s.reason.is_none() {
-                            if let Some(out_of_usage) = e
-                                .decisions
-                                .iter()
-                                .filter(|d| d.position < to.position)
-                                .find(|d| quota_exclusion(d).is_some())
-                            {
-                                out.push(fell_back_event(e, out_of_usage, to, "automatic"));
+                            if let Some(passed_over) = self.work_left(e, to) {
+                                out.push(fell_back_event(e, passed_over, to, "automatic"));
                             }
                         }
                     }
@@ -5048,6 +5199,65 @@ impl ProviderHub {
         back
     }
 
+    /// Reads, quietly, the limits of each fallback account in this turn's ranking that Tamma
+    /// has never read, before the turn can go to it: an account that is already out is then
+    /// skipped instead of tried. Only a plain account read (never one that starts the model and
+    /// may spend quota), at most once per [`crate::limits::RECHECK_MIN_GAP_MS`] per account.
+    fn read_unread_fallback_limits(
+        &self,
+        req: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        strict: bool,
+    ) {
+        let due: Vec<String> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let Ok(chain) = inner
+                .state
+                .resolve_turn_chain(req, fallback, &[], &[], strict)
+            else {
+                return;
+            };
+            let mut due: Vec<ProviderInstance> = Vec::new();
+            for entry in chain.entries.iter().skip(1) {
+                let Some(inst) = inner.state.registry.get(&entry.instance_id) else {
+                    continue;
+                };
+                let key = inst.instance_id.fold_key();
+                let unread = inner.state.usage.get(&key).is_none_or(|u| {
+                    u.last_checked_ms.is_none()
+                        && u.probe_supported != Some(false)
+                        && u.last_recheck_ms
+                            .is_none_or(|t| now - t >= crate::limits::RECHECK_MIN_GAP_MS)
+                });
+                if inst.enabled
+                    && inst.state == InstanceState::Active
+                    && unread
+                    && !inner.probing.contains(&key)
+                    && !self.factory.driver(inst).probe_runs_model()
+                    && !due.iter().any(|d| d.instance_id == inst.instance_id)
+                {
+                    due.push(inst.clone());
+                }
+            }
+            for inst in &due {
+                inner.state.usage_mut(inst).last_recheck_ms = Some(now);
+            }
+            if !due.is_empty() {
+                if let Err(e) = self.save(inner) {
+                    tracing::warn!(error = %e, "could not save limit read times");
+                }
+            }
+            due.into_iter().map(|i| i.instance_id.to_string()).collect()
+        };
+        for id in due {
+            if let Err(e) = self.probe(&id) {
+                tracing::debug!(account = %id, error = %e, "limit read before first use failed");
+            }
+        }
+    }
+
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
@@ -5228,6 +5438,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
@@ -6198,6 +6409,7 @@ impl ProviderHub {
             unenforcing: None,
             pin: None,
             offer_switch: false,
+            accepted: Some(&offered),
             strict: false,
         };
         // Dry run first: the switch happens only when routing still moves to the offered account.
@@ -6257,6 +6469,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             },
         )?;
@@ -6459,6 +6672,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             },
         )?;
@@ -6667,6 +6881,7 @@ impl ProviderHub {
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
         let pinned = pin.clone();
+        self.read_unread_fallback_limits(&req, fallback.as_ref(), strict);
         // Counted on the chain a turn really walks (a review adds other models to it).
         let max_rounds = {
             let inner = self.lock();
@@ -6748,6 +6963,7 @@ impl ProviderHub {
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
                             offer_switch: offer,
+                            accepted: None,
                             strict,
                         }
                     };
@@ -7095,6 +7311,7 @@ impl ProviderHub {
                             review_author_models: spec.review_author_models.clone(),
                             one_turn: true,
                             picked: false,
+                            accepted: false,
                             workflow_id: spec.workflow_id.clone(),
                             request: req.clone(),
                             task: task.clone(),
@@ -7209,20 +7426,18 @@ impl ProviderHub {
             let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
                 || matches!(&result, Ok(o) if o.tool_activity);
             let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
-            let empty_no_work = safe_to_replay
-                && !tool_activity
-                && matches!(
-                    &result,
-                    Ok(outcome)
-                        if outcome.output.trim().is_empty()
-                            && outcome.usage.output_tokens == 0
-                            && outcome.usage.reasoning_tokens == 0
-                );
-            let result = if empty_no_work {
-                Err(ProviderError::new(
+            // A reply with nothing in it is a failed turn, never a finished one: the step must
+            // not advance on it. It fails over when the turn provably did no work; otherwise it
+            // stops (the work may have changed files) and the caller asks.
+            let empty_reply = matches!(&result, Ok(outcome) if contentless(&outcome.output));
+            let empty_no_work = empty_reply && safe_to_replay && !tool_activity;
+            let result = if empty_reply {
+                let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
-                    "provider completed with empty output",
-                ))
+                    "provider completed with an empty reply",
+                );
+                err.outcome_uncertain = !empty_no_work;
+                Err(err)
             } else {
                 result
             };
@@ -7842,55 +8057,16 @@ impl ProviderHub {
             .map(|c| c.policy.clone())
             .unwrap_or_default();
         let rotate = if err.outcome_uncertain {
-            // Never resubmit a possibly-applied effect elsewhere before reconciliation.
+            // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
+            // account that said it is out is still marked out.
+            if err.kind == ErrorKind::QuotaExhausted {
+                record_quota_error(inner, &inst, err, now);
+            }
             false
         } else {
             match err.kind {
                 ErrorKind::QuotaExhausted => {
-                    let u = inner.state.usage_mut(&inst);
-                    let trial_used = u.hard_block.is_some();
-                    // An estimate read from error text never replaces a reading the provider
-                    // gave exactly; with no time at all, the stored window's own reset is used.
-                    use crate::limits::ResetSource;
-                    // An error that names no window (Codex's "usage limit") is the window the
-                    // provider's own rate-limit report shows used up.
-                    let (window_id, window_kind) = match &err.window_id {
-                        Some(w) => (Some(w.clone()), err.window_kind),
-                        None => match u.used_up_window(now) {
-                            Some((w, k)) => (Some(w), Some(k)),
-                            None => (None, err.window_kind),
-                        },
-                    };
-                    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
-                    let parsed = err
-                        .resets_at_ms
-                        .filter(|r| *r > now)
-                        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
-                    // The block this error replaces may already hold the provider's exact time.
-                    let held = u.hard_block.as_ref().and_then(|b| {
-                        b.resets_at_ms
-                            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
-                            .map(|r| (r, ResetSource::Exact))
-                    });
-                    let stored = match (stored, held) {
-                        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
-                        (_, Some(h)) => Some(h),
-                        (other, None) => other,
-                    };
-                    let (resets, source) = match (parsed, stored) {
-                        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
-                        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
-                        (Some((r, src)), _) => (Some(r), src),
-                        (None, Some((r, src))) => (Some(r), src),
-                        (None, None) => (None, ResetSource::Unknown),
-                    };
-                    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
-                    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
-                    if let Some(b) = &mut u.hard_block {
-                        b.recovery_trial_used = trial_used;
-                        b.reset_source = Some(source);
-                        b.last_trial_ms = last_trial;
-                    }
+                    record_quota_error(inner, &inst, err, now);
                     true
                 }
                 ErrorKind::RateLimited | ErrorKind::Unavailable => {

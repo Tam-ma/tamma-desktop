@@ -72,6 +72,10 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
         CannotRun {
             code: "fixture".into(),
         },
+        ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 8_192,
+        },
     ];
     let mut watched = Vec::new();
     let decisions = exclusions
@@ -120,6 +124,7 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
             ActiveSubscriptionHasQuota { .. } => "the active fixture subscription",
             RestrictionsUnenforced => "cannot enforce",
             CannotRun { .. } => "cannot_run",
+            ContextTooSmall { .. } => "the prompt needs about 50000 tokens; its context holds 8192",
         };
         assert!(
             suspended

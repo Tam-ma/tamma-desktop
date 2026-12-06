@@ -331,3 +331,157 @@ fn a_threshold_still_moves_work_to_a_comparable_model_at_another_company() {
     let r = rig.turn("wf-codex", "implementer");
     assert_eq!(selected(&r), "codex", "{r}");
 }
+
+/// A rig ranking claude-hamza, then claude-msd, then Codex for developer work.
+fn ranked_hamza_msd_codex() -> Rig {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude-hamza", "model": "claude-opus-5-5"},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "codex", "model": "gpt-6.2-sol"},
+        ]}]})))
+        .unwrap();
+    rig
+}
+
+fn fell_back(rig: &Rig, wf: &str) -> Value {
+    rig.of("PROVIDER_FAILOVER.QUOTA.FELL_BACK")
+        .into_iter()
+        .rfind(|p| p["workflowId"] == wf)
+        .unwrap()
+}
+
+/// P0 #3 (v0.1.44: the fallback record named claude-Hamza when the work left claude-msd). The
+/// main account ran the last step and then ran out; another Claude account, ranked first, was
+/// already used up; a comparable model at another company takes the next step. The record
+/// says the work left the account that ran the last step, for the account that ran this one.
+#[test]
+fn the_fallback_record_names_the_accounts_that_ran_the_turns() {
+    let rig = ranked_hamza_msd_codex();
+    rig.reads("claude-hamza", 100.0);
+    let before = rig.turn("wf-plan", "implementer");
+    assert_eq!(selected(&before), "claude-msd", "{before}");
+
+    rig.reads("claude-msd", 100.0);
+    let after = rig.turn("wf-build", "implementer");
+    assert_eq!(selected(&after), "codex", "{after}");
+
+    let fell = fell_back(&rig, "wf-build");
+    assert_eq!(fell["fromAccountId"], selected(&before), "{fell}");
+    assert_eq!(fell["toAccountId"], selected(&after), "{fell}");
+    assert_eq!(fell["fromReason"], "out_of_usage", "{fell}");
+    assert_eq!(rig.turns_on("claude-hamza"), 0);
+}
+
+/// With no earlier step to go by, the record names the account only nearly used up (the
+/// threshold moved the work; the used-up one was not taking it), and with every account
+/// passed over used up, the first of them.
+#[test]
+fn without_an_earlier_step_the_record_names_the_account_the_threshold_moved_work_from() {
+    let rig = ranked_hamza_msd_codex();
+    rig.reads("claude-hamza", 100.0);
+    rig.reads("claude-msd", 92.0);
+    let near = rig.turn("wf-near", "implementer");
+    assert_eq!(selected(&near), "codex", "{near}");
+    let fell = fell_back(&rig, "wf-near");
+    assert_eq!(fell["fromAccountId"], "claude-msd", "{fell}");
+    assert_eq!(fell["fromReason"], "nearly_used_up", "{fell}");
+
+    let rig = ranked_hamza_msd_codex();
+    rig.reads("claude-hamza", 100.0);
+    rig.reads("claude-msd", 100.0);
+    let out = rig.turn("wf-out", "implementer");
+    assert_eq!(selected(&out), "codex", "{out}");
+    let fell = fell_back(&rig, "wf-out");
+    assert_eq!(fell["fromAccountId"], "claude-hamza", "{fell}");
+    assert_eq!(fell["fromReason"], "out_of_usage", "{fell}");
+}
+
+/// P0 #2: a fallback account Tamma has never read the limits of is read before its first use.
+/// Already out, it is skipped: the turn is never sent to it (v0.1.44: the researcher ran on an
+/// out-of-quota Kimi account whose usage was unknown).
+#[test]
+fn a_fallback_accounts_limits_are_read_before_its_first_use() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "codex", "model": "gpt-6.2-sol"},
+        ]}]})))
+        .unwrap();
+    // Codex reports a used-up week, but nobody has asked it yet.
+    let mut out = UsageSnapshot::new(rig.now());
+    out.windows = vec![UsageWindow {
+        id: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used_percent: 100.0,
+        resets_at_ms: Some(T0 + 72 * HOUR),
+        window_duration_mins: Some(7 * 24 * 60),
+        model_scope: None,
+        group: None,
+        provenance: Provenance::UpstreamProbe,
+    }];
+    rig.factory.account("codex").set_probe(Ok(out));
+    assert_eq!(rig.factory.account("codex").counters().probes, 0);
+
+    let first = rig.turn("wf-a", "implementer");
+    assert_eq!(selected(&first), "claude-msd", "{first}");
+    assert_eq!(rig.factory.account("codex").counters().probes, 1);
+    // Read once: the next turn does not ask again.
+    rig.turn("wf-a", "implementer");
+    assert_eq!(rig.factory.account("codex").counters().probes, 1);
+
+    // The main account runs out mid-turn: the used-up fallback is skipped, never tried.
+    rig.factory.account("claude-msd").fail_next_turn(
+        tamma_providers::driver::ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(T0 + 5 * HOUR),
+        ),
+    );
+    let stopped = rig.turn("wf-a", "implementer");
+    assert_ne!(stopped["status"], "completed", "{stopped}");
+    assert_eq!(rig.turns_on("codex"), 0, "{stopped}");
+}
+
+/// P0 #4 (v0.1.44: the 7B model got prompts of 12,776 to 816,923 tokens). A model is eligible
+/// only when the prompt fits its context window with room for the reply: a big prompt skips
+/// the small model, even one the person ranked first, and a small prompt runs on it.
+#[test]
+fn a_model_whose_context_is_too_small_for_the_prompt_is_skipped() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "opencode", "model": WEAK},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+        ]}]})))
+        .unwrap();
+    let sized = |wf: &str, tokens: u64| {
+        rig.hub
+            .run_turn(spec(json!({
+                "workflow_id": wf, "role": "implementer", "task": "work", "input": "do it",
+                "estimated_input_tokens": tokens,
+            })))
+            .unwrap()
+    };
+    let big = sized("wf-big", 50_000);
+    assert_eq!(selected(&big), "claude-msd", "{big}");
+    let select = rig
+        .of("PROVIDER_FAILOVER.SELECT.SUCCEEDED")
+        .into_iter()
+        .rfind(|p| p["workflowId"] == "wf-big")
+        .unwrap();
+    assert_eq!(
+        select["decisions"][0]["exclusions"][0]["reason"], "context_too_small",
+        "{select}"
+    );
+    assert_eq!(rig.turns_on("opencode"), 0);
+
+    let small = sized("wf-small", 1_000);
+    assert_eq!(small["status"], "completed", "{small}");
+    assert_eq!(selected(&small), "opencode", "{small}");
+}

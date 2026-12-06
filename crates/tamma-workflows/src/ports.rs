@@ -52,6 +52,9 @@ pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
 pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+/// Stable code: only a much weaker model is left for a step (every comparable account is out
+/// or excluded). The step stops and the person is asked; Tamma never runs it again by itself.
+pub const WEAKER_MODEL_ONLY: &str = tamma_providers::hub::WEAKER_MODEL_ONLY;
 /// A step that stopped because the daemon is stopping: the run is not failed, it goes on
 /// after the restart.
 pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
@@ -1933,23 +1936,7 @@ impl ChatModel for HubChat {
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
-            // Out of usage: the real reason, the reset time and the account it may switch to.
-            if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
-                return Err(PortError {
-                    reason: Some(QUOTA_EXHAUSTED.into()),
-                    message: quota["message"]
-                        .as_str()
-                        .unwrap_or("The account is out of usage.")
-                        .to_owned(),
-                    retryable: false,
-                    outcome_unknown: v["reconcile_required"] == true,
-                    data: Some(quota.clone()),
-                });
-            }
-            return Err(PortError {
-                reason: v["status"].as_str().map(str::to_owned),
-                ..PortError::retryable("The provider did not complete the reply.")
-            });
+            return Err(incomplete_reply(&v));
         }
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let mut text = Vec::new();
@@ -1973,6 +1960,38 @@ impl ChatModel for HubChat {
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
         })
+    }
+}
+
+/// Why a chat turn that did not complete (`v`: the hub's turn view) gave no reply.
+fn incomplete_reply(v: &Value) -> PortError {
+    // Out of usage: the real reason, the reset time and the account it may switch to.
+    if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
+        return PortError {
+            reason: Some(QUOTA_EXHAUSTED.into()),
+            message: quota["message"]
+                .as_str()
+                .unwrap_or("The account is out of usage.")
+                .to_owned(),
+            retryable: false,
+            outcome_unknown: v["reconcile_required"] == true,
+            data: Some(quota.clone()),
+        };
+    }
+    // Only a much weaker model is left: the person is asked, and nothing retries it.
+    if v["error"]["kind"] == WEAKER_MODEL_ONLY {
+        return PortError {
+            reason: Some(WEAKER_MODEL_ONLY.into()),
+            ..PortError::fatal(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Only a much weaker model is left."),
+            )
+        };
+    }
+    PortError {
+        reason: v["status"].as_str().map(str::to_owned),
+        ..PortError::retryable("The provider did not complete the reply.")
     }
 }
 
@@ -2053,6 +2072,22 @@ impl ChatModel for ScriptedChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_turn_stopped_for_a_weaker_model_says_so_and_is_not_retried() {
+        let weaker = incomplete_reply(&json!({"status": "suspended",
+            "error": {"kind": "weaker_model_only", "message": "Only a much weaker model is left."}}));
+        assert_eq!(weaker.reason.as_deref(), Some(WEAKER_MODEL_ONLY));
+        assert_eq!(weaker.message, "Only a much weaker model is left.");
+        assert!(!weaker.retryable);
+        let quota = incomplete_reply(&json!({"status": "suspended",
+            "quota": {"message": "Out until 5pm."}, "reconcile_required": true}));
+        assert_eq!(quota.reason.as_deref(), Some(QUOTA_EXHAUSTED));
+        assert!(quota.outcome_unknown && !quota.retryable);
+        let other = incomplete_reply(&json!({"status": "failed"}));
+        assert_eq!(other.reason.as_deref(), Some("failed"));
+        assert!(other.retryable);
+    }
 
     #[test]
     fn stop_replies_are_read_as_questions() {

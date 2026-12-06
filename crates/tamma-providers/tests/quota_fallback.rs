@@ -528,7 +528,13 @@ fn empty_output_never_replays_unrestricted_tool_using_turn() {
             "input": "Apply the patch.",
         })))
         .unwrap();
-    assert_eq!(r["status"], "completed", "{r}");
+    // An empty reply is a failed turn, never a finished one: the step does not advance on it.
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "provider completed with an empty reply"
+    );
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
     assert_eq!(r["selected"]["instance_id"], "a", "{r}");
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(
@@ -874,4 +880,144 @@ fn omitting_the_model_prefers_an_eligible_entry_for_the_account() {
             .model,
         "m"
     );
+}
+
+/// [`Rig::with`] `opencode`, with OpenCode ranked on its unnamed default (which may be a local
+/// model): the reviewer's setup for #540.
+fn rig_with_opencode_default() -> Rig {
+    let rig = Rig::with("opencode");
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": ""}]);
+    for (id, role) in [("coding", "coder"), ("chat", "orchestrator")] {
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": id, "scope": {"role": role}, "entries": entries,
+            }})))
+            .unwrap();
+    }
+    rig
+}
+
+/// Review of #540: the chat offers the next account when its own runs out, and the next is a
+/// weak model (OpenCode's unnamed default). Accepting the offer is the person's choice: the
+/// switch lands there, and the turns after it run there without asking again.
+#[test]
+fn accepting_an_offer_of_a_weak_model_switches_to_it_and_stays() {
+    let rig = rig_with_opencode_default();
+    assert_eq!(rig.chat_turn()["selected"]["instance_id"], "a");
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+    let r = rig.chat_turn();
+    assert_eq!(r["suspension"]["reason"], "switch_offered", "{r}");
+    let offer = &r["quota"]["switch_to"];
+    assert_eq!(offer["instance_id"], "b", "{r}");
+    assert_eq!(rig.turns("b"), 0);
+
+    let accepted = rig
+        .accept(
+            &json!({"workflow_id": "orc-shop", "offer_id": offer["offer_id"],
+                        "instance_id": "b", "model": ""}),
+        )
+        .unwrap();
+    assert_eq!(accepted["selected"]["instance_id"], "b", "{accepted}");
+    for _ in 0..2 {
+        let next = rig.chat_turn();
+        assert_eq!(next["status"], "completed", "{next}");
+        assert_eq!(next["selected"]["instance_id"], "b", "{next}");
+    }
+    assert_eq!(rig.turns("b"), 2);
+}
+
+/// Without the person's acceptance, an agent's work never lands on the weak model, not even
+/// when its account runs out in the middle of a turn: the turn stops and asks.
+#[test]
+fn an_agent_turn_never_falls_to_a_weak_model_unasked() {
+    let rig = rig_with_opencode_default();
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+    let r = rig.agent_turn("wf-weak");
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_eq!(r["suspension"]["reason"], "weaker_model_only", "{r}");
+    assert_eq!(rig.turns("b"), 0);
+}
+
+/// P0 #1 (v0.1.44: Kimi research turns returned 0 tokens and 2 bytes and counted as done). A
+/// reply that is empty, only whitespace, or `{}` is a failed turn. A turn that provably did no
+/// work fails over to the next account; any other turn fails, and the step never advances on it.
+#[test]
+fn an_empty_whitespace_or_brace_reply_is_a_failed_turn() {
+    for (i, empty) in ["", " \n\t ", "{}"].into_iter().enumerate() {
+        let rig = Rig::new();
+        rig.hub
+            .register(spec(
+                json!({"instance_id": "codex-b", "driver": "codex", "models": ["m"]}),
+            ))
+            .unwrap();
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "review", "scope": {"role": "reviewer"},
+                "entries": [{"instance_id": "a", "model": "m"}, {"instance_id": "codex-b", "model": "m"}],
+            }})))
+            .unwrap();
+        let reply = |output: &str| {
+            serde_json::from_value(json!({
+                "output": output,
+                "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+            }))
+            .unwrap()
+        };
+        // A turn with no tools: it fails over.
+        rig.factory.account("a").next_turn(reply(empty));
+        let safe = rig
+            .hub
+            .run_turn(spec(
+                json!({"role": "reviewer", "workflow_id": format!("wf-safe-{i}"),
+                                  "input": "Review this.", "allowed_tools": []}),
+            ))
+            .unwrap();
+        assert_eq!(safe["status"], "completed", "{empty:?}: {safe}");
+        assert_eq!(
+            safe["selected"]["instance_id"], "codex-b",
+            "{empty:?}: {safe}"
+        );
+        assert_eq!(
+            safe["attempts"][0]["outcome"], "failed",
+            "{empty:?}: {safe}"
+        );
+        assert_eq!(rig.turns("codex-b"), 1, "{empty:?}");
+
+        // A turn that may have used tools: it fails, and is never replayed elsewhere.
+        rig.factory.account("a").next_turn(reply(empty));
+        let work = rig.agent_turn(&format!("wf-work-{i}"));
+        assert_eq!(work["status"], "failed", "{empty:?}: {work}");
+        assert_eq!(
+            work["error"]["message"],
+            "provider completed with an empty reply"
+        );
+        assert_eq!(rig.turns("b"), 0, "{empty:?}: {work}");
+    }
+}
+
+/// P0 #2: the first quota error marks the account out, even on a turn whose outcome is
+/// uncertain (it used tools, so it is not replayed): the next turn is not sent to it.
+#[test]
+fn the_first_quota_error_marks_the_account_out_even_on_an_uncertain_turn() {
+    let rig = Rig::new();
+    let mut err = weekly_out(T0 + 5 * HOUR);
+    err.outcome_uncertain = true;
+    rig.factory.account("a").fail_next_turn(err);
+    let r = rig.agent_turn("wf-out");
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("b"),
+        0,
+        "an uncertain turn is never replayed: {r}"
+    );
+
+    let next = rig.agent_turn("wf-out");
+    assert_eq!(next["status"], "completed", "{next}");
+    assert_eq!(next["selected"]["instance_id"], "b", "{next}");
+    assert_eq!(rig.turns("a"), 1, "the used-up account got no second turn");
 }

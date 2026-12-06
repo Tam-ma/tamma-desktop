@@ -119,6 +119,8 @@ export function isLeadAllDone(
 
 /** One-line plain reason for an errored dock row (never shows raw error codes or stack lines). */
 export function plainDockErrorReason(sub: Pick<SubThreadMeta, "failure"> | string | null | undefined): string {
+  // Only a much weaker model was left: said in the person's language, not the hub's prose.
+  if (typeof sub !== "string" && sub?.failure?.code === "weaker_model_only") return i18n.t("dock.error.weakerModelOnly");
   const raw = typeof sub === "string" ? sub : sub?.failure?.message;
   if (raw) {
     const firstLine = raw

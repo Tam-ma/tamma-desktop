@@ -2901,6 +2901,47 @@ fn the_person_runs_a_held_step_again_after_checking_the_workspace() {
     assert_eq!(design_prompts(&f.agent).len(), 2);
 }
 
+/// Only a much weaker model is left for a coding step (#540): the step holds with that reason
+/// (never an empty reply or a spent attempt) until the person runs it again.
+#[test]
+fn a_step_left_with_only_a_weaker_model_holds_until_the_person_runs_it_again() {
+    let f = fx();
+    let wf = f.open();
+    let weaker = tamma_workflows::ports::PortError {
+        reason: Some(tamma_workflows::ports::WEAKER_MODEL_ONLY.into()),
+        ..tamma_workflows::ports::PortError::fatal("Only a much weaker model is left.")
+    };
+    f.agent.fail(Kind::Coding, coding::DESIGN, weaker);
+    design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let held = get(&wf, &id);
+    assert_eq!(held["status"], "active", "{held}");
+    assert_eq!(held["last_error_code"], "weaker_model_only", "{held}");
+    assert_eq!(
+        held["stage"],
+        coding::DESIGN,
+        "no attempt was spent: {held}"
+    );
+    // Further drives and a restart do not run it again.
+    wf.devrun_drive(&id).unwrap();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["last_error_code"], "weaker_model_only");
+
+    wf.devruns_retry(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 2, "the step ran again");
+    assert_eq!(get(&wf, &id)["stage"], coding::RED);
+}
+
 /// A held run the person cancelled is over: running its step again is refused and starts no
 /// turn.
 #[test]
