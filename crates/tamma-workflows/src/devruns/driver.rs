@@ -1958,11 +1958,7 @@ impl Workflows {
         // here; one that does not is recorded as failed, and the note says why.
         if !na_claims.is_empty() {
             let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-            let repo = git.map(|git| trusted::NaRepo {
-                git,
-                root,
-                base: &base,
-            });
+            let repo = git.and_then(|git| trusted::NaRepo::new(git, root, &base));
             // Design changes no files: there is no change to check yet.
             let change = match &repo {
                 Some(r) if stage != coding::DESIGN => Some(r.change()),

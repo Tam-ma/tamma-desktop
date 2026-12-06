@@ -1320,12 +1320,21 @@ pub struct RunChange {
 /// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
 #[derive(Debug)]
 pub struct NaRepo<'a> {
-    pub git: &'a tamma_git::Git,
-    pub root: &'a Path,
-    pub base: &'a str,
+    /// Reads only, with every filter driver and the file-system monitor off: nothing the
+    /// checkout's own settings name runs or changes what git reports.
+    git: tamma_git::Git,
+    root: &'a Path,
+    base: &'a str,
 }
 
-impl NaRepo<'_> {
+impl<'a> NaRepo<'a> {
+    /// `None` when the checkout's settings cannot be read or its history is grafted (the
+    /// reason is then refused: no repository to check it against).
+    pub fn new(git: &tamma_git::Git, root: &'a Path, base: &'a str) -> Option<Self> {
+        let git = tamma_git::repo_guard::for_checks(git, root, false).ok()?;
+        Some(NaRepo { git, root, base })
+    }
+
     fn git_out(&self, args: &[&str]) -> Option<Vec<u8>> {
         self.git
             .cmd(self.root)
@@ -1345,18 +1354,23 @@ impl NaRepo<'_> {
     }
 
     fn read_change(&self) -> Option<RunChange> {
-        // New files show in the diff once they are known to the index (intent to add only).
-        let _ = self
-            .git
-            .cmd(self.root)
-            .args(["add", "-N", "--", "."])
-            .run_allow_fail();
         let listed = self.git_out(&["ls-files", "-v", "-z"])?;
         // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
-        let hidden = listed
+        // Such a change is refused whatever else it holds (and `git add` refuses a skip-worktree
+        // path), so it is not read further.
+        if listed
             .split(|b| *b == 0)
             .filter_map(|e| e.first())
-            .any(|t| t.is_ascii_lowercase() || *t == b'S');
+            .any(|t| t.is_ascii_lowercase() || *t == b'S')
+        {
+            return Some(RunChange {
+                hidden: true,
+                ..RunChange::default()
+            });
+        }
+        // New files show in the diff once they are known to the index (intent to add only);
+        // if git cannot add them, the change is not the whole change.
+        self.git_out(&["add", "-N", "--", "."])?;
         let raw = self.git_out(&["diff", "--raw", "-z", "--no-renames", self.base, "--"])?;
         // ":<mode> <mode> <oid> <oid> <status>\0<path>\0", one path each with --no-renames.
         let mut fields = raw.split(|b| *b == 0);
@@ -1368,7 +1382,7 @@ impl NaRepo<'_> {
         }
         Some(RunChange {
             files,
-            hidden,
+            hidden: false,
             unreadable: false,
         })
     }
@@ -1439,22 +1453,27 @@ impl NaRepo<'_> {
     }
 
     /// The first code file at the base commit that already logs or writes output.
-    fn base_code_that_logs(&self) -> Option<(String, &'static str)> {
+    /// `None` when git could not search (exit 1 is "no match"); `Some(None)` when no code
+    /// at the base logs.
+    fn base_code_that_logs(&self) -> Option<Option<(String, &'static str)>> {
         let spec = format!("{}:", self.base);
         let out = self
             .git
             .cmd(self.root)
             .args(["grep", "-l", "-z", "-E", "-e", LOGGING_RE, self.base])
             .run_allow_fail()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter_map(|l| l.strip_prefix(&spec))
-            .filter(|p| is_code_path(p))
-            .find_map(|p| {
-                let text = self.base_file(p)?;
-                logging_marker(&text).map(|m| (p.to_owned(), m))
-            })
+            .ok()
+            .filter(|o| matches!(o.code, Some(0 | 1)))?;
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .split('\0')
+                .filter_map(|l| l.strip_prefix(&spec))
+                .filter(|p| is_code_path(p))
+                .find_map(|p| {
+                    let text = self.base_file(p)?;
+                    logging_marker(&text).map(|m| (p.to_owned(), m))
+                }),
+        )
     }
 }
 
@@ -1540,6 +1559,8 @@ fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
             ("a database call", r"\b(?:db|database|conn|connection|client|pool|stmt|statement|tx|txn|cursor|knex)\.(?:run|exec|query|insert\w*|update\w*|delete\w*|create\w*|upsert\w*)\("),
             ("a database call", r"\.collection\([^)]*\)\.(?:add|set|update|delete)\("),
             ("a file write", r"\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bopen\([^)]*['\x22][wax]b?\+?['\x22]"),
+            ("a file write", r"(?:^|\W)(?:writeFile|appendFile|createWriteStream|copyFile|unlink|rmdir|mkdir)\w*\(|\bshutil\.(?:copy\w*|move|rmtree)\(|\b(?:json|pickle|marshal)\.dump\(|\bos\.(?:remove|replace|makedirs)\("),
+            ("a database call", r"\.(?:insertOne|insertMany|updateOne|updateMany|replaceOne|deleteOne|deleteMany|bulkWrite|findOneAndUpdate|findOneAndReplace|findOneAndDelete|createMany|upsert|bulkCreate|findOrCreate)\("),
             ("fs::", r"\bfs::"),
             ("panic!", r"\bpanic!"),
             ("bail!", r"\bbail!"),
@@ -1567,8 +1588,31 @@ fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
     if let Some((name, _)) = shapes.iter().find(|(_, re)| re.is_match(line)) {
         return Some(name);
     }
+    // `X.create(` makes a row (`User.create`, `prisma.user.create`, `objects.create`);
+    // `Object.create(` only makes an object.
+    static CREATE: OnceLock<Regex> = OnceLock::new();
+    let create =
+        CREATE.get_or_init(|| Regex::new(r"(\w+)\.create\(").expect("a valid literal pattern"));
+    if create.captures_iter(line).any(|c| &c[1] != "Object") {
+        return Some("a database call");
+    }
+    let ext = file_and_ext(path).1;
+    // A shell redirect into a file (not `2>&1`, not `/dev/null`), or `tee`.
+    static REDIRECT: OnceLock<Regex> = OnceLock::new();
+    let redirect = REDIRECT.get_or_init(|| {
+        Regex::new(r"(?:^|[^<>=&0-9-])[0-9]?>>?\s*([^\s&|;<>()]+)|\btee\b()")
+            .expect("a valid literal pattern")
+    });
+    if matches!(ext.as_str(), "sh" | "bash" | "zsh" | "ksh")
+        && redirect.captures_iter(line).any(|c| {
+            c.get(1)
+                .is_none_or(|target| !target.as_str().starts_with("/dev/"))
+        })
+    {
+        return Some("a shell redirect");
+    }
     // Rust's `?` returns the error; in JavaScript `?.` is only optional chaining.
-    (file_and_ext(path).1 == "rs" && rust_try.is_match(line)).then_some("?")
+    (ext == "rs" && rust_try.is_match(line)).then_some("?")
 }
 
 /// Logging or output already in a file, by a closed name for the marker that shows it.
@@ -1765,7 +1809,14 @@ pub fn na_refusal(
                                 .and_then(|t| logging_marker(&t))
                                 .map(|m| (p.clone(), m))
                         }),
-                    None => repo.base_code_that_logs(),
+                    None => match repo.base_code_that_logs() {
+                        Some(found) => found,
+                        None => {
+                            return refuse(
+                                "Tamma could not search the base commit's code for logging.".into(),
+                            )
+                        }
+                    },
                 };
                 if let Some((path, marker)) = logged {
                     return refuse(format!(
@@ -2802,11 +2853,7 @@ mod tests {
         }
 
         fn at(&self) -> NaRepo<'_> {
-            NaRepo {
-                git: &self.git,
-                root: self.dir.path(),
-                base: "HEAD",
-            }
+            NaRepo::new(&self.git, self.dir.path(), "HEAD").unwrap()
         }
 
         /// The verdict on `claim` against the run's change as it is on disk now.
@@ -2886,17 +2933,14 @@ mod tests {
             std::fs::write(
                 &wrapper,
                 format!(
-                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 1;; esac\nexec '{}' \"$@\"\n",
+                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 128;; esac\nexec '{}' \"$@\"\n",
                     repo.git.binary().display()
                 ),
             )
             .unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
             let git = tamma_git::Git::with_binary(wrapper).unwrap();
-            let r = NaRepo {
-                git: &git,
-                ..repo.at()
-            };
+            let r = NaRepo::new(&git, repo.dir.path(), "HEAD").unwrap();
             refused(
                 na_refusal(&untouched("data"), Some(&r.change()), Some(&r)),
                 "Tamma could not read the whole change from git",
@@ -2904,6 +2948,159 @@ mod tests {
         }
         // The same change read by plain git passes: only the failing read refuses it.
         assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A clean filter in the checkout's own settings would make git report a written file as
+    /// unchanged (and run the agent's program): every filter is off for these reads.
+    #[test]
+    fn review_a_clean_filter_cannot_hide_a_write() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let keep = tempfile::tempdir().unwrap();
+        let orig = keep.path().join("review-orig.js");
+        std::fs::write(&orig, "module.exports = 1;\n").unwrap();
+        repo.git(&[
+            "config",
+            "filter.hide.clean",
+            &format!("cat {}", orig.display()),
+        ]);
+        std::fs::write(
+            repo.dir.path().join(".git/info/attributes"),
+            "* filter=hide\n",
+        )
+        .unwrap();
+        repo.write("src/a.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a write call.",
+        );
+    }
+
+    /// New files reach the diff through `git add -N`; if git cannot add them (here the index
+    /// is locked), the change is not the whole change.
+    #[test]
+    fn review_a_new_file_git_could_not_add_is_not_an_empty_change() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/new.js", "db.save(sheet);\n");
+        std::fs::write(repo.dir.path().join(".git/index.lock"), "").unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// A checkout whose settings git cannot read (or whose history is grafted) gives no
+    /// repository to check against; a design `git grep` that fails is no "nothing logs".
+    #[cfg(unix)]
+    #[test]
+    fn settings_or_a_search_git_cannot_give_refuse_the_na() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[
+            ("docs/RULES.md", "Do not print logs from handlers.\n"),
+            ("src/a.js", "module.exports = 1;\n"),
+        ]);
+        let cite = claim(
+            "logging",
+            rule("docs/RULES.md", "Do not print logs from handlers"),
+        );
+        assert_eq!(repo.at_design(&cite), None, "nothing at the base logs");
+        let bin = tempfile::tempdir().unwrap();
+        let wrapper = |name: &str, fails_on: &str| {
+            let path = bin.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 128;; esac\nexec '{}' \"$@\"\n",
+                    repo.git.binary().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tamma_git::Git::with_binary(path).unwrap()
+        };
+        let no_settings = wrapper("git-config", "--get-regexp");
+        assert!(NaRepo::new(&no_settings, repo.dir.path(), "HEAD").is_none());
+        std::fs::write(repo.dir.path().join(".git/info/grafts"), "0\n").unwrap();
+        assert!(NaRepo::new(&repo.git, repo.dir.path(), "HEAD").is_none());
+        std::fs::remove_file(repo.dir.path().join(".git/info/grafts")).unwrap();
+        let no_grep = wrapper("git-grep", "grep");
+        let r = NaRepo::new(&no_grep, repo.dir.path(), "HEAD").unwrap();
+        refused(
+            na_refusal(&cite, None, Some(&r)),
+            "Tamma could not search the base commit's code for logging.",
+        );
+    }
+
+    /// Writes the review named, by language, and the in-memory lines that look like them.
+    #[test]
+    fn common_writes_by_language_are_found() {
+        for (path, line, shape) in [
+            ("src/a.js", "await writeFile(path, data);", "a file write"),
+            (
+                "src/a.js",
+                "const out = createWriteStream(path);",
+                "a file write",
+            ),
+            ("src/a.js", "fs.createWriteStream(path)", "a file write"),
+            ("src/a.js", "await appendFile(log, line);", "a file write"),
+            (
+                "src/a.js",
+                "await collection.insertOne(doc);",
+                "a database call",
+            ),
+            ("src/a.js", "await users.deleteMany({});", "a database call"),
+            (
+                "src/a.js",
+                "await users.updateOne({ id }, { $set: s });",
+                "a database call",
+            ),
+            (
+                "src/a.js",
+                "await prisma.user.create({ data });",
+                "a database call",
+            ),
+            ("src/a.js", "await User.create(row);", "a database call"),
+            ("src/a.py", "shutil.copy(src, dst)", "a file write"),
+            ("src/a.py", "json.dump(data, fh)", "a file write"),
+            ("src/a.py", "os.remove(path)", "a file write"),
+            (
+                "src/a.py",
+                "Model.objects.create(name=n)",
+                "a database call",
+            ),
+            (
+                "scripts/a.sh",
+                "echo $x >> /var/log/app.log",
+                "a shell redirect",
+            ),
+            (
+                "scripts/a.sh",
+                "printf '%s' \"$v\" > \"$out\"",
+                "a shell redirect",
+            ),
+            (
+                "scripts/a.sh",
+                "make 2>&1 | tee build.log",
+                "a shell redirect",
+            ),
+        ] {
+            assert_eq!(
+                write_or_fail_shape(path, line),
+                Some(shape),
+                "{path}: {line}"
+            );
+        }
+        for (path, line) in [
+            ("src/a.js", "const o = Object.create(null);"),
+            ("src/a.js", "const half = n >> 1;"),
+            ("src/a.js", "if (a > b) { swap(); }"),
+            ("src/a.py", "text = json.dumps(data)"),
+            ("src/a.rs", "name.truncate(5);"),
+            ("scripts/a.sh", "make 2>&1"),
+            ("scripts/a.sh", "command -v jq >/dev/null"),
+            ("scripts/a.sh", "if [ \"$n\" -gt 3 ]; then"),
+        ] {
+            assert_eq!(write_or_fail_shape(path, line), None, "{path}: {line}");
+        }
     }
 
     /// A path that is not UTF-8 (committed through the index: the file system may refuse
@@ -3337,11 +3534,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let git = tamma_git::Git::system().unwrap();
-                let r = NaRepo {
-                    git: &git,
-                    root: &root,
-                    base: "HEAD",
-                };
+                let r = NaRepo::new(&git, &root, "HEAD").unwrap();
                 let _ = tx.send(na_refusal(&cite("logging"), Some(&r.change()), Some(&r)));
             });
             let got = rx.recv_timeout(std::time::Duration::from_secs(20));
