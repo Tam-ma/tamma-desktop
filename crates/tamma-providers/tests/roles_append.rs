@@ -71,11 +71,17 @@ fn add(factory: &ScriptedFactory, hub: &Arc<ProviderHub>, id: &str, driver: &str
 /// Drops a hub once the background work it started (catalog refreshes after registering) is
 /// done, so nothing writes its state file afterwards.
 fn settle(hub: Arc<ProviderHub>) {
+    wait_for_background(&hub);
+}
+
+/// Waits until the background work a hub started (catalog refreshes after registering) is
+/// done, so nothing writes its state file meanwhile.
+fn wait_for_background(hub: &Arc<ProviderHub>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while Arc::strong_count(&hub) > 1 && std::time::Instant::now() < deadline {
+    while Arc::strong_count(hub) > 1 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert_eq!(Arc::strong_count(&hub), 1, "background work finished");
+    assert_eq!(Arc::strong_count(hub), 1, "background work finished");
 }
 
 const ROLES: &[&str] = &[
@@ -615,6 +621,54 @@ fn an_account_disabled_while_the_roles_page_checks_is_offered_when_enabled_again
                 pair("claude-2", "opus")
             ],
             "{role}: {view}"
+        );
+    }
+}
+
+/// A Roles save that asks for no role, too many, an unknown one, or one role twice is refused
+/// with the reason, and saves nothing: the revision and the saved file stay as they were.
+#[test]
+fn an_invalid_roles_save_is_refused_and_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("providers").join("state.json");
+    let factory = ScriptedFactory::new();
+    let (hub, _events) = open_with(dir.path(), factory.clone());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let entries = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    save_all(&hub, entries.clone(), &[]);
+    wait_for_background(&hub);
+    let ranked = |role: &str| json!({"role": role, "entries": entries});
+    let nine: Vec<Value> = ROLES
+        .iter()
+        .chain(&["developer"])
+        .map(|r| ranked(r))
+        .collect();
+    let cases = [
+        (json!([]), "choose a ranking for 1-8 roles"),
+        (Value::from(nine), "choose a ranking for 1-8 roles"),
+        (
+            json!([ranked("developer"), ranked("astronaut")]),
+            "unknown role `astronaut`",
+        ),
+        (
+            json!([ranked("developer"), ranked("tester"), ranked("developer")]),
+            "each role can be ranked once",
+        ),
+    ];
+    for (roles, message) in cases {
+        let revision = hub.roles(spec(json!({})))["revision"].clone();
+        let saved = std::fs::read(&state).unwrap();
+        let error = hub.set_roles(spec(json!({ "roles": roles }))).unwrap_err();
+        assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams, "{roles}");
+        assert_eq!(error.message, message, "{roles}");
+        assert!(
+            std::fs::read(&state).unwrap() == saved,
+            "{roles}: nothing was saved"
+        );
+        assert_eq!(
+            hub.roles(spec(json!({})))["revision"],
+            revision,
+            "{roles}: the revision did not move"
         );
     }
 }
