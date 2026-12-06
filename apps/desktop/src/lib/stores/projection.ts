@@ -1854,8 +1854,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model that actually ran (CLI-reported or the resolved account default).
-      const model = str(p, "actualModel") ?? str(p, "model") ?? "Default model";
+      // The model a usage row is priced and grouped by: the turn's resolved model (reported by
+      // the tool, or else the selection, account default, catalog entry or a placeholder; see
+      // `modelSource`). Older events carried it as `actualModel`.
+      const model = str(p, "resolvedModel") ?? str(p, "actualModel") ?? str(p, "model") ?? "Default model";
+      // Only what the tool reported; never filled from the requested or resolved model.
+      const actualModel = str(p, "actualModel");
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({
@@ -1882,7 +1886,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         if (match) {
           match.outcome = {
             ...match.outcome,
-            actualModel: match.outcome?.actualModel ?? model,
+            ...(actualModel ? { actualModel } : {}),
             ...(str(p, "why_this_model") ? { whyThisModel: str(p, "why_this_model") } : {}),
           };
         }
