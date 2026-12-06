@@ -1377,19 +1377,28 @@ impl<'a> NaRepo<'a> {
     }
 
     fn read_change(&self) -> Option<RunChange> {
-        let listed = self.git_out(&["ls-files", "-v", "-z"])?;
+        // "<tag> <mode> <oid> <stage>\t<path>\0" for every index entry.
+        let listed = self.git_out(&["ls-files", "-v", "-s", "-z"])?;
+        let entries: Vec<&[u8]> = listed
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .collect();
         // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
         // Such a change is refused whatever else it holds (and `git add` refuses a skip-worktree
         // path), so it is not read further.
-        if listed
-            .split(|b| *b == 0)
-            .filter_map(|e| e.first())
-            .any(|t| t.is_ascii_lowercase() || *t == b'S')
+        if entries
+            .iter()
+            .any(|e| e[0].is_ascii_lowercase() || e[0] == b'S')
         {
             return Some(RunChange {
                 hidden: true,
                 ..RunChange::default()
             });
+        }
+        // A tracked nested repository: what was written inside it is never read (it is not
+        // status-checked, and its diff is a commit id), so the change is not readable.
+        if entries.iter().any(|e| e.get(2..8) == Some(b"160000")) {
+            return None;
         }
         // New files show in the diff once they are known to the index (intent to add only);
         // if git cannot add them, the change is not the whole change. Only untracked paths are
@@ -1650,14 +1659,18 @@ fn shell_write(line: &str) -> Option<&'static str> {
         return Some("a shell file command");
     }
     static COMPARISON: OnceLock<Regex> = OnceLock::new();
-    let comparison = COMPARISON
-        .get_or_init(|| Regex::new(r"\(\(.*?\)\)|\[\[.*?\]\]").expect("a valid literal pattern"));
+    // Only a test at command position: line start, after `;`, `&&`, `||` or `!`, or after
+    // `if`, `elif`, `while`, `until`, `then` or `do` (not `echo "[[" > out "]]"`).
+    let comparison = COMPARISON.get_or_init(|| {
+        Regex::new(r"(?:^|[;&|!]|\b(?:if|elif|while|until|then|do)\b)\s*(\(\(.*?\)\)|\[\[.*?\]\])")
+            .expect("a valid literal pattern")
+    });
     static REDIRECT: OnceLock<Regex> = OnceLock::new();
     let redirect = REDIRECT.get_or_init(|| {
         Regex::new(r"(?:^|[^<>=&0-9-])[0-9]?>>?\s*([^\s&|;<>()]+)|\btee\b()")
             .expect("a valid literal pattern")
     });
-    let line = comparison.replace_all(line, " ");
+    let line = comparison.replace_all(line, |c: &regex::Captures| c[0].replace(&c[1], " "));
     redirect
         .captures_iter(&line)
         .any(|c| {
@@ -1877,7 +1890,8 @@ fn call_writes(chain: &str, name: &str) -> bool {
 
 /// A verb that also names in-memory work writes in a bulk or chained form (`deleteMany`,
 /// `insertOne`, `putObject`, `bulkCreate`, `findByIdAndUpdate`, `findOrCreate`), or alone on
-/// a database handle, a model (`User.create`), or a chain two deep
+/// a database handle, a model (`User.create`), a repository or service (`userRepository.delete`),
+/// or a chain two deep
 /// (`prisma.user.update`).
 fn ambiguous_write(words: &[String], segs: &[&str], receiver: &str) -> bool {
     let Some(at) = words
@@ -1908,8 +1922,16 @@ fn ambiguous_write(words: &[String], segs: &[&str], receiver: &str) -> bool {
     let model = receiver.starts_with(|c: char| c.is_ascii_uppercase())
         && !BUILTIN_TYPES.contains(&receiver);
     match verb {
-        "create" | "update" | "delete" | "insert" => {
-            DB_RECEIVERS.contains(&receiver) || model || segs.len() >= 2
+        // `users.create(row)`, `axios.create(config)`: any receiver but a builtin type.
+        "create" => !receiver.is_empty() && !BUILTIN_TYPES.contains(&receiver),
+        "update" | "delete" | "insert" => {
+            let lower = receiver.to_ascii_lowercase();
+            DB_RECEIVERS.contains(&receiver)
+                || model
+                || segs.len() >= 2
+                || ["repository", "repo", "model", "dao", "service"]
+                    .iter()
+                    .any(|end| lower.ends_with(end))
         }
         "remove" => FS_RECEIVERS.contains(&receiver),
         "put" => DB_RECEIVERS.contains(&receiver) || HTTP_CLIENTS.contains(&receiver),
@@ -2048,7 +2070,7 @@ pub fn na_refusal(
         return refuse("Tamma has no repository to check the reason against.".into());
     };
     if change.is_some_and(|c| c.unreadable) {
-        return refuse("Tamma could not read the whole change from git (a git command failed, a path is not UTF-8, or a nested repository changed).".into());
+        return refuse("Tamma could not read the whole change from git (a git command failed, a path is not UTF-8, or the change holds a nested repository).".into());
     }
     if change.is_some_and(|c| c.hidden) {
         return refuse("git is told to hide changes to tracked files here (assume-unchanged or skip-worktree), so Tamma cannot read the whole change.".into());
@@ -4384,6 +4406,48 @@ mod tests {
                 "el.addEventListener('touchend', (e) => touchEnd(e));",
             ),
             ("src/A.java", "list.removeAll(items);"),
+        ]);
+    }
+
+    /// A nested repository the base already tracks: a write left uncommitted inside it is
+    /// never read, so the change is not readable.
+    #[test]
+    fn a_tracked_nested_repository_makes_the_change_unreadable() {
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let sub = repo.dir.path().join("vendor/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let g = |args: &[&str]| {
+            repo.git.cmd(&sub).args(args).run().unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.invalid"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(sub.join("store.js"), "module.exports = {};\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "s"]);
+        repo.git(&["add", "vendor/sub"]);
+        repo.git(&["commit", "-q", "-m", "track the nested repository"]);
+        std::fs::write(sub.join("store.js"), "db.save(sheet);\n").unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
+    }
+
+    /// `create` on any receiver but a builtin type, and `update`/`delete`/`insert` on a
+    /// repository or service; a test in a string is not a comparison.
+    #[test]
+    fn creates_repositories_and_quoted_brackets() {
+        found(&[
+            ("src/a.js", "const u = await users.create(row);"),
+            ("src/a.js", "await userRepository.delete(id);"),
+            ("src/a.ts", "await orderService.update(order);"),
+            ("scripts/a.sh", "echo \"[[\" > out \"]]\""),
+        ]);
+        not_found(&[
+            ("src/a.js", "const o = create(defaults);"),
+            ("scripts/a.sh", "while [[ \"$a\" > \"$b\" ]]; do"),
+            ("scripts/a.sh", "[[ -n \"$x\" ]] && (( n > 3 ))"),
         ]);
     }
 
