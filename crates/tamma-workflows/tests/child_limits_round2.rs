@@ -1,4 +1,5 @@
 //! A devrun's account wait belongs to the owning workflow, including through a debug hand-off.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

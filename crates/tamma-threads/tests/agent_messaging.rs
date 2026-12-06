@@ -1,4 +1,5 @@
 //! Drive a real thread attempt while a channel-backed provider holds the turn open.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use common::{ok, Fx};

@@ -1,4 +1,5 @@
 //! The shared list: a positive/negative table and the published JSON snapshot.
+#![allow(clippy::disallowed_types)]
 
 use std::path::Path;
 

@@ -78,7 +78,8 @@ fn sample_rss(_pid: u32) -> Sample {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn sample_rss(pid: u32) -> Sample {
-    let out = std::process::Command::new("ps")
+    let out = tamma_core::process::Cmd::new("ps")
+        .foldable()
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .map_err(|e| ("ps", format!("could not run ps: {}", e.kind())))?;
@@ -93,7 +94,8 @@ fn sample_rss(pid: u32) -> Sample {
 #[cfg(windows)]
 fn sample_rss(pid: u32) -> Sample {
     let filter = format!("PID eq {pid}");
-    let out = std::process::Command::new("tasklist")
+    let out = tamma_core::process::Cmd::new("tasklist")
+        .foldable()
         .args(["/FI", &filter, "/FO", "CSV", "/NH"])
         .output()
         .map_err(|e| ("tasklist", format!("could not run tasklist: {}", e.kind())))?;
@@ -165,6 +167,7 @@ pub struct HealthEngine {
 pub struct HealthInputs<'a> {
     pub store: &'a Store,
     pub native: Option<&'a tamma_computer_use::NativeRuntime>,
+    pub context: Option<&'a tamma_context::ContextHandle>,
 }
 
 impl HealthEngine {
@@ -228,6 +231,13 @@ impl HealthEngine {
                     healable: false,
                 });
             }
+        }
+        if let Some(warning) = inputs.context.and_then(|c| c.warning()) {
+            findings.push(Finding {
+                code: "CONTEXT_STORE_UNAVAILABLE",
+                detail: format!("context store did not open: {warning}"),
+                healable: false,
+            });
         }
         if deep && !inputs.store.quick_check().map_err(|e| e.to_string())? {
             findings.push(Finding {

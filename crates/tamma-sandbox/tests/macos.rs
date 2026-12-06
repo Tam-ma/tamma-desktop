@@ -1,5 +1,6 @@
 //! The Seatbelt backend end to end: self-test, confined spawns and what they can and cannot do.
 //! Uses neutral temporary folders for the state root, home and run; never the real ones.
+#![allow(clippy::disallowed_types)]
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used)]
 

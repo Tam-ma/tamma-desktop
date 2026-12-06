@@ -12,6 +12,7 @@
 //! | D10-4 typed publishers, gate bindings | [`publishers`], [`gates`] |
 //! | D10-5 agent pairing, live hints, cursors, external Lawh | [`agents`], [`live`], [`cursor`], [`external`] |
 //! | D10-6 isolation / event contract suites | `tests/` |
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod agents;
 pub mod authz;

@@ -1,4 +1,5 @@
 //! D8-1 accounts, D8-2 stacks and D8-3 forge flows against the hermetic fake GitHub.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

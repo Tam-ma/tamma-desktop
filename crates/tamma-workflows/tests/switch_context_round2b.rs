@@ -1,4 +1,5 @@
 //! Account switches validate the target before recording an approval or changing an active run.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

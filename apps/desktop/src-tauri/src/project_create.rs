@@ -22,8 +22,9 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tamma_core::process::Cmd;
 
 #[cfg(not(unix))]
 use command_group::{CommandGroup, GroupChild};
@@ -887,8 +888,8 @@ fn git_base_args() -> Vec<String> {
     ]
 }
 
-fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Command {
-    let mut cmd = Command::new(git);
+fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Cmd {
+    let mut cmd = Cmd::new(git);
     cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .args(git_base_args())
@@ -897,7 +898,6 @@ fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Command
     crate::account_env::scrub(&mut cmd);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::providers::WINDOWS_CREATE_NO_WINDOW);
         // Programs git starts by name are never taken from the working folder.
         cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
@@ -1061,23 +1061,25 @@ type GitProcess = std::process::Child;
 type GitProcess = GroupChild;
 
 #[cfg(unix)]
-fn spawn_git(cmd: &mut Command) -> std::io::Result<GitProcess> {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `setsid` is async-signal-safe and only detaches the child from our terminal.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    cmd.spawn()
+fn spawn_git(cmd: &mut Cmd) -> std::io::Result<GitProcess> {
+    cmd.spawn_std(|c| {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid` is async-signal-safe and only detaches the child from our terminal.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c.spawn()
+    })
 }
 
 #[cfg(not(unix))]
-fn spawn_git(cmd: &mut Command) -> std::io::Result<GitProcess> {
-    cmd.group_spawn()
+fn spawn_git(cmd: &mut Cmd) -> std::io::Result<GitProcess> {
+    cmd.spawn_std(|c| c.group_spawn())
 }
 
 #[cfg(unix)]
@@ -2067,6 +2069,7 @@ mod tests {
         use super::super::*;
         use super::tmp;
         use std::os::unix::fs::PermissionsExt;
+        use tamma_core::process::Cmd as Command;
 
         fn real_git() -> Option<(PathBuf, Vec<(String, String)>)> {
             let env = git_env();

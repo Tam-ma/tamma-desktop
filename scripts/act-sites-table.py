@@ -30,15 +30,17 @@ SUBSYSTEMS = [
     ("crates/tamma-sandbox/", "OS sandbox backends (Seatbelt, Landlock, Windows) and probes",
      "ACT.SANDBOX.CREATED / REMOVED from the turn that uses it; probes and profile files are a " + GAP),
     ("crates/tamma-git/", "Tamma's own git: checkpoints, worktrees, merge back, restore, hooks, dependency installs",
-     "family events at the caller where they exist (THREAD.TRANSFER.COMMITTED, CHECKPOINT and WORKTREE events); a git act an agent runs is ACT.GIT.* through observation; the git runs themselves are a " + GAP),
+     "every git run is ACT.PROCESS.STARTED with the subcommand's action id (the runner builds on `Cmd`), beside the family events at the caller (THREAD.TRANSFER.COMMITTED, CHECKPOINT and WORKTREE events); a git act an agent runs is ACT.GIT.* through observation; file writes are a " + GAP),
     ("crates/tamma-store/", "The event store itself: events, projections, blobs, backups",
      "none needed: these writes are the event store (an event cannot record its own append); blob eviction keeps the event and reads the blob as Expired"),
+    ("crates/tamma-context/", "The context store (store B): segments, index, blobs, quarantine",
+     "none needed: Tamma's own context store files, not an agent act; the turn whose output lands here is recorded on store A"),
     ("crates/tamma-workflows/src/db.rs", "Workflow read models written with their events",
      "the workflow events written in the same transaction (WORKFLOW.*, DOCUMENT.*)"),
     ("crates/tamma-workflows/src/devruns", "Dev runs: build, test and serve processes, reports",
-     GAP + " (DEVRUN events record the run, not each spawn)"),
+     "DEVRUN events for the run; ACT.PROCESS.STARTED for each program it starts; its file writes are a " + GAP),
     ("crates/tamma-workflows/", "Workflow engine: stages, evidence, intake, hygiene, visual checks, completion",
-     "WORKFLOW.* / DOCUMENT.* at the stage level; individual spawns and file writes are a " + GAP),
+     "WORKFLOW.* / DOCUMENT.* at the stage level; ACT.PROCESS.STARTED for each program; individual file writes are a " + GAP),
     ("crates/tamma-threads/", "Threads: tree, prompts, transfer", "THREAD.* at the thread level; individual writes are a " + GAP),
     ("crates/tamma-connectors/", "Connectors and plugins (forge, publish, vault, cache)", GAP + " (connector calls go out without an act event)"),
     ("crates/tamma-brain-client/", "Cloud client: auth, device keys, sync", GAP),
@@ -46,6 +48,8 @@ SUBSYSTEMS = [
     ("crates/tamma-saqr", "Saqr service", GAP),
     ("crates/tamma-computer-use/", "Computer use: headless browser", "ACT.TOOL.* when an agent calls it; the browser process itself is a " + GAP),
     ("crates/tamma-mcp/", "Tamma's MCP server (system tools)", "ACT.TOOL.* with kind tamma for each call an agent makes (this PR)"),
+    ("crates/tamma-core/src/process.rs", "The recording helper for programs: `Cmd`",
+     "ACT.PROCESS.STARTED on every run, before the program starts (this is the site every other spawn goes through)"),
     ("crates/tamma-core/", "Shared helpers: tool paths, unattended mode, spawn retry", GAP + " (helpers; the act belongs to the caller)"),
     ("crates/tamma-pty/", "Terminals", GAP),
     ("crates/tammad/", "Daemon: IPC handlers, telemetry, native hosts, handoff", GAP),
@@ -53,6 +57,34 @@ SUBSYSTEMS = [
     ("apps/desktop/src-tauri/", "Desktop shell: daemon service, CLI install, project create, consent, connectors", GAP),
     ("crates/", "Other crates", GAP),
 ]
+
+
+# Processes with no event store of their own: their programs go through `Cmd`, but `record`
+# only counts the act as dropped there until they forward acts to the daemon.
+NO_SINK = [
+    ("apps/desktop/src-tauri/src", "the Desktop app"),
+    ("crates/tamma-cli/src", "the `tamma` CLI"),
+    ("crates/tamma-mcp/src", "the `tamma mcp` server"),
+    ("crates/tamma-sandbox/src/probe.rs", "the sandbox probe"),
+]
+
+
+def no_sink_runs():
+    """`Cmd::new(` calls in production code (before any `#[cfg(test)]`) per no-sink process."""
+    import glob
+    import os
+    rows = []
+    for root, name in NO_SINK:
+        n = 0
+        full = os.path.join(ROOT, root)
+        paths = [full] if root.endswith(".rs") else glob.glob(os.path.join(full, "**", "*.rs"), recursive=True)
+        for path in paths:
+            if "/tests" in path or path.endswith("_tests.rs"):
+                continue
+            text = open(path, encoding="utf-8").read().split("#[cfg(test)]")[0]
+            n += len(re.findall(r"\bCmd::new\(", text))
+        rows.append((name, root, n))
+    return rows
 
 
 def subsystem(path):
@@ -98,13 +130,30 @@ def main():
         "(`ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then run this script). So",
         "the gap list below can only shrink without someone choosing to grow it.",
         "",
-        "What the scan matches: `Command::new`, `CommandBuilder::new`, `.spawn_command(`, the git runner's",
-        "`.cmd(` (spawn); `fs::write/create_dir*/remove_*/rename/copy/hard_link/set_permissions`,",
+        "What the scan matches: `Command::new`, `CommandBuilder::new`, `.spawn_command(` (spawn);",
+        "`fs::write/create_dir*/remove_*/rename/copy/hard_link/set_permissions`,",
         "`File::create`, `OpenOptions::new` (unless the same function opens it in no write mode),",
         "`symlink`, atomic writes (fs_write); `reqwest`, TCP/Unix",
         "socket connect and bind, WebSocket connect, named pipes (network); `Connection::open`,",
         "`execute`, `execute_batch` (durable_state). \"Event today\" lists the event types written in",
         "the same function, and the ones written elsewhere in the same file in brackets.",
+        "",
+        "A call to a recording helper is not a site: the helper records the act itself. Every program",
+        "Tamma starts goes through `tamma_core::process::Cmd` (std's `Command`, recording",
+        "`ACT.PROCESS.STARTED` on every run), and the git runner (`Git::cmd`) builds on it. The",
+        "helper's own raw site is listed under it.",
+        "",
+        "### Converted, but no sink yet",
+        "",
+        "These processes have no event store of their own. Their programs go through `Cmd`, so they",
+        "are not sites, but `record` only counts each act as dropped there: none of these runs",
+        "reaches store A until the process forwards its acts to the daemon (a later change). They are",
+        "not counted as recorded. The counts are the direct calls; library code these processes run",
+        "(the git runner, tool detection) records nothing there either.",
+        "",
+        "| Process | Folder | Program runs (`Cmd::new`) |",
+        "|---|---|---:|",
+    ] + [f"| {name} | `{root}` | {n} |" for name, root, n in no_sink_runs()] + [
         "",
         "## What an agent does is covered whatever the site",
         "",

@@ -1,6 +1,7 @@
 //! Epic D10 release demo over JSON-RPC: an offline Design publication is bound to a workflow
 //! acceptance gate, a human answers in Lawh, the daemon restarts before delivery, and the
 //! workflow resumes exactly once. Also covers the external Lawh link lifecycle.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

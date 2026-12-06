@@ -314,9 +314,8 @@ fn can_connect(port: u16) -> bool {
 
 #[cfg(unix)]
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
-    use std::os::unix::process::CommandExt;
     // `exec` only returns on failure. Environment and working folder are inherited.
-    let _err = std::process::Command::new(program).args(args).exec();
+    let _err = tamma_core::process::Cmd::new(program).args(args).exec();
     EXIT_EXEC_FAILED
 }
 
@@ -324,7 +323,7 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
     // No `exec`: run the command as a child (it inherits the confinement) and pass its exit
     // code on.
-    let mut command = std::process::Command::new(program);
+    let mut command = tamma_core::process::Cmd::new(program);
     command.args(args);
     #[cfg(windows)]
     if let Some(scratch) = std::env::var_os("TMPDIR") {
