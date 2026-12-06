@@ -68,8 +68,8 @@ fn expand(entry: &str) -> String {
 #[ignore = "requires the Windows CI provider installation"]
 async fn an_officially_installed_provider_is_found_versioned_and_lists_models() {
     let driver = std::env::var("PARITY_DRIVER").unwrap();
-    // `listed`: models without signing in; `not-checked`: the model list is checked elsewhere
-    // (#526 for agy and Kimi Code), printed only.
+    // `listed`: models without signing in; `signed-out`: the tool needs a sign-in to list, and
+    // says so.
     let models_expected = std::env::var("PARITY_MODELS").unwrap();
     let install_dir = PathBuf::from(std::env::var("PARITY_INSTALL_DIR").unwrap());
 
@@ -150,7 +150,9 @@ async fn an_officially_installed_provider_is_found_versioned_and_lists_models() 
             assert_eq!(account["catalog_builtin"], false, "{account:#}");
             assert!(!account["models"].as_array().unwrap().is_empty());
         }
-        "not-checked" => {}
+        "signed-out" => {
+            assert_eq!(account["discovery_error"], "not signed in", "{account:#}");
+        }
         other => panic!("unknown PARITY_MODELS {other}"),
     }
 }

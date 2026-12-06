@@ -40,14 +40,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Signed out, agy and Kimi Code list no models; their model lists are checked with the
-          # ACP model-list change (#526), not here.
+          # Signed out, agy and Kimi Code can't list their models: they must say so.
           - driver: antigravity
             install: agy
-            models: not-checked
+            models: signed-out
           - driver: acpRegistry:kimi-code
             install: kimi
-            models: not-checked
+            models: signed-out
           - driver: codex
             install: npm
             package: '@openai/codex'
