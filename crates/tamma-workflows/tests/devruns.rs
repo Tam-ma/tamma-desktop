@@ -3589,6 +3589,9 @@ fn an_na_tamma_cannot_check_sends_the_step_back_with_why() {
     let mut design = ok_checks_coding(coding::DESIGN);
     design[2] =
         json!({"id": "logging", "status": "n/a", "evidence": "no logger: lint forbids console"});
+    // Design changes no files: "nothing that writes or fails is touched" has no change to
+    // check against there.
+    design[4] = json!({"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}});
     f.agent.on(
         Kind::Coding,
         coding::DESIGN,
@@ -3601,7 +3604,7 @@ fn an_na_tamma_cannot_check_sends_the_step_back_with_why() {
         json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
         &[(
             "src/greet.rs",
-            "pub fn greet() -> &'static str { \"hi\" }\npub fn save_greeting() {}\n",
+            "pub fn greet() -> &'static str { \"hi\" }\npub fn save_greeting() { std::fs::write(\"greeting\", greet()).ok(); }\n",
         )],
     );
     f.agent.on(
@@ -3637,6 +3640,7 @@ fn an_na_tamma_cannot_check_sends_the_step_back_with_why() {
         .unwrap();
     wf.devrun_drive(&id).unwrap();
     assert_eq!(coding::required_checks(coding::DESIGN)[2], "logging");
+    assert_eq!(coding::required_checks(coding::DESIGN)[4], "data");
     assert_eq!(coding::required_checks(coding::VERIFY)[6], "data");
     let design = prompts_at(&f.agent, coding::DESIGN);
     assert_eq!(design.len(), 2);
@@ -3645,10 +3649,15 @@ fn an_na_tamma_cannot_check_sends_the_step_back_with_why() {
         "{}",
         design[1]
     );
+    assert!(
+        design[1].contains("`data` n/a was not accepted: at design there is no change yet"),
+        "{}",
+        design[1]
+    );
     let verify = prompts_at(&f.agent, coding::VERIFY);
     assert_eq!(verify.len(), 2);
     assert!(
-        verify[1].contains("`data` n/a was not accepted: the change touches code that writes or fails: `src/greet.rs` changes a line with `save`."),
+        verify[1].contains("`data` n/a was not accepted: the change touches code that writes or fails: `src/greet.rs` changes a line with fs::."),
         "{}",
         verify[1]
     );

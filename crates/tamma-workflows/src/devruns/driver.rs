@@ -1939,13 +1939,22 @@ impl Workflows {
         // An n/a on error handling, logging or data holds only with a reason Tamma checked
         // here; one that does not is recorded as failed, and the note says why.
         if !na_claims.is_empty() {
-            let diff = (stage != coding::DESIGN).then_some(git).flatten().map(|g| {
-                let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-                trusted::diff_against(g, root, &base)
+            let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+            let repo = git.map(|git| trusted::NaRepo {
+                git,
+                root,
+                base: &base,
             });
+            // Design changes no files: there is no change to check yet.
+            let diff = match &repo {
+                Some(r) if stage != coding::DESIGN => {
+                    Some(trusted::diff_against(r.git, root, &base))
+                }
+                _ => None,
+            };
             let mut notes = Vec::new();
             for claim in na_claims {
-                if let Some(note) = trusted::na_refusal(claim, diff.as_deref(), root) {
+                if let Some(note) = trusted::na_refusal(claim, diff.as_deref(), repo.as_ref()) {
                     stages::set_check(receipt, facts, stage, &claim.id, false, &note);
                     notes.push(note);
                 }
@@ -2048,7 +2057,11 @@ impl Workflows {
                 // tests the run names for it, reach the next attempt as a note.
                 c.fail_reason = Some(rc.receipt_reason().into());
                 let after_ran = after.as_ref().map(trusted::ran_tests).unwrap_or_default();
-                if let Some(note) = trusted::red_note(&rc, &red_input, &after_ran) {
+                let after_skipped = after
+                    .as_ref()
+                    .map(trusted::skipped_tests)
+                    .unwrap_or_default();
+                if let Some(note) = trusted::red_note(&rc, &red_input, &after_ran, &after_skipped) {
                     facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
