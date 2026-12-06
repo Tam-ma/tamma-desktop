@@ -234,6 +234,9 @@ pub struct Phase {
     pub turns: u32,
     /// Tool calls Tamma's rules allowed without asking anyone.
     pub auto_allowed_tool_calls: u32,
+    /// Agent asks the Orchestrator answered itself (allowed or refused), bound by a rule: its
+    /// decisions, not waits on the person.
+    pub orchestrator_answered_tool_calls: u32,
     pub steps: Vec<Step>,
 }
 
@@ -685,6 +688,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             buckets: Buckets::default(),
             turns: 0,
             auto_allowed_tool_calls: 0,
+            orchestrator_answered_tool_calls: 0,
             steps: Vec::new(),
         });
         to
@@ -1391,6 +1395,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut escalations: Vec<(i64, String)> = Vec::new();
     let mut asked: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     let mut auto_allowed: Vec<(i64, u32)> = Vec::new();
+    let mut orchestrator_answered: Vec<i64> = Vec::new();
     // `DECISION.APPROVAL.REQUESTED`: when the person was asked, by request id. It can come
     // before the escalated audit; the earlier one starts the wait.
     let mut requested: HashMap<&str, (i64, String)> = evs
@@ -1439,6 +1444,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 Some((from, subject)) => {
                     audit_waits.push((subject, from, e.ms, answerer(decider)));
                 }
+                None if decider == "orchestrator" => orchestrator_answered.push(e.ms),
                 None if decider == "rules" && e.s("choice") == Some("allow_once") => {
                     let n = u64_at(e.p, "count").unwrap_or(1) as u32;
                     auto_allowed.push((e.ms, n));
@@ -1696,6 +1702,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     for (ms, n) in auto_allowed {
         let i = phase_at(&phases, ms.max(start));
         phases[i].auto_allowed_tool_calls += n;
+    }
+    for ms in orchestrator_answered {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].orchestrator_answered_tool_calls += 1;
     }
 
     // ── sweep ──

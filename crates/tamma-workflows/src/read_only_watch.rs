@@ -7,8 +7,9 @@
 //! The checkout belongs to the agent, so it is read with [`tamma_git::observe::RepoSnapshot`]:
 //! only the checkout's own git folders, guarded git (no file-system monitor, filter or hook a
 //! step could have planted), no link followed and no file content read. It sees what git sees:
-//! tracked and untracked files by size and modification time (not ignored files such as build
-//! output or dependencies), and the branch's last commit.
+//! tracked and untracked files by size, modification time and, on unix, change time and file id
+//! (not ignored files such as build output or dependencies, nor files inside submodules), and
+//! the branch's last commit.
 use std::collections::BTreeSet;
 use std::path::Path;
 

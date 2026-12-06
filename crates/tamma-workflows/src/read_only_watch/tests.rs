@@ -69,6 +69,28 @@ fn new_edited_deleted_and_reverted_files_are_each_a_change() {
     assert_eq!(c.paths, ["README.md"]);
 }
 
+/// A step cannot hide an edit to a file that was already changed by keeping its size and
+/// setting its modification time back: the change time and file id are compared too.
+#[cfg(unix)]
+#[test]
+fn an_edit_that_keeps_size_and_modification_time_is_still_a_change() {
+    let (_d, root, git) = repo();
+    let notes = root.join("notes.txt");
+    std::fs::write(&notes, "before\n").unwrap();
+    let modified = std::fs::metadata(&notes).unwrap().modified().unwrap();
+    let c = change(&git, &root, || {
+        std::fs::write(&notes, "edited\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&notes)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    })
+    .unwrap();
+    assert_eq!(c.paths, ["notes.txt"]);
+}
+
 #[test]
 fn a_commit_moves_head_and_lists_no_path_once_committed() {
     let (_d, root, git) = repo();

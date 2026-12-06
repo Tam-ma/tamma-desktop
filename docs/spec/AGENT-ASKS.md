@@ -78,8 +78,9 @@ red review, verify, self-review, ...). Code: `crates/tamma-workflows/src/read_on
 The checkout belongs to the agent, so it is read with `tamma_git::observe::RepoSnapshot`: only
 the checkout's own git folders, guarded git (no file-system monitor, filter or hook a step could
 have planted), no link followed, no file content read. What counts is what git sees: created,
-modified, deleted, renamed or restored tracked and untracked files (by size and modification
-time), and a moved `HEAD`. Ignored files (dependencies, build output) are not compared. If the
+modified, deleted, renamed or restored tracked and untracked files (by size, modification time
+and, on unix, change time and file id, which a program cannot set back), and a moved `HEAD`.
+Ignored files (dependencies, build output) and files inside submodules are not compared. If the
 checkout's git folders were replaced during the step, that is recorded instead.
 
 A change is recorded as `STEP.WORKTREE.CHANGED`, an event and not an ask:
