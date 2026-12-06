@@ -2276,6 +2276,7 @@ mod tests {
             cwd: None,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             sub_thread_id: String::new(),
             op_id: "op".into(),
             workflow_id: "wf".into(),
