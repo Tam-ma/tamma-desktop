@@ -546,6 +546,34 @@ describe("A test command card's commands", () => {
     store.stop();
   });
 
+  it("loads the lint command found and sends the one the person confirms with the test command", async () => {
+    const lintFound = { kind: "test_command", candidates: ROOMBOOK, lint_candidates: [["npm", "run", "lint"]] };
+    const { t, store } = await started((op) =>
+      op.op === "task_respond"
+        ? { task: task("task-tc1", "roombook", { state: "resolved", revision: 2, subject: { kind: "test_command" }, response: { decision: "accept" } }) }
+        : { tasks: [task("task-tc1", "roombook", { subject: lintFound })], pending_count: 1 },
+    );
+    await store.refreshTasks({ state: "pending" });
+    expect(card(store, "task-tc1")?.lintCommandCandidates).toEqual(["npm run lint"]);
+    await store.answerDecision("task-tc1", "accept", { notes: "npm run test", lintCommand: "npm run lint" });
+    expect(t.ops.find((o) => o.op === "task_respond")).toMatchObject({ response: "accept", feedback: "npm run test", lint_command: "npm run lint" });
+    store.stop();
+  });
+
+  it("loads a lint-only card and sends a cleared lint command as a decline of it", async () => {
+    const lintOnly = { kind: "test_command", lint_only: true, candidates: [], lint_candidates: [["npm", "run", "lint"]] };
+    const { t, store } = await started((op) =>
+      op.op === "task_respond"
+        ? { task: task("task-tc1", "roombook", { state: "resolved", revision: 2, subject: { kind: "test_command", lint_only: true }, response: { decision: "accept" } }) }
+        : { tasks: [task("task-tc1", "roombook", { subject: lintOnly })], pending_count: 1 },
+    );
+    await store.refreshTasks({ state: "pending" });
+    expect(card(store, "task-tc1")?.lintOnly).toBe(true);
+    await store.answerDecision("task-tc1", "accept", { notes: "npm run test", lintCommand: "  " });
+    expect(t.ops.find((o) => o.op === "task_respond")).toMatchObject({ response: "accept", lint_command: "" });
+    store.stop();
+  });
+
   it("never brings an answered card back from a read that saw it waiting", async () => {
     let reads = 0;
     let release: ((v: unknown) => void) | null = null;

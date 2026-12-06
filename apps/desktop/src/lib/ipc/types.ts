@@ -589,6 +589,13 @@ export interface LawhDecision {
    * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.
    */
   testCommandCandidates?: string[];
+  /**
+   * A test command card's lint command found in the project's files (`subject.lint_candidates`),
+   * offered while the project has no confirmed one. Undefined until loaded; `[]` when none is offered.
+   */
+  lintCommandCandidates?: string[];
+  /** A test command card asking about the project's lint command only (its test command is confirmed). */
+  lintOnly?: boolean;
   /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
   testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
