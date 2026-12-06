@@ -21,12 +21,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, ActionMatrix, CommandMap, MatchContext, ShippedLevels,
-    ToolCall,
+    classify_call_with_map, measure_reads, shipped_matrix, ActionMatrix, CommandMap, MatchContext,
+    Reads, ShippedLevels, ToolCall,
 };
 
 fn fixture_map() -> &'static CommandMap {
@@ -344,13 +344,12 @@ fn h27_git_config_reads_global_secrets_vs_local_and_allowlisted_keys() {
     );
 }
 
-/// A debug build on a busy machine: well under the 15.6 s M1 took before its fix, with room for
-/// a slow runner (1.5 s failed under load while the same check took 0.4 s alone).
-const M1_LIMIT_MS: u128 = 5_000;
-
 #[test]
 fn m1_packed_refs_arc_cache_and_deadline_is_fast() {
     let (_tmp, _home, repo, ctx) = make_repo_and_home("m1");
+    // The walks get all the time they want, so `packed-refs` is always parsed and the counts and
+    // levels below never depend on how loaded the runner is.
+    let ctx = ctx.with_walk_budget(Duration::from_secs(600));
 
     // Generate a ~3.5 MiB `packed-refs` file (~50k refs) right under the 4 MiB cap.
     let mut buf = String::with_capacity(3_600_000);
@@ -363,36 +362,36 @@ fn m1_packed_refs_arc_cache_and_deadline_is_fast() {
     assert!(buf.len() < 4 * 1024 * 1024);
     std::fs::write(repo.join(".git/packed-refs"), &buf).expect("test fs setup");
 
-    // 1. 400 positionals (under MAX_TOTAL_PATH_EVALS) stays fast and succeeds at 1 (or 85 on slow CI).
-    let mut cmd400 = String::from("git diff");
-    for _ in 0..400 {
-        cmd400.push_str(" src/main.rs");
-    }
-    let start400 = Instant::now();
-    let (_id400, lv400) = bash_with(&ctx, &cmd400);
-    let elapsed400 = start400.elapsed();
-    assert!(
-        elapsed400.as_millis() < M1_LIMIT_MS,
-        "M1 regression: 400-positional git diff with 3.5 MiB packed-refs took {:?}",
-        elapsed400
-    );
-    assert!(lv400 == 1 || lv400 == 85, "unexpected level {lv400}");
+    // M1 took 15.6 s because every positional re-read and re-parsed `packed-refs`. The fix
+    // parses it once per classification, so count the parses rather than time them: a count
+    // is the same on a loaded runner, where a wall-clock bound failed.
+    let packed_refs_reads = |reads: &Reads| {
+        reads
+            .files_read
+            .iter()
+            .filter(|(p, _)| p.file_name().is_some_and(|n| n == "packed-refs"))
+            .count()
+    };
 
-    // 2. 1800 positionals (Opus's M1 benchmark; previously 15.6s!) stays fast and fails closed
-    //    cleanly (1/85/101 depending on path-eval budget / deadline) — never hangs.
-    let mut cmd1800 = String::from("git diff");
-    for _ in 0..1800 {
-        cmd1800.push_str(" src/main.rs");
-    }
-    let start1800 = Instant::now();
-    let (_id1800, lv1800) = bash_with(&ctx, &cmd1800);
-    let elapsed1800 = start1800.elapsed();
-    assert!(
-        elapsed1800.as_millis() < M1_LIMIT_MS,
-        "M1 regression: 1800-positional git diff with 3.5 MiB packed-refs took {:?}",
-        elapsed1800
+    // 1. 400 positionals (under MAX_TOTAL_PATH_EVALS) succeed at 1, parsing `packed-refs` once.
+    let cmd400 = format!("git diff{}", " src/main.rs".repeat(400));
+    let ((_id400, lv400), reads400) = measure_reads(|| bash_with(&ctx, &cmd400));
+    assert_eq!(lv400, 1, "400-positional git diff");
+    assert_eq!(
+        packed_refs_reads(&reads400),
+        1,
+        "M1 regression: 400-positional git diff parsed packed-refs more than once"
     );
+
+    // 2. 1800 positionals (Opus's M1 benchmark) never parse it more than once either.
+    let cmd1800 = format!("git diff{}", " src/main.rs".repeat(1800));
+    let ((_id1800, lv1800), reads1800) = measure_reads(|| bash_with(&ctx, &cmd1800));
     assert!(matches!(lv1800, 1 | 85 | 101), "unexpected level {lv1800}");
+    assert!(
+        packed_refs_reads(&reads1800) <= 1,
+        "M1 regression: 1800-positional git diff parsed packed-refs {} times",
+        packed_refs_reads(&reads1800)
+    );
 }
 
 #[test]
