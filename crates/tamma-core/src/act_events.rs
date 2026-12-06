@@ -1488,6 +1488,16 @@ mod tests {
                 format!("cat <<'E\\OF'\nEOF\ncat {pw}\nE\\OF"),
                 "cat << <arg>",
             ),
+            // A quoted delimiter with a backslash: no body line ends it, however it's spelled.
+            (
+                format!("cat <<\"E\\$F\"\nE$F\ncat {pw}\nE\\$F\nls {pw}"),
+                "cat << <arg>",
+            ),
+            // A quoted delimiter without one still ends at its own line.
+            (
+                format!("cat <<'EOF'\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
             // The body ends only at the delimiter exactly: an indented or padded one is body.
             (
                 format!("cat <<EOF\n  EOF\ngit push origin {pw}\nEOF\nls"),
