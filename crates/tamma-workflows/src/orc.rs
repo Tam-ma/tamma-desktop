@@ -2381,7 +2381,6 @@ impl Workflows {
             "repo_path": body.get("repo_path").and_then(Value::as_str),
             "test_command": test_command,
             "lint_command": lint_command,
-            "dry_run": body.get("dry_run").and_then(Value::as_bool),
         }))
     }
 
