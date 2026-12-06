@@ -1,5 +1,6 @@
 //! A run's timing can be read from its events: each stage's start and completion, each repair
 //! round's start and end with the turn it asked for, and who answered each card.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
