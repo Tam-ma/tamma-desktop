@@ -868,9 +868,7 @@ pub fn detect_driver_in_env(
         driver,
         &steps,
         &outcome,
-        version_out
-            .as_ref()
-            .is_ok_and(|o| o.success),
+        version_out.as_ref().is_ok_and(|o| o.success),
     );
     let (version, version_err) = match version_out {
         Ok(out) => {
