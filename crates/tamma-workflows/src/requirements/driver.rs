@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::policy::{self, APPROVE, ASK, ASSESS, INCORPORATE, WRITE};
-use super::routing::{classify_chat, ChatRoute};
+use super::routing::{asks_person, route_chat, ChatRoute, ChatTarget, TammaAsked};
 use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
@@ -32,6 +32,9 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 pub(crate) const RUN_PREFIX: &str = "req-";
 /// The question shown for a chat message that may be a new request.
 pub const ROUTE_QUESTION: &str = "Answer to the open questions, or a new request?";
+/// The question for a held message that could reply to Tamma's own chat question.
+pub const ROUTE_QUESTION_TAMMA: &str =
+    "Is this your reply to Tamma, or an answer to the requirements questions?";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -276,6 +279,70 @@ fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str)
     )
     .tag("projectId", &row.project_id)
     .emit(tx)
+}
+
+/// Whether Tamma asked the person something in the project chat since their last message
+/// (`message_id` is the one being routed), and whether it asked after the open wait of run
+/// `run_id` (its "Tamma has questions…" or "Tamma wrote the requirements…" note).
+fn tamma_asked(
+    conn: &Connection,
+    project: &str,
+    message_id: &str,
+    run_id: &str,
+    waiting: bool,
+) -> Result<TammaAsked> {
+    let person: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM orc_messages
+         WHERE project_id = ?1 AND channel = 'chat' AND kind = 'user' AND message_id <> ?2",
+        params![project, message_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT seq, body FROM orc_messages
+         WHERE project_id = ?1 AND channel = 'chat' AND direction = 'outbound' AND kind = 'orc'
+           AND seq > ?2 ORDER BY seq DESC",
+    )?;
+    let asked = stmt
+        .query_map(params![project, person], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|(_, body)| {
+            serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|b| b["text"].as_str().map(asks_person))
+                .unwrap_or(false)
+        })
+        .map(|(seq, _)| seq);
+    let Some(asked) = asked else {
+        return Ok(TammaAsked::No);
+    };
+    if !waiting {
+        return Ok(TammaAsked::Last);
+    }
+    let wait_note: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM orc_messages
+         WHERE project_id = ?1 AND channel = 'chat' AND kind = 'requirements'
+           AND json_extract(body, '$.run_id') = ?2",
+        params![project, run_id],
+        |r| r.get(0),
+    )?;
+    Ok(match wait_note {
+        Some(note) if note > asked => TammaAsked::BeforeRun,
+        _ => TammaAsked::Last,
+    })
+}
+
+/// Whether the person wrote in the project chat after their message `message_id`.
+fn wrote_after(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orc_messages
+         WHERE project_id = ?1 AND channel = 'chat' AND kind = 'user'
+           AND seq > (SELECT seq FROM orc_messages WHERE message_id = ?2))",
+        params![project, message_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// The view of a run the Desktop list and thread show.
@@ -1319,7 +1386,15 @@ impl Workflows {
             v["answers"] = json!(data.answers);
             v["document"] = json!(data.document);
             v["assumption_reason"] = json!(data.assumption_reason);
-            v["held_messages"] = data.held_message.clone().unwrap_or_else(|| json!([]));
+            let mut held = data.held_message.clone().unwrap_or_else(|| json!([]));
+            for m in held.as_array_mut().into_iter().flatten() {
+                // Tamma's question is open until the person writes in the chat again.
+                if m["tamma_asked"] == true {
+                    let id = m["message_id"].as_str().unwrap_or_default();
+                    m["tamma_asked"] = json!(!wrote_after(c, &row.project_id, id)?);
+                }
+            }
+            v["held_messages"] = held;
             Ok(v)
         })
     }
@@ -1807,12 +1882,13 @@ impl Workflows {
         }
     }
 
-    /// A chat message to a thread with an open requirements run. `Ok(None)`: no run is open
-    /// here and the message goes to Tamma as usual. While the run waits on the person, a
-    /// reply is the answer (or the approval or change); anything that reads as a new request,
-    /// any message while the run is still working, and any answer that can no longer be
-    /// applied is held and the person is asked where it goes: never a second flow, never a
-    /// dropped answer.
+    /// A chat message to a thread with an open requirements run. `Ok(None)`: the message goes
+    /// to Tamma as usual, because no run is open here or because it replies to what Tamma
+    /// asked in chat last (see [`route_chat`]). While the run waits on the person, a reply is
+    /// the answer (or the approval or change); anything that reads as a new request, any
+    /// message while the run is still working, a message that could answer both Tamma and the
+    /// run, and any answer that can no longer be applied is held and the person is asked
+    /// where it goes: never a second flow, never a dropped answer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn requirements_chat(
         &self,
@@ -1836,11 +1912,13 @@ impl Workflows {
             .filter(|_| waiting)
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
-        let route = if waiting {
-            classify_chat(text, &row.stage)
-        } else {
-            ChatRoute::Ask
+        let tamma = self.read(|c| tamma_asked(c, project, message_id, &row.run_id, waiting))?;
+        // A reply to what Tamma asked last is a chat turn like any other, as with no run open.
+        let route = match route_chat(text, waiting.then_some(row.stage.as_str()), tamma) {
+            ChatTarget::Tamma => return Ok(None),
+            ChatTarget::Run(route) => route,
         };
+        let for_tamma = tamma != TammaAsked::No;
         let mut answered = false;
         let (reply, route_name) = if !author.person {
             (
@@ -1894,6 +1972,7 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
+                ChatRoute::Ask if for_tamma => Ok((ROUTE_QUESTION_TAMMA, "ask")),
                 ChatRoute::Ask => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
@@ -1913,7 +1992,10 @@ impl Workflows {
                     Some(Value::Array(a)) => a,
                     _ => Vec::new(),
                 };
-                held.push(json!({"message_id": message_id, "text": text, "person": author.person}));
+                held.push(
+                    json!({"message_id": message_id, "text": text, "person": author.person,
+                    "tamma_asked": author.person && for_tamma}),
+                );
                 data.held_message = Some(Value::Array(held));
                 store::save_data(tx, &row.run_id, &data)?;
             }

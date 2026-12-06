@@ -31,7 +31,7 @@ pub use driver::{
     RequirementsConfig, RequirementsGate, RequirementsHandoff, RequirementsOrigin,
     RequirementsSource,
 };
-pub use routing::{classify_chat, ChatRoute};
+pub use routing::{asks_person, classify_chat, route_chat, ChatRoute, ChatTarget, TammaAsked};
 pub use store::RequirementsRunRow;
 
 use crate::error::Result;

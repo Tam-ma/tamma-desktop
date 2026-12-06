@@ -3980,8 +3980,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("message_id".into(), json!(id("message_id", message_id)?));
-            if !matches!(route.as_str(), "answer" | "new_request") {
-                return Err(bad("route must be answer or new_request"));
+            if !matches!(route.as_str(), "answer" | "new_request" | "dismiss") {
+                return Err(bad("route must be answer, new_request or dismiss"));
             }
             m.insert("route".into(), json!(route));
             "requirements.route"
@@ -4554,6 +4554,15 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&bad_route).is_err());
+        // Every route tammad takes passes, Dismiss included: a saved message can be cleared.
+        for route in ["answer", "new_request", "dismiss"] {
+            let routed = op(json!({"op": "requirements_route", "run_id": "r",
+                "message_id": "m", "route": route}))
+            .unwrap();
+            let (method, params) = plan(&routed).unwrap();
+            assert_eq!(method, "requirements.route");
+            assert_eq!(params["route"], route);
+        }
         assert!(op(
             json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
             "choice": "answer", "answered_by": "automation"})
