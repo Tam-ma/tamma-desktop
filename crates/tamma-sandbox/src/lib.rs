@@ -34,7 +34,8 @@ pub mod windows;
 mod winplan;
 
 pub use backend::{
-    platform_backend, platform_backends, Backend, BackendKind, ProbeLaunch, Unavailable,
+    platform_backend, platform_backends, Backend, BackendKind, LocalServerReach, ProbeLaunch,
+    Unavailable,
 };
 pub use policy::{Deny, Network, Policy, PolicyBuilder, PolicyError, Proxy, Purpose, RunPaths};
 pub use probe::Check;
