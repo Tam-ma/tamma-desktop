@@ -205,15 +205,12 @@ enum Token {
     Op(String),
 }
 
-/// The index after the line continuations (`\` then `\n` or `\r\n`) that start at `at`: `at`
-/// itself when none does. The shell removes them before it reads words and operators.
+/// The index after the line continuations (`\` then `\n`) that start at `at`: `at` itself when
+/// none does. The shell removes them before it reads words and operators. A `\` before a CRLF
+/// is none: it escapes the `\r`, which stays in the word (bash, zsh and dash alike).
 fn after_continuations(chars: &[char], mut at: usize) -> usize {
-    while chars.get(at) == Some(&'\\') {
-        match (chars.get(at + 1), chars.get(at + 2)) {
-            (Some('\n'), _) => at += 2,
-            (Some('\r'), Some('\n')) => at += 3,
-            _ => break,
-        }
+    while chars.get(at) == Some(&'\\') && chars.get(at + 1) == Some(&'\n') {
+        at += 2;
     }
     at
 }
@@ -222,13 +219,17 @@ fn after_continuations(chars: &[char], mut at: usize) -> usize {
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
 /// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
-/// escape (`C:\Users\<name>`), and a word holding one is never shown. A continuation may end
-/// in `\r\n`; any other `\r`, like every other control or BiDi character, is part of its word
-/// as it is to the shell (only a space or a tab separates words), so that word is never shown
-/// and a heredoc line holding one isn't its delimiter.
+/// escape (`C:\Users\<name>`), and a word holding one is never shown. A `\r`, a `\` before a
+/// CRLF too, like every other control or BiDi character, is part of its word as it is to the
+/// shell (only a space or a tab separates words), so that word is never shown and a heredoc
+/// line holding one isn't its delimiter. A `\` before a CRLF was meant as a continuation, so
+/// what the shell reads after it isn't what its author meant (`curl -u \` CRLF `<password>`
+/// runs the password as a program): no word after it is shown.
 fn tokens(command: &str) -> Vec<Token> {
     /// A heredoc delimiter no line equals: a line never holds a newline.
     const UNMATCHED_DELIMITER: &str = "\n";
+    /// A word that is never shown (a NUL is not plain).
+    const HIDDEN_WORD: &str = "\0";
     struct Words {
         out: Vec<Token>,
         word: String,
@@ -242,6 +243,8 @@ fn tokens(command: &str) -> Vec<Token> {
         heredocs: Vec<(String, bool, bool)>,
         /// The word holds `$'…'` or `$"…"`, whose quotes the shell removes with the `$`.
         dollar_quoted: bool,
+        /// A `\` before a CRLF came earlier: no word from here on is shown.
+        hidden: bool,
     }
     impl Words {
         fn flush(&mut self) {
@@ -260,7 +263,11 @@ fn tokens(command: &str) -> Vec<Token> {
                     self.heredocs.push((delim, tabs, self.quoted));
                 }
                 self.out.push(Token::Word {
-                    text,
+                    text: if self.hidden {
+                        HIDDEN_WORD.into()
+                    } else {
+                        text
+                    },
                     quoted: self.quoted,
                 });
             }
@@ -278,6 +285,7 @@ fn tokens(command: &str) -> Vec<Token> {
         want_delim: None,
         heredocs: Vec::new(),
         dollar_quoted: false,
+        hidden: false,
     };
     let mut i = 0;
     while i < chars.len() {
@@ -334,10 +342,9 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             '\\' => match chars.get(i + 1) {
                 // A line continuation joins the lines.
-                Some('\n' | '\r') if after_continuations(&chars, i) > i => {
-                    i = after_continuations(&chars, i) - 1;
-                }
+                Some('\n') => i = after_continuations(&chars, i) - 1,
                 Some(n) => {
+                    w.hidden |= *n == '\r' && chars.get(i + 2) == Some(&'\n');
                     w.in_word = true;
                     w.word.push('\\');
                     w.word.push(*n);
@@ -356,6 +363,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
                 for (delim, tabs, quoted) in std::mem::take(&mut w.heredocs) {
+                    // An unquoted delimiter's body joins a line ending in an odd run of `\` to
+                    // the next (an even run is escaped backslashes): the line read so far.
+                    let mut joined = String::new();
+                    let mut continued = false;
                     while pos < chars.len() {
                         let end = chars[pos..]
                             .iter()
@@ -363,24 +374,31 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
-                        // An unquoted delimiter's body joins a line ending in an odd run of `\`
-                        // to the next (an even run is escaped backslashes), so where it ends
-                        // isn't a line here: it runs to the end (fail closed).
-                        let trailing = line.chars().rev().take_while(|c| *c == '\\').count();
-                        if !quoted && trailing % 2 == 1 {
-                            pos = chars.len() + 1;
-                            break;
-                        }
-                        // The shell ends the body only at the delimiter exactly (after leading
-                        // tabs for `<<-`): an indented or padded one is still body.
-                        let line = if tabs {
+                        // `<<-` drops leading tabs where a line starts, not after a join.
+                        let line = if tabs && !continued {
                             line.trim_start_matches('\t')
                         } else {
                             &line
                         };
-                        if line == delim {
+                        let trailing = line.chars().rev().take_while(|c| *c == '\\').count();
+                        if !quoted && trailing % 2 == 1 {
+                            joined.push_str(&line[..line.len() - 1]);
+                            continued = true;
+                            continue;
+                        }
+                        joined.push_str(line);
+                        // The shell ends the body only at the delimiter exactly: an indented
+                        // or padded one is still body.
+                        if joined == delim {
+                            // Lines that join into it end the body in bash and zsh, not in
+                            // dash: where it ends can't be told, so it runs to the end.
+                            if continued {
+                                pos = chars.len() + 1;
+                            }
                             break;
                         }
+                        joined.clear();
+                        continued = false;
                     }
                 }
                 i = pos - 1;
@@ -1940,10 +1958,11 @@ mod tests {
             (format!("ssh {name}\u{1b}@h.example"), "ssh <arg>"),
             (format!("git push origin main\u{1b}{pw}"), "git push origin <arg>"),
             ("ls src\u{1b} && ls b".into(), "ls <arg> && ls b"),
-            // A continuation may end in `\r\n`, so the option keeps its value.
+            // A `\` before a CRLF is no continuation to the shell, which runs the password as a
+            // program: no word after it is shown.
             (
                 format!("curl -u \\\r\n {pw} https://h.example/x"),
-                "curl -u <arg> https://h.example/<arg>",
+                "curl -u <arg> ; <arg> <arg>",
             ),
             // Any other `\r` is part of its word, as it is to the shell, so a heredoc opened by
             // a `\n` line doesn't end at a line spelled with `\r`: the body runs on.
@@ -1971,22 +1990,30 @@ mod tests {
                 format!("cat <\\\n\\\n<EOF\n{pw}\nEOF\nls src"),
                 "cat << EOF ; ls src",
             ),
-            // An unquoted delimiter's body line ending in `\` joins the next line, so the body
-            // runs to the end; a quoted delimiter's doesn't.
-            (format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            // An unquoted delimiter's body line ending in `\` joins the next line, which then
+            // doesn't end the body; a quoted delimiter's doesn't join.
+            (
+                format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
             // Two backslashes are one escaped backslash: the body still ends at `EOF`.
             ("cat <<EOF\nfoo\\\\\nEOF\nls src".to_string(), "cat << EOF ; ls src"),
             // Three: an escaped backslash, then a continuation.
-            (format!("cat <<EOF\nfoo\\\\\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            (
+                format!("cat <<EOF\nfoo\\\\\\\nEOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
             (format!("cat <<'EOF'\n{pw}\\\nEOF\nls src"), "cat << EOF ; ls src"),
             // Two different control characters never spell the same delimiter.
             (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),
             // A continuation inside an operator is removed before the operator is read.
             (format!("cat <\\\n<EOF |\n{pw}\nEOF"), "cat << EOF |"),
             (format!("cat 3<\\\n<EOF |\n{pw}\nEOF"), "cat 3<< EOF |"),
+            // Before a CRLF, no continuation: the shell reads no heredoc, and runs the password
+            // as a program. No word after it is shown.
             (
                 format!("cat <\\\r\n<EOF\n{pw}\nEOF\nls src"),
-                "cat << EOF ; ls src",
+                "cat < <arg> ; < <arg> ; <arg> ; <arg> ; <arg> <arg>",
             ),
             // A heredoc or here-string right after another operator is an operator of its own.
             (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
@@ -2011,6 +2038,73 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(_, (c, shown))| shown_command(c, Some(root)) != *shown)
+            .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn crlf_and_heredoc_continuations_read_as_the_shell_reads_them() {
+        // A password with no recognisable shape, built at run time.
+        let pw = ["qu", "ietm", "oss7"].concat();
+        let cases: Vec<(String, &str)> = vec![
+            // A `\` before a CRLF escapes the `\r` (bash, zsh and dash all keep it in the
+            // word): it joins no lines. So `<<EO\` CRLF opens a delimiter holding a backslash,
+            // whose body runs to the end, and the password after `EOF` is body.
+            (
+                format!("cat <<EO\\\r\nF\nEOF\n{pw}\nEO\r\nls"),
+                "cat << <arg>",
+            ),
+            (
+                format!("curl -u \\\r\n  user:{pw} https://x.example"),
+                "curl -u <arg> ; <arg> <arg>",
+            ),
+            // So no word after it is shown, whatever line it is on; a `\` before a lone `\r`
+            // only hides its own word.
+            (
+                format!("cat <\\\r\n<EOF\n{pw}\nEOF\nls src"),
+                "cat < <arg> ; < <arg> ; <arg> ; <arg> ; <arg> <arg>",
+            ),
+            (format!("ls a\\\r{pw} && ls src"), "ls <arg> && ls src"),
+            // An unquoted delimiter's body line ending in an odd run of `\` joins the next, so
+            // that next line doesn't end the body; a later delimiter line does, and the
+            // command after it is shown.
+            (
+                format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
+            (
+                format!("cat <<-EOF\n\tfoo\\\n\tEOF\n{pw}\n\tEOF\nls src"),
+                "cat <<- EOF ; ls src",
+            ),
+            // Three: an escaped backslash, then a continuation.
+            (
+                format!("cat <<EOF\nfoo\\\\\\\nEOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
+            // `<<-` drops tabs only where the joined line starts: `EO\` then a tab and `F` is
+            // `EO\tF`, no delimiter.
+            (
+                format!("cat <<-EOF\n\tEO\\\n\tF\n{pw}\nEOF\nls src"),
+                "cat <<- EOF ; ls src",
+            ),
+            // Lines that join into the delimiter end the body in bash and zsh but not in dash,
+            // so where it ends can't be told: it runs to the end (here bash reads a second
+            // heredoc holding the password).
+            (
+                format!("cat <<EOF\nEO\\\nF\ncat <<X\nEOF\n{pw}\nX\nls src"),
+                "cat << EOF",
+            ),
+        ];
+        // A failure names the case by its place and what was wanted, never the input or the
+        // output: either may hold the secret.
+        let wrong: Vec<String> = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, shown))| {
+                let out = shown_command(c, None);
+                out != *shown || out.contains(&pw)
+            })
             .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
