@@ -51,9 +51,10 @@ pub const ROLES_SET_UP: &str = "PROVIDER_FAILOVER.ROLES_SETUP.COMPLETED";
 /// been offered (metadata: account id, work roles, chains revision).
 pub const ROLES_ACCOUNT_APPENDED: &str = "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED";
 pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
-/// A turn completed. `model` is the model routing asked for; `actualModel` is present only when
-/// the tool reported the model it ran; `resolvedModel` is the usage record's model, with
-/// `modelSource` saying where it came from. None of these is filled from another.
+/// A turn completed. `model` and `requestedModel` are the requested model; `resolvedModel` is
+/// what Tamma asked the tool for (`resolvedModelSource` says how it was known); `actualModel` is
+/// present only when the tool reported the model it ran; `modelSource` is the source of the
+/// usage record's model. None of these is filled from another ([`crate::model_kinds`]).
 pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
 pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
 pub const CREDIT_REDEEMED: &str = "QUOTA.CREDIT.SUCCEEDED";
@@ -64,8 +65,9 @@ pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
 pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
 /// One per completed turn: usage and API-equivalent cost ([`crate::turn_usage::TurnUsageRecord`]).
 pub const TURN_USAGE_RECORDED: &str = "COST.TURN.RECORDED";
-/// Run history: which account and model actually did a role's turn (metadata only). Not a
-/// `PROVIDER.*` type: those merge-patch into the account read model.
+/// Run history: which account did a role's turn, with its `requestedModel`, `resolvedModel` and
+/// `actualModel` (reported only) (metadata only). Not a `PROVIDER.*` type: those merge-patch
+/// into the account read model.
 pub const ROLE_RESOLVED: &str = "PROVIDER_RUN.ROLE.RESOLVED";
 /// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
 /// `PROVIDER.*` type would merge-patch text deltas into the account read model.
