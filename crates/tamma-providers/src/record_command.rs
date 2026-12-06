@@ -15,6 +15,19 @@ use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
 
 use crate::record_text::clip_chars;
 
+/// An unquoted word as the shell reads it: each backslash removed, the character after it kept.
+fn unescaped(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// A shell token: a word (quotes removed), or an operator.
 #[derive(Debug, PartialEq)]
 enum Token {
@@ -43,8 +56,15 @@ fn tokens(command: &str) -> Vec<Token> {
             if self.in_word {
                 let text = std::mem::take(&mut self.word);
                 if std::mem::take(&mut self.want_delim) {
-                    // `<<\EOF` ends at a line `EOF`.
-                    self.heredocs.push(text.replace('\\', ""));
+                    // Unquoted, each backslash escapes the next character (`<<\EOF` ends at a
+                    // line `EOF`, `<<E\\OF` at `E\OF`). Quoted, the shell's reading can't be
+                    // told from the word, so it is kept as written: if no line matches, the
+                    // body runs to the end of the input (fail closed).
+                    self.heredocs.push(if self.quoted {
+                        text.clone()
+                    } else {
+                        unescaped(&text)
+                    });
                 }
                 self.out.push(Token::Word {
                     text,
@@ -421,14 +441,16 @@ fn option_name(text: &str, flags: &str) -> String {
         };
     }
     let letters = &text[1..];
-    if numeric(text)
-        || letters
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
+    if letters
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
     {
         return text.to_owned();
     }
     match letters.chars().next() {
+        // Not in #532's copy yet: a digit may start a number given as an option (`-123456`),
+        // which may be a PIN; none of it is shown.
+        Some(first) if first.is_ascii_digit() => "-<arg>".into(),
         Some(first) if first.is_ascii_alphanumeric() && letters.chars().count() == 1 => {
             format!("-{first}")
         }
@@ -437,9 +459,12 @@ fn option_name(text: &str, flags: &str) -> String {
     }
 }
 
-/// A count given as a short option (`head -20`): shown, and it takes no value.
-fn numeric(text: &str) -> bool {
-    text.len() > 1 && text[1..].chars().all(|c| c.is_ascii_digit())
+/// A count given as a short option to a program that takes one (`head -20`): shown, and it
+/// takes no value. Not in #532's copy yet: only for `head` and `tail`, never after `--`.
+fn count(program: &str, text: &str) -> bool {
+    matches!(program, "head" | "tail")
+        && text.len() > 1
+        && text[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// Where the current simple command is.
@@ -647,6 +672,9 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             return text.to_owned();
         }
     }
+    if count(program, text) {
+        return text.to_owned();
+    }
     let flags = flag_letters(program);
     let values = value_letters(program);
     if !text.starts_with("--") && !values.is_empty() {
@@ -663,8 +691,7 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             }
         }
     }
-    let flags_only =
-        !text.starts_with("--") && (numeric(text) || text[1..].chars().all(|c| flags.contains(c)));
+    let flags_only = !text.starts_with("--") && text[1..].chars().all(|c| flags.contains(c));
     if !(flags_only || text.starts_with("--") && text.contains('=')) {
         // It may take the next word as its value.
         cmd.unsure = true;
@@ -1000,6 +1027,21 @@ mod tests {
                 "curl --data-urlencode <arg> -d <arg> https://x.example/",
             ),
             (format!("echo {pw} | sudo -S ls"), "echo <arg> | sudo -S ls"),
+            // A number given as an option is shown only as `head`'s or `tail`'s count.
+            (
+                format!("cargo run -- -{pin} && tool -{pin} && tail -{pin} f"),
+                "cargo run -- -<arg> && tool -<arg> && tail -1234 f",
+            ),
+            // A heredoc delimiter is read as the shell reads it; a quoted one is kept as
+            // written, so its body ends only at that line (or at the end of the input).
+            (
+                format!("cat <<E\\\\OF\nEOF\n{pw}\nE\\OF\nls"),
+                "cat << <arg> ; ls",
+            ),
+            (
+                format!("cat <<'E\\OF'\nEOF\n{pw}"),
+                "cat << <arg>",
+            ),
             // A URL holding a backslash is never parsed: one would end its authority early.
             (
                 format!("curl https://bot:{pin}\\@h.example/x"),
