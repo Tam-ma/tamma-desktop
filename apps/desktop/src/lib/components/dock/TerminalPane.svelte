@@ -7,6 +7,7 @@
   hands it back. A held lease is renewed at half its TTL.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { decodeB64 } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
@@ -222,7 +223,7 @@
     </div>
     <form class="flex shrink-0 items-center gap-2 border-t border-line px-2 py-1.5" onsubmit={send}>
       <span class="font-mono text-2xs text-faint">{active.cwdLabel}</span>
-      <input data-testid="terminal-input" class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" spellcheck="false" autocomplete="off" />
+      <input {...plainText} data-testid="terminal-input" class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" autocomplete="off" />
     </form>
   {:else if !listError}
     <div class="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />No terminals yet. Start one with +.</div>

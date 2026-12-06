@@ -5,6 +5,7 @@
   own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import { invoke } from "@tauri-apps/api/core";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
@@ -389,7 +390,7 @@
       </select>
       {#if addingDefault}
         <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); const model = newModel.trim(); if (model) void chooseModel(model); }}>
-          <input data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
+          <input {...plainText} data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
           <button data-testid="provider-add-model-save-{instance.instanceId}" class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
         </form>
       {/if}
@@ -416,7 +417,7 @@
 
       <label class="flex min-w-44 flex-1 flex-col gap-1 text-xs">
         <span class="text-2xs font-medium text-muted">Display name</span>
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 text-xs"
           disabled={daemonOffline || busy === "name"}
@@ -527,12 +528,11 @@
           void commitBinaryPath();
         }}
       >
-        <input
+        <input {...plainText}
           type="text"
           class="field !h-8 min-w-52 flex-1 font-mono text-xs"
           placeholder={detection?.binaryPath ?? meta?.defaultBinary ?? instance.displayName}
           aria-label="CLI binary path"
-          spellcheck="false"
           disabled={daemonOffline || busy === "binary"}
           bind:value={binaryPathDraft}
           data-testid="provider-binary-input"
