@@ -368,6 +368,7 @@ fn is_shell_tool(name: &str) -> bool {
 pub struct CanonicalRun {
     pub ordinal: u64,
     pub instance_id: String,
+    /// The model routing requested for the run (not the model that ran).
     pub model: String,
     #[serde(default)]
     pub native_thread_id: Option<String>,

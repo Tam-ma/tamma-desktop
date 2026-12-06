@@ -121,17 +121,36 @@ impl Kind {
     }
 }
 
-/// Who wrote a run's turns and its debug hand-offs' turns: (provider instance, model).
-pub(crate) fn authors(conn: &rusqlite::Connection, run_id: &str) -> Result<Vec<(String, String)>> {
-    let mut out = store::data(conn, run_id)?.facts.authors;
-    for child in store::children(conn, run_id)? {
-        for a in store::data(conn, &child.run_id)?.facts.authors {
-            if !out.contains(&a) {
+/// Who wrote a run's turns and its debug hand-offs' turns. An author stored before the kinds
+/// of model were named keeps its account, with its models unknown.
+pub(crate) fn authors(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<Vec<crate::ports::TurnAuthor>> {
+    let mut out: Vec<crate::ports::TurnAuthor> = Vec::new();
+    let runs = std::iter::once(run_id.to_owned())
+        .chain(store::children(conn, run_id)?.into_iter().map(|c| c.run_id));
+    for run in runs {
+        for a in facts_authors(store::data(conn, &run)?.facts) {
+            if !out.iter().any(|o| o.same(&a)) {
                 out.push(a);
             }
         }
     }
     Ok(out)
+}
+
+/// One run's authors: those stored before the kinds of model were named (their models
+/// unknown), then the rest.
+fn facts_authors(facts: store::Facts) -> impl Iterator<Item = crate::ports::TurnAuthor> {
+    let legacy = facts
+        .authors
+        .into_iter()
+        .map(|(id, _)| crate::ports::TurnAuthor {
+            provider_instance_id: id,
+            models: Default::default(),
+        });
+    legacy.chain(facts.turn_authors)
 }
 
 /// Whether a run id belongs to a debug or coding run.
@@ -369,5 +388,27 @@ impl DevBackend for LocalBackend {
                 Self::advance_coding(&s.cancel())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Facts stored before the kinds of model were named keep their authors' accounts, with
+    /// the models unknown; new facts keep each kind.
+    #[test]
+    fn old_facts_authors_read_with_unknown_models() {
+        let facts: store::Facts = serde_json::from_value(json!({
+            "authors": [["acct-old", "m-old"]],
+            "turn_authors": [{"provider_instance_id": "acct-new", "model_resolved": "m", "model_reported": "m-ran"}],
+        }))
+        .unwrap();
+        let authors: Vec<_> = facts_authors(facts).collect();
+        assert_eq!(authors[0].provider_instance_id, "acct-old");
+        assert_eq!(authors[0].models, crate::ports::TurnModels::default());
+        assert_eq!(authors[1].models.reported.as_deref(), Some("m-ran"));
+        assert_eq!(authors.len(), 2);
     }
 }

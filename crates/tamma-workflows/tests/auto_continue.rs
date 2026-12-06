@@ -470,7 +470,7 @@ fn project_folder(wf: &Workflows, repo: &std::path::Path) {
 
 fn reply(text: &str, calls: &[(&str, Value)]) -> ChatReply {
     ChatReply {
-        model: None,
+        models: Default::default(),
         text: text.into(),
         tool_calls: calls
             .iter()
