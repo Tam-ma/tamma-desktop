@@ -29,6 +29,15 @@ fn secret_table() {
         "x/.ssh/known_hosts",
         ".docker/config.json",
         ".kube/config",
+        ".KUBE/Config",
+        ".docker/*",
+        ".kube/*",
+        ".config/gcloud",
+        "home/.config/gcloud/credentials.db",
+        ".config/gh/*",
+        ".gnupg/pubring.kbx",
+        ".password-store/x.gpg",
+        ".azure/x",
         "keys/store.jks",
         "CANARY_HYG_7Q.env",
         "dir with space/.env",
@@ -51,6 +60,15 @@ fn secret_table() {
         "environment.ts",
         "service-account.yaml",
         "src/keyboard.rs",
+        ".docker",
+        ".docker/x",
+        ".config",
+        ".config/*",
+        ".config/gh",
+        ".config/x/gcloud",
+        // A literal `*` stands for a folder's file, not the folder.
+        "*/config.json",
+        "*/config",
     ];
     for p in no {
         assert!(!is_secret_path(Path::new(p)), "{p} should not be secret");

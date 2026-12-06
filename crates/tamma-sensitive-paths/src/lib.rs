@@ -179,11 +179,13 @@ pub const SECRET_SUFFIXES: &[&str] = &[
 pub const SECRET_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 /// Directories whose whole content is secret.
 pub const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".password-store", ".azure"];
-/// Files that are secret only inside their folder, as path parts (`.kube/config`).
+/// Files that are secret only inside their folder, as path parts (`.kube/config`); a trailing
+/// `*` is the folder and anything in it (`.config/gcloud`). The one list of these rules: the
+/// matcher loops over it and [`spec_json`] prints it.
 pub const SECRET_DIR_FILES: &[&[&str]] = &[
     &[".docker", "config.json"],
     &[".kube", "config"],
-    &[".config", "gcloud"],
+    &[".config", "gcloud", "*"],
     &[".config", "gh", "hosts.yml"],
 ];
 
@@ -375,7 +377,8 @@ pub fn spec_json() -> String {
         "    \"service_account\": {\"prefix\": \"service-account\", \"suffix\": \".json\"},\n",
     );
     out.push_str(&format!("    \"dirs\": {},\n", list(SECRET_DIRS)));
-    out.push_str("    \"dir_files\": [[\".docker\", \"config.json\"], [\".kube\", \"config\"], [\".config\", \"gcloud\", \"*\"], [\".config\", \"gh\", \"hosts.yml\"]],\n");
+    let dir_files: Vec<String> = SECRET_DIR_FILES.iter().map(|f| list(f)).collect();
+    out.push_str(&format!("    \"dir_files\": [{}],\n", dir_files.join(", ")));
     out.push_str(&format!("    \"gitignore\": {}\n", list(SECRET_GITIGNORE)));
     out.push_str("  },\n  \"entries\": [\n");
     let rows: Vec<String> = ENTRIES
@@ -489,26 +492,28 @@ fn is_sensitive_file_path(path: &Path) -> bool {
             _ => None,
         })
         .collect();
-    if comps.is_empty() {
-        return false;
-    }
-    for (idx, comp) in comps.iter().enumerate() {
-        let next = comps.get(idx + 1).map(String::as_str);
-        match comp.as_str() {
-            ".ssh" | ".aws" | ".gnupg" | ".password-store" | ".azure" => return true,
-            ".docker" if next.is_some_and(|n| n == "config.json" || n == "*") => return true,
-            ".kube" if next.is_some_and(|n| n == "config" || n == "*") => return true,
-            ".config" if next == Some("gcloud") => return true,
-            ".config"
-                if next == Some("gh")
-                    && comps.get(idx + 2).map(String::as_str) == Some("hosts.yml") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    (0..comps.len()).any(|idx| {
+        SECRET_DIRS.contains(&comps[idx].as_str())
+            || SECRET_DIR_FILES
+                .iter()
+                .any(|file| opens_with_dir_file(&comps[idx..], file))
+    })
+}
+
+/// Whether lower-case path parts open with a [`SECRET_DIR_FILES`] entry: its folders, then its
+/// file or a literal `*` for it (`.kube/*`, a glob an approval sees). An entry that ends in `*`
+/// is its folder and anything in it (`.config/gcloud`, `.config/gcloud/x`).
+fn opens_with_dir_file(comps: &[String], file: &[&str]) -> bool {
+    let (parts, any) = match file.split_last() {
+        Some((&"*", folder)) => (folder, true),
+        _ => (file, false),
+    };
+    comps.len() >= parts.len()
+        && parts
+            .iter()
+            .zip(comps)
+            .enumerate()
+            .all(|(i, (part, comp))| comp == part || (!any && i + 1 == parts.len() && comp == "*"))
 }
 
 #[cfg(test)]
@@ -516,6 +521,23 @@ fn is_sensitive_file_path(path: &Path) -> bool {
 fn every_secret_dir_file_is_a_secret_path() {
     for parts in SECRET_DIR_FILES {
         assert!(is_secret_path(Path::new(&parts.join("/"))), "{parts:?}");
+    }
+}
+
+/// The folder rules name no folder of their own: each comes from [`SECRET_DIRS`] or
+/// [`SECRET_DIR_FILES`], which the approval matcher and the spec read too, so a rule cannot be
+/// added in one place only.
+#[cfg(test)]
+#[test]
+fn the_folder_rules_name_no_folder() {
+    let src = include_str!("lib.rs");
+    for name in ["fn is_sensitive_file_path", "fn opens_with_dir_file"] {
+        let start = src.find(name).expect(name);
+        let body = &src[start..start + src[start..].find("\n}\n").expect("end")];
+        assert!(
+            !body.contains("\"."),
+            "{name} names a folder: use the shared lists"
+        );
     }
 }
 

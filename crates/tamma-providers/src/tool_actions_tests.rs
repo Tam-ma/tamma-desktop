@@ -1476,6 +1476,8 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\xa\s*", "path": "src"}),
         json!({"query": r"\u00e\s*", "path": "src"}),
         json!({"query": r"\xaé\s*", "path": "src"}),
+        // A brace group that is not a code point is still a glob's: `\xa\s*` or `\xb\s*`.
+        json!({"query": r"\x{a,b}\s*", "path": "src"}),
         // An escape is the whole first part; a longer name is a root's (`\PROGRAMDATA`, `\x2041`).
         json!({"query": r"\PROGRAMDATA\x", "path": "src"}),
         json!({"query": r"\pa\x", "path": "src"}),
@@ -1797,6 +1799,8 @@ fn a_glob_that_can_name_a_dot_folders_secret_file_asks() {
         r"\.docker\config.js*",
         r"\.config\gh\*",
         r"\.config\gcl*",
+        // `.config/gcloud` is the folder and anything in it.
+        r"\.c*\gcloud\x",
     ] {
         if !names_a_place(query) {
             wrong.push(query);
@@ -1834,5 +1838,141 @@ fn a_quantified_whitespace_after_an_escape_the_list_lacks_runs() {
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Names the lines of `runs_under_each_key` that disagree with `must_run`.
+fn disagreements(run: &Run, queries: &[&str], must_run: bool) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for query in queries {
+        let place = names_a_place(query);
+        if place == must_run {
+            wrong.push(format!(
+                "names_a_place={place} (must_run={must_run}): {query}"
+            ));
+        }
+        for line in runs_under_each_key(run, query) {
+            if line.ends_with(&format!("runs={}", !must_run)) {
+                wrong.push(line);
+            }
+        }
+    }
+    wrong
+}
+
+/// After a first part that reads as a regex escape, a secret name asks (`\e\.ssh`); so does a
+/// dot-folder and the file the shared lists hold secret only in it, which is a place after
+/// `\Users` and after `\bin` already.
+#[test]
+fn a_dot_folders_secret_file_after_an_escape_like_first_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\d\.kube\config",
+            r"\e\.docker\config.json",
+            r"\x86\.config\gcloud",
+            r"\A\.kube\config",
+            r"\z\.docker\config.json",
+            r"\h\.kube\config",
+            r"\\s\.kube\config",
+            r"\\s\.docker\config.json",
+            r"\\d\.config\gcloud",
+            r"\d\.docker\*",
+            r"\d\.c*\gcloud\x",
+            // After a first part that reads as a regex too, as `\w+\.config\gcloud\x` does.
+            r"\w+\.c*\gcloud\x",
+            // The same after plain roots, which already ask.
+            r"\Users\.kube\config",
+            r"\bin\.kube\config",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// After an escape-like first part a glob that can only be a secret's name (`id_*`,
+/// `credentials*`: no escape letter opens it) asks, as the exact name does.
+#[test]
+fn a_secret_glob_after_an_escape_like_first_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\e\id_*",
+            r"\x86\id_*",
+            r"\e\ID_*",
+            r"\e\credentials*",
+            r"\d\credentials.j*",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `\tmp` and `\temp` open with `\t`, but a tab then `mp` is no regex anyone searches for, and
+/// they are where a secret gets dropped. A glob that can name one, or a bare secret suffix,
+/// after them asks, as `\tmp\*` and `\tmp\.env*` do.
+#[test]
+fn a_secret_glob_after_tmp_or_temp_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\tmp\.s*",
+            r"\tmp\.*",
+            r"\tmp\.key",
+            r"\tmp\.pem",
+            r"\tmp\.[s]sh",
+            r"\temp\.s*",
+            r"\temp\.*",
+            r"\temp\.key",
+            r"\temp\.pem",
+            // Windows drops a name's trailing dots and spaces.
+            r"\tmp.\.key",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Escapes the Rust `regex` crate (which `rg` runs) reads and the closed escape list lacks:
+/// `\a`, and the braced and long hex forms `\x{1F600}`, `\u{41}`, `\U00000041`, `\U{41}`.
+/// With a quantified `\s` they are a regex, as `\x20\s*` and `\u00e9\s*` are.
+#[test]
+fn a_rust_regex_escape_as_a_first_part_runs() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\a\s*",
+            r"\x{1F600}\s*",
+            r"\u{41}\s*",
+            r"\U00000041\s*",
+            r"\U{41}\s*",
+        ],
+        true,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// After an escape-like first part, a glob an escape letter could open (`\.s*` is `\.` then
+/// `s*`, a quantified `\s` once the dot is read as escaped) and a bare suffix (`\.key`, the
+/// escaped dot of `\d\.key`) still read as a regex, as does a glob of a name the shared lists
+/// hold secret only with its extension (`secrets.*`): these run, by design.
+#[test]
+fn a_regex_like_glob_after_an_escape_like_first_part_runs() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\d\.s*",
+            r"\d\.key",
+            r"\e\secrets.*",
+            // With no wildcard, a name that only opens a secret prefix is no secret's name.
+            r"\e\id\s*",
+        ],
+        true,
+    );
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

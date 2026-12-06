@@ -663,8 +663,10 @@ fn hide_escaped_slashes(p: &str) -> String {
 /// private use area, which no brace rule reads.
 const HIDDEN_BRACES: [(char, char); 3] = [('{', '\u{E000}'), (',', '\u{E001}'), ('}', '\u{E002}')];
 
-/// `pattern` with each brace or comma that follows an unescaped backslash hidden, and each
-/// brace group right after an escape letter (a regex quantifier: `\d{4}`, `\w{1,3}`).
+/// `pattern` with each brace or comma that follows an unescaped backslash hidden, each brace
+/// group right after an escape letter (a regex quantifier: `\d{4}`, `\w{1,3}`), and each
+/// braced code point (`\x{1F600}`, `\u{41}`, `\U{41}`: hex digits only, so `\x{a,b}` is
+/// still a brace group).
 fn hide_escaped_braces(pattern: &str) -> String {
     let hide = |c: char| {
         HIDDEN_BRACES
@@ -673,7 +675,12 @@ fn hide_escaped_braces(pattern: &str) -> String {
             .map_or(c, |(_, h)| *h)
     };
     let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars().peekable();
+    let braced_hex = |s: &str| {
+        s.strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+            .is_some_and(|(hex, _)| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         out.push(c);
         if c != '\\' {
@@ -683,7 +690,10 @@ fn hide_escaped_braces(pattern: &str) -> String {
             break;
         };
         out.push(hide(next));
-        if ESCAPE_LETTERS.contains(next) && chars.peek() == Some(&'{') {
+        let after = chars.as_str();
+        if (ESCAPE_LETTERS.contains(next) && after.starts_with('{'))
+            || (matches!(next, 'x' | 'u' | 'U') && braced_hex(after))
+        {
             for q in chars.by_ref() {
                 out.push(hide(q));
                 if q == '}' {
@@ -832,14 +842,19 @@ const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 /// other first name is a root's (`\root`, `\var`, `\Windows`, `\Desktop`).
 const REGEX_WORD_OPENERS: &[char] = &['b', 't'];
 
+/// The roots that open with `\t` but are where secrets get dropped, not a tab: `\tmp`, `\temp`.
+/// (`\bin` and `\boot` open with `\b` and stay regex words.)
+const TEMP_ROOTS: &[&str] = &["tmp", "temp"];
+
 /// The single-letter regex escapes the escape letters lack: anchors (`\A`, `\z`, `\Z`, `\G`),
-/// the escape character (`\e`) and horizontal whitespace (`\h`). Any other single letter may
-/// be a drive-like root (`\C\Windows`).
-const OTHER_ESCAPE_LETTERS: &str = "AzZGeh";
+/// the bell and escape characters (`\a`, `\e`) and horizontal whitespace (`\h`). Any other
+/// single letter may be a drive-like root (`\C\Windows`).
+const OTHER_ESCAPE_LETTERS: &str = "AzZGaeh";
 
 /// Whether a whole first part is a regex escape the escape letters lack: one of
-/// [`OTHER_ESCAPE_LETTERS`], a hex or Unicode code (`\x20`, `\u00e9`), or a Unicode class
-/// (`\pL`). A longer name is a root's (`\PROGRAMDATA`, `\x2041`).
+/// [`OTHER_ESCAPE_LETTERS`], a hex or Unicode code (`\x20`, `\u00e9`, `\U00000041`), or a
+/// Unicode class (`\pL`). A longer name is a root's (`\PROGRAMDATA`, `\x2041`). A braced code
+/// (`\x{1F600}`) reads as a regex already, by its brace, which [`hide_escaped_braces`] keeps.
 fn other_escape(first: &str) -> bool {
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut chars = first.chars();
@@ -847,6 +862,7 @@ fn other_escape(first: &str) -> bool {
         (Some(c), "") => OTHER_ESCAPE_LETTERS.contains(c),
         (Some('x'), rest) => hex(rest, 2),
         (Some('u'), rest) => hex(rest, 4),
+        (Some('U'), rest) => hex(rest, 8),
         // `\p{L}` reads as a regex already, by its brace.
         (Some('p' | 'P'), rest) => matches!(rest.as_bytes(), [c] if c.is_ascii_uppercase()),
         _ => false,
@@ -945,25 +961,29 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     }
     // A secret folder and anything in it (`\.ssh\b`), or a dot-folder and a file the shared
     // lists hold secret only in it, or a glob that can name them, matched as Windows matches
-    // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`,
-    // `\.config\gh\*`.
-    if first.starts_with('.') {
-        let parts: Vec<&str> = rest
-            .split(['\\', '/'])
-            .map(|part| part.trim_end_matches(['.', ' ']))
-            .collect();
-        // A glob that names the folder on the way to the file counts too (`\.config\gh`).
+    // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`, `\.config\gh\*`. Any part may
+    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`); a
+    // dot-part with nothing after it is judged below, since after a regex part it is an
+    // escaped extension (`\w+\.pem`).
+    let parts: Vec<&str> = rest
+        .split(['\\', '/'])
+        .map(|part| part.trim_end_matches(['.', ' ']))
+        .collect();
+    let in_a_dot_folder = |tail: &[&str]| {
+        // A glob that names the folder on the way to the file counts too (`\.config\gh`), and
+        // an entry's trailing `*` is anything in its folder (`\.c*\gcloud\x`).
         let names = |file: &&[&str]| {
-            file.iter()
-                .zip(&parts)
-                .all(|(name, part)| crate::shell_reach::glob_match(part, name, true))
+            file.iter().zip(tail).all(|(name, part)| {
+                *name == "*" || crate::shell_reach::glob_match(part, name, true)
+            })
         };
-        let path = parts.join("/");
-        if tamma_sensitive_paths::is_secret_path(std::path::Path::new(&path))
-            || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names)
-        {
-            return true;
-        }
+        tail.len() >= 2
+            && tail[0].starts_with('.')
+            && (tamma_sensitive_paths::is_secret_path(std::path::Path::new(&tail.join("/")))
+                || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names))
+    };
+    if (0..parts.len()).any(|i| in_a_dot_folder(&parts[i..])) {
+        return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
     // A regex operator after an escape letter: a lone escape then an operator no glob uses
@@ -976,8 +996,10 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     // regex (`\Users\b*\Documents`), and neither does a name that may hold `(`, `+` or `{`
     // (`\Users\bob (old)`, `\Users\dev+test`).
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
-    // A first part that opens like a regex word (`\bpub`, `\treturn`), not a root's name.
-    let word_opener = first.starts_with(REGEX_WORD_OPENERS);
+    // A first part that opens like a regex word (`\bpub`, `\treturn`), not a root's name. A tab
+    // then `mp` is no regex anyone searches for: `\tmp` and `\temp` are roots.
+    let word_opener = first.starts_with(REGEX_WORD_OPENERS)
+        && !TEMP_ROOTS.contains(&first.trim_end_matches(['.', ' ']));
     let operator = |s: &str| {
         !EXTGLOB_OPENERS.iter().any(|g| s.contains(g))
             && ((lone_escape(s) && s.contains(REGEX_OPERATORS))
@@ -999,6 +1021,15 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     // that can (`\Users\.s*`, `\Users\s*`), below.
     let secret = |s: &str| secret_names().any(|n| crate::shell_reach::glob_match(s, n, true));
     let plain_secret = |s: &str| bare_secret_suffix(s) || secret(s);
+    // A glob whose head, up to its first wildcard, opens a secret prefix (`id_*`, `ID_r*`).
+    let prefix_glob = |s: &str| {
+        s.find(GLOB_WILDCARDS).is_some_and(|end| {
+            let head = s[..end].to_ascii_lowercase();
+            tamma_sensitive_paths::SECRET_PREFIXES
+                .iter()
+                .any(|p| p.starts_with(head.as_str()))
+        })
+    };
     let names = (0..later.len())
         .filter(|&i| {
             names_a_folder(later[i]) && (secret(later[i]) || (!operator(later[i]) && !word(i)))
@@ -1021,8 +1052,12 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
                 .first()
                 .is_some_and(|s| names_a_folder(s) || plain_secret(s)))
             // A secret name after it is a place whatever the first part reads as (`\x86\.aws`,
-            // `\e\.ssh`).
+            // `\e\.ssh`), and so is a glob that can only name a secret, as no escape letter opens
+            // it (`\e\id_*`, `\d\credentials.j*`, while `\e\secrets.*` is a regex).
             || later.iter().any(|s| secret_dot_name(s))
+            || later.iter().any(|s| {
+                names_a_folder(s) && !escape_letter(s) && (secret(s) || prefix_glob(s))
+            })
             || glob_next
             || names >= 2
     } else if escaped_punctuation(first) {
