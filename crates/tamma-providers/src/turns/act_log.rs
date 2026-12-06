@@ -521,6 +521,17 @@ impl LiveTurn {
         }
     }
 
+    /// The act an approval request asks for, as `ACT.TOOL.STARTED` records it: its kind,
+    /// `toolName` (an identifier, or left out), and its target (the redacted, capped command;
+    /// paths relative to the checkout or `~`). Never the prompt or file content.
+    pub(super) fn act_of_request(&self, req: &ApprovalRequest) -> Map<String, Value> {
+        let mut body = act_of(req, self.cwd.as_deref());
+        if let Some(name) = act::name_of(&req.tool_name) {
+            body.insert("toolName".into(), json!(name));
+        }
+        body
+    }
+
     /// `ACT.TOOL.STARTED`. `tool_set` is the harness's, as on its approval requests, so the
     /// action id is the one the gate decides for the same call.
     pub(super) fn act_tool_started(

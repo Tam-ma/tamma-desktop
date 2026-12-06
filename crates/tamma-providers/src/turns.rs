@@ -521,12 +521,14 @@ impl LiveTurn {
     }
 
     /// Records that a tool call's approval card was put to a person: the start of the wait
-    /// its `DECISION.AUDIT.MADE` (same `requestId`) ends. Ids and the gate's action only.
+    /// its `DECISION.AUDIT.MADE` (same `requestId`) ends. Ids, the gate's action, and the act
+    /// asked about (kind, tool name, redacted command, shown paths); never content.
     fn emit_approval_requested(
         &self,
         req: &ApprovalRequest,
         meta: &DecisionMeta,
         timeout: Duration,
+        net_grant: &[tamma_decide::netscan::HostKey],
     ) {
         let mut payload = json!({
             "requestId": req.request_id,
@@ -541,6 +543,20 @@ impl LiveTurn {
             .filter(|c| !c.is_empty() && *c != req.request_id)
         {
             payload["toolCallId"] = json!(call);
+        }
+        // The act the person is asked about, as `ACT.TOOL.STARTED` records it (redacted and
+        // capped by the same helpers), so the request can be read from the store alone.
+        // A host the card offers to remember (one a secret would go to) is stored only as a
+        // count, as on the card's own event: it is masked here too.
+        if let Some(fields) = payload.as_object_mut() {
+            for (key, mut value) in self.act_of_request(req) {
+                if let Value::String(text) = &mut value {
+                    for grant in net_grant.iter().filter(|g| !g.host.is_empty()) {
+                        *text = text.replace(&grant.host, "<host>");
+                    }
+                }
+                fields.entry(key).or_insert(value);
+            }
         }
         let mut event = ProviderEvent::new(ev::APPROVAL_REQUESTED, payload)
             .tag(ev::TAG_WORKFLOW, &self.workflow_id);
@@ -786,7 +802,7 @@ impl LiveTurn {
             );
             state.parked.insert(req.request_id.clone(), rx);
             drop(state);
-            self.emit_approval_requested(req, meta, timeout);
+            self.emit_approval_requested(req, meta, timeout, &net_grant);
         } else {
             drop(state);
         }
@@ -2447,6 +2463,151 @@ mod tests {
             json!({"workflow_id": "w", "input": "x", "bogus": 1})
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_approval_request_records_the_act_it_asks_about_and_never_a_secret() {
+        use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
+
+        /// Puts every call to the person.
+        #[derive(Debug)]
+        struct AskEngine;
+        impl DecisionEngine for AskEngine {
+            fn configure(&self, point: &mut DecisionPoint) {
+                point.mode = DecisionMode::Act;
+                point.thresholds.insert("ask".into(), 0.5);
+            }
+            fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
+                let probabilities = [
+                    ("run".into(), 0.05),
+                    ("ask".into(), 0.9),
+                    ("refuse".into(), 0.05),
+                ];
+                Evaluation {
+                    point_id: point.id.clone(),
+                    inputs_hash: "h".into(),
+                    answers: [(
+                        "disposition".into(),
+                        Answer::Choice {
+                            choice: "ask".into(),
+                            confidence: 0.9,
+                            probabilities: probabilities.into(),
+                        },
+                    )]
+                    .into(),
+                    option_order: BTreeMap::new(),
+                    chosen_action: "ask".into(),
+                    engine: "jev".into(),
+                    fallback_reason: None,
+                    model: Some("jev".into()),
+                    latency_ms: 1,
+                    input_tokens: 0,
+                    output_tokens: None,
+                    cost_usd: 0.0,
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let home = std::path::PathBuf::from(
+            tamma_core::homes::local_homes()
+                .pop()
+                .expect("a home folder"),
+        );
+        // A token-shaped value, built at run time so no literal secret is in the source.
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let cap = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            cap.lock().unwrap().push(e);
+        })));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-act", "project_id": "proj-act", "input": "work"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root_path.clone());
+        let (_turn, exec) = registry
+            .register(
+                Arc::new(AskEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        let request = |id: &str, tool: &str, input: Value| ApprovalRequest {
+            request_id: id.into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: Some(format!("call-{id}")),
+            suggestions: None,
+            tool_set: None,
+        };
+        for req in [
+            request(
+                "shell",
+                "Bash",
+                json!({"command": format!("curl -H 'Authorization: Bearer {token}' https://example.com/api")}),
+            ),
+            request(
+                "write",
+                "Write",
+                json!({"file_path": root_path.join("src/lib.rs"), "content": "FILE BODY NEVER RECORDED"}),
+            ),
+            request(
+                "outside",
+                "Read",
+                json!({"file_path": home.join("private-notes/plan.txt")}),
+            ),
+        ] {
+            exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+        }
+        let requests: Vec<Value> = stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == ev::APPROVAL_REQUESTED)
+            .map(|e| e.payload.clone())
+            .collect();
+        let of = |id: &str| {
+            requests
+                .iter()
+                .find(|r| r["requestId"] == id)
+                .unwrap_or_else(|| panic!("{id} in {requests:?}"))
+        };
+        for r in &requests {
+            assert!(r["actionId"].as_str().is_some_and(|a| !a.is_empty()), "{r}");
+            assert!(r["level"].is_number(), "{r}");
+            let text = r.to_string();
+            assert!(!text.contains(&token), "{text}");
+            assert!(!text.contains("FILE BODY"), "{text}");
+            assert!(
+                !text.contains(&*home.to_string_lossy()),
+                "no home path: {text}"
+            );
+            assert!(
+                text.len() <= tamma_core::act_events::MAX_EVENT_BYTES,
+                "{text}"
+            );
+        }
+        let shell = of("shell");
+        assert_eq!(shell["kind"], "shell", "{shell}");
+        assert_eq!(shell["toolName"], "Bash");
+        assert_eq!(shell["program"], "curl");
+        let command = shell["command"].as_str().unwrap();
+        assert!(command.starts_with("curl"), "{command}");
+        assert!(command.chars().count() <= tamma_core::act_events::MAX_COMMAND_CHARS);
+        let write = of("write");
+        assert_eq!(write["kind"], "file_write", "{write}");
+        assert_eq!(write["toolName"], "Write");
+        assert_eq!(write["paths"], json!(["src/lib.rs"]));
+        let outside = of("outside");
+        assert_eq!(outside["kind"], "file_read", "{outside}");
+        assert_eq!(outside["paths"], json!(["~/private-notes/plan.txt"]));
     }
 
     #[test]
