@@ -332,6 +332,8 @@ export interface RunCompletionItem {
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
+  /** The run moved on after this check (it resumed, started again or ended), so its next step no longer waits on the person. */
+  closed?: boolean;
   at: number;
 }
 
