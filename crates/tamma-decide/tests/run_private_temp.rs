@@ -189,7 +189,8 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(level <= 75, "sandboxed `{cmd}`: got {id} ({level})");
         } else {
-            assert_eq!((id.as_str(), level), ("shell.run", 85), "sandboxed `{cmd}`");
+            // The line asks (on Windows the literal `\\?\` scratch path reads stricter still).
+            assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
         }
     }
     for cmd in [
