@@ -1453,8 +1453,8 @@ pub fn login_shell_path(
     base_env: &[(&str, String)],
     timeout: Duration,
 ) -> LoginShell {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use crate::process::Cmd;
+    use std::process::Stdio;
     use std::time::Instant;
 
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -1466,7 +1466,7 @@ pub fn login_shell_path(
         return LoginShell::Failed("an earlier login shell is still running");
     }
     let script = format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'");
-    let mut cmd = Command::new(shell);
+    let mut cmd = Cmd::new(shell);
     cmd.args(["-l", "-c", &script])
         .env_clear()
         .envs(base_env.iter().map(|(k, v)| (*k, v.as_str())))

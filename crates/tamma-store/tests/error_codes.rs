@@ -1,4 +1,5 @@
 //! A client decodes the JSON-RPC number after the store translates a failure.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_core::{CoreError, ErrorCode, Seq};
 use tamma_store::StoreError;

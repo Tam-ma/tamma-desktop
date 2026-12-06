@@ -2,7 +2,7 @@
 //! single-launcher lock (D1-1), headless scripting parity and `--json` contracts (D1-2),
 //! control-plane families with honest degraded paths (D1-4), and CLI ↔ Desktop handoff
 //! continuity (D1-5).
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

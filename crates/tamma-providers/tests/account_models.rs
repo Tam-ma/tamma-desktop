@@ -1,4 +1,5 @@
 //! Account catalogs and the model passed to a real driver process.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use std::sync::Arc;

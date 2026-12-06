@@ -2,7 +2,7 @@
 //! the run reads as inside; each spelling Tamma can't place with certainty is outside or
 //! asks. The string rules behind these are tested on every OS in `tamma_core::win_path` and
 //! the matcher's `plat_path`.
-
+#![allow(clippy::disallowed_types)]
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

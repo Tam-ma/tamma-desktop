@@ -35,7 +35,7 @@ use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
     check_turn_options, model_options, trim_turn_options, Capabilities, DriverContext,
     DriverFactory, ErrorKind, HealthReport, McpServerSpec, ProviderError, RedeemOutcome,
-    TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
+    TokenUsage, TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
@@ -1916,6 +1916,23 @@ fn suspension(
         offer_id: None,
         max_output_tokens: None,
     }
+}
+
+/// `COST.TURN.RECORDED` for one turn's usage record, tagged with its account, run and project.
+fn usage_recorded(
+    record: &crate::turn_usage::TurnUsageRecord,
+    spec: &TurnSpec,
+    inst: &ProviderInstance,
+) -> ProviderEvent {
+    let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+    if let Some(run) = &record.run_id {
+        recorded = recorded.tag(ev::TAG_WORKFLOW, run.clone());
+    }
+    if let Some(p) = &spec.project_id {
+        recorded = recorded.tag(ev::TAG_PROJECT, p.clone());
+    }
+    recorded
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
@@ -7636,6 +7653,8 @@ impl ProviderHub {
             };
 
             let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
+            // Taken after every attempt, so the next attempt starts from none.
+            let spent = exec.and_then(TurnExecutionContext::take_usage);
             let now = self.now();
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -7706,6 +7725,7 @@ impl ProviderHub {
                         &mut budget_excluded,
                         empty_no_work,
                         tool_activity,
+                        spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
@@ -8068,15 +8088,7 @@ impl ProviderHub {
             reviewer_model_listed,
         ));
         let record_model = record.model.clone();
-        let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
-            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
-        if let Some(run) = &record.run_id {
-            recorded = recorded.tag(ev::TAG_WORKFLOW, run.clone());
-        }
-        if let Some(p) = &spec.project_id {
-            recorded = recorded.tag(ev::TAG_PROJECT, p.clone());
-        }
-        events.push(recorded);
+        events.push(usage_recorded(&record, spec, &inst));
         if let Some((bucket, amount)) = ledger {
             let mut e = ProviderEvent::new(
                 ev::COST_RECORDED,
@@ -8118,7 +8130,8 @@ impl ProviderHub {
         }))
     }
 
-    /// The usage and equivalent-cost record for one completed turn.
+    /// The usage and equivalent-cost record for one turn: completed, or failed after it spent
+    /// tokens.
     fn turn_usage_record(
         &self,
         spec: &TurnSpec,
@@ -8210,6 +8223,7 @@ impl ProviderHub {
         budget_excluded: &mut BTreeSet<String>,
         force_rotate: bool,
         tool_activity: bool,
+        spent: Option<TokenUsage>,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -8324,6 +8338,27 @@ impl ProviderHub {
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
+        // Tokens a failed or cancelled turn already spent are recorded like a finished turn's,
+        // so every cost reader counts them with no second path.
+        if let Some(usage) = spent {
+            let outcome = TurnOutcome {
+                output: String::new(),
+                native_thread_id: None,
+                usage,
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: None,
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity,
+            };
+            let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
+            if record.tokens.any_reported() {
+                events.push(usage_recorded(&record, spec, &inst));
+            }
+        }
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
             events.extend(inner.state.limit_notices(&inst, None, false, now));

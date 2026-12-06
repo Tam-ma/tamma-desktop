@@ -1,5 +1,6 @@
 //! Round-7 positive simple-subset gate (A'), fail-closed option allowlists (B1–B5),
 //! sed bracket/backup and awk in-place fixes (C1–C3), and over-raise baselines (D).
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

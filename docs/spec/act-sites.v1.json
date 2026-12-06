@@ -4,14 +4,6 @@
       "count": 1,
       "events": [],
       "file": "apps/desktop/src-tauri/src/cli_install.rs",
-      "function": "install_macos_with_admin_prompt",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(\"osascript\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/cli_install.rs",
       "function": "install_windows_user_path",
       "kind": "fs_write",
       "site": "std::fs::copy(bundled, bin_dir.join(\"tamma.exe\"))"
@@ -83,14 +75,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "apps/desktop/src-tauri/src/connectors.rs",
-      "function": "build_gh_command",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(gh_bin);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "apps/desktop/src-tauri/src/daemon_client.rs",
       "function": "dial",
       "kind": "network",
@@ -123,14 +107,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_link.rs",
-      "function": "spawn_tammad_bin",
-      "kind": "spawn",
-      "site": "let mut cmd = std::process::Command::new(bin);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
       "function": "run_beside_sidecar",
       "kind": "fs_write",
@@ -143,14 +119,6 @@
       "function": "run_beside_sidecar",
       "kind": "fs_write",
       "site": "std::fs::hard_link(exe, &runner).unwrap();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
-      "function": "run_beside_sidecar",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(&runner)"
     },
     {
       "count": 1,
@@ -171,30 +139,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_op_cases.rs",
-      "function": "run_in_fixture",
-      "kind": "spawn",
-      "site": "let mut child = std::process::Command::new(std::env::current_exe().unwrap());"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/daemon_service.rs",
-      "function": "ps_field",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(\"ps\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/external.rs",
-      "function": "open",
-      "kind": "spawn",
-      "site": "std::process::Command::new(\"open\")"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "apps/desktop/src-tauri/src/ipc.rs",
       "function": "set_close_behavior",
       "kind": "fs_write",
@@ -207,14 +151,6 @@
       "function": "set_close_behavior",
       "kind": "fs_write",
       "site": "std::fs::write("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/project_create.rs",
-      "function": "git_command",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(git);"
     },
     {
       "count": 1,
@@ -295,14 +231,6 @@
       "function": "append_log_line",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/providers.rs",
-      "function": "build_command_no_window",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(program);"
     },
     {
       "count": 1,
@@ -1003,46 +931,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-cli/src/desktop.rs",
-      "function": "opener",
-      "kind": "spawn",
-      "site": "let mut c = Command::new(\"explorer.exe\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-cli/src/desktop.rs",
-      "function": "opener",
-      "kind": "spawn",
-      "site": "let mut c = Command::new(\"open\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-cli/src/desktop.rs",
-      "function": "opener",
-      "kind": "spawn",
-      "site": "let mut c = Command::new(\"xdg-open\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-cli/src/session.rs",
-      "function": "daemon_command",
-      "kind": "spawn",
-      "site": "let mut c = Command::new(bin);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-cli/src/session.rs",
-      "function": "daemon_command",
-      "kind": "spawn",
-      "site": "let mut c = Command::new(exe);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-cli/src/session.rs",
       "function": "open_lock_file",
       "kind": "fs_write",
@@ -1068,25 +956,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-computer-use/src/browser/headless.rs",
-      "function": "spawn",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(bin);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/browser/headless.rs",
       "function": "spawn_and_wait_cdp",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(profile_dir.join(\"DevToolsActivePort\"));"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/browser/headless.rs",
-      "function": "terminate_group",
-      "kind": "spawn",
-      "site": "let _ = Command::new(\"taskkill\")"
     },
     {
       "count": 1,
@@ -1143,14 +1015,6 @@
       "function": "screenshot",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&path);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-computer-use/src/exec.rs",
-      "function": "run",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(path);"
     },
     {
       "count": 1,
@@ -1470,14 +1334,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-connectors/src/service/git_push.rs",
-      "function": "publish",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-connectors/src/service/linear.rs",
       "function": "ingest_node",
       "kind": "durable_state",
@@ -1582,14 +1438,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/service/publish.rs",
-      "function": "publication_source",
-      "kind": "spawn",
-      "site": ".cmd(&top)"
-    },
-    {
-      "count": 1,
       "events": [
         "(event via helper)"
       ],
@@ -1629,14 +1477,6 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/service/stacks.rs",
-      "function": "observe",
-      "kind": "spawn",
-      "site": "\"published\": git.cmd(top).args([\"for-each-ref\", \"--format=%(upstream)\", \"--\"]).arg(format!(\"refs/heads/{}\", l.branch)).run().map(|o| !o.text().is_empty()).unwra"
-    },
-    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-connectors/src/service/stacks.rs",
@@ -1653,16 +1493,6 @@
       "function": "stack_create",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [
-        "BRANCH_STACK.STATE.CHANGED"
-      ],
-      "file": "crates/tamma-connectors/src/service/stacks.rs",
-      "function": "stack_create",
-      "kind": "spawn",
-      "site": ".cmd(&top)"
     },
     {
       "count": 1,
@@ -1695,46 +1525,6 @@
       "function": "restack_leg",
       "kind": "fs_write",
       "site": "std::fs::write(&no_hooks, b\"\")?;"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn",
-      "site": ".cmd(&tmp)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn",
-      "site": "let _ = git.cmd(&tmp).args([\"rebase\", \"--abort\"]).run_allow_fail();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-connectors/src/stack.rs",
-      "function": "restack_leg",
-      "kind": "spawn",
-      "site": "let _ = git.cmd(repo).args([\"worktree\", \"prune\"]).run_allow_fail();"
     },
     {
       "count": 1,
@@ -2042,6 +1832,16 @@
     },
     {
       "count": 1,
+      "events": [
+        "(recording helper)"
+      ],
+      "file": "crates/tamma-core/src/process.rs",
+      "function": "new",
+      "kind": "spawn",
+      "site": "inner: Command::new(program),"
+    },
+    {
+      "count": 1,
       "events": [],
       "file": "crates/tamma-core/src/spawn_retry.rs",
       "function": "write_executable",
@@ -2055,22 +1855,6 @@
       "function": "write_executable",
       "kind": "fs_write",
       "site": "std::fs::write(path, contents)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/spawn_retry.rs",
-      "function": "write_executable",
-      "kind": "spawn",
-      "site": "let mut writer = Command::new(\"/bin/sh\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-core/src/tool_path.rs",
-      "function": "login_shell_path",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(shell);"
     },
     {
       "count": 2,
@@ -2203,62 +1987,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-git/src/attribution.rs",
-      "function": "count",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn",
-      "site": "&git.cmd(wt)"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn",
-      "site": "git.cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn",
-      "site": "let mut cmd = git.cmd(wt).index_file(tmp).arg(\"read-tree\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "capture_with_index",
-      "kind": "spawn",
-      "site": "let tree = git.cmd(wt).index_file(tmp).arg(\"write-tree\").run()?.text();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "changed_paths",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-git/src/checkpoint.rs",
       "function": "copy_index",
       "kind": "fs_write",
@@ -2271,22 +1999,6 @@
       "function": "copy_index",
       "kind": "fs_write",
       "site": "std::fs::write(tmp, bytes)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "integrate",
-      "kind": "spawn",
-      "site": "let mut cmd = git.cmd(wt).args([\"merge\", \"--no-edit\", \"--no-verify\"]);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "pin",
-      "kind": "spawn",
-      "site": "git.cmd(worktree)"
     },
     {
       "count": 1,
@@ -2348,22 +2060,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/deps.rs",
-      "function": "cow_clone",
-      "kind": "spawn",
-      "site": "let status = Command::new(\"/bin/cp\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "cow_clone",
-      "kind": "spawn",
-      "site": "let status = Command::new(cp)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
       "function": "create_contained_path_no_follow",
       "kind": "fs_write",
       "site": "std::fs::create_dir(&cur)?;"
@@ -2391,14 +2087,6 @@
       "function": "create_link",
       "kind": "fs_write",
       "site": "std::os::windows::fs::symlink_file(src, dst)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "probe_binary_major",
-      "kind": "spawn",
-      "site": "let out = Command::new(&path)"
     },
     {
       "count": 1,
@@ -2443,94 +2131,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "windows_same_refs_volume",
-      "kind": "spawn",
-      "site": "let out = Command::new(\"fsutil\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "worktree_has_manifest_or_lockfile_diff",
-      "kind": "spawn",
-      "site": "let mut diff = git.cmd(worktree_path).args(["
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/deps.rs",
-      "function": "worktree_has_manifest_or_lockfile_diff",
-      "kind": "spawn",
-      "site": "let mut status = git.cmd(worktree_path).args(["
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "blob_sizes",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "file_hunks",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/diff.rs",
-      "function": "raw_entries",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "digest_base",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "digest_base",
-      "kind": "spawn",
-      "site": "let blob = git.cmd(checkout).args([\"cat-file\", \"blob\", oid]).run()?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "git_dirs",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "hooks_dir",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hook_setup.rs",
-      "function": "list",
-      "kind": "spawn",
-      "site": "let out = git.cmd(checkout).args(args).run()?;"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-git/src/hygiene.rs",
       "function": "apply",
       "kind": "fs_write",
@@ -2551,46 +2151,6 @@
       "function": "apply",
       "kind": "fs_write",
       "site": "std::fs::write(&tmp, text.as_bytes())?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hygiene.rs",
-      "function": "cmd",
-      "kind": "spawn",
-      "site": "git.cmd(repo).env(\"GIT_LITERAL_PATHSPECS\", \"1\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/hygiene.rs",
-      "function": "propose",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "head_branch",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "initial_branch",
-      "kind": "spawn",
-      "site": ".cmd(folder)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/init.rs",
-      "function": "isolated",
-      "kind": "spawn",
-      "site": "git.cmd(cwd)"
     },
     {
       "count": 1,
@@ -2641,30 +2201,6 @@
       "site": "std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "capture_with",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "git_path",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/observe.rs",
-      "function": "new_commits",
-      "kind": "spawn",
-      "site": ".cmd(&self.root)"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/registry.rs",
@@ -2687,38 +2223,6 @@
       "function": "save",
       "kind": "fs_write",
       "site": "let mut f = std::fs::File::create(&tmp)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "dirs",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "filters_off",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_guard.rs",
-      "function": "own_settings",
-      "kind": "spawn",
-      "site": ".cmd(checkout)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/repo_lock.rs",
-      "function": "discover",
-      "kind": "spawn",
-      "site": ".cmd(&canonical)"
     },
     {
       "count": 1,
@@ -2753,108 +2257,12 @@
       "site": "let _ = std::fs::remove_file(tmp.with_extension(\"lock\"));"
     },
     {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/restore.rs",
-      "function": "restore",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "build",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(&self.git.binary);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "configured_identity",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "has_identity",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "head",
-      "kind": "spawn",
-      "site": ".cmd(worktree)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "is_ancestor",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "kill_tree",
-      "kind": "spawn",
-      "site": "let _ = Command::new(\"taskkill\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "ref_exists",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "resolve_commit",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/runner.rs",
-      "function": "with_binary",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(&binary);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "hook_path",
-      "kind": "spawn",
-      "site": ".cmd(top)"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/secret_hook.rs",
       "function": "install_for",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "install_for",
-      "kind": "spawn",
-      "site": ".cmd(&top)"
     },
     {
       "count": 1,
@@ -2932,14 +2340,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/secret_hook.rs",
-      "function": "staged_secret_names",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(git)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/secret_hook.rs",
       "function": "write_new",
       "kind": "fs_write",
       "site": "let mut options = std::fs::OpenOptions::new();"
@@ -2964,22 +2364,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/setup.rs",
-      "function": "shell",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(\"/bin/sh\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/setup.rs",
-      "function": "shell",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(\"cmd\");"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/setup.rs",
       "function": "spawn_deps_install",
       "kind": "fs_write",
       "site": "let log = std::fs::OpenOptions::new()"
@@ -2991,14 +2375,6 @@
       "function": "spawn_deps_install",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/setup.rs",
-      "function": "spawn_deps_install",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(&resolved);"
     },
     {
       "count": 1,
@@ -3019,110 +2395,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "ensure_on_branch",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "fetch_remote_branch",
-      "kind": "spawn",
-      "site": "git.cmd(wt)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "materialize_commit",
-      "kind": "spawn",
-      "site": "git.cmd(wt)"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "remote_for_branch",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "resolve_oid",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "resolve_tree",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "sync_branch",
-      "kind": "spawn",
-      "site": ".cmd(wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "sync_branch",
-      "kind": "spawn",
-      "site": "git.cmd(wt).args([\"merge\", \"--abort\"]).run()?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/sync.rs",
-      "function": "sync_branch",
-      "kind": "spawn",
-      "site": "let mut cmd = git.cmd(wt);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "ahead_behind",
-      "kind": "spawn",
-      "site": ".cmd(worktree)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "branch_pushed",
-      "kind": "spawn",
-      "site": ".cmd(&rec.repo_common_dir)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "commit_child",
-      "kind": "spawn",
-      "site": "git.cmd(child).args([\"add\", \"-A\", \"--\", \".\"]).run()?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "commit_child",
-      "kind": "spawn",
-      "site": "let _ = git.cmd(child).args(args).run();"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "create_checkout",
       "kind": "fs_write",
@@ -3137,212 +2409,12 @@
       "site": "std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;"
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "create_checkout",
-      "kind": "spawn",
-      "site": ".cmd(&repo.toplevel)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "create_checkout",
-      "kind": "spawn",
-      "site": "let mut cmd = self.git.cmd(&repo.toplevel).args(["
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "ensure_head_is_held",
-      "kind": "spawn",
-      "site": ".cmd(&rec.repo_common_dir)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "ensure_head_is_held",
-      "kind": "spawn",
-      "site": ".cmd(&rec.worktree_path)"
-    },
-    {
-      "count": 5,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "fast_forward_root",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "fetch_origin_default",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "fetch_origin_default",
-      "kind": "spawn",
-      "site": "let remotes = self.git.cmd(repo).arg(\"remote\").run().ok()?.text();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "git_worktrees",
-      "kind": "spawn",
-      "site": ".cmd(repo_dir)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "in_the_way",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "is_dirty",
-      "kind": "spawn",
-      "site": ".cmd(worktree)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "land",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "merge_back",
-      "kind": "spawn",
-      "site": ".cmd(child)"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "merge_back",
-      "kind": "spawn",
-      "site": ".cmd(parent)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "merge_back",
-      "kind": "spawn",
-      "site": ".cmd(path)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "merge_back",
-      "kind": "spawn",
-      "site": "pg.cmd(parent).args([\"merge\", \"--abort\"]).run()?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "paused_on",
-      "kind": "spawn",
-      "site": ".cmd(path)"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "prune_merged",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "refresh_detached_from_origin",
-      "kind": "spawn",
-      "site": ".cmd(&rec.worktree_path)"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/worktrees.rs",
       "function": "remove_inner",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(self.setup_log_path(&rec.worktree_id));"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "remove_inner",
-      "kind": "spawn",
-      "site": ".cmd(&rec.repo_common_dir)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "remove_inner",
-      "kind": "spawn",
-      "site": ".cmd(&rec.worktree_path)"
-    },
-    {
-      "count": 5,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "remove_inner",
-      "kind": "spawn",
-      "site": ".cmd(repo_dir)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "remove_inner",
-      "kind": "spawn",
-      "site": "let mut cmd = self.git.cmd(repo_dir).args([\"worktree\", \"remove\"]);"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "resume_archived",
-      "kind": "spawn",
-      "site": ".cmd(&rec.repo_common_dir)"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "resume_archived",
-      "kind": "spawn",
-      "site": ".cmd(&rec.worktree_path)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/worktrees.rs",
-      "function": "resume_archived",
-      "kind": "spawn",
-      "site": "let add = self.git.cmd(&rec.repo_common_dir).args(["
     },
     {
       "count": 1,
@@ -4151,14 +3223,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-providers/src/detect.rs",
-      "function": "build_command_no_window",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(resolved);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-providers/src/drivers/acp.rs",
       "function": "antigravity_launch_env",
       "kind": "fs_write",
@@ -4395,30 +3459,6 @@
       "function": "write_manifest",
       "kind": "fs_write",
       "site": "let _ = std::fs::write(gemini_home.join(MANIFEST), text);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/claude.rs",
-      "function": "spawn_peer",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(resolved);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/codex.rs",
-      "function": "launch",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(resolved);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
-      "function": "connect",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(resolved);"
     },
     {
       "count": 1,
@@ -4767,38 +3807,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "cwd_of_lsof",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(LSOF_PATH);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "exe_of_lsof",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(LSOF_PATH);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "process_info_ps",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(PS_PATH);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/run_ports/lsof_fallback.rs",
-      "function": "snapshot",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(LSOF_PATH);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "drop",
       "kind": "fs_write",
@@ -4848,30 +3856,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "exec_mcp_bypass",
-      "kind": "spawn",
-      "site": "let mut cmd = std::process::Command::new(&bypass.program);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "group_has_other_member",
-      "kind": "spawn",
-      "site": "let Ok(child) = std::process::Command::new(\"/bin/ps\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "group_owned_by_uid",
-      "kind": "spawn",
-      "site": "let Ok(out) = std::process::Command::new(\"/bin/ps\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "open_failure_marker",
       "kind": "fs_write",
       "site": "let mut opts = std::fs::OpenOptions::new();"
@@ -4907,14 +3891,6 @@
       "function": "prepare_launcher",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&seen_marker);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "process_identity",
-      "kind": "spawn",
-      "site": "let Ok(out) = std::process::Command::new(\"/bin/ps\")"
     },
     {
       "count": 5,
@@ -4974,39 +3950,9 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/shell_git_guard.rs",
-      "function": "check_write",
-      "kind": "spawn",
-      "site": ".cmd(dir)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sign_ins.rs",
-      "function": "macos_item_exists",
-      "kind": "spawn",
-      "site": "let Ok(mut child) = Command::new(\"/usr/bin/security\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-pty/src/process.rs",
-      "function": "process_table",
-      "kind": "spawn",
-      "site": "let Ok(out) = Command::new(\"ps\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-pty/src/process.rs",
-      "function": "terminate_tree",
-      "kind": "spawn",
-      "site": "let _ = Command::new(\"taskkill\")"
-    },
-    {
-      "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-pty/src/terminal.rs",
       "function": "spawn_with",
       "kind": "spawn",
@@ -5014,27 +3960,13 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/linux/mod.rs",
-      "function": "wrap",
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-pty/src/terminal.rs",
+      "function": "spawn_with",
       "kind": "spawn",
-      "site": "let mut cmd = Command::new(&probe_path);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/linux/mod.rs",
-      "function": "wrap",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(bwrap);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/macos.rs",
-      "function": "wrap",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(&self.tool);"
+      "site": "let mut cmd = portable_pty::CommandBuilder::from_argv("
     },
     {
       "count": 1,
@@ -5059,22 +3991,6 @@
       "function": "can_create",
       "kind": "fs_write",
       "site": "match std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/probe.rs",
-      "function": "start",
-      "kind": "spawn",
-      "site": "let _err = std::process::Command::new(program).args(args).exec();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/probe.rs",
-      "function": "start",
-      "kind": "spawn",
-      "site": "let mut command = std::process::Command::new(program);"
     },
     {
       "count": 1,
@@ -5187,14 +4103,6 @@
       "function": "revoke_run",
       "kind": "fs_write",
       "site": "Ok(m) if m.is_dir() && !is_reparse(&m) => failed |= std::fs::remove_dir_all(&zone).is_err(),"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-sandbox/src/windows/mod.rs",
-      "function": "wrap",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(probe.program());"
     },
     {
       "count": 1,
@@ -5501,14 +4409,6 @@
       "function": "restrict_file",
       "kind": "fs_write",
       "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-saqr/src/util.rs",
-      "function": "read_computer_name",
-      "kind": "spawn",
-      "site": "if let Some(n) = std::process::Command::new(\"/usr/sbin/scutil\")"
     },
     {
       "count": 1,
@@ -5937,24 +4837,6 @@
     {
       "count": 1,
       "events": [
-        "THREAD.WORKSPACE.READY"
-      ],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "checkout",
-      "kind": "spawn",
-      "site": ".cmd(std::path::Path::new(&repo))"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "checkout_blocker",
-      "kind": "spawn",
-      "site": ".cmd(path)"
-    },
-    {
-      "count": 1,
-      "events": [
         "SUBTHREAD.SPAWN.RECORDED",
         "THREAD.CREATE.COMMITTED",
         "THREAD.DELEGATION.ADMITTED"
@@ -6013,14 +4895,6 @@
       "function": "thread_panel",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/delegation.rs",
-      "function": "without_git",
-      "kind": "spawn",
-      "site": ".cmd(path)"
     },
     {
       "count": 1,
@@ -6366,14 +5240,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/tree.rs",
-      "function": "merge_workspace",
-      "kind": "spawn",
-      "site": ".cmd(&rec.worktree_path)"
-    },
-    {
-      "count": 1,
       "events": [
         "THREAD.RESUME.BLOCKED"
       ],
@@ -6485,46 +5351,6 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/check_pin.rs",
-      "function": "at_commit",
-      "kind": "spawn",
-      "site": ".cmd(cwd)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/check_pin.rs",
-      "function": "at_commit",
-      "kind": "spawn",
-      "site": "git.cmd(cwd)"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "base_evidence",
-      "kind": "spawn",
-      "site": ".cmd(&tmp.path)"
-    },
-    {
-      "count": 5,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "base_evidence",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "base_evidence",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
-    },
-    {
       "count": 2,
       "events": [
         "(event via helper)"
@@ -6538,73 +5364,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "completion",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "create",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "create",
-      "kind": "spawn",
-      "site": "let _ = git.cmd(repo).args([\"worktree\", \"prune\"]).run();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
       "function": "drop",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_dir_all(&self.path);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "drop",
-      "kind": "spawn",
-      "site": ".cmd(self.repo)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "gate_plan",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "gate_plan",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "moved_base",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "premerge_check_for",
-      "kind": "spawn",
-      "site": ".cmd(&tmp.path)"
     },
     {
       "count": 1,
@@ -6631,14 +5393,6 @@
       "function": "retract_turn_input",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/completion.rs",
-      "function": "standalone_tests",
-      "kind": "spawn",
-      "site": ".cmd(folder)"
     },
     {
       "count": 1,
@@ -6836,14 +5590,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "capture_working_tree",
-      "kind": "spawn",
-      "site": "let command = |args: &[&str]| git.cmd(root).args(SAFE_LIVE_GIT).args(&filters).args(args);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "clear_readonly",
       "kind": "fs_write",
       "site": "let _ = std::fs::set_permissions(path, permissions);"
@@ -6852,41 +5598,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "control_plane",
-      "kind": "spawn",
-      "site": ".cmd(&repo.toplevel)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
       "function": "create_symlink",
       "kind": "fs_write",
       "site": "std::os::unix::fs::symlink(target, path).is_ok()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "discover",
-      "kind": "spawn",
-      "site": ".cmd(&identity.toplevel)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "filters_off",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "isolated",
-      "kind": "spawn",
-      "site": "git.cmd(dir)"
     },
     {
       "count": 1,
@@ -6935,14 +5649,6 @@
       "function": "write_entry",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(path.parent()?).ok()?;"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/design_snapshot.rs",
-      "function": "write_tree",
-      "kind": "spawn",
-      "site": ".cmd(live)"
     },
     {
       "count": 1,
@@ -6997,17 +5703,6 @@
     {
       "count": 1,
       "events": [
-        "DEVRUN.AGENT.UNAVAILABLE",
-        "IMPLEMENT.DEPS.FAILED"
-      ],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "devrun_run_stage",
-      "kind": "spawn",
-      "site": ".cmd(&root)"
-    },
-    {
-      "count": 1,
-      "events": [
         "DEVRUN.RUN.ANSWERED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
@@ -7024,16 +5719,6 @@
       "function": "devruns_retry",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [
-        "(event via helper)"
-      ],
-      "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "measure_coding",
-      "kind": "spawn",
-      "site": "g.cmd(root)"
     },
     {
       "count": 1,
@@ -7092,14 +5777,6 @@
       "site": "conn.execute("
     },
     {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/test_report.rs",
-      "function": "is_tracked_in_git",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/devruns/test_report.rs",
@@ -7138,30 +5815,6 @@
       "function": "write_atomic_non_unix",
       "kind": "fs_write",
       "site": "let mut file = std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/trusted.rs",
-      "function": "diff_against",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/trusted.rs",
-      "function": "diff_against",
-      "kind": "spawn",
-      "site": "git.cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/devruns/trusted.rs",
-      "function": "dirty_files",
-      "kind": "spawn",
-      "site": ".cmd(root)"
     },
     {
       "count": 3,
@@ -7250,14 +5903,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "cloud_commit",
-      "kind": "spawn",
-      "site": ".cmd(&root)"
-    },
-    {
-      "count": 1,
       "events": [
         "WORKFLOW.PREMERGE.CHECKED"
       ],
@@ -7265,22 +5910,6 @@
       "function": "cloud_deliver",
       "kind": "durable_state",
       "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "cloud_worktree",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "diff_settle_document",
-      "kind": "spawn",
-      "site": ".cmd(&root)"
     },
     {
       "count": 1,
@@ -7523,42 +6152,6 @@
     },
     {
       "count": 1,
-      "events": [
-        "IMPLEMENT.AGENT.FAILED",
-        "IMPLEMENT.BOUNDARY.VIOLATION",
-        "IMPLEMENT.DEPS.DECLINED",
-        "IMPLEMENT.DEPS.FAILED",
-        "IMPLEMENT.DEPS.PENDING",
-        "IMPLEMENT.GIT.FAILED",
-        "IMPLEMENT.REPO.MISSING",
-        "IMPLEMENT.WORKSPACE.UNAVAILABLE",
-        "WORKFLOW.WORKTREE.CREATED"
-      ],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "run_implement",
-      "kind": "spawn",
-      "site": ".cmd(&repo_path)"
-    },
-    {
-      "count": 2,
-      "events": [
-        "IMPLEMENT.AGENT.FAILED",
-        "IMPLEMENT.BOUNDARY.VIOLATION",
-        "IMPLEMENT.DEPS.DECLINED",
-        "IMPLEMENT.DEPS.FAILED",
-        "IMPLEMENT.DEPS.PENDING",
-        "IMPLEMENT.GIT.FAILED",
-        "IMPLEMENT.REPO.MISSING",
-        "IMPLEMENT.WORKSPACE.UNAVAILABLE",
-        "WORKFLOW.WORKTREE.CREATED"
-      ],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "run_implement",
-      "kind": "spawn",
-      "site": ".cmd(&root)"
-    },
-    {
-      "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "save_stage_state",
@@ -7626,14 +6219,6 @@
       "function": "wait_for_limits",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "without_git",
-      "kind": "spawn",
-      "site": "git.cmd(repo)"
     },
     {
       "count": 2,
@@ -7816,16 +6401,6 @@
       "function": "project_clone_tool",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(parent).map_err(|e| {"
-    },
-    {
-      "count": 1,
-      "events": [
-        "ORC.PROJECT.CLONED"
-      ],
-      "file": "crates/tamma-workflows/src/handoff.rs",
-      "function": "project_clone_tool",
-      "kind": "spawn",
-      "site": ".cmd(parent)"
     },
     {
       "count": 1,
@@ -8433,14 +7008,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-workflows/src/ports.rs",
-      "function": "run_cancellable",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(&program);"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-workflows/src/repo_hygiene.rs",
       "function": "hygiene_apply",
       "kind": "durable_state",
@@ -8974,25 +7541,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/visual_verify.rs",
-      "function": "start_preview_command_with_timeout",
-      "kind": "spawn",
-      "site": "let mut cmd = Command::new(program);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/visual_verify.rs",
       "function": "start_static_server",
       "kind": "network",
       "site": "let listener = TcpListener::bind(\"127.0.0.1:0\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-workflows/src/visual_verify.rs",
-      "function": "terminate_group",
-      "kind": "spawn",
-      "site": "let _ = Command::new(\"taskkill\")"
     },
     {
       "count": 1,
@@ -9067,38 +7618,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tammad/src/brain_exec.rs",
-      "function": "head_oid",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/brain_exec.rs",
-      "function": "review_diff",
-      "kind": "spawn",
-      "site": ".cmd(root)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/github_host.rs",
-      "function": "origin",
-      "kind": "spawn",
-      "site": ".cmd(folder)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/handoff_host.rs",
-      "function": "base_or_head",
-      "kind": "spawn",
-      "site": "let known = std::process::Command::new(\"git\")"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tammad/src/ipc/gateway/mod.rs",
       "function": "<module>",
       "kind": "network",
@@ -9155,14 +7674,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tammad/src/ipc/governance.rs",
-      "function": "ps_parents",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(program)"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tammad/src/ipc/native.rs",
       "function": "mint",
       "kind": "fs_write",
@@ -9183,22 +7694,6 @@
       "function": "mint",
       "kind": "fs_write",
       "site": "std::fs::create_dir_all(dir)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/native.rs",
-      "function": "peer_executable",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(\"lsof\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/native.rs",
-      "function": "peer_tampered",
-      "kind": "spawn",
-      "site": "let Ok(out) = std::process::Command::new(\"ps\")"
     },
     {
       "count": 1,
@@ -9322,14 +7817,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/storage/sections.rs",
-      "function": "checkpoint_bytes",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
       "events": [
         "(event via helper)"
       ],
@@ -9367,54 +7854,6 @@
       "function": "truncate_log",
       "kind": "fs_write",
       "site": "let file = std::fs::OpenOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/telemetry.rs",
-      "function": "sample_rss",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(\"ps\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/telemetry.rs",
-      "function": "sample_rss",
-      "kind": "spawn",
-      "site": "let out = std::process::Command::new(\"tasklist\")"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "github_binding",
-      "kind": "spawn",
-      "site": "let remotes = git.cmd(repo).arg(\"remote\").run().map_err(git_error)?.text();"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "perform",
-      "kind": "spawn",
-      "site": ".cmd(&wt)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_forge.rs",
-      "function": "skip",
-      "kind": "spawn",
-      "site": ".cmd(repo)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/workflow_issues.rs",
-      "function": "project_repo",
-      "kind": "spawn",
-      "site": ".cmd(root)"
     }
   ],
   "version": 2

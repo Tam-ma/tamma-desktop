@@ -1,5 +1,6 @@
 //! `requirements.*` over IPC: a work start waits on its requirements questions, Tamma Desktop
 //! answers them, a client without the person's session cannot, and cancel ends the run.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -2,6 +2,7 @@
 //! (project override in Tamma's state → user folder → built-in action → `_system` → error),
 //! repository files ignored, rendering, the stage map, and the Settings → Agents → Prompts
 //! methods.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
