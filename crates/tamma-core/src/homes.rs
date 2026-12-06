@@ -709,6 +709,11 @@ fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)])) 
 /// Calls `visit` with the text of every decoded reading of `text` (each one [`for_each_reading`]
 /// visits after the text as written), so a caller reads escapes with the same decoder.
 pub fn for_each_decoded(text: &str, mut visit: impl FnMut(&str)) {
+    // Every decoding layer starts at one of these characters, so text without them has no
+    // decoded reading; callers ask this of every word, so it returns before building one.
+    if !text.contains(['%', '\\', '\'', '`']) {
+        return;
+    }
     let mut first = true;
     for_each_reading(text, |reading| {
         if !std::mem::take(&mut first) {

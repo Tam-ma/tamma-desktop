@@ -161,9 +161,18 @@ impl LocalPaths {
         // of the window is replaced by a decoded reading of its own, not yet rewritten: the last
         // that has a path to rewrite by itself, or else its last.
         let pieces: Vec<&str> = written.split_inclusive(char::is_whitespace).collect();
-        let readings: Vec<Option<String>> = pieces
+        // Each word's reading, and whether it has a path to rewrite by itself. A route the
+        // first pass kept stays as written: it names no person in any reading.
+        let mut offset = 0;
+        let readings: Vec<Option<(String, bool)>> = pieces
             .iter()
             .map(|piece| {
+                let before = &written[..offset];
+                offset += piece.len();
+                let word = piece.trim_end();
+                if absolute_path_len(word).is_some_and(|n| is_route(before, &word[..n])) {
+                    return None;
+                }
                 let (mut last, mut rewritten) = (None, None);
                 tamma_core::homes::for_each_decoded(piece.trim_end(), |r| {
                     if self.scrub_plain(r) != r {
@@ -171,17 +180,21 @@ impl LocalPaths {
                     }
                     last = Some(r.to_owned());
                 });
-                rewritten.or(last)
+                rewritten.map(|r| (r, true)).or(last.map(|r| (r, false)))
             })
             .collect();
         let mut decode = vec![false; pieces.len()];
-        for i in (0..pieces.len()).filter(|&i| readings[i].is_some()) {
+        for (i, reading) in readings.iter().enumerate() {
+            let Some((_, alone)) = reading else { continue };
             let end = window_end(&pieces, i);
-            let window = pieces[i..end].concat();
-            let mut rewrites = false;
-            tamma_core::homes::for_each_decoded(window.trim_end(), |plain| {
-                rewrites |= self.scrub_plain(plain) != plain;
-            });
+            // A word that rewrites by itself marks its window without reading the window again.
+            let mut rewrites = *alone;
+            if !rewrites {
+                let window = pieces[i..end].concat();
+                tamma_core::homes::for_each_decoded(window.trim_end(), |plain| {
+                    rewrites |= self.scrub_plain(plain) != plain;
+                });
+            }
             if rewrites {
                 decode[i..end].fill(true);
             }
@@ -190,7 +203,7 @@ impl LocalPaths {
             .iter()
             .zip(readings.iter().zip(&decode))
             .map(|(piece, reading)| match reading {
-                (Some(r), true) => format!("{r}{}", &piece[piece.trim_end().len()..]),
+                (Some((r, _)), true) => format!("{r}{}", &piece[piece.trim_end().len()..]),
                 _ => (*piece).to_owned(),
             })
             .collect();
@@ -224,10 +237,9 @@ const HOME_SEGMENTS: &[&str] = &["users", "home", "homes", "root"];
 /// client (`POST /Volumes/Big/clients/acme`): it carries no home folder or user name, and a
 /// route cannot be told from it.
 fn is_route(before: &str, path: &str) -> bool {
-    let names_a_home = path
-        .split(['/', '\\'])
-        .any(|seg| HOME_SEGMENTS.iter().any(|h| seg.eq_ignore_ascii_case(h)));
-    if !path.starts_with('/') || names_a_home {
+    let mut decoded_names_a_person = false;
+    tamma_core::homes::for_each_decoded(path, |r| decoded_names_a_person |= names_a_person(r));
+    if !path.starts_with('/') || names_a_person(path) || decoded_names_a_person {
         return false;
     }
     let Some(before) = before.strip_suffix(' ') else {
@@ -241,6 +253,25 @@ fn is_route(before: &str, path: &str) -> bool {
             .is_none_or(|c| !c.is_alphanumeric())
     });
     starts_word
+}
+
+/// Whether a request path may name a person: a [`HOME_SEGMENTS`] segment, a backslash, a `//`
+/// (a share or another address), a `~name` or `~/`, or a drive path (`C:/`, `C:\`).
+fn names_a_person(path: &str) -> bool {
+    let b = path.as_bytes();
+    let home_segment = path
+        .split(['/', '\\'])
+        .any(|seg| is_home_segment(seg.as_bytes()));
+    let tilde = b.windows(2).any(|w| {
+        w[0] == b'~' && (w[1].is_ascii_alphabetic() || matches!(w[1], b'_' | b'/' | b'\\'))
+    });
+    let drive = (0..b.len().saturating_sub(2)).any(|i| {
+        b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && matches!(b[i + 2], b'/' | b'\\')
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+    });
+    home_segment || tilde || drive || path.contains('\\') || path.contains("//")
 }
 
 /// How many words after a path [`absolute_path_len`] reads for the rest of a folder name.
@@ -268,24 +299,24 @@ fn is_home_segment(seg: &[u8]) -> bool {
 }
 
 /// Whether `word` (the rest of a folder name, then more of a path), as written or in any decoded
-/// reading (`Disk/%55sers/<name>`), holds a [`HOME_SEGMENTS`] folder after its first segment,
-/// with a name after it. A word that starts a relative path of
-/// its own (`see /etc/hosts and src/users/list.rs`) cannot be told from the rest of a folder
-/// name (`/Volumes/Macintosh HD/Users/<name>`), so it is taken as one: privacy wins over exact
-/// wording, and the relative path is replaced with the absolute one.
-fn enters_a_home(word: &str) -> bool {
+/// reading (`Disk/%55sers/<name>`, `Zork%5Cdocs`), carries the path on: it holds a
+/// [`HOME_SEGMENTS`] folder after its first segment with a name after it or, after a drive,
+/// share or rooted path (`windows`), any separator after its first character. A word that
+/// starts a relative path of its own (`see /etc/hosts and src/users/list.rs`) cannot be told
+/// from the rest of a folder name (`/Volumes/Macintosh HD/Users/<name>`), so it is taken as
+/// one: privacy wins over exact wording, and the relative path is replaced with the absolute
+/// one. One decoding serves both checks.
+fn continues_the_path(word: &str, windows: bool) -> bool {
+    let carries = |w: &str| {
+        segments_enter_a_home(w) || (windows && w.find(['/', '\\']).is_some_and(|at| at > 0))
+    };
     let mut decoded = false;
-    tamma_core::homes::for_each_decoded(word, |r| decoded |= segments_enter_a_home(r));
-    segments_enter_a_home(word) || decoded
+    tamma_core::homes::for_each_decoded(word, |r| decoded |= carries(r));
+    carries(word) || decoded
 }
 
-/// Whether `word` has a separator after its first character: the rest of a folder or user
-/// name, then more of a path.
-fn goes_into_a_folder(word: &str) -> bool {
-    word.find(['/', '\\']).is_some_and(|at| at > 0)
-}
-
-/// [`enters_a_home`] for `word` as written.
+/// Whether `word` as written holds a [`HOME_SEGMENTS`] folder after its first segment, with a
+/// name after it.
 fn segments_enter_a_home(word: &str) -> bool {
     let mut segments = word.as_bytes().split(|b| matches!(b, b'/' | b'\\')).skip(1);
     let mut after_home = false;
@@ -429,7 +460,11 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
         }
         probe = start + len;
         let word = &rest[start..probe];
-        if enters_a_home(word) || (windows && goes_into_a_folder(word)) {
+        // A word that starts with a separator is a path of its own, with its own run-on.
+        if word.starts_with(['/', '\\']) {
+            break;
+        }
+        if continues_the_path(word, windows) {
             end = probe;
         }
     }
@@ -2273,6 +2308,7 @@ mod tests {
             "/a b ",
             "a%2F ",
             "~a ",
+            "%5C%5Cfs01%5Cp ",
         ];
         for unit in units {
             let text = unit.repeat(20_000);
@@ -2307,6 +2343,70 @@ mod tests {
         }
     }
 
+    /// The rest of a user name with a space in it, after a drive or share path, when the word
+    /// that carries it has only an encoded separator.
+    #[test]
+    fn a_name_whose_rest_has_only_an_encoded_separator_is_hidden_whole() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let cases = [
+            r"C:\Users%5Cprobeuser Zork%5Cx",
+            r"C:/Users%2Fprobeuser Zork%2Fx",
+            r"C:\Users%255Cprobeuser Zork%255Cx",
+            r"D:\\Users%5Cprobeuser Zork%5Cdocs",
+            r"(C:\x2fUsers\x2fprobeuser    Zork%2Fdocs",
+            r"\\fs01\probeuser Zork%5Cdocs",
+            r"\\fs01%5Cprobeuser Zork%5Cdocs",
+            r"\\?\UNC\fs01\probeuser Zork%5Cdocs",
+        ];
+        for case in cases {
+            for text in [case.to_owned(), format!("read {case} today")] {
+                let out = paths.scrub(&text);
+                assert!(
+                    !out.contains("probeuser") && !out.contains("Zork"),
+                    "{text} -> {out}"
+                );
+            }
+        }
+    }
+
+    /// A request's path is a route only when no reading of it holds a share, a `~name`, a
+    /// drive path or a backslash, and a route is kept as written, never decoded.
+    #[test]
+    fn a_route_whose_query_holds_a_home_or_a_share_is_not_a_route() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let cases = [
+            r"GET /api/files?path=\\fs01\probeuser\docs",
+            r"GET /x?p=~probeuser/docs",
+            r"GET /api?file=//fs01/probeuser",
+            r"GET /api/files?path=%5C%5Cfs01%5Cprobeuser%5Cdocs",
+            r"POST /%255Cfs01/probeuser/docs",
+            r"GET /api?file=C:/probeuser/docs",
+        ];
+        for case in cases {
+            let out = paths.scrub(case);
+            assert!(!out.contains("probeuser"), "{case} -> {out}");
+        }
+        assert_eq!(
+            paths.scrub("GET /api/v1/runs?q=a%20b returns 500"),
+            "GET /api/v1/runs?q=a%20b returns 500"
+        );
+    }
+
+    /// The run-on reads six words after a path: a home in the sixth is hidden, one in the seventh
+    /// is not read.
+    #[test]
+    fn the_run_on_stops_after_six_words() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let tail = ["Disk", "Users", "probeuser", "x"].join("/");
+        let six = format!("/Volumes/My w w w w w {tail}");
+        assert_eq!(paths.scrub(&six), OUTSIDE_PROJECT);
+        let seven = format!("/Volumes/My w w w w w w {tail}");
+        assert_eq!(
+            paths.scrub(&seven),
+            format!("{OUTSIDE_PROJECT} w w w w w w {tail}")
+        );
+    }
+
     /// Every reading a remote could take of each input hides the name: a share beside an escape
     /// in the same word, percent- and JSON-encoded shares, the reverse direction, and folder or
     /// user names with spaces in them.
@@ -2328,6 +2428,8 @@ mod tests {
             r"/Volumes/My Disk/%55sers/probeuser/x",
             r"\\fs01\probeuser Zork\docs",
             r"%5C%5Cfs01%5Cprobeuser Zork%5Cdocs",
+            // Several readings rewrite; only the last decodes every escape.
+            r"%2Fx,\x2fUsers\/probeuser/docs",
         ];
         for case in cases {
             for text in [case.to_owned(), format!("read {case} today")] {
@@ -2375,7 +2477,7 @@ mod tests {
             assert!(out.ends_with(&format!("{OUTSIDE_PROJECT} today")), "{out}");
         }
         // A relative path into a `users` folder after an absolute path cannot be told from the
-        // rest of a folder name, so it goes with it (see `enters_a_home`).
+        // rest of a folder name, so it goes with it (see `continues_the_path`).
         assert_eq!(
             paths.scrub("see /etc/hosts and src/users/list.rs now"),
             format!("see {OUTSIDE_PROJECT} now")
