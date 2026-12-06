@@ -245,8 +245,6 @@ fn tokens(command: &str) -> Vec<Token> {
         /// Delimiters whose bodies start after the current line, whether tabs are dropped, and
         /// whether the delimiter was quoted.
         heredocs: Vec<(String, bool, bool)>,
-        /// The word holds `$'…'` or `$"…"`, whose quotes the shell removes with the `$`.
-        dollar_quoted: bool,
         /// A `\` before a CRLF came earlier: no word from here on is shown.
         hidden: bool,
     }
@@ -258,8 +256,10 @@ fn tokens(command: &str) -> Vec<Token> {
                     // A delimiter holding a backslash ends at a line the shell decides by
                     // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`), and one
                     // written `$'EOF'` at a line the word here doesn't spell: neither can be
-                    // told here, so the body runs to the end of the input (fail closed).
-                    let delim = if text.contains('\\') || self.dollar_quoted {
+                    // told here, so the body runs to the end of the input (fail closed). Any
+                    // other `$` too (`<<$EOF` ends at `$EOF`, and the shell runs the line after
+                    // it, which may be what the body was meant to hold).
+                    let delim = if text.contains(['\\', '$']) {
                         UNMATCHED_DELIMITER.into()
                     } else {
                         text.clone()
@@ -277,7 +277,6 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             self.quoted = false;
             self.in_word = false;
-            self.dollar_quoted = false;
         }
     }
     let chars: Vec<char> = command.chars().collect();
@@ -288,7 +287,6 @@ fn tokens(command: &str) -> Vec<Token> {
         in_word: false,
         want_delim: None,
         heredocs: Vec::new(),
-        dollar_quoted: false,
         hidden: false,
     };
     let mut i = 0;
@@ -310,7 +308,6 @@ fn tokens(command: &str) -> Vec<Token> {
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 w.in_word = true;
                 w.quoted = true;
-                w.dollar_quoted = true;
                 let close = chars[i + 2..]
                     .iter()
                     .position(|x| matches!(x, '\'' | '\\'))
@@ -322,7 +319,6 @@ fn tokens(command: &str) -> Vec<Token> {
                 i = close;
             }
             '"' => {
-                w.dollar_quoted |= w.word.ends_with('$');
                 w.in_word = true;
                 w.quoted = true;
                 i += 1;
@@ -2077,6 +2073,9 @@ mod tests {
                 "cat < <arg> ; < <arg> ; <arg> ; <arg> ; <arg> <arg>",
             ),
             (format!("ls a\\\r{pw} && ls src"), "ls <arg> && ls src"),
+            // A delimiter holding a `$` has no end either: `<<$EOF` ends at `$EOF` in the shell,
+            // which then runs the next line.
+            (format!("cat <<$EOF\n$EOF\n{pw}"), "cat << <arg>"),
             // An unquoted delimiter's body line ending in an odd run of `\` joins the next, so
             // that next line doesn't end the body; a later delimiter line does, and the
             // command after it is shown.
