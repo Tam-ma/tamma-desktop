@@ -632,8 +632,58 @@ impl Wire for StreamJsonWire {
     }
 }
 
+/// Claude Code's own tools, by the names `can_use_tool` asks with (an MCP tool is
+/// `mcp__<server>__<tool>`). Each maps to an action ([`crate::tool_actions`]); a test holds
+/// every one to that.
+#[cfg(test)]
+pub(crate) const CLAUDE_TOOLS: &[&str] = &[
+    "Agent",
+    "AskUserQuestion",
+    "Bash",
+    "BashOutput",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "Edit",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "Glob",
+    "Grep",
+    "KillBash",
+    "KillShell",
+    "LS",
+    "LSP",
+    "ListMcpResourcesTool",
+    "Monitor",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookRead",
+    "Read",
+    "ReadMcpResourceTool",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+    "SendMessage",
+    "Skill",
+    "SlashCommand",
+    "Task",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskOutput",
+    "TaskStop",
+    "TaskUpdate",
+    "TodoWrite",
+    "ToolSearch",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+];
+
 /// `AskUserQuestion` is surfaced as a question first; the answer still flows through approval.
 fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
+    crate::tool_actions::log_if_unknown("claudeAgent", &approval);
     if approval.tool_name == "AskUserQuestion" {
         out.push(Inbound::Event(TurnEvent::UserQuestionRequested(
             UserQuestionRequest {

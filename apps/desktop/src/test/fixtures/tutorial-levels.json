@@ -229,6 +229,12 @@
       "locked": false
     },
     {
+      "about": "Stop a background command or task this run started.",
+      "id": "process.stop.own",
+      "level": 25,
+      "locked": false
+    },
+    {
       "about": "Stash or pop local changes.",
       "id": "git.stash",
       "level": 25,

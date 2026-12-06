@@ -400,6 +400,22 @@ struct AcpTurn {
     streamed_reported: crate::driver::UsageReported,
 }
 
+/// What a permission request's tool call is given: its raw input, plus the tool call's
+/// `locations` (the files it touches), so a read or edit is judged by its path.
+fn acp_tool_input(tool: &Value) -> Value {
+    match tool.get("rawInput") {
+        Some(Value::Object(raw)) => {
+            let mut raw = raw.clone();
+            if let Some(locations) = tool.get("locations").filter(|l| l.is_array()) {
+                raw.entry("locations").or_insert_with(|| locations.clone());
+            }
+            Value::Object(raw)
+        }
+        Some(other) => other.clone(),
+        None => tool.clone(),
+    }
+}
+
 impl AcpTurn {
     fn on_update(&mut self, params: &Value, exec: &TurnExecutionContext) {
         if str_at(params, "sessionId").is_some_and(|s| s != self.session_id) {
@@ -429,10 +445,10 @@ impl AcpTurn {
                 if kind == "tool_call" && self.started.insert(id.clone()) {
                     exec.sink.on_event(TurnEvent::ToolCallStarted {
                         call_id: id.clone(),
-                        name: str_at(update, "title")
-                            .or_else(|| str_at(update, "kind"))
-                            .unwrap_or("tool")
-                            .to_owned(),
+                        name: crate::tool_actions::acp_tool_name(
+                            str_at(update, "kind"),
+                            str_at(update, "title"),
+                        ),
                         input: update.get("rawInput").cloned().unwrap_or(Value::Null),
                     });
                 }
@@ -910,18 +926,17 @@ impl AcpDriver {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     },
-                    tool_name: str_at(tool, "title")
-                        .or_else(|| str_at(tool, "kind"))
-                        .unwrap_or("tool")
-                        .to_owned(),
-                    input: tool
-                        .get("rawInput")
-                        .cloned()
-                        .unwrap_or_else(|| tool.clone()),
+                    // Mapped by the protocol's tool kind, never by the free-text title.
+                    tool_name: crate::tool_actions::acp_tool_name(
+                        str_at(tool, "kind"),
+                        str_at(tool, "title"),
+                    ),
+                    input: acp_tool_input(tool),
                     tool_use_id: str_at(tool, "toolCallId").map(str::to_owned),
                     // Native option ids survive normalization: they are the only valid replies.
                     suggestions: Some(options.clone()),
                 };
+                crate::tool_actions::log_if_unknown(&self.kind.to_string(), &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
                 let foreign = str_at(params, "sessionId").is_some_and(|s| s != st.session_id);

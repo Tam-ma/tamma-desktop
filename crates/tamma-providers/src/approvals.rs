@@ -1,6 +1,7 @@
 //! Narrow approval rules for a daemon-owned project turn.
 use crate::driver::{ApprovalDecision, ApprovalRequest};
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
+use crate::tool_actions::ToolAction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -234,6 +235,12 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> DecisionRequest {
+        // Every driver's tool names one of the shapes below, or an action of its own.
+        let action = crate::tool_actions::resolve(req);
+        let req: &ApprovalRequest = match &action {
+            ToolAction::Request(r) => r,
+            ToolAction::Fixed(_) | ToolAction::Unseen(_) | ToolAction::Unknown => req,
+        };
         let matrix = shipped_matrix();
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let validated_cwd = canonical_root
@@ -426,8 +433,8 @@ impl ReadPolicy {
             }
             // A search in scope reads its folder and every candidate its pattern can reach:
             // check starting path (raw + canonical), glob/pattern target, and directory contents
-            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it stays
-            // an unknown tool (a person decides).
+            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it is the
+            // next arm's outside read.
             "Grep" | "Glob"
                 if !missing_mounted_scratch
                     && self.scope_kind(root, eff_req) == ScopeKind::ReadOnly =>
@@ -530,6 +537,47 @@ impl ReadPolicy {
                     );
                 }
                 (entry, abs)
+            }
+            // A search from a folder, or with a pattern, outside what the turn may read: an
+            // outside read (or the stricter rule its folder or pattern matches, such as a
+            // secrets folder), and a person decides.
+            "Grep" | "Glob" => {
+                let outside = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::ActionId {
+                        id: "fs.read.outside".into(),
+                    },
+                );
+                let cls = if missing_mounted_scratch {
+                    outside
+                } else {
+                    let from = eff_req.input["path"].as_str().unwrap_or(".");
+                    let pat_key = if req.tool_name == "Glob" {
+                        "pattern"
+                    } else {
+                        "glob"
+                    };
+                    let mut targets = vec![from.to_owned()];
+                    if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                    }
+                    targets.iter().fold(outside, |cls, path| {
+                        let read = classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Read { path: path.clone() },
+                        );
+                        stricter_classification(cls, read)
+                    })
+                };
+                let mut abs = AbstractContext::from_classification(&cls);
+                abs.traits.insert(ActionTrait::OutOfScope);
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                        .with_out_of_scope(true),
+                    abs,
+                )
             }
             "Edit" | "Write" | "MultiEdit" => {
                 let (mut cls, protected_dep) = if missing_mounted_scratch {
@@ -811,13 +859,41 @@ impl ReadPolicy {
                     abs,
                 )
             }
-            _ => {
-                let mut abs =
-                    AbstractContext::new("tool:unknown", ActionCategory::Other, ALWAYS_HUMAN);
-                abs.traits.insert(ActionTrait::UnknownAction);
-                abs.traits.insert(ActionTrait::AlwaysHuman);
-                (ActionEntry::unknown("tool:unknown", "Run tool"), abs)
-            }
+            _ => match action {
+                // A tool that is one action whatever it is given.
+                ToolAction::Fixed(id) => {
+                    let cls =
+                        classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
+                    let abs = AbstractContext::from_classification(&cls);
+                    (
+                        ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                        abs,
+                    )
+                }
+                // A tool whose path or command the request does not show: no rule can place
+                // it, so a person decides, at the strictest action it could be.
+                ToolAction::Unseen(id) => {
+                    let cls =
+                        classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
+                    let mut abs = AbstractContext::from_classification(&cls);
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                    let entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                        .with_out_of_scope(true)
+                        .with_force_human(
+                            true,
+                            Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                        );
+                    (entry, abs)
+                }
+                // Every request shape has its own arm above.
+                ToolAction::Request(_) | ToolAction::Unknown => {
+                    let mut abs =
+                        AbstractContext::new("tool:unknown", ActionCategory::Other, ALWAYS_HUMAN);
+                    abs.traits.insert(ActionTrait::UnknownAction);
+                    abs.traits.insert(ActionTrait::AlwaysHuman);
+                    (ActionEntry::unknown("tool:unknown", "Run tool"), abs)
+                }
+            },
         };
 
         // B11: past the project's monthly spend limit a paid action is `spend.over_limit`.
@@ -917,6 +993,7 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
             .as_ref()
@@ -953,6 +1030,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<ActionEntry> {
+        let req = &*crate::tool_actions::canonical(req);
         let key = self.own_scope.as_ref()?.outside_write(root, req)?;
         Some(crate::own_scope::refusal(key))
     }
@@ -978,6 +1056,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Vec<tamma_decide::netscan::NetPart> {
+        let req = &*crate::tool_actions::canonical(req);
         if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
             return Vec::new();
         }
@@ -1025,6 +1104,7 @@ impl ReadPolicy {
     /// A refusal, a changed pinned check and anything that must ask a person (ACTION.MISSING,
     /// extra permissions, no sandbox, network approval) are checked again every time.
     pub fn session_grant_applies(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         if self.refused(root, req)
             || shell_forces_human(req)
             || self.check_review(root, req).is_some()
@@ -1048,6 +1128,7 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
             .as_ref()
@@ -1094,6 +1175,7 @@ impl ReadPolicy {
 
     /// Path and command bounds, independent of the human or policy granting approval.
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         self.scope_kind(root, req) != ScopeKind::OutOfScope
     }
 
@@ -1914,6 +1996,7 @@ impl ReadPolicy {
     /// approval card, and the pin a person's "Allow once" confirms for the rest of the turn.
     /// `None` when the request runs no changed check.
     pub fn check_review(&self, root: Option<&Path>, req: &ApprovalRequest) -> Option<CheckReview> {
+        let req = &*crate::tool_actions::canonical(req);
         if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
             return None;
         }

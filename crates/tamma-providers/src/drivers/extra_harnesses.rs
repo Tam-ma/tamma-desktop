@@ -550,7 +550,7 @@ impl Codec for OpenCodeCodec {
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
-                out.push(Inbound::Approval(ApprovalRequest {
+                let req = ApprovalRequest {
                     request_id: id,
                     tool_name: s_at(p, "/permission")
                         .or_else(|| s_at(p, "/type"))
@@ -562,7 +562,9 @@ impl Codec for OpenCodeCodec {
                     }),
                     tool_use_id: s_at(p, "/tool/callID").map(str::to_owned),
                     suggestions: None,
-                }));
+                };
+                crate::tool_actions::log_if_unknown("opencode", &req);
+                out.push(Inbound::Approval(req));
             }
             "error" => out.push(Inbound::Done(Err(Self::error(
                 v.get("error").unwrap_or(&Value::Null),
@@ -606,7 +608,35 @@ impl Codec for OpenCodeCodec {
     }
 }
 
+/// OpenCode's permission names (`permission.asked`) and tool names (`tool_use` parts).
+#[cfg(test)]
+pub(crate) const OPENCODE_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "edit",
+    "write",
+    "patch",
+    "multiedit",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "task",
+    "todowrite",
+    "todoread",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "skill",
+    "external_directory",
+    "doom_loop",
+];
+
 // --- Pi --------------------------------------------------------------------------------------
+
+/// Pi's built-in tools, as its confirm dialogs name them (`Allow <tool>?`).
+#[cfg(test)]
+pub(crate) const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 
 const PI_PROMPT_ID: &str = "tamma-prompt";
 const PI_STATE_ID: &str = "tamma-state";
@@ -729,13 +759,15 @@ impl Codec for PiCodec {
                         self.structured_confirms.insert(id.clone());
                     }
                     let tool = named.unwrap_or("confirm");
-                    out.push(Inbound::Approval(ApprovalRequest {
+                    let req = ApprovalRequest {
                         request_id: id,
                         tool_name: tool.into(),
                         input: json!({"title": title, "message": v.get("message")}),
                         tool_use_id: None,
                         suggestions: None,
-                    }));
+                    };
+                    crate::tool_actions::log_if_unknown("pi", &req);
+                    out.push(Inbound::Approval(req));
                 } else {
                     // Free-form dialogs (select / input / editor) are declined in unattended turns.
                     out.push(Inbound::Send(
@@ -813,8 +845,25 @@ struct CursorCodec {
     tools_started: HashSet<String>,
 }
 
+/// The `tool_call` keys `cursor-agent --output-format=stream-json` reports.
+#[cfg(test)]
+pub(crate) const CURSOR_TOOL_CALLS: &[&str] = &[
+    "readToolCall",
+    "writeToolCall",
+    "editToolCall",
+    "deleteToolCall",
+    "shellToolCall",
+    "grepToolCall",
+    "globToolCall",
+    "lsToolCall",
+    "semSearchToolCall",
+    "readLintsToolCall",
+    "updateTodosToolCall",
+    "mcpToolCall",
+];
+
 /// `{"readToolCall": {"args": …, "result": …}}` → (`read`, inner object).
-fn cursor_tool(tool_call: &Value) -> (String, Value) {
+pub(crate) fn cursor_tool(tool_call: &Value) -> (String, Value) {
     match tool_call.as_object().and_then(|m| m.iter().next()) {
         Some((k, inner)) => (
             k.strip_suffix("ToolCall").unwrap_or(k).to_owned(),
@@ -916,6 +965,24 @@ impl Codec for CursorCodec {
 }
 
 // --- Gemini CLI ------------------------------------------------------------------------------
+
+/// Gemini CLI's built-in tools, as its `tool_use` events name them.
+#[cfg(test)]
+pub(crate) const GEMINI_TOOLS: &[&str] = &[
+    "run_shell_command",
+    "read_file",
+    "read_many_files",
+    "write_file",
+    "replace",
+    "search_file_content",
+    "grep_search",
+    "glob",
+    "list_directory",
+    "web_fetch",
+    "google_web_search",
+    "save_memory",
+    "write_todos",
+];
 
 #[derive(Debug, Default)]
 struct GeminiCodec {

@@ -1137,6 +1137,19 @@ where    = ["in"]
 aliases  = ["tool:file_write"]
 
 [[action]]
+id       = "process.stop.own"
+level    = 25
+about    = "Stop a background command or task this run started."
+examples = ["KillShell", "TaskStop"]
+match    = []
+judged   = true                 # a tool fallback: the harness's own stop tool for the run's background commands
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+app      = "process"
+verb     = ["execute"]
+where    = ["in"]
+note     = "Claude Code's KillShell / TaskStop reach only background commands the same session started. Stopping another process is process.kill.other."
+
+[[action]]
 id       = "git.stash"
 level    = 25
 about    = "Stash or pop local changes."

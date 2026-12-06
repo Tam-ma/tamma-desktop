@@ -90,8 +90,8 @@ fn mcp_session_arguments_and_environment_reach_the_acp_agent() {
 }
 
 #[test]
-fn updates_without_a_title_use_the_agent_tool_kind_or_generic_label() {
-    for (meta, label) in [(json!({"kind":"search"}), "search"), (json!({}), "tool")] {
+fn updates_without_a_title_use_the_agent_tool_kind_or_other() {
+    for (meta, label) in [(json!({"kind":"search"}), "search"), (json!({}), "other")] {
         let mut update = meta;
         update["sessionUpdate"] = json!("tool_call");
         update["toolCallId"] = json!("call-1");
@@ -102,4 +102,25 @@ fn updates_without_a_title_use_the_agent_tool_kind_or_generic_label() {
             matches!(sink.events().as_slice(), [TurnEvent::ToolCallStarted{name,call_id,..}] if name == label && call_id=="call-1")
         );
     }
+}
+
+#[test]
+fn a_permission_request_is_judged_by_its_raw_input_and_the_files_it_touches() {
+    let locations = json!([{"path": "/w/a.rs"}]);
+    // The raw input, with the tool call's locations beside it (an agent's own wins).
+    assert_eq!(
+        acp_tool_input(&json!({"rawInput": {"command": "ls"}, "locations": locations})),
+        json!({"command": "ls", "locations": locations})
+    );
+    assert_eq!(
+        acp_tool_input(&json!({"rawInput": {"locations": []}, "locations": locations})),
+        json!({"locations": []})
+    );
+    // A raw input that is not an object stays as it came; none at all leaves the tool call.
+    assert_eq!(
+        acp_tool_input(&json!({"rawInput": "ls", "locations": locations})),
+        json!("ls")
+    );
+    let bare = json!({"toolCallId": "t1", "kind": "read", "locations": locations});
+    assert_eq!(acp_tool_input(&bare), bare);
 }
