@@ -1731,6 +1731,7 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
     };
     let spec = tamma_workflows::devruns::StartSpec {
         labels: vec!["tamma:feature".into()],
+        ..Default::default()
     };
     let spawned = brains[1].start("srv", &ctx, &spec, 0).unwrap();
     let DevDecision::Execute {
@@ -1786,7 +1787,7 @@ fn spawn_child(
         request_id: None,
         origin: "issue".into(),
     };
-    let spec = tamma_workflows::devruns::StartSpec { labels: vec![] };
+    let spec = tamma_workflows::devruns::StartSpec::default();
     let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
     let DevDecision::Execute {
         stage_id,
@@ -2115,6 +2116,17 @@ fn a_stopped_red_turn_runs_again_without_spending_an_attempt() {
     // The stopped turns ran no tests: the baseline and the finished red turn only, then on.
     let calls = f.runner.calls.lock().unwrap().len();
     assert!(calls >= 2, "{calls}");
+    // Each run of the step after a stopped turn says why, numbered.
+    let attempts: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["rerunReason"] == coding::TURN_STOPPED)
+            .map(|e| e["attempt"].clone())
+            .collect();
+    let expected: Vec<Value> = (1..=tamma_workflows::devruns::MAX_INTERRUPTED_TURNS)
+        .map(|n| json!(n))
+        .collect();
+    assert_eq!(attempts, expected);
 }
 
 #[test]
@@ -3351,6 +3363,319 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
     for note in thread_notes(&f.h) {
         assert!(!note.contains("failed its tests"), "{note}");
     }
+    // Verify ran again twice, each time because its evidence fell short (the roombook case:
+    // verify ran twice and the store could not say why).
+    let reruns: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["rerunReason"].is_string())
+            .collect();
+    assert_eq!(reruns.len(), 2, "{reruns:?}");
+    for (i, e) in reruns.iter().enumerate() {
+        assert_eq!(e["stage"], coding::VERIFY, "{e}");
+        assert_eq!(e["rerunReason"], "evidence_missing", "{e}");
+        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["attempt"], i + 1, "{e}");
+    }
+}
+
+/// Verify reports the suite failing: green runs again, and its step event names verify as the
+/// step whose result sent it back.
+#[test]
+fn green_sent_back_by_verify_names_verify_on_its_step_event() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let green = || {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+    };
+    green();
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": false, "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    green();
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED");
+    let back: Vec<&Value> = stepped
+        .iter()
+        .filter(|e| e["rerunOf"] == coding::VERIFY)
+        .collect();
+    assert_eq!(back.len(), 1, "{stepped:?}");
+    assert_eq!(back[0]["stage"], coding::GREEN);
+    assert_eq!(back[0]["rerunReason"], "step_failed");
+    assert_eq!(back[0]["attempt"], 1);
+}
+
+/// Design, verify and self-review take what Tamma measures itself instead of running it again:
+/// design is told Tamma runs the baseline, verify that Tamma runs the tests and lint after it
+/// (with the latest measured run), and self-review gets verify's measured test and lint runs.
+#[test]
+fn design_verify_and_self_review_use_tammas_measured_results() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let prompt = |stage: &str| {
+        f.agent
+            .calls()
+            .iter()
+            .find(|c| c.stage == stage)
+            .map(|c| c.prompt.clone())
+            .unwrap_or_else(|| panic!("no {stage} call"))
+    };
+    let design = prompt(coding::DESIGN);
+    assert!(
+        design.contains("Run no tests here: the red step runs them."),
+        "{design}"
+    );
+    assert!(
+        design.contains("Before red, Tamma runs the test command `cargo test` itself"),
+        "{design}"
+    );
+    let verify = prompt(coding::VERIFY);
+    assert!(
+        verify.contains(
+            "Tamma runs the test command `cargo test` and the lint command `cargo clippy` itself"
+        ),
+        "{verify}"
+    );
+    assert!(verify.contains("### Tamma's own test run"), "{verify}");
+    let review = prompt(coding::SELF_REVIEW);
+    assert!(review.contains("Do not run them again"), "{review}");
+    assert!(review.contains("### Tamma's own test run"), "{review}");
+    assert!(review.contains("### Tamma's own lint run"), "{review}");
+    for stage in [coding::RED, coding::GREEN, coding::REFACTOR] {
+        assert!(
+            !prompt(stage).contains("### What Tamma measures"),
+            "{stage}"
+        );
+    }
+}
+
+/// Verify #1's lint run fails and green fixes the code: verify #2 is not shown verify #1's
+/// lint failure, which no longer describes the code. Tamma runs lint again after it.
+#[test]
+fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 3);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(101, RED2); // green #2: the tests fail
+    f.runner.push(0, PASS6); // green #3
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    let greens = calls.iter().filter(|c| c.stage == coding::GREEN).count();
+    assert_eq!(
+        greens, 3,
+        "the lint failure sends the run back to green, and green retries"
+    );
+    let verifies: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    for prompt in &verifies {
+        assert!(!prompt.contains("stale_lint_marker"), "{prompt}");
+        assert!(!prompt.contains("### Tamma's own lint run"), "{prompt}");
+    }
+    // Green #2 is sent back by that lint failure and is shown it, and so is its retry after
+    // failing tests, until verify #2 runs lint again.
+    let greens: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| &c.prompt)
+        .collect();
+    assert!(!greens[0].contains("stale_lint_marker"), "{}", greens[0]);
+    for prompt in &greens[1..] {
+        assert!(prompt.contains("stale_lint_marker"), "{prompt}");
+    }
+    // Self-review comes after verify #2's own lint run, which passed.
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap();
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Verify #1's lint run fails; verify #2's lint command cannot start. Self-review is not
+/// shown verify #1's failure as if it were the last lint result.
+#[test]
+fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 2);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // green #2
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::VERIFY).count(),
+        2,
+        "{}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
+/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
+/// #1's failure as the lint run after verify.
+#[test]
+fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "blocker": "the dev server port is taken",
+            "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
+    assert_eq!(
+        stages[first_verify + 1],
+        coding::VERIFY,
+        "verify runs again straight away: {stages:?} {}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {stages:?} {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// With no pinned test command Tamma measures nothing, so no step is told it does.
+#[test]
+fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, None))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert!(
+        calls.iter().any(|c| c.stage == coding::DESIGN),
+        "design never ran"
+    );
+    for call in calls {
+        assert!(
+            !call.prompt.contains("### What Tamma measures"),
+            "{}",
+            call.stage
+        );
+    }
 }
 
 /// v0.1.44 benchmark (gridcalc-sort): the design notes scoped error handling to the new sort
@@ -3512,8 +3837,9 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     };
     assert_eq!(reproduce_turns(), 3);
 
-    // Retry with guidance: the stage runs again with the person's words, and the count starts
-    // over (it asks again only after three more of the same result).
+    // Retry with guidance: the stage runs again with the person's words. The same result right
+    // after the answer is not tried again unchanged (the tabby-currency loop, v0.1.44, asked
+    // again every three turns, round after round): the run escalates after one turn.
     for _ in 0..3 {
         f.agent.on(
             Kind::Debug,
@@ -3529,7 +3855,11 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         "local:test",
     )
     .unwrap();
-    assert_eq!(reproduce_turns(), 6);
+    assert_eq!(
+        reproduce_turns(),
+        4,
+        "one turn with the guidance, no unchanged retries"
+    );
     let retried = f
         .agent
         .calls()
@@ -3541,12 +3871,84 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         .prompt
         .contains("Run the reproduction with node --test directly."));
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
-    assert_ne!(r["wait"]["wait_id"], first_wait, "{r}");
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::SAME_AFTER_ANSWER,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
+}
 
-    // Stop: the run ends instead of looping.
-    respond(&wf, &id, "abort");
-    assert_eq!(get(&wf, &id)["status"], "cancelled");
+/// The tabby-currency run (v0.1.44): a check needed `wrangler`, which was not installed, and a
+/// global install was refused. Tamma asks once, saying what is needed and why it could not be
+/// installed; the answer (skip the checks that need it) reaches the next turn; and a step
+/// blocked by the same program after that is neither retried unchanged nor asked about again.
+#[test]
+fn a_program_that_cannot_be_installed_is_asked_about_once() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Debug,
+            debug::GATHER,
+            json!({"status": "blocked", "document": "deploy:local needs wrangler.",
+                "missing_tool": {"tool": "wrangler", "why": "npm install --no-save wrangler was refused"}}),
+        );
+    }
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(
+        r["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "asked at the first block: {r}"
+    );
+    assert_eq!(wait_options(&r), ["proceed", "more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("needs wrangler")
+            && question.contains("because npm install --no-save wrangler was refused"),
+        "{question}"
+    );
+    let gather_turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == debug::GATHER)
+            .count()
+    };
+    assert_eq!(gather_turns(), 1);
+    respond(&wf, &id, "proceed");
+    assert_eq!(gather_turns(), 2, "one turn after the answer, then no more");
+    let after = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::GATHER)
+        .nth(1)
+        .unwrap();
+    assert!(
+        after.prompt.contains("skip the checks that need wrangler"),
+        "{}",
+        after.prompt
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
 }
 
 /// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
@@ -3598,6 +4000,12 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
             .filter(|e| e["redRefused"] == "old_test_broke")
             .collect();
     assert_eq!(refused.len(), 2, "{refused:?}");
+    // ...and runs red again, numbered.
+    for (i, e) in refused.iter().enumerate() {
+        assert!(e["rerunReason"].is_string(), "{e}");
+        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["attempt"], i + 1, "{e}");
+    }
     // The next attempt is told which test it means, and never that its tests already pass.
     let prompts = red_prompts(&f.agent);
     assert_eq!(prompts.len(), 3);
@@ -4101,4 +4509,245 @@ fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_agai
         .unwrap();
     assert_ne!(wait_view(&wf, &work)["waiting_on"], "person");
     assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+/// Each coding turn also runs through the real provider port and hub, so the turn record shows
+/// the role the coding run itself gave the step; the scripted reply drives the run.
+#[derive(Debug)]
+struct ThroughHub {
+    scripted: Arc<ScriptedDevAgent>,
+    hub: tamma_workflows::ports::HubAgent,
+}
+
+impl DevAgent for ThroughHub {
+    fn turn(
+        &self,
+        turn: &tamma_workflows::devruns::stages::DevTurn,
+    ) -> Result<tamma_workflows::devruns::stages::DevReply, PortError> {
+        self.hub.turn(turn)?;
+        self.scripted.turn(turn)
+    }
+}
+
+#[test]
+fn coding_turns_record_the_role_that_does_each_step() {
+    let f = fx();
+    let (hub, events) = scripted_hub(&f.h.base);
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = f.h.config();
+    cfg.ports.dev_agent = Some(Arc::new(ThroughHub {
+        scripted: f.agent.clone(),
+        hub: tamma_workflows::ports::HubAgent::new(hub, turns),
+    }));
+    let wf = open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let recorded = recorded_roles(&events);
+    let role_of = |step: &str| {
+        recorded
+            .iter()
+            .find(|(_, s)| s.starts_with(&format!("{step}-")))
+            .map(|(r, _)| r.as_str())
+            .unwrap_or_else(|| panic!("{step} in {recorded:?}"))
+    };
+    for (stage, role) in [
+        (coding::DESIGN, "developer"),
+        (coding::RED, "tester"),
+        (coding::GREEN, "developer"),
+        (coding::VERIFY, "tester"),
+    ] {
+        assert_eq!(role_of(stage), role, "{stage}");
+    }
+    // Never the routing roles the accounts were chosen by.
+    assert!(
+        recorded
+            .iter()
+            .all(|(r, _)| r != "implementer" && r != "planner"),
+        "{recorded:?}"
+    );
+}
+
+/// Stop at the missing-program question ends the run there, as Stop at any of the person's
+/// questions does (the run is cancelled): no more turns.
+#[test]
+fn stop_at_the_missing_program_question_ends_the_run() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "deploy:local needs wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "the network is off"}}),
+    );
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL
+    );
+    let turns = f.agent.calls().len();
+    respond(&wf, &id, "abort");
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["status"], "cancelled", "{r}");
+    assert_eq!(r["answered_by"], "person", "{r}");
+    assert_eq!(f.agent.calls().len(), turns, "no turn after Stop");
+}
+
+const SKIP_WRANGLER: &str = "skip the checks that need wrangler";
+
+/// Scripts a coding run whose green fails three times, so it hands off to a debug run.
+fn script_coding_to_handoff(f: &Fx) {
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+}
+
+fn green_that_passes(agent: &ScriptedDevAgent) {
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+}
+
+/// Skipped in coding, the program stays skipped in the debug hand-off and back in coding: the
+/// person is not asked again (the debug run, blocked by it under another name, escalates), and
+/// every later turn of the chain is told to report its checks as n/a.
+#[test]
+fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "Checking the worker needs wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "a global install was refused"}}),
+    );
+    script_coding_to_handoff(&f);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "The logs need wrangler tail.",
+            "missing_tool": {"tool": "npx wrangler tail", "why": "offline"}}),
+    );
+    green_that_passes(&f.agent);
+    script_coding_rest(&f.agent, 0);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        get(&wf, &coding_id)["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL
+    );
+    respond(&wf, &coding_id, "proceed");
+
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["parent_run_id"], coding_id.as_str());
+    assert_eq!(child["status"], "escalated", "not asked again: {child}");
+    assert_eq!(
+        child["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING
+    );
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    let calls = f.agent.calls();
+    assert!(calls.iter().any(|c| c.kind == Kind::Debug));
+    // Every turn after the answer, coding and debug alike, carries the skip note.
+    for c in calls.iter().skip(1) {
+        assert!(
+            c.prompt.contains(SKIP_WRANGLER),
+            "{} {}: {}",
+            c.kind.as_str(),
+            c.stage,
+            c.prompt
+        );
+    }
+    assert_past_implement(&wf, &work);
+}
+
+/// Skipped in a debug hand-off, the program stays skipped in its coding run: green's retry is
+/// told so, and a later coding step blocked by it (as `wrangler@4`) escalates without asking.
+#[test]
+fn a_program_skipped_in_the_debug_hand_off_stays_skipped_in_its_coding_run() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_to_handoff(&f);
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "The logs need wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "offline"}}),
+    );
+    script_debug_hunt(&f.agent, "ROOT CAUSE: greet returns the wrong case.");
+    green_that_passes(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "blocked", "document": "The refactor check needs wrangler.",
+            "missing_tool": {"tool": "wrangler@4", "why": "offline"}}),
+    );
+    f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    let child = run_of(&wf, "debug");
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        child["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "{child}"
+    );
+    respond(&wf, &child_id, "proceed");
+
+    assert_eq!(get(&wf, &child_id)["status"], "completed");
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(
+        coding_run["status"], "escalated",
+        "not asked again: {coding_run}"
+    );
+    assert_eq!(
+        coding_run["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING
+    );
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::GREEN)
+        .unwrap();
+    assert!(green.prompt.contains(SKIP_WRANGLER), "{}", green.prompt);
 }

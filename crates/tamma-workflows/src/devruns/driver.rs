@@ -18,8 +18,8 @@ use super::receipt::{DocKind, DocSummary, Status, StepReceipt};
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
 use super::{
-    coding, debug, shell, test_report, trusted, DevAdvance, DevBackend, DevDecision, Kind,
-    LocalBackend, StartSpec,
+    coding, debug, missing_tool, shell, test_report, trusted, DevAdvance, DevBackend, DevDecision,
+    Kind, LocalBackend, StartSpec,
 };
 use crate::docs::parse;
 use crate::engine::load_workflow;
@@ -336,7 +336,7 @@ fn stop_not_cancelled(
     let at_stop_wait = row.wait.as_ref().is_some_and(|w| {
         matches!(
             w.reason_code.as_deref(),
-            Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS)
+            Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS | missing_tool::MISSING_TOOL)
         )
     });
     if choice != coding::CHOICE_ABORT
@@ -943,6 +943,7 @@ impl Workflows {
                         &ctx,
                         &StartSpec {
                             labels: data.labels,
+                            answered_tools: data.facts.answered_tools,
                         },
                         now_ms,
                     )
@@ -1139,6 +1140,10 @@ impl Workflows {
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
             };
+            // What the person answered about missing programs holds in the debug run too.
+            let answered = self
+                .dev_backend(Kind::Coding, &row.engine)?
+                .answered_tools(row.bookmark_token.as_deref().unwrap_or_default());
             let child_id = match self.devrun_start(&start) {
                 Ok(id) => id,
                 // The coding run moved on meanwhile (cancelled or answered): look again.
@@ -1146,6 +1151,9 @@ impl Workflows {
                 Err(e) => return Err(e),
             };
             self.tx(|tx| {
+                let mut d = store::data(tx, &child_id)?;
+                d.facts.answered_tools = answered.clone();
+                store::save_facts(tx, &child_id, &d.facts)?;
                 let r = store::load(tx, &row.run_id)?;
                 event(
                     tx,
@@ -1189,11 +1197,18 @@ impl Workflows {
         } else {
             (None, None)
         };
+        // And what the debug run was answered holds in the coding run once it goes on.
+        let answered = self
+            .dev_backend(Kind::Debug, &child.engine)?
+            .answered_tools(child.bookmark_token.as_deref().unwrap_or_default());
+        let parent_backend = self.dev_backend(Kind::Coding, &row.engine)?;
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
                 return Ok(());
             }
+            let token = r.bookmark_token.clone().unwrap_or_default();
+            r.bookmark_token = Some(parent_backend.add_answered_tools(&token, &answered)?);
             let choice = coding::CHOICE_RETRY;
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
@@ -1541,23 +1556,13 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
+        let reads_lint = stages::reads_lint(kind, &stage);
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !t.trim().is_empty());
-        if reads_checks
-            && (facts
-                .last_test_output
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-                || facts
-                    .last_lint_output
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty()))
-        {
-            available.insert(InputKind::Checks);
-        }
+            .filter(|t| reads_checks && reads_lint && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
+            available.insert(InputKind::Checks);
             set.add(
                 InputKind::Checks,
                 &format!("checks-{}-{}", row.run_id, row.step_seq),
@@ -1917,6 +1922,13 @@ impl Workflows {
             }
             facts.interrupted_turns += 1;
             store::save_facts(tx, &row.run_id, &facts)?;
+            // The same step runs again because its turn was stopped before it finished.
+            event(
+                tx,
+                "DEVRUN.RUN.STEPPED",
+                &r,
+                json!({"rerunReason": super::coding::TURN_STOPPED, "attempt": facts.interrupted_turns}),
+            )?;
             Ok(true)
         })?;
         tracing::info!(run_id = %row.run_id, step = row.step_seq, again, "devrun turn stopped before it finished");
@@ -2102,6 +2114,9 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        // This verify's lint run replaces the last one, including when it
+                        // cannot start: an earlier verify's output never stands in for it.
+                        facts.last_lint_output = None;
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {
@@ -2303,10 +2318,23 @@ impl Workflows {
                     row.waiting_for = "step".into();
                     row.wait = None;
                     if moved || recovered {
-                        let payload = match red_refused {
+                        let mut payload = match red_refused {
                             Some(code) => json!({"redRefused": code}),
                             None => json!({}),
                         };
+                        // A step that runs again says why (the local coding policy's closed
+                        // code), which step's result sent it back, and the attempt.
+                        if let Some(rerun) = (row.engine == "local" && kind == Kind::Coding)
+                            .then(|| serde_json::from_str::<super::coding::State>(&advance.token).ok())
+                            .flatten()
+                            .and_then(|s| s.rerun)
+                        {
+                            payload["rerunReason"] = json!(rerun.reason);
+                            payload["attempt"] = json!(rerun.attempt);
+                            if let Some(of) = rerun.of {
+                                payload["rerunOf"] = json!(of);
+                            }
+                        }
                         event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }
                 }
@@ -2348,6 +2376,7 @@ impl Workflows {
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
+                            Some(missing_tool::MISSING_TOOL) => "A step needs a program Tamma could not install. The card says which and why: skip the checks that need it, use an alternative, or stop.",
                             Some("not_reproduced") => "Tamma could not reproduce the bug. Add information, go on without a reproduction, or hand it to a person.",
                             Some("no_root_cause") => "Tamma has not confirmed a root cause yet. Add information for one more round, or hand it to a person.",
                             _ if questions == 1 => "Tamma has a question about this bug.",
@@ -2684,7 +2713,10 @@ impl Workflows {
             // (with its coding run, when it is a hand-off), never a continuation; trying again
             // after a broken shell runs the same step again from a clean streak.
             let reason = wait.reason_code.as_deref();
-            let stop_wait = matches!(reason, Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS));
+            let stop_wait = matches!(
+                reason,
+                Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS | missing_tool::MISSING_TOOL)
+            );
             let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id.clone_from(&p.command_id);

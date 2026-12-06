@@ -573,6 +573,25 @@ fn an_unknown_value_never_picks_the_action() {
     // The shapes from the v0.1.46 replay: a loop that names each file, then reads it.
     picks.push("for f in $(ls src); do printf '== %s\\n' \"$f\"; cat \"$f\"; done".to_owned());
     picks.push("for f in src/*.js; do cat \"$(printf '%s' \"$f\")\"; done".to_owned());
+    // Part of a word, or after `--`, a value still picks the action.
+    for cmd in [
+        "git pu$(printf sh) --force origin main",
+        "git \"pu$x\" --force origin main",
+        "kubectl de`printf lete` ns prod",
+        "sed -- \"$x\" src/a.js",
+        "chmod -- \"$x\" src/a.js",
+        "cat -- \"$x\"",
+        "env -- r$x -rf ~",
+        "gh pr mer$x 1",
+        "git -C . -c a=b pu$x --force origin main",
+        "kubectl -n prod --context c de$x ns prod",
+        "kubectl exec pod -- r$x -rf /",
+        "rm --for$x -r src",
+        "cat \"--$x\" src/a.js",
+        "npm \"pub$x\"",
+    ] {
+        picks.push(cmd.to_owned());
+    }
     let got = decisions(&run, &picks.iter().map(String::as_str).collect::<Vec<_>>());
     let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with(" 101")).collect();
     assert!(bad.is_empty(), "{bad:#?}");
@@ -581,7 +600,11 @@ fn an_unknown_value_never_picks_the_action() {
         "echo $(printf push) $x",
         "printf '%s\\n' \"$x\" $(ls)",
         "for f in src/*.js; do printf '== %s\\n' \"$f\"; done",
-        "cat -- \"$x\"",
+        // Typed text first: a value the program reads, not a subcommand or option.
+        "ls | rg \"x$HOME\"",
+        "cat src/a$x.js",
+        "grep -n \"a$x\" src/a.js",
+        "git log -- \"src/a$x.js\"",
     ];
     let got = decisions(&run, &text);
     let locked: Vec<&String> = got.iter().filter(|d| d.ends_with(" 101")).collect();

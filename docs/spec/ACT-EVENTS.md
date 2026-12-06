@@ -244,8 +244,8 @@ a delimiter holding a backslash. Its author meant a continuation, though, so wha
 reads after it isn't what was meant (`curl -u \` CRLF `SECRET` runs `SECRET` as a program): no
 word after it is shown.
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
-heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
-`$"EOF"`. A
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or a `$` (`<<$EOF`, `$'EOF'`,
+`$"EOF"`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
@@ -358,6 +358,27 @@ fingerprint of their body. When a later turn of the same thread has the same con
 event is not written again: that turn's `ACT.SESSION.ENDED` lists it in `unchanged`
 (`{"mcpStatus": "<hash>", …}`), which points back at the event that holds it. A change is written
 in full. Tamma remembers the last 4096 thread and kind pairs.
+
+### `DECISION.APPROVAL.REQUESTED`
+
+Written when a tool call's approval card is put to a person; it is not an `ACT.*` type but uses
+the same act fields and the same `sanitize`. It carries `requestId` (the key the answering
+`DECISION.AUDIT.MADE` records too; `h:` and a fingerprint when too long), `turnId`, `toolCallId`,
+`actionId`, `level`, `timeoutMs`, the act asked about exactly as `ACT.TOOL.STARTED` records it,
+and:
+
+| field | what |
+|---|---|
+| `reasonCode` | Why it asked, a closed code from the rule that fired: `dial`, `write_then_read`, `unknown_tool`, `always_asks`, `tool_input_unseen`, `no_checkout`, `outside_checkout`, `read_only_step`, `protected_dependency`, `shell_outside_checkout`, `non_posix_shell`, `sandbox_off`, `action_missing`, `extra_permissions`, `check_changed`, `access_floor`, `spend_over_limit`, `fast_decisions`, `decider_escalated`. Every ask has one (a test sweeps tools, commands, roots and dials). It names the guard even when the audit's level is within the dial. |
+| `shapeKey` | The request's normalised shape: per shell part its program, subcommand, option names (sorted; a count flag as `-<n>`), argument kinds (sorted) and action id, parts joined with ` \| `; otherwise the action id. `h:` and a fingerprint when long. Never a value, path or URL. One function in `tamma_decide::matrix::shape_key` builds it. A name that holds a credential or is a long hex string is `<other>`. It groups waits; it is not fine enough to remember a decision by: `rm -rf x`, `rm -fr x` and `rm -rv x` share a key (one-letter flags in a bundle are one `<other>` option). Remembered decisions need a finer key. |
+| `stageId`, `phase`, `stepId` | Where in the run it asked, as the turn's usage record names them. |
+| `role`, `workRole` | The role doing the step (the step's own role, else the turn's), and the work role the turn's routing role belongs to. |
+
+`requestId`, `actionId`, `level`, `turnId` and `reasonCode` are never removed: the 300-character
+filter skips them and the 4096-byte cap removes the act's target first. The person's answer is
+the `DECISION.AUDIT.MADE` with `decider: user` and the same `requestId`; its `shape.parts` are the
+request's. A reason typed with "Allow once" is kept on the turn's `approval_resolved` event,
+redacted and capped as a deny reason is; it never reaches the audit.
 
 ## Tamma's own acts
 

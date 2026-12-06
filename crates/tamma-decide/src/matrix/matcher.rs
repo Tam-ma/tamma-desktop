@@ -205,6 +205,9 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier segment in the same compound command set `npm_config_global` (or
+    /// `npm_config_location=global`), so a later `npm i x` installs for the whole computer.
+    npm_global_env: bool,
     /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
     /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
     /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
@@ -255,6 +258,7 @@ impl Default for MatchContext {
             net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
+            npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
@@ -652,6 +656,8 @@ fn unreadable(
         reason,
         raised_by: None,
         net: None,
+        options: Vec::new(),
+        arg_kinds: Vec::new(),
     }];
     cls
 }
@@ -689,6 +695,52 @@ pub struct PartDecision {
     /// URL, value, header name or HMAC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<crate::netscan::NetFacts>,
+    /// The part's option names as its [`CommandShape`] reads them (no values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// The kind of each argument in order, as its [`CommandShape`] reads it: `option`,
+    /// `positional` or `double_dash` (never a value). The shape key writes each as a word
+    /// (`<option>`), beside the option names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_kinds: Vec<String>,
+}
+
+/// The normalised shape of a request, one key both the approval request and a remembered
+/// decision read: per shell part its program, subcommand, option names (sorted, once each;
+/// a count flag such as `-3` as `-<n>`), the kinds of its arguments (sorted) and its action
+/// id, parts joined with ` | `; a request with no shell parts is its action id. Names and
+/// kinds only: never a value, path or URL.
+pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
+    if parts.is_empty() {
+        return action_id.to_owned();
+    }
+    parts
+        .iter()
+        .map(|p| {
+            let mut words = vec![p.command.clone()];
+            words.extend(p.subcommand.clone());
+            // A count flag (`head -3`) is a value: every count is one shape.
+            let options: BTreeSet<&str> = p
+                .options
+                .iter()
+                .map(|o| {
+                    let count = o.len() > 1 && o[1..].bytes().all(|b| b.is_ascii_digit());
+                    if o.starts_with('-') && count {
+                        "-<n>"
+                    } else {
+                        o.as_str()
+                    }
+                })
+                .collect();
+            words.extend(options.into_iter().map(str::to_owned));
+            // The kinds as a sorted multiset, so option order makes no other shape.
+            let mut kinds: Vec<&String> = p.arg_kinds.iter().collect();
+            kinds.sort();
+            words.extend(kinds.into_iter().map(|k| format!("<{k}>")));
+            format!("{}={}", words.join(" "), p.action_id)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 impl Classification {
@@ -5359,6 +5411,8 @@ fn classify_bash(
                 reason: "empty".to_owned(),
                 raised_by: None,
                 net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
             }];
             return cls;
         }
@@ -5483,6 +5537,8 @@ fn classify_bash(
                             reason: "rule".to_owned(),
                             raised_by: None,
                             net: None,
+                            options: Vec::new(),
+                            arg_kinds: Vec::new(),
                         });
                     }
                     continue;
@@ -5608,6 +5664,8 @@ fn classify_bash(
             reason,
             raised_by,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
     whole.part_decisions = parts;
@@ -6145,6 +6203,8 @@ fn redirect_parts(
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
 }
@@ -6330,6 +6390,8 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         reason,
         raised_by: raised,
         net: cls.net.clone(),
+        options: shape.options,
+        arg_kinds: shape.arg_kinds,
     }
 }
 
@@ -8265,6 +8327,31 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     else {
         return;
     };
+    // `export npm_config_global=true; npm i x` (or a bare assignment, or `&&`): every later npm
+    // install in this command installs for the whole computer.
+    let declares = matches!(
+        cmd0,
+        "export" | "declare" | "typeset" | "local" | "readonly"
+    );
+    let assigned = stripped
+        .env_assignments
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            stripped
+                .argv
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    (*i == 0 && stripped.argv.len() == 1)
+                        || (*i > 0 && declares && !a.starts_with('-'))
+                })
+                .filter_map(|(_, a)| split_env_assignment(a)),
+        )
+        .any(|(k, v)| npm_env_global(k, v));
+    if assigned {
+        current_ctx.npm_global_env = true;
+    }
     // LOW: Any assignment to `PWD`, `OLDPWD`, `HOME`, or `CDPATH` (bare `PWD=...`, `export`,
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
@@ -12160,12 +12247,24 @@ fn args_may_inject_option(
     false
 }
 
-/// Whether a word that starts with an unknown value can pick what a simple command does: it is
-/// the program itself (left after the wrappers are stripped), or any word before `--` of a
-/// program that reads its words (every one but the output-only builtins), where it can be the
-/// wrapped program, the subcommand, an option or the operand that decides the action.
-fn unknown_value_picks_action(cmd0: &str, argv: &[String], starts_with_var: &[bool]) -> bool {
-    if starts_with_var.first().copied().unwrap_or(false) {
+/// Whether a value the reader cannot know (`$x`, a substitution's output, a `$'…'` string) can
+/// pick what a simple command does. Any such value in the program word picks it (left after the
+/// wrappers are stripped). In a later word of a program that reads its words (every one but the
+/// output-only builtins), a word that starts with the value can be the wrapped program, the
+/// subcommand, an option or the operand that decides the action, wherever it stands; a `--`
+/// ends nothing (`sed -- "$x" f`, `chmod -- "$x" f`). A word with the value after typed text
+/// picks it when that text starts an option (`--for$x`), or anywhere before the paths of a
+/// program that may have subcommands, since global options can put the subcommand at any word
+/// (`git pu$x`, `git -C . -c a=b pu$x`, `gh pr mer$x`); elsewhere it is a value the program
+/// reads (`rg "x$HOME"`, `-H "Bearer $TOKEN"`, `git log -- "src/a$x.js"`).
+fn unknown_value_picks_action(
+    cmd0: &str,
+    argv: &[String],
+    dynamic: &[bool],
+    starts_with_var: &[bool],
+    has_subcommands: bool,
+) -> bool {
+    if dynamic.first().copied().unwrap_or(false) {
         return true;
     }
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
@@ -12176,16 +12275,29 @@ fn unknown_value_picks_action(cmd0: &str, argv: &[String], starts_with_var: &[bo
         Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
         _ => argv.len(),
     };
+    // Paths follow a `--` the program reads that way: past it no word is a subcommand.
     let allow_dd = command_allows_double_dash_paths(cmd0, argv);
-    for (idx, arg) in argv.iter().enumerate().take(data_from).skip(1) {
-        if allow_dd && arg == "--" {
-            break;
-        }
-        if starts_with_var.get(idx).copied().unwrap_or(false) {
-            return true;
-        }
-    }
-    false
+    let mut past_dd = false;
+    argv.iter()
+        .enumerate()
+        .take(data_from)
+        .skip(1)
+        .any(|(idx, word)| {
+            if starts_with_var.get(idx).copied().unwrap_or(false) {
+                return true;
+            }
+            if allow_dd && word == "--" {
+                past_dd = true;
+            }
+            if !dynamic.get(idx).copied().unwrap_or(false) {
+                return false;
+            }
+            let typed: String = word
+                .chars()
+                .take_while(|c| !matches!(c, '$' | '`'))
+                .collect();
+            typed.starts_with('-') || (has_subcommands && !past_dd)
+        })
 }
 
 struct MatcherFormHost<'a> {
@@ -12418,6 +12530,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 true
             }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
+            ArgKind::NpmPackageSpec => super::command_map::npm_package_spec_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
@@ -12654,6 +12767,7 @@ fn classify_bash_segment_inner(
     }
     let parsed_argv_len = parsed.argv.len();
     let parsed_starts_with_var = parsed.argv_starts_with_var;
+    let parsed_dynamic = parsed.argv_dynamic.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
@@ -12723,7 +12837,19 @@ fn classify_bash_segment_inner(
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
         .unwrap_or("");
 
-    *unknown_picks = unknown_value_picks_action(raw_cmd0, &stripped.argv, stripped_starts_var);
+    let stripped_dynamic = parsed_dynamic.get(arg_offset..).unwrap_or(&[]);
+    // A program the map does not read, or one whose forms name a subcommand, may take its
+    // action from the first words.
+    let has_subcommands = map
+        .forms_for(raw_cmd0)
+        .is_none_or(|forms| forms.iter().any(|f| !f.subcommand.is_empty()));
+    *unknown_picks = unknown_value_picks_action(
+        raw_cmd0,
+        &stripped.argv,
+        stripped_dynamic,
+        stripped_starts_var,
+        has_subcommands,
+    );
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
@@ -13509,7 +13635,18 @@ fn classify_bash_segment_inner(
     // Structural rule B3: check value-taking path options and URL schemes on cargo, curl/wget,
     // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl (raise-only >= 85/90/101).
     {
-        let (b3_reads, b3_writes, _b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
+        let (b3_reads, mut b3_writes, _b3_floor_85) =
+            extract_b3_option_paths_and_schemes(cmd0, argv);
+        // `npm_config_prefix=DIR npm …` installs into DIR, as `--prefix DIR` does.
+        if matches!(cmd0, "npm" | "pnpm" | "yarn") {
+            b3_writes.extend(
+                stripped
+                    .env_assignments
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("npm_config_prefix"))
+                    .map(|(_, v)| v.clone()),
+            );
+        }
         for rp in b3_reads {
             let mut rcls = classify_read(matrix, eff_ctx, &rp, resolver);
             // For `xcodebuild` / `xcrun simctl` paths (`-project`, `-workspace`, `-xcconfig`,
@@ -14540,6 +14677,24 @@ fn classify_bash_segment_inner(
         }
     }
 
+    // - A JavaScript package installed for the whole computer however it is spelled (`-g`
+    //   anywhere or in a cluster, `--global`, `--location=global`, `npm -g install`,
+    //   `npm_config_global=true npm i`, `pnpm add -g`, `bun add -g`, `yarn global add`)
+    //   -> `system.package.install` (90), never the run folder's `deps.add`.
+    if installs_globally(cmd0, argv, &stripped.env_assignments, ctx.npm_global_env) {
+        if let Some(act) = matrix.action_by_id("system.package.install") {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action: act,
+                rule_key: "Bash(npm install -g *)",
+                has_when: false,
+                level,
+            });
+        }
+    }
+
     // - `docker run` / `podman run` with outside-project bind mount (`-v ~:/h`, `--mount ...`) -> `container.run.host` (95)
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("run")
@@ -14839,6 +14994,83 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
     match a {
         Some(prev) if rank(prev) >= rank(b) => prev,
         _ => b,
+    }
+}
+
+/// Whether a JavaScript package manager installs packages for the whole computer:
+/// - `npm` with an install subcommand (or one of npm's spellings of it, `update`/`up` and
+///   `install-test`/`it` included) and `-g` (alone, as `-g=true`, or in a short-flag cluster
+///   such as `-gD`), `--global`, `--location=global` anywhere, or with `npm_config_global` /
+///   `npm_config_location=global` set in its environment or by an earlier part of the command
+///   (`earlier_global_env`);
+/// - `pnpm` / `bun` `add`, `install` or `i` with the same flags, and `pnpm` with that same
+///   environment (it reads `npm_config_*` as npm does);
+/// - `yarn global add`.
+fn installs_globally(
+    cmd0: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    earlier_global_env: bool,
+) -> bool {
+    const NPM_INSTALL: &[&str] = &[
+        "install",
+        "i",
+        "in",
+        "ins",
+        "inst",
+        "insta",
+        "instal",
+        "isnt",
+        "isnta",
+        "isntal",
+        "isntall",
+        "add",
+        "update",
+        "up",
+        "upgrade",
+        "udpate",
+        "install-test",
+        "it",
+    ];
+    let args = argv.get(1..).unwrap_or_default();
+    let has = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
+    let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
+        "--global" | "--location=global" => true,
+        "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
+        a => match a
+            .strip_prefix("--global=")
+            .or_else(|| a.strip_prefix("-g="))
+        {
+            // nopt reads `-g=true` as `-g true`, and only exactly `false` turns it off.
+            Some(v) => v != "false",
+            // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
+            None => a.strip_prefix('-').is_some_and(|c| {
+                !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
+            }),
+        },
+    });
+    let env_global = || earlier_global_env || env.iter().any(|(k, v)| npm_env_global(k, v));
+    match cmd0 {
+        "npm" => has(NPM_INSTALL) && (flag || env_global()),
+        "pnpm" => has(&["add", "install", "i"]) && (flag || env_global()),
+        "bun" => has(&["add", "install", "i"]) && flag,
+        "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
+        _ => false,
+    }
+}
+
+/// An npm environment value that turns a flag off. npm reads only these, case-sensitively:
+/// `FALSE` or `False` leave it on.
+fn npm_env_value_off(v: &str) -> bool {
+    matches!(v, "" | "false" | "0" | "null")
+}
+
+/// Whether an environment assignment makes npm install for the whole computer.
+fn npm_env_global(key: &str, value: &str) -> bool {
+    match key.to_ascii_lowercase().as_str() {
+        "npm_config_global" => !npm_env_value_off(value),
+        "npm_config_location" => value.eq_ignore_ascii_case("global"),
+        _ => false,
     }
 }
 
@@ -19987,6 +20219,77 @@ mod tests {
         assert_eq!(step.action_id, "fs.read.secrets");
         assert_eq!(step.level, 101);
         assert_eq!(step.parts, 3);
+    }
+
+    /// A part keeps its option names and argument kinds, never the values; the shape key
+    /// groups calls by command, subcommand, sorted options, argument kinds and action.
+    #[test]
+    fn a_shape_key_names_the_shape_never_the_values() {
+        let m = shipped_matrix();
+        let parts = |command: &str| {
+            classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.into(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .part_decisions
+        };
+        let a = parts("git log --oneline -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a[0].options.contains(&"--oneline".to_owned()), "{a:?}");
+        assert!(!a[0].arg_kinds.is_empty(), "{a:?}");
+        let key = shape_key("shell.run", &a);
+        assert!(key.starts_with("git log "), "{key}");
+        assert!(key.contains(" | head "), "{key}");
+        for value in ["secret_name", "/workspace", "5", "3"] {
+            assert!(!key.contains(value), "{value} in {key}");
+        }
+        // The same shape with other values, and options in another order, has the same key.
+        let b = parts("git log -n 9 --oneline /workspace/lib/other.rs | head -7");
+        assert_eq!(shape_key("shell.run", &b), key);
+        assert!(key.contains("head -<n>"), "{key}");
+        // Another option is another shape.
+        let c = parts("git log --stat -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_ne!(shape_key("shell.run", &c), key);
+        // A call with no shell parts is keyed by its action.
+        assert_eq!(shape_key("fs.write", &[]), "fs.write");
+    }
+
+    /// A credential or a long hex string in a name position (program, subcommand, long option)
+    /// is never part of a shape or its key. Tokens are built at run time.
+    #[test]
+    fn a_shape_never_names_a_credential_or_a_hash() {
+        let m = shipped_matrix();
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let lower = token.to_ascii_lowercase();
+        let key_id = format!("{}{}", ["AK", "IA"].concat(), "QWERTYUIOPASDFGH");
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        for (command, hidden) in [
+            (format!("{token} --help"), token.clone()),
+            (format!("git {lower}"), lower.clone()),
+            (format!("git log --{key_id}"), key_id.clone()),
+            (format!("git {hex}"), hex.clone()),
+            (format!("{hex} run"), hex.clone()),
+        ] {
+            let cls = classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.clone(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            let parts = &cls.part_decisions;
+            assert!(!parts.is_empty(), "{command}");
+            let key = shape_key(&cls.action_id, parts);
+            let shown = serde_json::to_string(parts).unwrap() + &key;
+            assert!(!shown.contains(&hidden), "{command}: {shown}");
+        }
     }
 
     #[test]

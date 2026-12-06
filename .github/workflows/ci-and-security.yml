@@ -328,6 +328,8 @@ jobs:
       - run: cargo test --locked -p tammad --test context_store
       # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
+      # Every approval ask names why, including a generic shell that is not POSIX on Windows.
+      - run: cargo test --locked -p tamma-providers --lib approvals::ask_reasons
       # ACP model lists: the Kimi Code replays and session catalogs, and the reason an account
       # shows when its list is missing (never the agent's own words, in the log or the reason).
       - run: cargo test --locked -p tamma-providers --test codex_and_acp acp_models

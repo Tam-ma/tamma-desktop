@@ -163,6 +163,9 @@ pub enum ArgKind {
     AwkVarAssign,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
+    /// A registry package (`left-pad`, `@scope/name`, `wrangler@4`), never a URL, git, file,
+    /// alias or folder spec. See [`npm_package_spec_ok`].
+    NpmPackageSpec,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
     /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
@@ -591,17 +594,25 @@ pub fn is_safe_shape_option_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Whether a name word (program, subcommand, long option) may be shown in a shape: never one
+/// holding a credential, nor a long hex string (a key, a hash: a value, not a name).
+fn shape_name_shown(word: &str) -> bool {
+    let hex = word.len() >= 16 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    !hex && !tamma_core::redact::contains_known_token(word)
+}
+
 /// Redacts one raw option token for [`CommandShape`].
 ///
 /// - Strips any `=...` value before checking `--name`.
 /// - For single-dash tokens (`-x`), keeps exact single-char `-x` or pure numeric `-123`; any
 ///   longer single-dash token (`-pSuperSecret`, `-lahtr`) becomes `"<other>"` so attached values
 ///   can never leak secrets.
-/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` becomes `"<other>"`.
+/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`, or whose name holds a credential
+///   or is a long hex string, becomes `"<other>"`.
 pub fn redact_option_for_shape(raw: &str) -> String {
     if raw.starts_with("--") {
         let name = raw.split_once('=').map_or(raw, |(k, _)| k);
-        if is_safe_shape_option_name(name) {
+        if is_safe_shape_option_name(name) && shape_name_shown(name) {
             name.to_owned()
         } else {
             "<other>".to_owned()
@@ -648,14 +659,14 @@ pub fn build_command_shape(
             "<untrusted_path>".to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
-            if is_valid_command_name(base) && base.len() <= 40 {
+            if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
                 base.to_owned()
             } else {
                 "<other>".to_owned()
             }
         }
     } else if let Some(first) = argv.first() {
-        if is_valid_command_name(first) && first.len() <= 40 {
+        if is_valid_command_name(first) && first.len() <= 40 && shape_name_shown(first) {
             first.clone()
         } else {
             "<other>".to_owned()
@@ -667,7 +678,7 @@ pub fn build_command_shape(
     let mut start_idx = 1usize;
     let subcommand = if KNOWN_SUBCOMMAND_CLIS.contains(&command.as_str()) {
         argv.get(1)
-            .filter(|tok| is_valid_subcommand_token(tok))
+            .filter(|tok| is_valid_subcommand_token(tok) && shape_name_shown(tok))
             .map(|tok| {
                 start_idx = 2;
                 tok.clone()
@@ -771,6 +782,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::AwkProgram => awk_program_is_safe(value),
             ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
+            ArgKind::NpmPackageSpec => npm_package_spec_ok(value),
             ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
                 loopback_http_port(value).is_some()
             }
@@ -846,6 +858,46 @@ pub(crate) fn bare_name_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-:+@".contains(&b))
+}
+
+/// Whether an npm install argument names a package from the registry: an optional `@scope/`,
+/// a lowercase name and an optional `@version` or tag. A URL, `git+…`, `github:`, `file:`,
+/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.TAR`) or folder (`../pkg`, `./pkg`) is not one:
+/// installing those reaches what the registry does not review, so they are never a run
+/// folder's plain add.
+pub(crate) fn npm_package_spec_ok(value: &str) -> bool {
+    // npm reads a spec ending like a tarball (any case) as a local file, with or without a name.
+    let lower = value.to_ascii_lowercase();
+    if [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '_', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._~".contains(&b))
+    };
+    let (scope, rest) = match value.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => (Some(scope), rest),
+            None => return false,
+        },
+        None => (None, value),
+    };
+    let (name, version) = match rest.split_once('@') {
+        Some((name, version)) => (name, Some(version)),
+        None => (rest, None),
+    };
+    scope.is_none_or(part)
+        && part(name)
+        && version.is_none_or(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~^<>=|*+".contains(&b))
+        })
 }
 
 /// Whether a `sed` script only prints, deletes, substitutes and moves between lines: no command
