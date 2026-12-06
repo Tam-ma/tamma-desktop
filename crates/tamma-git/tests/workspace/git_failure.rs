@@ -24,7 +24,20 @@ exec "$dir/git" "$@"
     )
     .unwrap();
     std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
-    Git::with_binary(driver).unwrap()
+    // Linux refuses to exec a file that some process holds open for writing (ETXTBSY). A
+    // child another test thread forks while `fs::write` above is still open inherits that
+    // descriptor until the child's own exec, so the first exec of the new script can briefly
+    // fail. Wait out that window instead of failing the test.
+    let mut tries = 0;
+    loop {
+        match Git::with_binary(driver.clone()) {
+            Err(e) if tries < 50 && e.to_string().contains("Text file busy") => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => break other.unwrap(),
+        }
+    }
 }
 
 #[test]
