@@ -97,6 +97,11 @@ pub struct Network {
     /// UDP, and use Unix sockets in the run and scratch folders. What it reaches depends on the
     /// backend ([`crate::Backend::local_server`]). Outbound past this computer is unchanged.
     pub local_server: bool,
+    /// Loopback ports Tamma itself listens on (its gateway, sign-in callbacks, previews:
+    /// `register_tamma_port`), read when the turn starts. A command never connects to them, even
+    /// with [`Network::local_server`]: opening local servers for the app being built must not
+    /// open Tamma itself to the agent.
+    pub tamma_ports: Vec<u16>,
     /// The turn's own network that the command joins (Linux bwrap,
     /// [`crate::LocalServerReach::Private`]), so a server one command starts is reachable from
     /// the next. Set with [`PolicyBuilder::run_network`].
@@ -289,6 +294,13 @@ impl PolicyBuilder {
     /// backend that shares this computer's loopback (macOS Seatbelt).
     pub fn local_servers(mut self) -> Self {
         self.network.local_server = true;
+        self
+    }
+
+    /// Loopback ports Tamma itself listens on, which the command never connects to
+    /// ([`Network::tamma_ports`]).
+    pub fn tamma_ports(mut self, ports: Vec<u16>) -> Self {
+        self.network.tamma_ports = ports;
         self
     }
 

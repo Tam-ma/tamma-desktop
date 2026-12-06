@@ -24,6 +24,8 @@
 //! either, and a bind to port 0 is checked as port 0, so no port list covers the port the
 //! kernel picks for `listen(0)`. `(local ... "localhost:N")` checks only the port, so a bind
 //! to `0.0.0.0` or the LAN address passes too: Seatbelt can't keep a listener on loopback.
+//! Tamma's own listeners ([`crate::Network::tamma_ports`]) are denied after that, by port: the
+//! last matching rule wins.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -275,6 +277,22 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
             );
         }
         p.push_str(")\n");
+        // Last, so it wins over `localhost:*`: never Tamma's own listeners. A port 0 means a
+        // broken registry, never "no port".
+        let tamma = &policy.network().tamma_ports;
+        if tamma.contains(&0) {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if !tamma.is_empty() {
+            p.push_str("(deny network-outbound");
+            for port in tamma {
+                let _ = write!(
+                    p,
+                    " (remote tcp \"localhost:{port}\") (remote udp \"localhost:{port}\")"
+                );
+            }
+            p.push_str(")\n");
+        }
     }
     Ok(p)
 }

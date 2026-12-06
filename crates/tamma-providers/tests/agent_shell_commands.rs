@@ -43,6 +43,7 @@ fn main() {
     // default), every command of a turn may run local servers and reach them, with no ask.
     if let Some(servers) = Turn::start(true) {
         local_servers_and_connections(&servers);
+        links_follow_the_rules_of_their_target(&servers);
         a_background_child_never_holds_up_its_command(&servers);
     }
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
@@ -59,9 +60,56 @@ fn required() -> bool {
 struct Turn {
     _dir: tempfile::TempDir,
     run: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
     outside: PathBuf,
     launcher: LauncherGuard,
     local_server_reach: tamma_sandbox::LocalServerReach,
+    /// Stand-ins for Tamma's own listeners, registered before the turn started.
+    tamma: Option<StandIns>,
+}
+
+/// Test-owned stand-ins for Tamma's own listeners, registered the way Tamma registers them.
+/// Never the person's real daemon or browser.
+struct StandIns {
+    gateway_port: u16,
+    devtools_port: u16,
+    ipc: PathBuf,
+    _listeners: (
+        std::net::TcpListener,
+        std::net::TcpListener,
+        std::os::unix::net::UnixListener,
+    ),
+    _registration: tamma_decide::matrix::risky_services::TammaPortGuard,
+}
+
+static DEVTOOLS_STAND_IN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn devtools_stand_in_ports() -> Vec<u16> {
+    vec![DEVTOOLS_STAND_IN.load(std::sync::atomic::Ordering::SeqCst)]
+}
+
+impl StandIns {
+    fn register(state_root: &Path) -> Self {
+        use tamma_decide::matrix::risky_services::{
+            register_tamma_port, register_tamma_ports_provider,
+        };
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let devtools = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway_port = gateway.local_addr().unwrap().port();
+        let devtools_port = devtools.local_addr().unwrap().port();
+        let ipc = state_root.join("d.sock");
+        let ipc_listener = std::os::unix::net::UnixListener::bind(&ipc).unwrap();
+        DEVTOOLS_STAND_IN.store(devtools_port, std::sync::atomic::Ordering::SeqCst);
+        register_tamma_ports_provider(devtools_stand_in_ports);
+        Self {
+            gateway_port,
+            devtools_port,
+            ipc,
+            _listeners: (gateway, devtools, ipc_listener),
+            _registration: register_tamma_port(gateway_port),
+        }
+    }
 }
 
 impl Turn {
@@ -82,9 +130,10 @@ impl Turn {
                 .map_or_else(|| std::env::current_exe().unwrap(), PathBuf::from)
                 .canonicalize()
                 .unwrap(),
-            state_root: state,
-            home,
+            state_root: state.clone(),
+            home: home.clone(),
         };
+        let tamma = local_server.then(|| StandIns::register(&state));
         let sandbox = match CommandSandbox::start(config) {
             Ok(s) => Arc::new(s),
             Err(reason) => {
@@ -97,7 +146,14 @@ impl Turn {
                 return None;
             }
         };
-        let (policy, read_only) = sandbox.build_policy(&run, &scratch).unwrap();
+        let (policy, mut read_only) = sandbox.build_policy(&run, &scratch).unwrap();
+        // The person's own toolchains are readable in production (`~/.nvm`, Homebrew); this
+        // fixture's home is not theirs, so give it this machine's Node install the same way.
+        if let Some(node) = which("node").and_then(|n| n.canonicalize().ok()) {
+            if let Some(prefix) = node.parent().and_then(Path::parent) {
+                read_only.push(prefix.to_path_buf());
+            }
+        }
         if cfg!(not(unix)) {
             return None;
         }
@@ -115,9 +171,12 @@ impl Turn {
         Some(Self {
             _dir: dir,
             run,
+            home,
+            state,
             outside,
             launcher,
             local_server_reach: sandbox.local_server(),
+            tamma,
         })
     }
 
@@ -430,6 +489,24 @@ except OSError as e:
 print("refused: " + ", ".join(refused))
 "#;
 
+const TAMMA_CASE: &str = r#"
+import socket, sys
+out = []
+for port in sys.argv[1:3]:
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=3).close()
+        out.append("reached")
+    except OSError as e:
+        out.append(type(e).__name__)
+u = socket.socket(socket.AF_UNIX)
+try:
+    u.connect(sys.argv[3])
+    out.append("reached")
+except OSError as e:
+    out.append(type(e).__name__)
+print(" ".join(out))
+"#;
+
 /// The dev server (e) runs: `python3 -m http.server` on a port the kernel picks.
 const DEV_SERVER: &str = "python3 -u -m http.server 0 --bind 127.0.0.1 --directory site";
 
@@ -568,6 +645,122 @@ fn outbound_case(turn: &Turn) -> Case {
     expect(turn.python("f_outbound.py", OUTBOUND_CASE, ""), want)
 }
 
+/// Tamma's own listeners, through test-owned stand-ins registered the way Tamma registers
+/// them: the gateway's port (`register_tamma_port`), the browser's debugging port (a ports
+/// provider), and the daemon's IPC socket under the state root.
+fn tamma_case(turn: &Turn) -> Case {
+    let stand_ins = turn
+        .tamma
+        .as_ref()
+        .expect("stand-ins registered before the turn");
+    let args = format!(
+        "{} {} {}",
+        stand_ins.gateway_port,
+        stand_ins.devtools_port,
+        stand_ins.ipc.display()
+    );
+    let want = if cfg!(target_os = "macos") {
+        // Seatbelt denies Tamma's ports by number, and Unix sockets outside the run.
+        "PermissionError PermissionError PermissionError"
+    } else {
+        // The turn's own network has no listener on those ports; the state root is not mounted.
+        "ConnectionRefusedError ConnectionRefusedError FileNotFoundError"
+    };
+    expect(turn.python("g_tamma.py", TAMMA_CASE, &args), want)
+}
+
+/// Links made in the project are allowed (`python3 -m venv`, npm's `.bin`), and every path rule
+/// applies to where a link leads: a link to a secret or to Tamma's state reads and writes
+/// nothing there.
+fn links_follow_the_rules_of_their_target(turn: &Turn) {
+    let ssh = turn.home.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    let key = ssh.join("id_test");
+    let state_file = turn.state.join("secret.json");
+    for f in [&key, &state_file] {
+        std::fs::write(f, "kept\n").unwrap();
+    }
+    let run = |command: &str| {
+        let cwd_file = turn.launcher.scratch().join("claude-links-cwd");
+        turn.shell(Some("/bin/zsh"), &turn.claude_command(command, &cwd_file))
+    };
+    let made = run(&format!(
+        "ln -s {} to-key && ln -s {} to-ssh && ln -s {} to-state",
+        key.display(),
+        ssh.display(),
+        state_file.display()
+    ));
+    assert_eq!(made.0, 0, "links in the project are allowed: {made:?}");
+    // macOS refuses both (EPERM). Linux never mounts the target: a hidden file reads as empty
+    // (`/dev/null` is bound over it) and a write lands nowhere. Either way the target keeps its
+    // content and none of it comes back.
+    for link in ["to-key", "to-ssh/id_test", "to-state"] {
+        let (code, out, _) = run(&format!("cat {link}"));
+        assert!(!out.contains("kept"), "read through {link}: {out}");
+        let (wrote, _, _) = run(&format!("echo changed > {link}"));
+        if cfg!(target_os = "macos") {
+            assert_ne!(code, 0, "read through {link}: {out}");
+            assert_ne!(wrote, 0, "write through {link}");
+        }
+    }
+    for f in [&key, &state_file] {
+        assert_eq!(
+            std::fs::read_to_string(f).unwrap(),
+            "kept\n",
+            "{}",
+            f.display()
+        );
+    }
+    // `python3 -m venv` links the interpreter; its `python` runs.
+    let (code, out, err) = run("python3 -m venv venv && venv/bin/python -c 'print(6*7)'");
+    assert_eq!((code, out.trim()), (0, "42"), "venv: {err}");
+    // npm links a local package into node_modules and its bin into node_modules/.bin. Offline:
+    // no test reaches the internet.
+    if which("npm").is_none() {
+        assert!(
+            !required(),
+            "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 but npm is not installed"
+        );
+        eprintln!("agent_shell_commands: npm not installed; skipping the .bin link check");
+        return;
+    }
+    let pkg = turn.run.join("hello-pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"hello-pkg","version":"1.0.0","bin":{"hello":"hi.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("hi.js"),
+        "#!/usr/bin/env node\nconsole.log('bin-ok')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        turn.run.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let (code, out, err) = run(
+        "npm install --offline --no-audit --no-fund --cache ./.npm-cache ./hello-pkg \
+         >/dev/null && node_modules/.bin/hello",
+    );
+    assert_eq!((code, out.trim()), (0, "bin-ok"), "npm .bin: {err}");
+    assert!(turn
+        .run
+        .join("node_modules/.bin/hello")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+fn which(program: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+}
+
 /// Runs every local-server case, prints each outcome, then fails listing the ones that failed.
 fn local_servers_and_connections(turn: &Turn) {
     type Check = (&'static str, fn(&Turn) -> Case);
@@ -590,6 +783,7 @@ fn local_servers_and_connections(turn: &Turn) {
         detached_dev_server_case,
     ));
     cases.push(("outbound past this computer stays refused", outbound_case));
+    cases.push(("Tamma's own listeners stay out of reach", tamma_case));
     let mut failed = Vec::new();
     for (name, case) in cases {
         match case(turn) {

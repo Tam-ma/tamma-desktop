@@ -276,6 +276,7 @@ impl CommandSandbox {
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
                 local_servers,
+                tamma_ports: tamma_ports_for(local_servers),
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
@@ -945,6 +946,26 @@ struct LauncherConfig {
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
     local_servers: LocalServers,
+    /// Tamma's own loopback listeners when the turn started, which its commands never reach.
+    #[serde(default)]
+    tamma_ports: Vec<u16>,
+}
+
+/// The loopback ports Tamma itself listens on, from its registry (`register_tamma_port` and
+/// the registered providers), for a turn whose commands share this computer's loopback. A turn
+/// with its own network (Linux) or without local servers can't reach them anyway.
+#[cfg(unix)]
+fn tamma_ports_for(local_servers: LocalServers) -> Vec<u16> {
+    match local_servers {
+        LocalServers::HostLoopback => {
+            tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+                None,
+                &tamma_decide::matrix::risky_services::TammaEndpoints::default(),
+            )
+            .ports
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1293,7 +1314,9 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         builder = match cfg.local_servers {
             LocalServers::Off => builder,
-            LocalServers::HostLoopback => builder.local_servers(),
+            LocalServers::HostLoopback => {
+                builder.local_servers().tamma_ports(cfg.tamma_ports.clone())
+            }
             #[cfg(target_os = "linux")]
             LocalServers::RunNetwork(id) => builder.run_network(id),
         };

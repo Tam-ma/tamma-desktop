@@ -673,6 +673,56 @@ fn the_sentinel_still_holds_for_a_command_without_the_allowance() {
 }
 
 #[test]
+fn tammas_own_listeners_stay_out_of_reach_with_local_servers() {
+    // Stand-ins for Tamma's gateway and its browser's debugging port, owned by this test.
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let app = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.{family}).connect((\"{host}\", {port}))'",
+            python()
+        )
+    };
+    for (family, host, to) in [
+        ("AF_INET", "127.0.0.1", port(&tamma)),
+        ("AF_INET", "localhost", port(&tamma)),
+        ("AF_INET6", "::1", port(&tamma6)),
+    ] {
+        let (code, _, err) = sh(&sb, &p, &connect(family, host, to));
+        assert_ne!(code, 0, "{host}:{to}");
+        assert!(err.contains("Operation not permitted"), "{host}: {err}");
+    }
+    // The app's own servers, and other local ones, are still reached; and its dev server runs.
+    assert_eq!(
+        sh(&sb, &p, &connect("AF_INET", "127.0.0.1", port(&app))).0,
+        0
+    );
+    let (code, out, err) = serve(&sb, &p, "127.0.0.1");
+    assert_eq!((code, out.trim()), (0, "served"), "{err}");
+    // A registry that lost a port is refused, never read as "no port".
+    assert!(sb
+        .command(
+            &policy(&f)
+                .local_servers()
+                .tamma_ports(vec![0])
+                .build()
+                .unwrap(),
+            Path::new("/usr/bin/true"),
+            [] as [&str; 0]
+        )
+        .is_err());
+}
+
+#[test]
 fn local_servers_keep_the_file_limits() {
     let f = fixture();
     let sb = sandbox(&f);
