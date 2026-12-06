@@ -936,7 +936,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
     model.push("assess", vague());
     // The chat path: a work request to Tamma starts work behind the requirements stage.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -1023,7 +1023,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
 
     // The held message, routed as a new request now, gets a normal Tamma turn.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Noted.".into(),
         tool_calls: vec![],
         provider_instance_id: Some("scripted".into()),
@@ -1296,7 +1296,7 @@ fn a_held_message_can_be_dismissed_and_an_ended_run_then_leaves_the_list() {
 
 fn tamma_says(h: &Harness, text: &str, tool_calls: Vec<ToolCall>) {
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: text.into(),
         tool_calls,
         provider_instance_id: Some("scripted".into()),
