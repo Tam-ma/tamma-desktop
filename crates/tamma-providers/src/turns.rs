@@ -528,7 +528,6 @@ impl LiveTurn {
         req: &ApprovalRequest,
         meta: &DecisionMeta,
         timeout: Duration,
-        net_grant: &[tamma_decide::netscan::HostKey],
     ) {
         let mut payload = json!({
             "requestId": req.request_id,
@@ -544,18 +543,13 @@ impl LiveTurn {
         {
             payload["toolCallId"] = json!(call);
         }
-        // The act the person is asked about, as `ACT.TOOL.STARTED` records it (redacted and
-        // capped by the same helpers), so the request can be read from the store alone.
-        // A host the card offers to remember (one a secret would go to) is stored only as a
-        // count, as on the card's own event: it is masked here too.
+        // The act the person is asked about, exactly as `ACT.TOOL.STARTED` records it for the
+        // same call, then the act events' own field allowlist, content-key check and size cap.
         if let Some(fields) = payload.as_object_mut() {
-            for (key, mut value) in self.act_of_request(req) {
-                if let Value::String(text) = &mut value {
-                    for grant in net_grant.iter().filter(|g| !g.host.is_empty()) {
-                        *text = text.replace(&grant.host, "<host>");
-                    }
-                }
-                fields.entry(key).or_insert(value);
+            fields.extend(self.act_of_request(req));
+            let dropped = tamma_core::act_events::sanitize(ev::APPROVAL_REQUESTED, fields);
+            if !dropped.is_empty() {
+                fields.insert("dropped".into(), json!(dropped));
             }
         }
         let mut event = ProviderEvent::new(ev::APPROVAL_REQUESTED, payload)
@@ -802,7 +796,7 @@ impl LiveTurn {
             );
             state.parked.insert(req.request_id.clone(), rx);
             drop(state);
-            self.emit_approval_requested(req, meta, timeout, &net_grant);
+            self.emit_approval_requested(req, meta, timeout);
         } else {
             drop(state);
         }
@@ -2465,49 +2459,51 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn an_approval_request_records_the_act_it_asks_about_and_never_a_secret() {
-        use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
-
-        /// Puts every call to the person.
-        #[derive(Debug)]
-        struct AskEngine;
-        impl DecisionEngine for AskEngine {
-            fn configure(&self, point: &mut DecisionPoint) {
-                point.mode = DecisionMode::Act;
-                point.thresholds.insert("ask".into(), 0.5);
-            }
-            fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
-                let probabilities = [
-                    ("run".into(), 0.05),
-                    ("ask".into(), 0.9),
-                    ("refuse".into(), 0.05),
-                ];
-                Evaluation {
-                    point_id: point.id.clone(),
-                    inputs_hash: "h".into(),
-                    answers: [(
-                        "disposition".into(),
-                        Answer::Choice {
-                            choice: "ask".into(),
-                            confidence: 0.9,
-                            probabilities: probabilities.into(),
-                        },
-                    )]
-                    .into(),
-                    option_order: BTreeMap::new(),
-                    chosen_action: "ask".into(),
-                    engine: "jev".into(),
-                    fallback_reason: None,
-                    model: Some("jev".into()),
-                    latency_ms: 1,
-                    input_tokens: 0,
-                    output_tokens: None,
-                    cost_usd: 0.0,
-                }
+    /// Puts every call to the person.
+    #[derive(Debug)]
+    struct AskEngine;
+    impl DecisionEngine for AskEngine {
+        fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+            point.mode = tamma_decide::DecisionMode::Act;
+            point.thresholds.insert("ask".into(), 0.5);
+        }
+        fn evaluate(
+            &self,
+            point: &tamma_decide::DecisionPoint,
+            _state: &tamma_decide::DecisionState,
+        ) -> tamma_decide::Evaluation {
+            let probabilities = [
+                ("run".into(), 0.05),
+                ("ask".into(), 0.9),
+                ("refuse".into(), 0.05),
+            ];
+            tamma_decide::Evaluation {
+                point_id: point.id.clone(),
+                inputs_hash: "h".into(),
+                answers: [(
+                    "disposition".into(),
+                    tamma_decide::Answer::Choice {
+                        choice: "ask".into(),
+                        confidence: 0.9,
+                        probabilities: probabilities.into(),
+                    },
+                )]
+                .into(),
+                option_order: BTreeMap::new(),
+                chosen_action: "ask".into(),
+                engine: "jev".into(),
+                fallback_reason: None,
+                model: Some("jev".into()),
+                latency_ms: 1,
+                input_tokens: 0,
+                output_tokens: None,
+                cost_usd: 0.0,
             }
         }
+    }
 
+    #[test]
+    fn an_approval_request_records_the_act_it_asks_about_and_never_a_secret() {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let home = std::path::PathBuf::from(
@@ -2608,6 +2604,59 @@ mod tests {
         let outside = of("outside");
         assert_eq!(outside["kind"], "file_read", "{outside}");
         assert_eq!(outside["paths"], json!(["~/private-notes/plan.txt"]));
+    }
+
+    #[test]
+    fn an_oversized_approval_request_is_cut_to_the_act_event_cap_and_says_what_it_dropped() {
+        let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let cap = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            cap.lock().unwrap().push(e);
+        })));
+        let spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-cap", "input": "work"}),
+        )
+        .unwrap()
+        .turn_spec();
+        let (_turn, exec) = registry
+            .register(
+                Arc::new(AskEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        // Ids from the tool are not ours to shorten. Each value stays under the per-string
+        // limit, but a control character is six bytes in JSON and a wide character four, so
+        // together they pass the event cap.
+        let wide = "\u{1}".repeat(290);
+        let folder = format!("build/{}", "\u{1D11E}".repeat(150));
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(ApprovalRequest {
+                request_id: format!("r{wide}"),
+                tool_name: "Bash".into(),
+                input: json!({"command": "cargo test --workspace", "cwd": folder}),
+                tool_use_id: Some(format!("c{wide}")),
+                suggestions: None,
+                tool_set: None,
+            }));
+        let stored = stored.lock().unwrap();
+        let event = stored
+            .iter()
+            .find(|e| e.event_type == ev::APPROVAL_REQUESTED)
+            .expect("the request is recorded");
+        let text = event.payload.to_string();
+        assert!(
+            text.len() <= tamma_core::act_events::MAX_EVENT_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        assert_eq!(event.payload["dropped"], json!(["requestId"]), "{text}");
+        assert_eq!(event.payload["toolCallId"], json!(format!("c{wide}")));
+        assert_eq!(event.payload["kind"], "shell");
     }
 
     #[test]
@@ -3605,13 +3654,25 @@ mod tests {
         assert!(cards.lock().unwrap()[before..]
             .iter()
             .all(|c| c.get("net_grant").is_none()));
-        // What is stored keeps a count, never the host or the token.
+        // What is stored never holds the token. The card's own event keeps the offered hosts as
+        // a count; the approval request records the act as `ACT.TOOL.STARTED` does for the same
+        // call, so the grantable host shows as host plus `/<arg>`, never the path or the token.
         drop(turn);
-        let stored = serde_json::to_string(&*stored.lock().unwrap()).unwrap();
+        let stored = stored.lock().unwrap().clone();
+        let all = serde_json::to_string(&stored).unwrap();
+        assert!(!all.contains(&token), "{all}");
+        let requested: Vec<String> = stored
+            .iter()
+            .filter(|e| e.to_string().contains(ev::APPROVAL_REQUESTED))
+            .map(|e| e.to_string())
+            .collect();
+        let first = requested.first().expect("the request is recorded");
         assert!(
-            !stored.contains(NET_HOST) && !stored.contains(&token),
-            "{stored}"
+            first.contains(&format!("https://{NET_HOST}:8443/<arg>")) && !first.contains("/v1"),
+            "{first}"
         );
+        let elsewhere = all.replace(&format!("https://{NET_HOST}:8443/<arg>"), "");
+        assert!(!elsewhere.contains(NET_HOST), "{all}");
     }
 
     #[test]

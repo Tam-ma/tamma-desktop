@@ -102,6 +102,19 @@ fn a_single_provider_run_waits_says_until_when_and_resumes_after_the_reset() {
     common::drive_to_end(&wf, &id);
     assert_eq!(triage_turns(&h), 2);
     assert!(wf.limits_tick(&hub_says(true)).unwrap().is_empty());
+    // The wait was blocked time, not a run again: the same turn went on, and the stage did
+    // not start again.
+    assert!(
+        h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN").is_empty(),
+        "{:?}",
+        h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN")
+    );
+    let starts: Vec<Value> = h
+        .events_of("WORKFLOW.STAGE.STARTED")
+        .into_iter()
+        .filter(|e| e["stage_id"] == "triage")
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
 }
 
 #[test]

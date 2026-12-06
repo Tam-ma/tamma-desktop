@@ -187,10 +187,36 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     let p = Path::new(path);
     if let Some(rel) = root.and_then(|r| p.strip_prefix(r).ok()) {
         let rel = rel.to_string_lossy();
-        return clip(if rel.is_empty() { "." } else { &rel }, MAX_NAME_CHARS);
+        return clip(
+            &without_credentials(if rel.is_empty() { "." } else { &rel }),
+            MAX_NAME_CHARS,
+        );
     }
     let homed = crate::homes::scrub_with_homes(path, &[]);
-    clip(&crate::redact::redact_local_paths(&homed), MAX_NAME_CHARS)
+    let local = crate::redact::redact_local_paths(&homed);
+    clip(&without_credentials(&local), MAX_NAME_CHARS)
+}
+
+/// Whether a name holds a credential anywhere, including after a separator (`thr-<token>`,
+/// `key.<token>.pem`), where a scan for tokens that start a word would miss it.
+fn holds_credential(name: &str) -> bool {
+    name.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|part| crate::redact::redact_known_tokens(part) != part)
+}
+
+/// A path with each part named like a credential replaced, then other secrets redacted.
+fn without_credentials(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split('/')
+        .map(|part| {
+            if holds_credential(part) {
+                crate::redact::REDACTED
+            } else {
+                part
+            }
+        })
+        .collect();
+    crate::redact::redact(&parts.join("/"))
 }
 
 /// A shell token: a word (quotes removed), or an operator.
@@ -962,7 +988,9 @@ pub fn name_of(text: &str) -> Option<String> {
         && t.len() <= 120
         && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '+' | '-'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '+' | '-'))
+        // An identifier holding a credential (`thr-<token>`) is not shown.
+        && !holds_credential(t);
     ok.then(|| t.to_owned())
 }
 
@@ -1089,6 +1117,33 @@ const TOOL_FIELDS: &[&str] = &[
     "more",
 ];
 
+/// A tool call's approval card put to a person (recorded by the turn registry with the act it
+/// asks about, through [`sanitize`] like an act event; not itself an act event).
+pub const APPROVAL_REQUESTED: &str = "DECISION.APPROVAL.REQUESTED";
+
+/// What an approval request carries besides `COMMON_FIELDS`: its own ids and timeout, and the
+/// act it asks about.
+const APPROVAL_FIELDS: &[&str] = &[
+    "requestId",
+    "timeoutMs",
+    "kind",
+    "toolName",
+    "server",
+    "tool",
+    "targetThreadId",
+    "program",
+    "command",
+    "cwd",
+    "scheme",
+    "host",
+    "path",
+    "hostClass",
+    "agentType",
+    "items",
+    "paths",
+    "more",
+];
+
 /// The fields an act event of `event_type` may carry besides `COMMON_FIELDS`. `None` for a
 /// type that isn't an act event.
 pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
@@ -1135,6 +1190,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
         STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],
+        APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })
 }
@@ -1254,6 +1310,25 @@ pub fn fingerprint(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credential_shaped_name_is_never_shown() {
+        // Built at run time so no literal secret is in the source.
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let root = Path::new("/w/project");
+        let inside = shown_path(&format!("/w/project/src/{token}.rs"), Some(root));
+        assert_eq!(inside, "src/[REDACTED]");
+        let joined = shown_path(&format!("/w/project/keys/thr-{token}.pem"), Some(root));
+        assert_eq!(joined, "keys/[REDACTED]");
+        assert_eq!(
+            shown_path("/w/project/src/lib.rs", Some(root)),
+            "src/lib.rs"
+        );
+        let outside = shown_path(&format!("/srv/keys/{token}"), Some(root));
+        assert!(!outside.contains(&token), "{outside}");
+        assert_eq!(name_of(&format!("thr-{token}")), None);
+        assert_eq!(name_of("thr-42").as_deref(), Some("thr-42"));
+    }
     use serde_json::json;
 
     #[test]

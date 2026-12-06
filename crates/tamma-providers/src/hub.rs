@@ -1681,7 +1681,7 @@ fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
     inst: &ProviderInstance,
-    actual_model: &str,
+    (model, model_source): (&str, crate::turn_usage::ModelSource),
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
@@ -1696,7 +1696,10 @@ fn role_resolved_event(
             "workRole": crate::roles::work_role_of(&routing).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
-            "model": actual_model,
+            // The model recorded for the turn; `modelSource` says whether the tool reported
+            // it or it was resolved (selection, account default, catalog, placeholder).
+            "model": model,
+            "modelSource": model_source,
             "rankPosition": d.selection.position,
             "fellBack": d.selection.position > 0,
             "reviewer_independence": reviewer_independence,
@@ -7592,11 +7595,11 @@ impl ProviderHub {
             spec,
             d,
             &inst,
-            &record.model,
+            (&record.model, record.model_source),
             reviewer_independence,
             reviewer_model_listed,
         ));
-        let record_model = record.model.clone();
+        let (record_model, record_model_source) = (record.model.clone(), record.model_source);
         let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
             .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
         if let Some(run) = &record.run_id {
@@ -7642,6 +7645,7 @@ impl ProviderHub {
             "usage": outcome.usage,
             "handoff": d.request.handoff,
             "model_used": record_model,
+            "model_source": record_model_source,
             "reviewer_independence": reviewer_independence,
             "reviewer_model_listed": reviewer_model_listed,
         }))

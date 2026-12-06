@@ -67,7 +67,7 @@ pub const ROLE_RESOLVED: &str = "PROVIDER_RUN.ROLE.RESOLVED";
 /// A tool call's approval card was put to a person (`requestId`, `turnId`, the call's
 /// `toolCallId`, the gate's `actionId` and `level`, and how long it may wait). The answer is
 /// the `DECISION.AUDIT.MADE` with the same `requestId`, so the wait is the time between them.
-pub const APPROVAL_REQUESTED: &str = "DECISION.APPROVAL.REQUESTED";
+pub const APPROVAL_REQUESTED: &str = tamma_core::act_events::APPROVAL_REQUESTED;
 /// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
 /// `PROVIDER.*` type would merge-patch text deltas into the account read model.
 pub const TURN_STREAMED: &str = "PROVIDER_RUN.TURN.STREAMED";

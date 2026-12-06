@@ -444,6 +444,7 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     ));
     let r = fx.run("orc", Some("run-1"));
     assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["model_source"], "reported", "{r}");
     let recs = fx.records();
     assert_eq!(recs.len(), 1, "one record per completed turn");
     let rec = &recs[0];
@@ -547,7 +548,20 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     fx.factory
         .account("claude-work")
         .next_turn(outcome(None, TokenUsage::default(), None));
-    fx.run("implementer", None);
+    let result = fx.run("implementer", None);
+    // The tool reported no model: the result and the role event say where the name came from.
+    assert_eq!(result["model_source"], "account_default", "{result}");
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["model"], "sonnet");
+    assert_eq!(resolved["modelSource"], "account_default", "{resolved}");
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
     // The account lists several Sonnet generations, so the alias names no single model: it is

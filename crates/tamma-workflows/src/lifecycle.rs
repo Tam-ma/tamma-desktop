@@ -410,49 +410,64 @@ fn op_output(conn: &Connection, op_id: &str) -> Result<Option<Value>> {
     })
 }
 
+/// What was on record for an op when it was dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prior {
+    /// Never dispatched.
+    New,
+    /// Dispatched and then parked on account limits: the same turn goes on after blocked time.
+    WaitedForLimits,
+    /// Dispatched and never finished (it failed, was cancelled, or the daemon stopped).
+    Unfinished,
+}
+
 /// Why a producer turn runs the stage's step again, as a closed code: `failure_retry` (the
 /// same turn again, retried once after a provider failure), `resumed` (the same turn again,
 /// after it failed, was cancelled or the daemon stopped, and the run was resumed), `repair` (a
 /// new attempt for an invalid document), `revision_requested` (a new round after a review
-/// asked for changes). `None` for a stage's first turn.
-fn rerun_reason(first: bool, retried: bool, round: u32, attempt: u32) -> Option<&'static str> {
-    if retried {
-        Some("failure_retry")
-    } else if !first {
-        Some("resumed")
-    } else if attempt > 0 {
-        Some("repair")
-    } else if round > 0 {
-        Some("revision_requested")
-    } else {
-        None
+/// asked for changes). `None` for a stage's first turn, and for a turn that goes on after a
+/// wait on account limits: that wait is blocked time, not a run again.
+fn rerun_reason(prior: Prior, retried: bool, round: u32, attempt: u32) -> Option<&'static str> {
+    match prior {
+        _ if retried => Some("failure_retry"),
+        Prior::WaitedForLimits => None,
+        Prior::Unfinished => Some("resumed"),
+        Prior::New if attempt > 0 => Some("repair"),
+        Prior::New if round > 0 => Some("revision_requested"),
+        Prior::New => None,
     }
 }
 
-/// Records a turn's dispatch; `true` the first time for this op.
+/// Records a turn's dispatch, and what was on record for it before.
 fn op_dispatch(
     conn: &Connection,
     op_id: &str,
     run_id: &str,
     kind: &str,
     now: &str,
-) -> Result<bool> {
-    let known = conn
+) -> Result<Prior> {
+    let status: Option<String> = conn
         .query_row(
-            "SELECT 1 FROM lifecycle_ops WHERE op_id = ?1",
+            "SELECT status FROM lifecycle_ops WHERE op_id = ?1",
             [op_id],
-            |_| Ok(()),
+            |r| r.get(0),
         )
-        .optional()?
-        .is_some();
+        .optional()?;
     conn.execute(
         "INSERT INTO lifecycle_ops (op_id, run_id, kind, status, created_at, updated_at)
          VALUES (?1, ?2, ?3, 'dispatched', ?4, ?4)
-         ON CONFLICT (op_id) DO UPDATE SET updated_at = excluded.updated_at",
+         ON CONFLICT (op_id) DO UPDATE SET status = 'dispatched', updated_at = excluded.updated_at",
         params![op_id, run_id, kind, now],
     )?;
-    Ok(!known)
+    Ok(match status.as_deref() {
+        None => Prior::New,
+        Some(WAITING_LIMITS) => Prior::WaitedForLimits,
+        Some(_) => Prior::Unfinished,
+    })
 }
+
+/// An op's status while its turn is parked on account limits.
+const WAITING_LIMITS: &str = "waiting_limits";
 
 /// The finished review's title in the sub-agent panel: who reviewed, and, when no model Tamma
 /// suggests could review, the model that did and that it is not one Tamma suggests.
@@ -1444,10 +1459,10 @@ impl Workflows {
                 }
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
-            let first = op_dispatch(tx, op_id, run_id, kind, &now)?;
+            let prior = op_dispatch(tx, op_id, run_id, kind, &now)?;
             // A producer turn that runs the step again says why.
             if let Some((ctx, run)) = producer {
-                if let Some(reason) = rerun_reason(first, retried, req.round, req.attempt) {
+                if let Some(reason) = rerun_reason(prior, retried, req.round, req.attempt) {
                     lifecycle_event(
                         tx,
                         "WORKFLOW.LIFECYCLE.STEP_RERUN",
@@ -1489,8 +1504,16 @@ impl Workflows {
         }
         let output = match output {
             Ok(output) => output,
-            // Waiting on account limits is not an error: the run says "waiting" instead.
+            // Waiting on account limits is not an error: the run says "waiting" instead. The op
+            // is marked, so the same turn going on later is not counted as a run again.
             Err(error) if error.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE lifecycle_ops SET status = ?2 WHERE op_id = ?1 AND status = 'dispatched'",
+                        params![op_id, WAITING_LIMITS],
+                    )?;
+                    Ok(())
+                })?;
                 return Err(error);
             }
             Err(error) => {
@@ -3978,16 +4001,21 @@ mod tests {
 
     #[test]
     fn a_step_run_again_says_why() {
-        assert_eq!(super::rerun_reason(true, false, 0, 0), None, "a first turn");
-        assert_eq!(super::rerun_reason(true, false, 0, 1), Some("repair"));
+        use super::{rerun_reason, Prior};
+        assert_eq!(rerun_reason(Prior::New, false, 0, 0), None, "a first turn");
+        assert_eq!(rerun_reason(Prior::New, false, 0, 1), Some("repair"));
         assert_eq!(
-            super::rerun_reason(true, false, 1, 0),
+            rerun_reason(Prior::New, false, 1, 0),
             Some("revision_requested")
         );
-        assert_eq!(super::rerun_reason(true, false, 1, 2), Some("repair"));
-        assert_eq!(super::rerun_reason(false, false, 0, 0), Some("resumed"));
+        assert_eq!(rerun_reason(Prior::New, false, 1, 2), Some("repair"));
         assert_eq!(
-            super::rerun_reason(false, true, 0, 1),
+            rerun_reason(Prior::Unfinished, false, 0, 0),
+            Some("resumed")
+        );
+        assert_eq!(rerun_reason(Prior::WaitedForLimits, false, 0, 0), None);
+        assert_eq!(
+            rerun_reason(Prior::Unfinished, true, 0, 1),
             Some("failure_retry")
         );
     }
