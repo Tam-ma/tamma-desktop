@@ -389,7 +389,9 @@ fn url_host(raw: &str) -> Option<String> {
 /// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login's
 /// credentials (`name:password@host`) removed; anything else `<arg>`.
 fn shown_word(text: &str) -> String {
-    if substitutes(text) {
+    // A backslash is a shell escape here, but a URL parser reads it as a path separator
+    // (`https://u:1234\@h` would show `u:1234` as a host and port): never shown.
+    if substitutes(text) || text.contains('\\') {
         return "<arg>".into();
     }
     if text.contains("://") {
@@ -960,6 +962,12 @@ mod tests {
                 "a Windows home's user name is still there"
             );
         }
+        // A URL holding a backslash is never parsed: one would end its authority early.
+        let pin = ["12", "34"].concat();
+        assert_eq!(
+            shown_command(&format!("curl https://bot:{pin}\\@h.example/x"), MAX),
+            "curl <arg>"
+        );
         // A backslash at the very end stays too.
         assert_eq!(shown_command("ls src a\\", MAX), "ls src <arg>");
         // An assignment is a whole word whose name is an identifier.

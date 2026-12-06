@@ -356,7 +356,10 @@ mod tests {
         let user = ["al", "ice"].concat();
         let got = shown(&format!("C:\\Users\\{user}\\x.exe --help"), 500);
         assert!(got.contains('\\'), "the separators are kept");
-        assert!(!got.contains(&user), "a Windows home's user name is still there");
+        assert!(
+            !got.contains(&user),
+            "a Windows home's user name is still there"
+        );
         let long = "x".repeat(50);
         assert_eq!(shown(&long, 10).chars().count(), 10);
     }
