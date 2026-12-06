@@ -2,6 +2,7 @@
 //! contract, redelivers idempotently, folds `TASK.ISSUE.SYNCED` into the task inbox, and
 //! carries the payload fields the desktop projection reads — with no nulls, local paths or
 //! secrets.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

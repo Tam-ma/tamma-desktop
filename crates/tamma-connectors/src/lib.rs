@@ -17,6 +17,7 @@
 //! change is recorded in a transactional outbox drained to the DCB event store. Providers are
 //! reached through the [`http::HttpTransport`] port; tests use deterministic fakes from
 //! the test-fixtures feature.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod cache;
 pub mod db;

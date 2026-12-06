@@ -1,6 +1,7 @@
 //! The secret scan's per-project host store (H6): approved hosts, granted and revoked by the
 //! person, and the caller-info warn and block lists. Events carry ids and closed codes, never a
 //! host.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

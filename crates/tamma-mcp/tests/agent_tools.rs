@@ -4,7 +4,7 @@
 //! contract: client-supplied identity fields are refused before the daemon is contacted,
 //! argument boundaries match the daemon contract, the wait deadline is extended, daemon
 //! errors keep their stable code and retry hint, and the credential is never echoed.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;

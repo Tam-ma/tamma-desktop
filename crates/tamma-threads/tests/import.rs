@@ -1,5 +1,6 @@
 //! D1-3: signed legacy import — verify before commit, idempotent re-import with identical
 //! counts and source-ID mappings, fail-closed tamper handling and no secret extraction.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

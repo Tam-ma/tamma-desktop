@@ -12,6 +12,7 @@
 //!
 //! Terminal output, keystrokes and resize traffic are never logged or put into events; only
 //! bounded lifecycle metadata is reported through the [`EventSink`].
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod error;
 pub mod lease;

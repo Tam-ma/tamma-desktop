@@ -11,6 +11,7 @@
 //!   identifies it. Detection checks only whether the manifest exists and never runs it.
 //! * [`spec_json`] — the published `docs/spec/secret-paths.v1.json`, which the Tamma side and
 //!   the GitHub Action check against.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::path::{Component, Path};
 

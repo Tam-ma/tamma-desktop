@@ -2,6 +2,7 @@
 //! with a DPoP command → offline envelope ingest with idempotent dedup → immediate revocation
 //! that rejects replays → daemon restart with revocation persisted → Argon2id backup export /
 //! restore → remote PTY refusal. The phone side is the `tamma_saqr::client` reference client.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

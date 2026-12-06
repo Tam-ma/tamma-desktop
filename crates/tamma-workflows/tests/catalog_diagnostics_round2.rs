@@ -1,4 +1,5 @@
 //! Every invalid catalog row gives a diagnostic that identifies the editable source field.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_workflows::governance::*;
 #[test]

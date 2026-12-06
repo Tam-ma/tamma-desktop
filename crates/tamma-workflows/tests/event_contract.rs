@@ -1,6 +1,7 @@
 //! Every workflow / document / task / orchestrator event the runtime emits appends cleanly to a
 //! real `tamma-store` under the projection contract, folds into the read models, redelivers
 //! idempotently, and matches the payload fields the desktop projection reads.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

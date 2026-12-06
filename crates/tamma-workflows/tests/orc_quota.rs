@@ -1,6 +1,7 @@
 //! The chat's account is out of usage: the reply is the real reason with the reset time (not
 //! "the provider did not complete the reply"), and the message carries the offered account
 //! for Desktop's switch button (account ids only).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

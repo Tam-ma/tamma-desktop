@@ -1,4 +1,5 @@
 //! Reopen persisted waits through the commands used at daemon startup.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

@@ -1,4 +1,5 @@
 //! The local policies also read checkpoints written before optional outcome details existed.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use tamma_workflows::devruns::{coding, debug, DevBackend, Kind, LocalBackend as DevPolicy};

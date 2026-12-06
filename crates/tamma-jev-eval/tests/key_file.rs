@@ -1,5 +1,6 @@
 //! `--key-file`: the live key from a file only the current user can read. Offline: the live
 //! client talks to a scripted endpoint.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 
 use std::{

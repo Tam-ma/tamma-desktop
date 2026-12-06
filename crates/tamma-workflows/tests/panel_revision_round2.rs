@@ -1,4 +1,5 @@
 //! A stored two-reviewer plan must keep each reviewer's findings distinct across revisions.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

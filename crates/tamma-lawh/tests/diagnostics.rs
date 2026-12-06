@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use tamma_lawh::{
     crypto::{derive_tenant_keys, Key},
     ErrorKind, LawhError,

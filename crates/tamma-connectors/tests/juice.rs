@@ -1,5 +1,6 @@
 //! The Juice connector end to end: the `connector.juice.*` methods over the in-memory fake, and
 //! the MCP client over a real TLS socket on loopback. No real Juice, no account, no credits.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};

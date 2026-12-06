@@ -1,5 +1,6 @@
 //! D11-2 broker behavior: pinning, latest-frame queue, geometry-bound refs, single
 //! controller with handoff, remote SSH pinning and loss.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

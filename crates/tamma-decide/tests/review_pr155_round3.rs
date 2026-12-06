@@ -1,5 +1,6 @@
 //! Round-3 security regression tests, hypothesis probes, and safe-command baselines for the
 //! action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
