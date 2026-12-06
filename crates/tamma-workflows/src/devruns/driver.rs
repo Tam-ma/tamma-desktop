@@ -1971,6 +1971,9 @@ impl Workflows {
                 guarded.dedup();
                 facts.guarded_test_files = guarded;
                 facts.lint_red_hash = None;
+                // Red records its hash this build's way from now on: a run saved before the
+                // guarded files were kept is checked the old way only until red measures again.
+                facts.whole_file_red_hash = false;
                 if facts.test_command.is_none() {
                     // Tamma's own hash of the red files, never one the agent reported.
                     let c = receipt.coding.get_or_insert_with(Default::default);

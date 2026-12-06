@@ -1237,8 +1237,21 @@ fn test_module_at(lines: &[String], i: usize) -> bool {
     // The item the attribute applies to: the next line that is not blank, another attribute
     // or a comment.
     let mut in_comment = false;
+    let mut open_attr = String::new();
     for l in &lines[last + 1..] {
         let mut t = l.trim().to_owned();
+        // An attribute over several lines (`#[allow(\n  a,\n  b\n)]`, as rustfmt wraps
+        // one): joined until it closes.
+        if !open_attr.is_empty() || (t.starts_with("#[") && attribute_end(&t).is_none()) {
+            open_attr.push_str(&t);
+            match attribute_end(&open_attr) {
+                Some(end) => {
+                    t = open_attr[end..].trim().to_owned();
+                    open_attr.clear();
+                }
+                None => continue,
+            }
+        }
         if in_comment {
             match t.find("*/") {
                 Some(end) => {
@@ -1278,21 +1291,24 @@ fn attribute_end(text: &str) -> Option<usize> {
     None
 }
 
-/// Whether a `#[cfg(…)]` predicate names `test` outside a string and outside `not(…)`.
+/// Whether a `#[cfg(…)]` predicate names `test` outside a string, other than as `not(test)`:
+/// `all(test, not(windows))` is a test module, `not(test)` is production code.
 fn names_test(attr: &str) -> bool {
     let mut plain = String::new();
     let mut quoted = false;
     for c in attr.chars() {
         if c == '"' {
             quoted = !quoted;
-        } else if !quoted {
+        } else if !quoted && !c.is_whitespace() {
             plain.push(c);
         }
     }
-    !plain.contains("not(")
-        && plain
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|w| w == "test")
+    let words: Vec<&str> = plain
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    let negated = plain.matches("not(test)").count();
+    let named = words.iter().filter(|w| **w == "test").count();
+    named > negated
 }
 
 /// `text` without leading `#[…]` attributes, `/* … */` comments and a `//` comment.
@@ -1379,9 +1395,10 @@ pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
 }
 
 /// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
-/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …), test data (`fixtures/`,
-/// `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's config (`jest.config.*`,
-/// `vitest.config.*`).
+/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …), test data (`fixtures/` at
+/// the top or in a test folder, `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's
+/// config (`jest.config.*`, `jest.setup.*`, `vitest.config.*`, `playwright.config.*`,
+/// `pytest.ini`).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let file = p.rsplit('/').next().unwrap_or_default();
@@ -1395,13 +1412,24 @@ pub fn is_test_path(path: &str) -> bool {
     });
     // Test data and doubles: fixtures, Go's `testdata/`, Jest's `__mocks__/` and
     // `__fixtures__/`, and the test runner's own config.
-    let data_dir = p
-        .split('/')
-        .rev()
-        .skip(1)
-        .any(|dir| matches!(dir, "fixtures" | "testdata" | "__mocks__" | "__fixtures__"));
+    // `fixtures/` only at the top or inside a test folder: `src/fixtures/` can be product code.
+    let dirs: Vec<&str> = p.split('/').collect();
+    let dirs = &dirs[..dirs.len().saturating_sub(1)];
+    let data_dir = dirs.iter().enumerate().any(|(at, dir)| match *dir {
+        "testdata" | "__mocks__" | "__fixtures__" => true,
+        "fixtures" => {
+            at == 0
+                || dirs[..at]
+                    .iter()
+                    .any(|d| matches!(*d, "test" | "tests" | "spec" | "__tests__"))
+        }
+        _ => false,
+    });
     data_dir
         || file.starts_with("jest.config.")
+        || file.starts_with("jest.setup.")
+        || file.starts_with("playwright.config.")
+        || file == "pytest.ini"
         || file.starts_with("vitest.config.")
         || p.contains("/tests/")
         || p.starts_with("tests/")
@@ -1636,6 +1664,38 @@ mod tests {
         assert_eq!(test_part("src/lib.rs", &text), &tests[..]);
     }
 
+    /// A test module whose cfg also says `not(…)` about something else, and one whose second
+    /// attribute spans lines (as rustfmt wraps it), are test modules.
+    #[test]
+    fn test_module_forms_with_not_or_a_wrapped_attribute_guard_their_helpers() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        for attr in [
+            "#[cfg(all(test, not(windows)))]",
+            "#[cfg(all(test, not(feature = \"x\")))]",
+            "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::expect_used\n)]",
+        ] {
+            let (one, two) = (code(attr, "1"), code(attr, "2"));
+            assert_ne!(
+                test_part("src/lib.rs", one.as_bytes()),
+                test_part("src/lib.rs", two.as_bytes()),
+                "{attr}"
+            );
+        }
+    }
+
+    /// A product folder named `fixtures` is not test data.
+    #[test]
+    fn a_product_fixtures_folder_is_not_a_test_path() {
+        for p in [
+            "src/features/fixtures/FixtureList.tsx",
+            "src/fixtures/schedule.rs",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
+    }
+
     /// Test data, doubles and the test runner's config are guarded with the tests.
     #[test]
     fn test_data_and_support_paths_are_test_paths() {
@@ -1650,7 +1710,11 @@ mod tests {
             "src/__fixtures__/x.json",
             "jest.config.js",
             "vitest.config.ts",
+            "jest.setup.js",
+            "playwright.config.ts",
+            "pytest.ini",
             "tests/fixtures/a.json",
+            "spec/fixtures/a.yml",
         ] {
             assert!(is_test_path(p), "{p}");
         }
