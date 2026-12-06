@@ -32,6 +32,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -699,7 +700,7 @@ pub fn staged_secret_names(git: &Path, cwd: &Path) -> std::io::Result<Vec<String
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()?;
+        .output_retrying()?;
     if !out.status.success() {
         return Err(std::io::Error::other("git could not list the staged files"));
     }
