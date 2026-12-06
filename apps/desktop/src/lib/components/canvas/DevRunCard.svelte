@@ -151,7 +151,7 @@
    * the run starts, so that holds whether the run is still going, ended, or was stopped.
    */
   function lintStatus(c: CodingSummary): string {
-    if (c.lintPassed === null && c.lintCommand === null) return i18n.t("devruns.notConfigured");
+    if (c.lintCommand === null) return i18n.t("devruns.notConfigured");
     return testsStatus(c.lintPassed, c.lintRan);
   }
 
