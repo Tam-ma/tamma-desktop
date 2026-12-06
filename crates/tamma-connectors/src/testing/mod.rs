@@ -452,16 +452,14 @@ impl HttpTransport for Scripted {
             .unwrap_or_else(|p| p.into_inner())
             .push(req.clone());
         let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        match q
+        let hit = q
             .iter()
             .position(|(m, u, _)| *m == req.method && req.url.contains(u.as_str()))
-        {
-            Some(i) => Ok(q
-                .remove(i)
-                .map(|(_, _, r)| r)
-                .unwrap_or_else(|| err_resp(404, "Not Found"))),
-            None => Ok(err_resp(404, "Not Found")),
-        }
+            .and_then(|i| q.remove(i));
+        Ok(match hit {
+            Some((_, _, r)) => r,
+            None => err_resp(404, "Not Found"),
+        })
     }
 }
 

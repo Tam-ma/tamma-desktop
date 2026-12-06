@@ -13,8 +13,8 @@ use super::{parse, Commit, Connectors, Mutation};
 use crate::cache::{self, Entity, IssueFilter};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
-use crate::ids::validate_remote_id;
-use crate::linear::{self as model, Stream, STREAMS};
+use crate::ids::{validate_remote_id, LINEAR_GRAPHQL_URL};
+use crate::linear::{self as model, Stream, ISSUE_STREAM, STREAMS};
 
 const RESOURCE: &str = "linear";
 /// Safety bound on pages per stream per run (a later run resumes from the cursor).
@@ -187,13 +187,6 @@ impl Connectors {
         )))
     }
 
-    fn linear_url(account: &Account) -> Result<String> {
-        account
-            .kind
-            .graphql_url(&account.host)
-            .ok_or_else(|| ConnectorError::internal("account has no GraphQL endpoint"))
-    }
-
     /// Topology → work items → evidence, each stream resumable from its committed cursor.
     fn sync_linear(
         &self,
@@ -202,7 +195,7 @@ impl Connectors {
         only: Option<&[String]>,
         max_pages: usize,
     ) -> Result<Value> {
-        let url = Self::linear_url(account)?;
+        let url = LINEAR_GRAPHQL_URL.to_owned();
         let tenant = tenant(account);
         let budget_key = Self::budget_key(account);
         let mut report = serde_json::Map::new();
@@ -803,12 +796,8 @@ impl Connectors {
         if input.is_empty() {
             return Err(ConnectorError::invalid("no issue fields to update"));
         }
-        let url = Self::linear_url(&account)?;
-        let stream = STREAMS
-            .iter()
-            .find(|s| s.kind == "issue")
-            .copied()
-            .ok_or_else(|| ConnectorError::internal("issue stream"))?;
+        let url = LINEAR_GRAPHQL_URL.to_owned();
+        let stream = ISSUE_STREAM;
         let issue_id = issue.external_id.clone();
         let tenant = tenant(&account);
         let account_id = account.account_id.clone();
