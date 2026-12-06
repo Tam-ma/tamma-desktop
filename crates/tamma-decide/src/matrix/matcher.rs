@@ -12355,14 +12355,19 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let Some(root) = self.eff_ctx.run_root.as_deref() else {
                     return false;
                 };
+                let Some(run) = resolve_git_repo_for_dir(root, self.eff_ctx) else {
+                    return false;
+                };
                 // The person's own checkout may itself be a linked worktree (tools that keep
-                // one per task): the run's folder must not be the project's.
-                let own = self.eff_ctx.project_root.as_deref().is_some_and(|p| {
-                    canonicalize_if_exists(p.to_path_buf())
-                        == canonicalize_if_exists(root.to_path_buf())
-                });
-                !own && resolve_git_repo_for_dir(root, self.eff_ctx)
-                    .is_some_and(|repo| repo.git_dir != repo.common_dir)
+                // one per task): the run's checkout, found from any folder in it, must not be
+                // the project's.
+                let own = self
+                    .eff_ctx
+                    .project_root
+                    .as_deref()
+                    .and_then(|p| resolve_git_repo_for_dir(p, self.eff_ctx))
+                    .is_some_and(|project| project.git_dir == run.git_dir);
+                !own && run.git_dir != run.common_dir
             }
         }
     }

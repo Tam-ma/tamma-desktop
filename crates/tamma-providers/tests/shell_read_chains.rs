@@ -660,9 +660,12 @@ fn a_move_in_the_persons_own_checkout_asks() {
         "git switch --detach {FIRST}",
     ] {
         let line = run.fill(line);
-        let d = in_own.classify_decision("", "", Some(&own), &bash(&line));
-        let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
-        assert!(asks, "{line}: {}", d.action.primary.action_id);
+        // Rooted at the checkout or at a folder inside it.
+        for root in [own.clone(), own.join("src")] {
+            let d = in_own.classify_decision("", "", Some(&root), &bash(&line));
+            let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
+            assert!(asks, "{line} in {root:?}: {}", d.action.primary.action_id);
+        }
     }
 }
 
