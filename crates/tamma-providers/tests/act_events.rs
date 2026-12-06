@@ -384,6 +384,96 @@ fn a_cut_off_turn_still_records_what_it_changed() {
     );
 }
 
+/// A turn with no checkout reads nothing, and its end says so; it is told apart from one whose
+/// checkout couldn't be read.
+#[test]
+fn a_turn_with_no_checkout_says_so_at_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    for cwd in [Some(plain.clone()), None] {
+        let p = plain.clone();
+        let events = replay_turn(cwd, false, |emit| {
+            emit(started("t-edit", "Edit", json!({"file_path": "a.txt"})));
+            std::fs::write(p.join("a.txt"), FILE_CONTENT).unwrap();
+            emit(completed("t-edit"));
+        });
+        assert_contract(&events);
+        assert!(of_type(&events, act::FILES_CHANGED).is_empty());
+        assert_eq!(of_type(&events, act::SESSION_ENDED)[0]["checkout"], "none");
+    }
+}
+
+/// A checkout that can't be read is recorded as unread, never as nothing changed: on each call
+/// until a read works (that read becomes the first, so its own call's changes stay unknown), on
+/// a later call whose read fails, and at the turn's end, which says the first read failed.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_checkout_is_recorded_as_unread() {
+    let (_dir, root) = repo();
+    let r = root.clone();
+    // A linked `.git` is refused (the checkout's git folders must be its own).
+    let unlink = |r: &Path| {
+        std::fs::remove_file(r.join(".git")).unwrap();
+        std::fs::rename(r.join("git-real"), r.join(".git")).unwrap();
+    };
+    let link = |r: &Path| {
+        std::fs::rename(r.join(".git"), r.join("git-real")).unwrap();
+        std::os::unix::fs::symlink(r.join("git-real"), r.join(".git")).unwrap();
+    };
+    link(&root);
+    let events = replay_turn(Some(root), false, |emit| {
+        let edit = |id: &str, file: &str| {
+            emit(started(id, "Edit", json!({"file_path": file})));
+            std::fs::write(r.join(file), FILE_CONTENT).unwrap();
+            emit(completed(id));
+        };
+        edit("t-1", "one.txt");
+        unlink(&r);
+        edit("t-2", "two.txt");
+        edit("t-3", "three.txt");
+        link(&r);
+        edit("t-4", "four.txt");
+    });
+    assert_contract(&events);
+    let files = of_type(&events, act::FILES_CHANGED);
+    let unread = |e: &Value| {
+        e["files"] == json!([]) && e["count"] == Value::Null && e["truncated"] == json!(true)
+    };
+    let ids: Vec<(&Value, bool)> = files
+        .iter()
+        .map(|e| (&e["toolCallId"], unread(e)))
+        .collect();
+    // An unread read is its own event, never folded into the call's completion; t-3's read
+    // worked, so its change rides on its completion.
+    assert_eq!(
+        ids,
+        vec![
+            (&json!("t-1"), true),
+            (&json!("t-2"), true),
+            (&json!("t-4"), true),
+            (&Value::Null, true),
+        ]
+    );
+    let changed: Vec<(&Value, Option<&Value>)> = of_type(&events, act::TOOL_COMPLETED)
+        .iter()
+        .map(|e| (&e["toolCallId"], e.get("changed")))
+        .collect();
+    let three = json!({"files": [{"path": "three.txt", "kind": "created"}]});
+    assert_eq!(
+        changed,
+        vec![
+            (&json!("t-1"), None),
+            (&json!("t-2"), None),
+            (&json!("t-3"), Some(&three)),
+            (&json!("t-4"), None),
+        ]
+    );
+    assert_eq!(
+        of_type(&events, act::SESSION_ENDED)[0]["checkout"],
+        "unreadable"
+    );
+}
+
 /// A harness that names no call (an empty id, as some extra harnesses report) gets
 /// `toolCallId: null`: its calls can't be paired, and none takes another's place.
 #[test]
