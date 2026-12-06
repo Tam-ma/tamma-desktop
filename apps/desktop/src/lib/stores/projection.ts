@@ -1861,7 +1861,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // The model that ran: only what the tool reported, never the requested or resolved
       // model. An event without `modelSource` predates that rule, so the model that ran is
       // unknown however its `actualModel` reads.
-      const actualModel = str(p, "modelSource") ? str(p, "actualModel") : null;
+      const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({

@@ -30,6 +30,7 @@ fn streamed_limit_and_tool_events_reach_their_separate_consumers() {
         call_id: "call".into(),
         output: "result".into(),
         is_error: false,
+        exit_code: None,
     };
     turn.sink.on_event(completed.clone());
     assert!(turn.saw_tool_activity());

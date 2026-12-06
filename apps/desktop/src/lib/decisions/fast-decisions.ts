@@ -8,6 +8,7 @@
  * copy guard (no internal subsystem names).
  */
 import { en } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
 export const DECISION_POINT_IDS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
@@ -483,11 +484,8 @@ function selectedOnly(record: DecisionEvaluationRecord): string | null {
   return formatModelName(record.outcome?.actualModel) ? null : formatModelName(record.outcome?.selectedModel);
 }
 
-const RAN_UNKNOWN = "the model that ran was not reported";
-
 function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
   const modelName = formatModelName(record.outcome?.actualModel);
-  const selected = selectedOnly(record);
   switch (record.pointId) {
     case "P1":
       if (record.chosenAction === "propose_work") return "so it proposed the work for your approval";
@@ -498,7 +496,6 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
       return "so it asked for your guidance";
     case "P3":
       if (modelName) return `so it used ${modelName}`;
-      if (selected) return `so it selected ${selected}; ${RAN_UNKNOWN}`;
       return record.chosenAction === "small"
         ? "so it picked your smaller model"
         : "so it picked your larger model";
@@ -579,6 +576,7 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   const judged = judgmentPhrase(record, evidence);
   const actualModel = formatModelName(record.outcome?.actualModel);
   const selected = selectedOnly(record);
+  const judgment = `${judged}${pctTag}`;
 
   // Blocked P4 safety suggestion: TypeSafe Jev leaned toward running without asking,
   // but deterministic safety policy kept approval or refusal in place.
@@ -625,14 +623,14 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   if (record.mode === "observe") {
     const suffix = actualModel
       ? `while Tamma used ${actualModel}.`
-      : selected
-        ? `while Tamma selected ${selected}; ${RAN_UNKNOWN}.`
-        : "while Tamma ran its standard path.";
+      : "while Tamma ran its standard path.";
     return {
       pointLabel,
       badge: "Compared",
       tone: "shadow",
-      sentence: `Compared in the background: TypeSafe Jev judged this ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.observeSelected", { judgment, model: selected })
+        : `Compared in the background: TypeSafe Jev judged this ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -641,14 +639,14 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   if (record.mode === "recommend" && record.chosenAction === "baseline") {
     const suffix = actualModel
       ? `while Tamma used ${actualModel} (suggestion only).`
-      : selected
-        ? `while Tamma selected ${selected} (suggestion only); ${RAN_UNKNOWN}.`
-        : "while Tamma kept its standard choice.";
+      : "while Tamma kept its standard choice.";
     return {
       pointLabel,
       badge: "Suggestion",
       tone: "suggestion",
-      sentence: `Suggested ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.recommendSelected", { judgment, model: selected })
+        : `Suggested ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -657,14 +655,14 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   if (record.outcome?.overridden) {
     const instead = actualModel
       ? `but Tamma used ${actualModel} instead.`
-      : selected
-        ? `but Tamma selected ${selected} instead; ${RAN_UNKNOWN}.`
-        : "but a local rule overrode it.";
+      : "but a local rule overrode it.";
     return {
       pointLabel,
       badge: "Overridden",
       tone: "blocked",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${instead}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.overriddenSelected", { judgment, model: selected })
+        : `Tamma judged this ${judgment}, ${instead}`,
       confidencePct: pct,
     };
   }
@@ -674,7 +672,10 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Applied",
       tone: "applied",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${appliedOutcomeClause(record)}.`,
+      sentence:
+        record.pointId === "P3" && selected
+          ? i18n.t("fastDecisions.explain.appliedSelected", { judgment, model: selected })
+          : `Tamma judged this ${judgment}, ${appliedOutcomeClause(record)}.`,
       confidencePct: pct,
     };
   }
