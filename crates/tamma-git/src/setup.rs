@@ -293,7 +293,8 @@ impl Workspace {
                 reason: NoMatchReason::NotNeeded,
                 ..
             } => {
-                let _ = self.set_deps_record(&rec.worktree_id, DepsRecord::not_needed(ecosystem));
+                let record = DepsRecord::lockless(&rec.worktree_path, ecosystem);
+                let _ = self.set_deps_record(&rec.worktree_id, record);
             }
             MatchEvaluation::NoMatch { ecosystem, .. } => {
                 let rt = runtime_probe.current_runtime(ecosystem);
@@ -587,6 +588,19 @@ impl Workspace {
             });
         }
 
+        // A manifest with no lockfile: nothing Tamma installs by itself (the agent installs what
+        // it needs as a governed action).
+        if det.lockfile_rel.is_none() {
+            let record = DepsRecord::lockless(&rec.worktree_path, det.ecosystem);
+            self.set_deps_record(worktree_id, record.clone())?;
+            self.emit_deps_event(worktree_id);
+            return Ok(DepsRecheck::Changed {
+                dropped_previous: prev_mode,
+                record,
+                plan: None,
+            });
+        }
+
         let lockfile_changed = prev_ecosystem != det.ecosystem
             || prev_lock_rel != det.lockfile_rel.as_deref()
             || prev_lock_sha != current_sha.as_deref();
@@ -649,8 +663,8 @@ impl Workspace {
             .or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
         let runtime_probe = self.deps_hooks_snapshot().runtime_probe;
         let det = deps::detect_ecosystem(&rec.worktree_path);
-        if !det.ecosystem.needs_worktree_deps() {
-            let record = DepsRecord::not_needed(det.ecosystem);
+        if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
+            let record = DepsRecord::lockless(&rec.worktree_path, det.ecosystem);
             self.set_deps_record(worktree_id, record.clone())?;
             self.emit_deps_event(worktree_id);
             return Ok(DepsInstallRun::Completed(record));

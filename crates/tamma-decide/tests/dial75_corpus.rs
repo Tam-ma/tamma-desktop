@@ -512,6 +512,8 @@ fn build_test_and_install_tools_map_to_named_actions() {
         ("bundle install", "deps.install", 85),
         ("pnpm install --frozen-lockfile", "deps.install", 85),
         ("yarn add -D vitest", "deps.add", 85),
+        ("npm install --no-save wrangler@4", "deps.add", 85),
+        ("npm i -D wrangler", "deps.add", 85),
         ("bun install", "deps.install", 85),
     ];
     let mut wrong = Vec::new();
@@ -583,4 +585,28 @@ fn exit_status_reads_do_not_hide_a_write() {
     assert_ne!(cls.action_id, SHELL_OPAQUE);
 
     assert!(bash(&run, &ctx, "echo x > \"$OUT\"").level > 75);
+}
+
+/// A CLI the run needs is installed into the run folder (`npm install --no-save`), a governed
+/// `deps.add` in the run's scope; installing it for the whole computer stays
+/// `system.package.install` (the tabby-currency run asked for `npm install -g wrangler@4`).
+#[test]
+fn a_missing_cli_installs_into_the_run_folder_never_globally() {
+    let run = run_for(&[]);
+    let ctx = run.ctx();
+    let local = bash(
+        &run,
+        &ctx,
+        "npm install --no-save --no-package-lock wrangler@4",
+    );
+    assert_eq!(local.action_id, "deps.add", "{:?}", local.part_decisions);
+    assert!(!local.action_missing());
+    for global in ["npm install -g wrangler@4", "npm i -g wrangler@4"] {
+        let cls = bash(&run, &ctx, global);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("system.package.install", 90),
+            "{global}"
+        );
+    }
 }

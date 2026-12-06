@@ -234,6 +234,9 @@ pub enum DepsOutcome {
     Pending,
     Failed,
     Skipped,
+    /// The manifest declares dependencies but the project has no lockfile: nothing was installed,
+    /// because a worktree install follows the project's own lockfile.
+    NoLockfile,
     #[default]
     None,
 }
@@ -246,6 +249,7 @@ impl DepsOutcome {
             Self::Pending => "pending",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::NoLockfile => "no_lockfile",
             Self::None => "none",
         }
     }
@@ -360,6 +364,27 @@ impl DepsRecord {
             mode: DepsMode::None,
             ecosystem,
             outcome: DepsOutcome::NotNeeded,
+            ..Self::default()
+        }
+    }
+
+    /// The record of a project whose manifest has no lockfile next to it: nothing to install when
+    /// the manifest declares no dependencies, [`DepsOutcome::NoLockfile`] when it does. It keeps
+    /// the inputs digest so a later re-check sees the same inputs as unchanged.
+    pub fn lockless(worktree_path: &Path, ecosystem: Ecosystem) -> Self {
+        if !ecosystem.needs_worktree_deps() {
+            return Self::not_needed(ecosystem);
+        }
+        let outcome = if manifest_declares_dependencies(worktree_path, ecosystem) {
+            DepsOutcome::NoLockfile
+        } else {
+            DepsOutcome::NotNeeded
+        };
+        Self {
+            mode: DepsMode::None,
+            ecosystem,
+            outcome,
+            inputs_sha256: compute_inputs_sha256(worktree_path, ecosystem, None),
             ..Self::default()
         }
     }
@@ -599,6 +624,36 @@ fn read_package_json(root: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Whether the project's manifest declares any dependency to install. Only `package.json` is
+/// read (`dependencies`, `devDependencies`, `optionalDependencies`); an unreadable manifest
+/// counts as declaring some, so the record never claims there is nothing to install.
+fn manifest_declares_dependencies(root: &Path, ecosystem: Ecosystem) -> bool {
+    if ecosystem.manifest_file() != Some("package.json") {
+        return true;
+    }
+    let Some(pkg) = read_package_json(root) else {
+        return true;
+    };
+    ["dependencies", "devDependencies", "optionalDependencies"]
+        .iter()
+        .any(|k| {
+            pkg.get(*k)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+}
+
+/// The JavaScript package manager of a `package.json` with no lockfile: the one its
+/// `packageManager` field names, npm otherwise.
+fn lockless_js_ecosystem(root: &Path, pm_spec: Option<&PackageManagerSpec>) -> Ecosystem {
+    match pm_spec.map(|s| s.name.as_str()) {
+        Some("pnpm") => Ecosystem::Pnpm,
+        Some("yarn") => detect_yarn_flavor(root, pm_spec),
+        Some("bun") => Ecosystem::Bun,
+        _ => Ecosystem::Npm,
+    }
+}
+
 fn detect_yarn_flavor(root: &Path, pm_spec: Option<&PackageManagerSpec>) -> Ecosystem {
     if let Some(spec) = pm_spec.filter(|s| s.name == "yarn") {
         if let Some(major) = spec.major {
@@ -633,6 +688,8 @@ fn detect_yarn_flavor(root: &Path, pm_spec: Option<&PackageManagerSpec>) -> Ecos
 ///   poetry (`poetry.lock`), bundler (`Gemfile.lock`).
 /// - The `packageManager` field in `package.json` breaks ties among present JS lockfiles.
 /// - Cargo (`Cargo.lock`/`Cargo.toml`) and Go (`go.sum`/`go.mod`) are recognized and need nothing.
+/// - A `package.json` with no lockfile (and no other ecosystem) is still a JavaScript project,
+///   with no lockfile: the `packageManager` field's manager, npm otherwise.
 /// - Anything else returns [`Ecosystem::None`].
 pub fn detect_ecosystem(root: &Path) -> DetectedProject {
     let pkg_json = read_package_json(root);
@@ -768,6 +825,14 @@ pub fn detect_ecosystem(root: &Path) -> DetectedProject {
             ecosystem: Ecosystem::Go,
             lockfile_rel: contained_regular_file(root, "go.sum").map(|_| "go.sum".to_owned()),
             manifest_rel: contained_regular_file(root, "go.mod").map(|_| "go.mod".to_owned()),
+        };
+    }
+
+    if js_manifest.is_some() {
+        return DetectedProject {
+            ecosystem: lockless_js_ecosystem(root, pm_spec.as_ref()),
+            lockfile_rel: None,
+            manifest_rel: js_manifest,
         };
     }
 

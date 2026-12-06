@@ -303,11 +303,45 @@ fn detects_every_supported_ecosystem_and_breaks_ties_with_package_manager() {
     assert_eq!(d.ecosystem, Ecosystem::Go);
     assert!(!d.ecosystem.needs_worktree_deps());
 
-    // Anything else (including package.json with no lockfile) counts as none
+    // A package.json with no lockfile is still a JavaScript project, with no lockfile: npm, or
+    // the manager `packageManager` names.
     let no_lock = dir("no-lock");
     std::fs::write(no_lock.join("package.json"), r#"{"name":"app"}"#).unwrap();
-    assert_eq!(detect_ecosystem(&no_lock).ecosystem, Ecosystem::None);
-    assert!(!detect_ecosystem(&no_lock).ecosystem.needs_worktree_deps());
+    let d = detect_ecosystem(&no_lock);
+    assert_eq!(d.ecosystem, Ecosystem::Npm);
+    assert_eq!(d.lockfile_rel, None);
+    assert_eq!(d.manifest_rel.as_deref(), Some("package.json"));
+    assert_eq!(
+        tamma_git::DepsRecord::lockless(&no_lock, d.ecosystem).outcome,
+        tamma_git::DepsOutcome::NotNeeded
+    );
+    std::fs::write(
+        no_lock.join("package.json"),
+        r#"{"name":"app","devDependencies":{"wrangler":"^4"}}"#,
+    )
+    .unwrap();
+    let record = tamma_git::DepsRecord::lockless(&no_lock, Ecosystem::Npm);
+    assert_eq!(record.outcome, tamma_git::DepsOutcome::NoLockfile);
+    assert!(record.inputs_sha256.is_some());
+    for (pm, eco) in [
+        ("pnpm@9.1.0", Ecosystem::Pnpm),
+        ("yarn@4.1.0", Ecosystem::YarnBerry),
+        ("bun@1.1.0", Ecosystem::Bun),
+        ("npm@10.0.0", Ecosystem::Npm),
+    ] {
+        let p = dir(&format!("no-lock-{}", &pm[..3]));
+        std::fs::write(
+            p.join("package.json"),
+            format!(r#"{{"name":"app","packageManager":"{pm}"}}"#),
+        )
+        .unwrap();
+        assert_eq!(detect_ecosystem(&p).ecosystem, eco, "{pm}");
+    }
+    // Another ecosystem's files still win over a bare package.json.
+    std::fs::write(cargo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    assert_eq!(detect_ecosystem(&cargo).ecosystem, Ecosystem::Cargo);
+    // Nothing recognized counts as none.
+    assert_eq!(detect_ecosystem(&dir("empty")).ecosystem, Ecosystem::None);
 }
 
 #[test]

@@ -3373,8 +3373,9 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     };
     assert_eq!(reproduce_turns(), 3);
 
-    // Retry with guidance: the stage runs again with the person's words, and the count starts
-    // over (it asks again only after three more of the same result).
+    // Retry with guidance: the stage runs again with the person's words. The same result right
+    // after the answer is not tried again unchanged (the tabby-currency loop, v0.1.44, asked
+    // again every three turns, round after round): the run escalates after one turn.
     for _ in 0..3 {
         f.agent.on(
             Kind::Debug,
@@ -3390,7 +3391,11 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         "local:test",
     )
     .unwrap();
-    assert_eq!(reproduce_turns(), 6);
+    assert_eq!(
+        reproduce_turns(),
+        4,
+        "one turn with the guidance, no unchanged retries"
+    );
     let retried = f
         .agent
         .calls()
@@ -3402,12 +3407,84 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         .prompt
         .contains("Run the reproduction with node --test directly."));
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
-    assert_ne!(r["wait"]["wait_id"], first_wait, "{r}");
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::SAME_AFTER_ANSWER,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
+}
 
-    // Stop: the run ends instead of looping.
-    respond(&wf, &id, "abort");
-    assert_eq!(get(&wf, &id)["status"], "cancelled");
+/// The tabby-currency run (v0.1.44): a check needed `wrangler`, which was not installed, and a
+/// global install was refused. Tamma asks once, saying what is needed and why it could not be
+/// installed; the answer (skip the checks that need it) reaches the next turn; and a step
+/// blocked by the same program after that is neither retried unchanged nor asked about again.
+#[test]
+fn a_program_that_cannot_be_installed_is_asked_about_once() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Debug,
+            debug::GATHER,
+            json!({"status": "blocked", "document": "deploy:local needs wrangler.",
+                "missing_tool": {"tool": "wrangler", "why": "npm install --no-save wrangler was refused"}}),
+        );
+    }
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(
+        r["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "asked at the first block: {r}"
+    );
+    assert_eq!(wait_options(&r), ["proceed", "more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("needs wrangler")
+            && question.contains("because npm install --no-save wrangler was refused"),
+        "{question}"
+    );
+    let gather_turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == debug::GATHER)
+            .count()
+    };
+    assert_eq!(gather_turns(), 1);
+    respond(&wf, &id, "proceed");
+    assert_eq!(gather_turns(), 2, "one turn after the answer, then no more");
+    let after = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::GATHER)
+        .nth(1)
+        .unwrap();
+    assert!(
+        after.prompt.contains("skip the checks that need wrangler"),
+        "{}",
+        after.prompt
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
 }
 
 /// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.

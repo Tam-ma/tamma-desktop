@@ -152,6 +152,7 @@ fn dependency_events_preserve_action_levels_and_provisioning_state() {
             DepsOutcome::Pending,
             DepsOutcome::Failed,
             DepsOutcome::Skipped,
+            DepsOutcome::NoLockfile,
             DepsOutcome::None,
         ] {
             let record = DepsRecord {

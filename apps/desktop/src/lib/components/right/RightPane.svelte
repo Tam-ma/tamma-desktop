@@ -14,6 +14,7 @@
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
+  import { paneDecisions } from "../../lawh/pane-decisions";
   import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import PrPanel from "./PrPanel.svelte";
@@ -43,12 +44,7 @@
       void daemon.refreshTasks().catch(() => {});
     }
   });
-  const projectDecisions = $derived(
-    daemon.state.decisions
-      .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)
-      .slice()
-      .sort((a, b) => (a.id === ui.focusDecision ? -1 : b.id === ui.focusDecision ? 1 : a.status === b.status ? b.at - a.at : a.status === "pending" ? -1 : 1)),
-  );
+  const projectDecisions = $derived(paneDecisions(daemon.state.decisions, daemon.state.activeProjectId, ui.focusDecision));
   const projectApprovals = $derived(
     daemon.approvals
       .slice()

@@ -187,7 +187,10 @@ impl Workflows {
             ));
         }
         match deps.outcome {
-            DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
+            DepsOutcome::Ready
+            | DepsOutcome::NotNeeded
+            | DepsOutcome::NoLockfile
+            | DepsOutcome::None => {
                 return Ok(DepsGate::Proceed);
             }
             DepsOutcome::Skipped => return Ok(DepsGate::Declined),
@@ -205,9 +208,10 @@ impl Workflows {
                 .wait_for_pending_deps_install(worktree_id, tamma_git::setup::SETUP_TIMEOUT)
                 .map_err(git_err)?;
             return match outcome {
-                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
-                    Ok(DepsGate::Proceed)
-                }
+                DepsOutcome::Ready
+                | DepsOutcome::NotNeeded
+                | DepsOutcome::NoLockfile
+                | DepsOutcome::None => Ok(DepsGate::Proceed),
                 DepsOutcome::Skipped => Ok(DepsGate::Declined),
                 DepsOutcome::Failed => Ok(DepsGate::Failed(
                     "Worktree dependency install failed.".into(),
@@ -245,9 +249,10 @@ impl Workflows {
                     {
                         DepsInstallRun::Completed(done) => {
                             return match done.outcome {
-                                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
-                                    Ok(DepsGate::Proceed)
-                                }
+                                DepsOutcome::Ready
+                                | DepsOutcome::NotNeeded
+                                | DepsOutcome::NoLockfile
+                                | DepsOutcome::None => Ok(DepsGate::Proceed),
                                 DepsOutcome::Skipped => Ok(DepsGate::Declined),
                                 _ => Ok(DepsGate::Failed(
                                     "Worktree dependency install failed.".into(),
@@ -332,9 +337,10 @@ impl Workflows {
                     {
                         DepsInstallRun::Completed(done) => {
                             return match done.outcome {
-                                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
-                                    Ok(DepsGate::Proceed)
-                                }
+                                DepsOutcome::Ready
+                                | DepsOutcome::NotNeeded
+                                | DepsOutcome::NoLockfile
+                                | DepsOutcome::None => Ok(DepsGate::Proceed),
                                 DepsOutcome::Skipped => Ok(DepsGate::Declined),
                                 _ => Ok(DepsGate::Failed(
                                     "Worktree dependency install failed.".into(),
@@ -394,7 +400,10 @@ impl Workflows {
             ));
         }
         match deps.outcome {
-            DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => Ok(()),
+            DepsOutcome::Ready
+            | DepsOutcome::NotNeeded
+            | DepsOutcome::NoLockfile
+            | DepsOutcome::None => Ok(()),
             DepsOutcome::Failed => Err(WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
                 "IMPLEMENT.DEPS.FAILED",
@@ -411,7 +420,10 @@ impl Workflows {
                         .wait_for_pending_deps_install(worktree_id, tamma_git::setup::SETUP_TIMEOUT)
                         .map_err(git_err)?;
                     match waited {
-                        DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => Ok(()),
+                        DepsOutcome::Ready
+                        | DepsOutcome::NotNeeded
+                        | DepsOutcome::NoLockfile
+                        | DepsOutcome::None => Ok(()),
                         DepsOutcome::Pending => Err(WorkflowError::coded(
                             tamma_core::ErrorCode::Conflict,
                             "IMPLEMENT.DEPS.TIMEOUT",

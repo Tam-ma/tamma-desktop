@@ -212,6 +212,28 @@ describe("DevRunCard", () => {
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
   });
 
+  it("asks once what to do about a program Tamma could not install: skip its checks, an alternative, or stop", async () => {
+    const question = "Fixing the cause: this needs wrangler, and Tamma could not install it because a global install was refused. How should it go on: skip the checks that need wrangler, use an alternative (say which), or stop?";
+    const run = {
+      run_id: "dbg-w",
+      kind: "debug",
+      project_id: "tabby",
+      thread_id: "orc:tabby",
+      status: "active",
+      stage: "fix",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-fix-1", stage_id: "fix", kind: "escalation", reason_code: "missing_tool", question, options: [{ id: "proceed" }, { id: "more_info" }, { id: "abort" }], questions: [] },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.missing_tool"].replace("{name}", en["devruns.name.debug"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("needs wrangler");
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["proceed", "more_info", "abort"]);
+    await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "proceed" });
+  });
+
   it("asks with what keeps happening when a stage gets the same result again and again", () => {
     const run = {
       ...debugRun("dbg-r", "wait-reproduce-2"),

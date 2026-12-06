@@ -25,7 +25,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::receipt::{is_sha256, CodingReceipt, DocKind, DocSummary, Outcome, StepReceipt};
+use super::missing_tool::{self, MISSING_TOOL};
+use super::receipt::{
+    is_sha256, CodingReceipt, DocKind, DocSummary, MissingTool, Outcome, StepReceipt,
+};
 use super::DevDecision;
 use crate::requirements::policy::PendingWait;
 use crate::requirements::{ReqWait, WaitChoice};
@@ -284,6 +287,17 @@ pub struct State {
     /// The step count when the person last chose to go on past [`MAX_STEPS`].
     #[serde(default)]
     pub steps_base: u32,
+    /// The result the person last answered at a [`super::debug::REPEATING`] wait: got again
+    /// right after the answer, the stage is not tried again unchanged (the #479 cap survives
+    /// the answer).
+    #[serde(default)]
+    pub answered_result: Option<String>,
+    /// The programs a step needed and could not install that the person was asked about (once
+    /// each), and those whose checks the person chose to skip.
+    #[serde(default)]
+    pub asked_tools: Vec<String>,
+    #[serde(default)]
+    pub skipped_tools: Vec<String>,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -465,6 +479,9 @@ impl State {
             message: None,
             last_gaps: Vec::new(),
             steps_base: 0,
+            answered_result: None,
+            asked_tools: Vec::new(),
+            skipped_tools: Vec::new(),
             now_ms: 0,
         }
     }
@@ -553,6 +570,9 @@ impl State {
         let stage = self.stage.clone();
         match outcome {
             Outcome::Blocked => {
+                if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
+                    return next.missing_tool(t);
+                }
                 let note = format!(
                     "The {stage} step reported it is blocked. Investigate an alternative approach and keep working."
                 );
@@ -803,11 +823,47 @@ impl State {
         if self
             .pending
             .as_ref()
+            .is_some_and(|w| w.reason_code == MISSING_TOOL)
+        {
+            // Skip the checks that need the program, or try again with the person's
+            // alternative: either way the step runs again, told what the person chose.
+            let c = choice.trim().to_ascii_lowercase();
+            let note = match c.as_str() {
+                missing_tool::CHOICE_SKIP => self.asked_tools.last().map(|tool| {
+                    next.skipped_tools.push(tool.clone());
+                    missing_tool::skip_note(tool)
+                }),
+                CHOICE_MORE_INFO => answer
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| format!("The person's guidance: {a}")),
+                _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
+            };
+            if let Some(n) = note {
+                next.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
+            }
+            next.steps_base = next.steps;
+            let key = Self::budget_key(&self.stage).to_owned();
+            next.attempts.insert(key.clone(), 0);
+            next.failures.remove(&key);
+            next.is_revision = true;
+            return next;
+        }
+        if self
+            .pending
+            .as_ref()
             .is_some_and(|w| w.reason_code == super::debug::REPEATING)
         {
             if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
                 next.steps_base = next.steps;
                 let key = Self::budget_key(&self.stage).to_owned();
+                // The result the person answered (when the wave got one result throughout).
+                next.answered_result = self.failures.get(&key).and_then(|codes| {
+                    codes
+                        .first()
+                        .filter(|c| codes.iter().all(|x| x == *c))
+                        .cloned()
+                });
                 next.attempts.insert(key.clone(), 0);
                 next.failures.remove(&key);
                 next.is_revision = true;
@@ -854,6 +910,31 @@ impl State {
     fn go(mut self, stage: &str) -> State {
         self.stage = stage.into();
         self.is_revision = false;
+        self.answered_result = None;
+        self
+    }
+
+    /// A step blocked by a program it could not install: the person is asked once; blocked by
+    /// the same program after that answer, the run escalates instead of looping.
+    fn missing_tool(mut self, t: &MissingTool) -> State {
+        let k = missing_tool::key(&t.tool);
+        if self.asked_tools.iter().any(|a| missing_tool::key(a) == k) {
+            let m = missing_tool::still_missing_message(&t.tool);
+            return self.terminal(ESCALATE, missing_tool::STILL_MISSING, &m);
+        }
+        self.asked_tools.push(t.tool.clone());
+        self.is_revision = true;
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: MISSING_TOOL.into(),
+            question: missing_tool::question(stage_label(&stage, false), t),
+            options: missing_tool::options(&t.tool),
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
         self
     }
 
@@ -891,6 +972,12 @@ impl State {
         } else {
             format!("{from}:{code}")
         };
+        // The person answered this very result: trying the same way again would loop.
+        if self.answered_result.as_deref() == Some(recorded.as_str()) {
+            let m = missing_tool::same_after_answer_message(stage_label(from, false));
+            return self.terminal(ESCALATE, missing_tool::SAME_AFTER_ANSWER, &m);
+        }
+        self.answered_result = None;
         self.failures.entry(key.clone()).or_default().push(recorded);
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
@@ -1176,6 +1263,9 @@ impl State {
                 b.push('\n');
             }
             b.push('\n');
+        }
+        for tool in &self.skipped_tools {
+            b.push_str(&format!("{}\n\n", missing_tool::skip_note(tool)));
         }
         if self.is_revision {
             let attempt = self
@@ -1566,12 +1656,93 @@ mod tests {
         assert!(retry.pending.is_none() && !retry.is_terminal());
         assert_eq!(retry.stage, DESIGN);
         assert!(retry.brief().contains("Write the plan as a document."));
+        // The same result right after the answer is not tried again unchanged (#479 survives
+        // the answer): the run escalates instead of starting another wave of the same.
         let again = retry.advance(Some(&no_notes()), 0);
-        assert!(again.pending.is_none(), "the budget started over");
+        assert!(again.is_terminal() && again.pending.is_none(), "{again:?}");
+        assert_eq!(
+            again.reason_code.as_deref(),
+            Some(missing_tool::SAME_AFTER_ANSWER)
+        );
+        // A different result after the answer is new work: the budget started over.
+        let moved = retry.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
+        assert!(moved.pending.is_none() && !moved.is_terminal(), "{moved:?}");
+        assert_eq!(moved.answered_result, None);
         // Stop ends the run.
         let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
         assert!(stopped.is_terminal());
         assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+    }
+
+    /// The tabby-currency loop (v0.1.44): a check needed `wrangler`, which was not installed and
+    /// could not be installed. The run asks once, says what is needed and why it could not be
+    /// installed, and the answer changes what happens next: skipping the checks that need it
+    /// reaches the next turns, and a step blocked by the same program after the answer is
+    /// neither tried again unchanged nor asked about again.
+    #[test]
+    fn a_missing_program_is_asked_about_once_and_the_answer_is_acted_on() {
+        let blocked = StepReceipt::missing("wrangler", "a global install was refused");
+        let s = State::initial(&[], 0).advance(Some(&blocked), 0);
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(MISSING_TOOL),
+            "asked at once"
+        );
+        assert!(
+            w.question.contains("needs wrangler")
+                && w.question.contains("because a global install was refused"),
+            "{}",
+            w.question
+        );
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [missing_tool::CHOICE_SKIP, CHOICE_MORE_INFO, CHOICE_ABORT]
+        );
+
+        // Skip: the step runs again, told to report the wrangler checks as n/a.
+        let skipped = s.apply_human(Some(missing_tool::CHOICE_SKIP), None, 0);
+        assert!(skipped.pending.is_none() && !skipped.is_terminal());
+        assert_eq!(skipped.skipped_tools, ["wrangler"]);
+        assert!(
+            skipped
+                .brief()
+                .contains("skip the checks that need wrangler"),
+            "{}",
+            skipped.brief()
+        );
+        // Blocked by wrangler again: no second question, no unchanged retry.
+        let again = skipped.advance(Some(&blocked), 0);
+        assert!(again.is_terminal() && again.pending.is_none(), "{again:?}");
+        assert_eq!(
+            again.reason_code.as_deref(),
+            Some(missing_tool::STILL_MISSING)
+        );
+        assert_eq!(again.wait_seq, 1, "asked exactly once");
+
+        // An alternative: the person's words reach the next turn; the same block still ends it.
+        let alt = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Use node src/worker.mjs instead."),
+            0,
+        );
+        assert!(alt.brief().contains("Use node src/worker.mjs instead."));
+        let alt_again = alt.advance(Some(&StepReceipt::missing("Wrangler", "offline")), 0);
+        assert_eq!(
+            alt_again.reason_code.as_deref(),
+            Some(missing_tool::STILL_MISSING)
+        );
+
+        // Stop ends the run.
+        let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
+        assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+        // A block that names no program stays an ordinary repeated result.
+        let plain =
+            State::initial(&[], 0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
+        assert!(plain.pending.is_none() && !plain.is_terminal());
     }
 
     /// The roombook loop (v0.1.42): red refused the same way at every attempt ran 33 times.
