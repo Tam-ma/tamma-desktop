@@ -1298,6 +1298,47 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
 
 /// A commit made on a detached HEAD is held by no branch or checkpoint: removing the checkout
 /// would lose it, so the clear refuses until something holds it.
+/// A worktree removal that fails after the checkout went (here the registry can't be saved
+/// afterwards) still counts what it freed, in the summary and in the item's act.
+#[cfg(unix)]
+#[test]
+fn a_worktree_removal_that_fails_late_still_counts_what_went() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    let rec = worktree(&fx, &repo, "wf-late");
+    fx.finish("wf-late");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+    let plan = storage.plan("worktrees", &id).unwrap();
+    assert!(plan.bytes > 0);
+    // The checkout's own folder can still be removed; the registry beside it can't be rewritten.
+    let registry_dir = fx.root.join("worktrees");
+    let lock = |mode| {
+        std::fs::set_permissions(&registry_dir, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    lock(0o555);
+    let err = storage.clear_and_record(&fx.store, "worktrees", &id, &plan.token, PERSON, |_| {});
+    lock(0o755);
+    assert_eq!(err.unwrap_err().code(), "STORAGE.CLEAR_FAILED");
+    assert!(
+        !rec.worktree_path.exists(),
+        "the checkout went before the failure"
+    );
+
+    let summary = &fx.cleared_events()[0];
+    assert_eq!(
+        (&summary["bytes_freed"], &summary["items_failed"]),
+        (&json!(plan.bytes), &json!(1))
+    );
+    let acts = fx.acts();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(
+        (&acts[0]["status"], &acts[0]["bytes"], &acts[0]["files"]),
+        (&json!("partial"), &json!(plan.bytes), &json!(plan.files))
+    );
+}
+
 #[test]
 fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
     let mut fx = Fixture::new();

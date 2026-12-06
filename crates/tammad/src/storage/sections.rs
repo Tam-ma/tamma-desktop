@@ -391,9 +391,13 @@ impl Clearing for Worktrees {
                     act.record_cleared("removed", &self.0.root, path, usage, true);
                     freed.removed(usage.bytes);
                 }
+                // A removal can fail after deleting part or all of the checkout (`git worktree
+                // remove` stopping part way, or the registry failing to save afterwards): what
+                // went still counts as freed.
                 Err(e) => {
-                    act.record_cleared("removed", &self.0.root, path, Usage::default(), false);
-                    freed.failed(e.to_string());
+                    let gone = walk::gone_since(path, usage);
+                    act.record_cleared("removed", &self.0.root, path, gone, false);
+                    freed.partly(gone.bytes, e.to_string());
                 }
             }
             Ok(freed)

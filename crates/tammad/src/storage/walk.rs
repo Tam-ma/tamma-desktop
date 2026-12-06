@@ -201,16 +201,20 @@ pub(crate) struct Partial {
 /// failure what is no longer there.
 fn removing(path: &Path, remove: impl FnOnce() -> std::io::Result<()>) -> Result<Usage, Partial> {
     let before = usage(path, &AtomicBool::new(false)).unwrap_or_default();
-    remove().map(|()| before).map_err(|error| {
-        let after = usage(path, &AtomicBool::new(false)).unwrap_or_default();
-        Partial {
-            freed: Usage {
-                bytes: before.bytes.saturating_sub(after.bytes),
-                files: before.files.saturating_sub(after.files),
-            },
-            error,
-        }
+    remove().map(|()| before).map_err(|error| Partial {
+        freed: gone_since(path, before),
+        error,
     })
+}
+
+/// What is no longer at `path` of the `before` measured there: what a removal that failed
+/// still freed.
+pub(crate) fn gone_since(path: &Path, before: Usage) -> Usage {
+    let after = usage(path, &AtomicBool::new(false)).unwrap_or_default();
+    Usage {
+        bytes: before.bytes.saturating_sub(after.bytes),
+        files: before.files.saturating_sub(after.files),
+    }
 }
 
 fn refused_whole(error: std::io::Error) -> Partial {
