@@ -261,6 +261,10 @@ pub enum DaemonOp {
     WorkflowStatus {
         workflow_id: String,
     },
+    /// Where a run's time went, from the event store (`workflow.timing`).
+    WorkflowTiming {
+        workflow_id: String,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2027,6 +2031,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowStatus { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.status"
+        }
+        DaemonOp::WorkflowTiming { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "workflow.timing"
         }
         DaemonOp::WorkflowResume {
             workflow_id,
