@@ -7524,7 +7524,14 @@ impl ProviderHub {
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        completed.payload["actualModel"] = json!(record.model);
+        // `actualModel` is only what the tool reported; the requested model is `model`. The
+        // record's model, which may come from the selection, the account default, the catalog
+        // or a placeholder, is `resolvedModel`, with `modelSource` saying which.
+        if record.model_source == crate::turn_usage::ModelSource::Reported {
+            completed.payload["actualModel"] = json!(record.model);
+        }
+        completed.payload["resolvedModel"] = json!(record.model);
+        completed.payload["modelSource"] = json!(record.model_source);
         // Judged on the model that actually ran (a driver may resolve or change it).
         let ran = Selection {
             model: record.model.clone(),
