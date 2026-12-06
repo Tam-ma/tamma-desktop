@@ -902,6 +902,8 @@ export const ar: Record<MessageKey, string> = {
   "chat.assistant": "Tamma",
   "chat.unavailable": "حُفظت رسالتك. تحقق من اتصال المزوّد في الإعدادات قبل المحاولة مجددًا.",
   "chat.tool.needsAttention": "{step} · يحتاج إلى متابعة",
+  "chat.startRefused.label": "لم يبدأ العمل",
+  "chat.startRefused.detail": "رُفض طلب Tamma لبدء العمل. لم يتغيّر شيء. يشرح Tamma السبب في ردّه، ويمكنه إرسال طلب مصحَّح لتراجعه.",
   "chat.noProvider": "حُفظت رسالتك. سجّل الدخول إلى مزوّد ذكاء اصطناعي في الإعدادات ← المزوّدون للحصول على رد.",
   "chat.quota.switch": "التبديل إلى {account}؟",
   "chat.quota.switched": "تم التبديل إلى {account}. أرسل رسالتك مجددًا للمتابعة.",

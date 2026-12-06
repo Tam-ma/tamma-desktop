@@ -857,6 +857,8 @@ export const en = {
   "chat.assistant": "Tamma",
   "chat.unavailable": "Your message was saved. Check your provider connection in Settings before trying again.",
   "chat.tool.needsAttention": "{step} · needs attention",
+  "chat.startRefused.label": "The work did not start",
+  "chat.startRefused.detail": "Tamma's request to start it was refused. Nothing has changed. Tamma explains why in its reply and can send a corrected request for you to review.",
   "chat.noProvider": "Your message was saved. Sign in to a coding tool in Settings → Providers, then try again.",
   "chat.quota.switch": "Switch to {account}?",
   "chat.quota.switched": "Switched to {account}. Send your message again to continue.",

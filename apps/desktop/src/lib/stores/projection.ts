@@ -1080,6 +1080,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Events carry ids and closed codes only (never paths, commands, or free text);
       // OrcRow fetches proposal details through the local-only `orc_start_proposal` IPC.
       const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
+      // A refused start says what it means; the refusal's own text is for Tamma, which reads
+      // it and explains in its reply.
+      if (ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start") {
+        pushThread(state, projectId, {
+          kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t("chat.startRefused.label"), projectId,
+          proposalId: null, details: [i18n.t("chat.startRefused.detail")], runId: null,
+        });
+        return;
+      }
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.

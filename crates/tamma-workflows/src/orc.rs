@@ -594,7 +594,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow, optionally with structured context (summary, conversation, documents, findings, work_state).",
+        "Start a catalog workflow. Args: definition_id; brief (the request in brief); optional title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state as plain text, findings as a list of texts, and documents [{id?, title, content}].",
     ),
     (
         "workflow.resume",
@@ -847,6 +847,10 @@ fn submitted_message_text(text: &str) -> String {
 pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
 
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
+/// Why a start's `context` was refused, in words the Orchestrator can act on (a serde error
+/// names neither the field nor where the value belongs).
+const CONTEXT_SHAPE: &str = "`context` takes summary, conversation and work_state as plain text, findings as a list of texts and documents as [{id?, title, content}], and nothing else. Put test_command and lint_command at the top level of the arguments, each a list of arguments.";
+
 const ORC_START_FIELDS: &[&str] = &[
     "context",
     "definition_id",
@@ -980,7 +984,8 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     let mut out = args.clone();
     if let Some(context) = out.get_mut("context") {
         let supplied: Option<tamma_providers::handoff::SuppliedContext> =
-            crate::docs::parse(context.take())?;
+            crate::docs::parse(context.take())
+                .map_err(|_| WorkflowError::invalid(CONTEXT_SHAPE))?;
         *context = json!(supplied.map(|context| context.sanitize_and_bound()));
     }
     out["wait"] = json!(false);
@@ -1302,7 +1307,7 @@ impl Workflows {
             let mut out = format!(
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  {flow_instruction} \
-                 The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
+                 The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \

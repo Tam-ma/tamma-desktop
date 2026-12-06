@@ -47,6 +47,19 @@ it.each(Object.entries(tools))("%s gives the activity card the corresponding out
   expect(state.threads["work"]).toMatchObject([{ kind: "activity", label }]);
 });
 
+// A benchmark showed "Tamma could not complete the action" with nothing to act on when the
+// Orchestrator's start request was refused. The card now says what it means in plain words, and
+// never the refusal's raw text.
+it("a refused start says in plain words that nothing started and what happens next", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start",
+    reason: "invalid params: invalid type: map, expected a string", refusedArgs: [] });
+  const [card] = state.threads["work"] ?? [];
+  expect(card).toMatchObject({ kind: "activity", label: "The work did not start" });
+  expect(card).toMatchObject({ details: [expect.stringContaining("Nothing has changed")] });
+  expect(JSON.stringify(card)).not.toContain("invalid type");
+});
+
 it("uses the synced task title in the focus divider and clears selection when the project is removed", () => {
   const { emit, state } = replay();
   emit("PROJECT.REGISTRATION.RECORDED", { projectId: "work", name: "Work" });

@@ -792,3 +792,53 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
     let out = call("other", "workflow.cancel", json!({"workflow_id": run}));
     assert!(!out.to_string().contains("in this project"), "{out}");
 }
+
+/// The start tool tells the Orchestrator where the checks go, and a start refused for the
+/// shape of `context` says which field and how to fix it. (A benchmark Orchestrator sent its
+/// proposed checks as an object inside `context.work_state`, since the tool named only the
+/// context fields, and got back only "invalid type: map, expected a string".)
+#[test]
+fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9",
+                "context": {"summary": "Move a booking.",
+                    "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let prompt = &h.chat.calls()[0].prompt;
+    let start = prompt
+        .lines()
+        .find(|l| l.starts_with("- workflow.start:"))
+        .unwrap();
+    assert!(
+        start.contains("test_command and lint_command")
+            && start.contains("top level")
+            && start.contains("[\"npm\",\"run\",\"test\"]")
+            && start.contains("never inside context"),
+        "{start}"
+    );
+    assert!(start.contains("work_state as plain text"), "{start}");
+    assert!(!prompt.contains("as argument arrays"), "{prompt}");
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`context`") && reason.contains("top level"),
+        "{reason}"
+    );
+    assert!(!reason.contains("invalid type"), "{reason}");
+}
