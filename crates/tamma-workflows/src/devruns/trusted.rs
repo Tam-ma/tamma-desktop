@@ -1177,11 +1177,13 @@ fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
     let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
     let is_mod = |t: &str| {
         let t = t.trim_start();
-        let t = t
-            .strip_prefix("pub(crate) ")
-            .or_else(|| t.strip_prefix("pub "))
-            .unwrap_or(t);
-        t.starts_with("mod ")
+        // Any visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
+        let t = match t.strip_prefix("pub") {
+            Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
+            Some(rest) => rest,
+            None => t,
+        };
+        t.trim_start().starts_with("mod ")
     };
     let mut at = 0;
     for (i, line) in lines.iter().enumerate() {
@@ -1479,6 +1481,14 @@ mod tests {
             String::from_utf8_lossy(test_part("src/lib.rs", one.as_bytes()))
                 .starts_with("#[cfg(test)]\n#[allow(dead_code)]\nmod tests {")
         );
+        // Whatever the module's visibility.
+        for vis in ["pub ", "pub(crate) ", "pub(super) ", "pub(in crate::a) "] {
+            let code = format!("pub fn a() {{}}\n#[cfg(test)]\n{vis}mod tests {{}}\n");
+            assert_eq!(
+                test_part("src/lib.rs", code.as_bytes()),
+                format!("#[cfg(test)]\n{vis}mod tests {{}}\n").as_bytes()
+            );
+        }
         // On the same line too.
         assert_eq!(
             test_part("src/lib.rs", b"pub fn a() {}\n#[cfg(test)] mod tests;\n"),
