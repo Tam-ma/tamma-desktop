@@ -1555,8 +1555,9 @@ impl ProcessRunner {
             }
         };
         let mut cmd = Cmd::new(&program);
-        // A project check (build, lint, test) the workflow runs.
-        cmd.act_as("test.run");
+        // A project check (build, lint, test) the workflow runs. A run repeats the same checks
+        // in one folder, so repeats fold into a count.
+        cmd.act_as("test.run").foldable();
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()

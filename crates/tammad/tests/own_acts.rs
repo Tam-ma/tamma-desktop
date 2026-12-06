@@ -63,9 +63,14 @@ async fn the_daemons_own_git_runs_are_act_events_in_the_store() {
     assert!(!git.is_empty(), "no git run was recorded: {acts:?}");
     for e in &git {
         let p = &e.payload;
-        assert_eq!(p["decidedBy"], "tamma", "{p}");
+        let full = tamma_core::act_events::full(
+            e.event_type.as_str(),
+            p,
+            e.tags.iter().map(|t| (t.key.as_str(), t.value.as_str())),
+        );
+        assert_eq!(full["decidedBy"], "tamma", "{p}");
         assert!(p["actionId"].as_str().is_some_and(|a| !a.is_empty()), "{p}");
-        assert!(tamma_core::act_events::missing_fields(p).is_empty(), "{p}");
+        assert!(tamma_core::act_events::missing_fields(&full).is_empty(), "{p}");
         assert!(tamma_core::act_events::content_keys(p).is_empty(), "{p}");
         assert!(
             !p.to_string().contains("project"),

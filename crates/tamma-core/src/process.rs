@@ -25,7 +25,7 @@ use crate::act_own::{self, OwnAct};
 pub struct Cmd {
     inner: Command,
     action: Option<&'static str>,
-    probe: bool,
+    fold: bool,
     runs: Option<(String, Vec<String>)>,
 }
 
@@ -34,15 +34,15 @@ impl Cmd {
         Cmd {
             inner: Command::new(program),
             action: None,
-            probe: false,
+            fold: false,
             runs: None,
         }
     }
 
-    /// Marks this run as a probe (a process listing, a port check): its act may be coalesced
-    /// whatever its action id's level ([`crate::act_own`]).
-    pub fn probe(&mut self) -> &mut Cmd {
-        self.probe = true;
+    /// Marks this run as foldable (a process listing, a port check, a check run repeated in one
+    /// folder): its act may be coalesced whatever its action id's level ([`crate::act_own`]).
+    pub fn foldable(&mut self) -> &mut Cmd {
+        self.fold = true;
         self
     }
 
@@ -218,7 +218,7 @@ impl Cmd {
             ),
         };
         let mut act = started(&program, &args, self.inner.get_current_dir(), self.action);
-        act.probe = self.probe;
+        act.fold |= self.fold;
         act_own::record(act);
     }
 }
@@ -265,15 +265,19 @@ pub fn started(
             shown_cwd.as_deref().unwrap_or("")
         ),
         body,
-        probe: false,
+        // `git add` repeats in one checkout as a run stages its work.
+        fold: is_git && sub == Some("add"),
     }
 }
 
 /// A run as administrator: `sudo` and its kin, or an AppleScript that asks for administrator
 /// privileges.
 fn elevated(name: &str, args: &[String]) -> bool {
-    matches!(name, "sudo" | "doas" | "pkexec" | "runas" | "gsudo")
-        || (name == "osascript"
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sudo" | "su" | "doas" | "pkexec" | "runas" | "gsudo"
+    ) || (name == "osascript"
             && args.iter().any(|a| {
                 a.to_ascii_lowercase()
                     .contains("with administrator privileges")
@@ -587,10 +591,81 @@ const GIT_INFO_OPTIONS: &[&str] = &[
     "--info-path",
 ];
 
-/// The action id a git run performs, from the shipped matrix. Flags are matched by prefix and in
-/// clusters (`-fu` is `-f -u`), and a form it doesn't know maps to `shell.run.local`, never to a
-/// lower-risk id.
+/// The action id a git run performs, from the shipped matrix. Flags are matched by prefix, by
+/// git's own abbreviations (`--del` is `--delete`) and in clusters (`-fu` is `-f -u`). A form it
+/// doesn't fully know never maps below `shell.run.local`: an option outside [`KNOWN_LONG`] /
+/// [`KNOWN_SHORT`] lifts any lower id to it.
 fn git_action(args: &[String]) -> &'static str {
+    let id = classify_git(args);
+    let after = git_subcommand_at(args).map_or(&[][..], |at| &args[at + 1..]);
+    let low = LOW_GIT_IDS.iter().any(|(low, _)| *low == id);
+    if low && after.iter().take_while(|a| *a != "--").any(|a| !known_option(a)) {
+        "shell.run.local"
+    } else {
+        id
+    }
+}
+
+/// The ids `git_action` gives that sit below `shell.run.local` (40), with their levels in the
+/// shipped matrix (a test checks them). Only these are lifted when an option is unknown.
+const LOW_GIT_IDS: &[(&str, u8)] = &[
+    ("git.read", 1),
+    ("git.fetch", 3),
+    ("git.branch.create", 20),
+    ("worktree.create", 20),
+    ("fs.write", 25),
+    ("git.stash", 25),
+    ("git.init", 25),
+    ("fs.delete", 30),
+    ("git.commit", 30),
+    ("git.branch.delete.local", 35),
+    ("git.tag.local", 35),
+    ("worktree.remove.clean", 35),
+];
+
+/// Long options known not to change what a git run does beyond what [`classify_git`] reads
+/// (display, selection, and the forms it classifies). Matched on the name before any `=`.
+const KNOWN_LONG: &[&str] = &[
+    "abbrev", "absolute-git-dir", "all", "allow-empty", "author", "bare", "batch",
+    "batch-check", "branches", "cached", "contains", "count", "date", "decorate", "depth",
+    "detach", "diff-filter", "end-of-options", "exact", "exclude", "exclude-standard",
+    "file", "first-parent", "format", "full-tree", "get", "get-all", "get-regexp", "git-common-dir",
+    "git-dir", "git-path", "graph", "heads", "ignore-missing", "ignore-submodules", "ignore-unmatch", "ignored", "initial-branch",
+    "is-ancestor", "is-inside-work-tree", "left-right", "list", "local", "lock", "max-count",
+    "merged", "merges", "missing", "name-only", "name-status", "no-abbrev", "no-checkout",
+    "no-color", "no-commit-id", "no-edit", "no-ext-diff", "no-merged", "no-merges",
+    "no-progress", "no-relative", "no-renames", "no-tags", "no-textconv", "no-track",
+    "no-verify", "not", "null", "numstat", "oneline", "orphan", "others", "path-format",
+    "pathspec-file-nul", "pathspec-from-file", "points-at", "porcelain", "pretty", "progress", "quiet", "raw", "reason", "refs",
+    "recurse-submodules", "remotes", "reverse", "root", "short", "shortstat", "show-current", "show-origin",
+    "show-scope", "show-toplevel", "since", "sort", "stat", "stdin", "symref", "tags", "template",
+    "topo-order", "track", "unified", "unmerged", "until", "untracked-files", "verify",
+    "verbose",
+];
+
+/// Short options known in the same way (each letter of a cluster must be one).
+/// `-d`, `-D`, `-f`, `-B`, `-C`, `-c` are here because [`classify_git`] reads them where they
+/// matter.
+const KNOWN_SHORT: &str = "zqpnsvamuAbltxeirSUFdfDBCc";
+
+/// An option [`git_action`] knows: a known long name, a cluster of known letters, or a count
+/// (`-1`, `-U3`).
+fn known_option(arg: &str) -> bool {
+    if !arg.starts_with('-') || arg == "-" {
+        return true;
+    }
+    if let Some(long) = arg.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or(long);
+        return KNOWN_LONG.contains(&name);
+    }
+    let short = &arg[1..];
+    short.chars().all(|c| c.is_ascii_digit())
+        || (short.starts_with('U') && short[1..].chars().all(|c| c.is_ascii_digit()))
+        || short.chars().all(|c| KNOWN_SHORT.contains(c))
+}
+
+/// [`git_action`] before unknown options lift it.
+fn classify_git(args: &[String]) -> &'static str {
     let Some(at) = git_subcommand_at(args) else {
         // No subcommand: only `git --version` and the like read; anything else is unknown.
         return if args.iter().all(|a| GIT_INFO_OPTIONS.contains(&a.as_str())) {
@@ -656,6 +731,8 @@ fn git_action(args: &[String]) -> &'static str {
         {
             "git.restore.file"
         }
+        // `checkout <tree-ish> <path>…` overwrites files from another commit.
+        "checkout" if rest.len() >= 2 => "git.restore.file",
         "checkout" => "git.branch.create",
         "switch" if opts.long("--discard-changes") || opts.long("--force") || opts.short('f') => {
             "git.restore.file"
@@ -667,7 +744,11 @@ fn git_action(args: &[String]) -> &'static str {
             "git.reset.hard"
         }
         "reset" => "git.restore.file",
-        "branch" if opts.short('D') || (opts.long("--delete") && opts.long("--force")) => {
+        "branch"
+            if opts.short('D')
+                || ((opts.short('d') || opts.long("--delete"))
+                    && (opts.short('f') || opts.long("--force"))) =>
+        {
             "git.branch.delete.local.unmerged"
         }
         "branch" if opts.short('d') || opts.long("--delete") => "git.branch.delete.local",
@@ -688,6 +769,10 @@ fn git_action(args: &[String]) -> &'static str {
         "update-ref" if opts.short('d') => "git.branch.delete.local",
         // Moving a branch Tamma's own refs don't use: may move an existing one.
         "update-ref" if first.is_some_and(|r| r.starts_with("refs/heads/")) => "git.reset.hard",
+        // Deleting a symbolic ref (`HEAD`) can lose where work was.
+        "symbolic-ref" if opts.short('d') || opts.long("--delete") => {
+            "git.branch.delete.local.unmerged"
+        }
         "update-ref" | "symbolic-ref" if rest.len() >= 2 => "git.branch.create",
         // `--stdin` and other forms can move or delete any ref.
         "update-ref" => "git.reset.hard",
@@ -778,15 +863,19 @@ impl Opts<'_> {
         self.0.iter().any(|a| a == arg)
     }
 
-    /// A long option, alone or with its value or a longer form (`--force`, `--force=…`,
-    /// `--force-with-lease=main`).
+    /// A long option, alone, with its value, in a longer form (`--force`, `--force=…`,
+    /// `--force-with-lease=main`), or abbreviated as git allows (`--del` for `--delete`). An
+    /// abbreviation git would find ambiguous counts too: the risky reading wins.
     fn long(&self, name: &str) -> bool {
-        self.0.iter().any(|a| a.starts_with(name))
+        self.0.iter().take_while(|a| *a != "--").any(|a| {
+            let given = a.split('=').next().unwrap_or(a);
+            a.starts_with(name) || (given.len() > 3 && given.starts_with("--") && name.starts_with(given))
+        })
     }
 
     /// A short option, alone or in a cluster (`-f`, `-fu`).
     fn short(&self, flag: char) -> bool {
-        self.0.iter().any(|a| {
+        self.0.iter().take_while(|a| *a != "--").any(|a| {
             a.len() > 1
                 && a.starts_with('-')
                 && !a.starts_with("--")
@@ -996,9 +1085,101 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_symbolic_ref_is_an_unmerged_delete() {
+        assert_eq!(id(&["symbolic-ref", "-d", "HEAD"]), "git.branch.delete.local.unmerged");
+        assert_eq!(id(&["symbolic-ref", "--delete", "HEAD"]), "git.branch.delete.local.unmerged");
+        assert_eq!(id(&["symbolic-ref", "HEAD"]), "git.read");
+    }
+
+    #[test]
+    fn a_forced_branch_delete_is_an_unmerged_delete() {
+        for form in [
+            &["branch", "-df", "x"][..],
+            &["branch", "-fd", "x"],
+            &["branch", "-d", "-f", "x"],
+            &["branch", "-d", "--force", "x"],
+            &["branch", "--delete", "--force", "x"],
+            &["branch", "-D", "x"],
+        ] {
+            assert_eq!(id(form), "git.branch.delete.local.unmerged", "{form:?}");
+        }
+        assert_eq!(id(&["branch", "-d", "x"]), "git.branch.delete.local");
+    }
+
+    #[test]
+    fn abbreviated_long_options_count_as_the_option() {
+        assert_eq!(id(&["push", "--del", "origin", "b"]), "git.branch.delete.remote");
+        assert_eq!(id(&["push", "--mir", "origin"]), "git.branch.delete.remote");
+        assert_eq!(id(&["push", "--forc", "origin", "b"]), "git.push.force.own");
+        assert_eq!(id(&["reset", "--ha", "HEAD"]), "git.reset.hard");
+        assert_eq!(id(&["commit", "--am"]), "git.commit.amend");
+        assert_eq!(id(&["switch", "--discard"]), "git.restore.file");
+    }
+
+    #[test]
+    fn checking_out_paths_from_a_commit_is_a_restore() {
+        assert_eq!(id(&["checkout", "HEAD~1", "src/a.rs"]), "git.restore.file");
+        assert_eq!(id(&["checkout", "main", "--", "src/a.rs"]), "git.restore.file");
+        assert_eq!(id(&["checkout", "main"]), "git.branch.create");
+    }
+
+    #[test]
+    fn an_unknown_option_never_leaves_an_id_below_shell_run_local() {
+        assert_eq!(id(&["status", "--frobnicate"]), "shell.run.local");
+        assert_eq!(id(&["diff", "--output=/tmp/x"]), "shell.run.local");
+        assert_eq!(id(&["branch", "--set-upstream-to=o/b", "b"]), "shell.run.local");
+        assert_eq!(id(&["commit", "--fixup=abc"]), "shell.run.local");
+        assert_eq!(id(&["add", "-N", "a"]), "shell.run.local");
+        // An unknown option on an id already at or above 40 keeps that id.
+        assert_eq!(id(&["push", "--frobnicate", "o", "b"]), "git.push");
+        // An option after `--` is a path, not an option.
+        assert_eq!(id(&["diff", "--", "--weird-file"]), "git.read");
+    }
+
+    /// The forms Tamma's own runner and checkout reads use stay at their ids.
+    #[test]
+    fn tammas_own_git_forms_keep_their_ids() {
+        for (form, want) in [
+            (&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"][..], "git.read"),
+            (&["for-each-ref", "--format=%(refname)", "refs/heads"], "git.read"),
+            (&["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD"], "git.read"),
+            (&["log", "--format=%H", "-z", "--max-count=50", "--stdin"], "git.read"),
+            (&["rev-parse", "--verify", "-q", "HEAD"], "git.read"),
+            (&["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"], "git.read"),
+            (&["cat-file", "--batch-check"], "git.read"),
+            (&["ls-files", "--others", "--exclude-standard", "-z"], "git.read"),
+            (&["merge-base", "--is-ancestor", "a", "b"], "git.read"),
+            (&["commit", "-q", "--no-verify", "--allow-empty", "-m", "checkpoint"], "git.commit"),
+            (&["add", "-A", "--", "."], "fs.write"),
+            (&["worktree", "add", "--detach", "/p", "HEAD"], "worktree.create"),
+            (&["fetch", "--no-tags", "-q", "origin"], "git.fetch"),
+        ] {
+            assert_eq!(id(form), want, "{form:?}");
+        }
+    }
+
+    /// The levels [`LOW_GIT_IDS`] lists are the shipped matrix's.
+    #[test]
+    fn the_low_ids_levels_match_the_matrix() {
+        let matrix = include_str!("../../tamma-decide/src/matrix/action-matrix-v2.toml");
+        for (id, level) in LOW_GIT_IDS {
+            let at = matrix.find(&format!("id       = \"{id}\"")).unwrap();
+            let block = &matrix[at..];
+            let block = &block[..block[1..].find("\n[[").map_or(block.len(), |e| e + 1)];
+            let line = block.lines().find(|l| l.starts_with("level")).unwrap();
+            let shipped: u8 = line.split('=').nth(1).unwrap().trim().parse().unwrap();
+            assert_eq!(shipped, *level, "{id}");
+            assert!(*level < 40, "{id}");
+        }
+    }
+
+    #[test]
     fn administrator_runs_are_elevated() {
         let id = |p: &str, a: &[&str]| started(p, &args(a), None, None).action_id;
         assert_eq!(id("sudo", &["ls"]), "shell.run.elevated");
+        assert_eq!(id("su", &["-c", "ls"]), "shell.run.elevated");
+        assert_eq!(id("SUDO.EXE", &["ls"]), "shell.run.elevated");
+        assert_eq!(id("RunAs", &["/user:x", "cmd"]), "shell.run.elevated");
         assert_eq!(id("/usr/bin/doas", &["ls"]), "shell.run.elevated");
         assert_eq!(
             id(

@@ -13,4 +13,6 @@ disallowed-types = [
 disallowed-methods = [
     { path = "open::that", reason = "record the act first (tamma_core::act_own), then open" },
     { path = "open::with", reason = "record the act first (tamma_core::act_own), then open" },
+    { path = "open::that_detached", reason = "record the act first (tamma_core::act_own), then open" },
+    { path = "open::with_detached", reason = "record the act first (tamma_core::act_own), then open" },
 ]

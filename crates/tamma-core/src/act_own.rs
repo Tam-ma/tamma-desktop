@@ -11,16 +11,17 @@
 //!    act as dropped when no sink is installed (a tool without a store, a daemon that hasn't
 //!    opened its store yet).
 //! 2. Coalescing is opt-in and fails closed. Only an act whose action id has a known level of at
-//!    most [`COALESCE_MAX_LEVEL`] (a read, a fetch) or that its site marks as a probe (`ps`,
-//!    `lsof`) goes through the per-key limit; every other act, and every act whose id has no
+//!    most [`COALESCE_MAX_LEVEL`] (a read, a fetch) or that its site marks as foldable (`ps`,
+//!    `lsof`, a project's test runs, `git add`) goes through the per-key limit; every other act, and every act whose id has no
 //!    level, is its own event. The limit lets acts through one by one ([`BURST`] per
 //!    [`WINDOW`]) and folds a storm (a poll loop, a burst of `git rev-parse`) into one event per
 //!    window that carries `coalesced: n`. While the storm lasts each window is twice as long as
 //!    the last, up to [`MAX_WINDOW`]; a quiet window ends it. Past [`MAX_KEYS`] keys, acts are
 //!    recorded one by one, never folded into nothing.
-//! 3. The finished event goes on a bounded queue ([`QUEUE`]). When it is full, an act above
-//!    [`URGENT_LEVEL`] waits up to [`URGENT_WAIT`] for room; any act the queue still can't take
-//!    is counted as dropped.
+//! 3. The finished event goes on a bounded queue ([`QUEUE`]). When it is full, an act at or
+//!    above [`URGENT_LEVEL`] waits up to [`URGENT_WAIT`] for room, once per burst: after one
+//!    wait in vain, the next urgent acts don't wait until the queue takes an event again. Any act
+//!    the queue can't take is counted as dropped.
 //! 4. One writer thread hands queued events to the installed sink, in batches. A batch the sink
 //!    fails to append, or panics on, is counted as dropped; the writer carries on.
 //!
@@ -62,7 +63,8 @@ pub const QUEUE: usize = 8192;
 pub const BATCH: usize = 256;
 /// The highest level an act may have and still be coalesced (reads and fetches).
 pub const COALESCE_MAX_LEVEL: u8 = 3;
-/// Acts above this level wait for queue room ([`URGENT_WAIT`]) before they count as dropped.
+/// Acts at or above this level wait for queue room ([`URGENT_WAIT`]) before they count as
+/// dropped.
 pub const URGENT_LEVEL: u8 = 40;
 /// How long an urgent act waits for room on a full queue.
 pub const URGENT_WAIT: Duration = Duration::from_millis(100);
@@ -96,9 +98,9 @@ pub struct OwnAct {
     pub key: String,
     /// The act's own fields (never content).
     pub body: Map<String, Value>,
-    /// The site marks this act as a probe (a process listing, a port check): it may be coalesced
-    /// whatever its action id's level.
-    pub probe: bool,
+    /// The site marks this act as foldable (a process listing, a port check, a repeated test run
+    /// or `git add` in one folder): it may be coalesced whatever its action id's level.
+    pub fold: bool,
 }
 
 struct Installed {
@@ -116,6 +118,8 @@ struct Shared {
     drops: Drops,
     /// Events on the queue, not yet handed to a sink.
     queued: AtomicU64,
+    /// An urgent act waited for queue room in vain, and the queue hasn't taken one since.
+    stalled: AtomicBool,
     tx: OnceLock<SyncSender<Msg>>,
 }
 
@@ -164,6 +168,7 @@ fn shared() -> &'static Shared {
         limiter: Mutex::new(Limiter::default()),
         drops: Drops::default(),
         queued: AtomicU64::new(0),
+        stalled: AtomicBool::new(false),
         tx: OnceLock::new(),
     })
 }
@@ -259,10 +264,23 @@ pub fn flush() -> bool {
     let Some(tx) = s.tx.get() else {
         return true;
     };
+    let deadline = Instant::now() + FLUSH_WAIT;
     let (done, wait) = mpsc::channel();
-    // A writer that never started drops the message, and the wait ends at once with `false`.
-    let _ = tx.send(Msg::Flush(done));
-    wait.recv_timeout(FLUSH_WAIT).is_ok()
+    // Never a blocking send: a writer stuck on a hung store can't hold shutdown past the limit.
+    let mut msg = Msg::Flush(done);
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => break,
+            Err(TrySendError::Full(m)) if Instant::now() < deadline => {
+                msg = m;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Out of time, or a writer that never started: what is queued stays unwritten.
+            Err(_) => return false,
+        }
+    }
+    wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
 }
 
 /// The run a thread works for: its acts carry these ids and tags until the guard drops.
@@ -334,25 +352,34 @@ pub fn record(act: OwnAct) {
     }
 }
 
-/// Whether `act` may be folded into a count: a probe, or an act whose id has a known level of at
+/// Whether `act` may be folded into a count: one its site marks, or an act whose id has a known level of at
 /// most [`COALESCE_MAX_LEVEL`]. An id with no level never is.
 fn coalescable(act: &OwnAct, levels: Levels) -> bool {
-    act.probe || levels(act.action_id).is_some_and(|l| l <= COALESCE_MAX_LEVEL)
+    act.fold || levels(act.action_id).is_some_and(|l| l <= COALESCE_MAX_LEVEL)
 }
 
 fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coalesced: u64) {
-    let urgent = (installed.levels)(act.action_id).is_some_and(|l| l > URGENT_LEVEL);
+    // One wait budget for a burst: once an urgent act has waited [`URGENT_WAIT`] in vain, the
+    // next ones don't wait until the queue takes an event again.
+    let wait = (installed.levels)(act.action_id).is_some_and(|l| l >= URGENT_LEVEL)
+        && !s.stalled.load(Ordering::Relaxed);
     let deadline = Instant::now() + URGENT_WAIT;
     let mut msg = Msg::Event(finish(act, scope, installed.levels, coalesced));
     s.queued.fetch_add(1, Ordering::Relaxed);
     loop {
         match installed.tx.try_send(msg) {
-            Ok(()) => return,
-            Err(TrySendError::Full(m)) if urgent && Instant::now() < deadline => {
+            Ok(()) => {
+                s.stalled.store(false, Ordering::Relaxed);
+                return;
+            }
+            Err(TrySendError::Full(m)) if wait && Instant::now() < deadline => {
                 msg = m;
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => {
+                if wait {
+                    s.stalled.store(true, Ordering::Relaxed);
+                }
                 s.queued.fetch_sub(1, Ordering::Relaxed);
                 s.drops.queue_full.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -362,7 +389,8 @@ fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coales
 }
 
 /// The event as the store keeps it: the act's fields plus the ones every act event carries,
-/// less any field its type doesn't allow ([`act::sanitize`]; their names go in `dropped`).
+/// less any field its type doesn't allow ([`act::sanitize`]; their names go in `dropped`), in
+/// the slim stored form ([`act::slim`]).
 fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEvent {
     let OwnAct {
         event_type,
@@ -399,6 +427,9 @@ fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEven
     if let Some(p) = &scope.project_id {
         tags.push((act::TAG_PROJECT.to_owned(), p.clone()));
     }
+    // Stored small: the ids the tags carry, nulls and defaults are left out ([`act::full`]
+    // restores them).
+    act::slim(event_type, &mut body, &tags);
     OwnEvent {
         event_type,
         payload: Value::Object(body),
@@ -495,7 +526,7 @@ fn dropped_act([no_sink, queue_full, sink_failed]: [u64; 3]) -> OwnAct {
         action_id: "plumbing.events",
         key: String::new(),
         body,
-        probe: false,
+        fold: false,
     }
 }
 
@@ -622,8 +653,17 @@ mod tests {
             action_id: "git.read",
             key: key.into(),
             body,
-            probe: false,
+            fold: false,
         }
+    }
+
+    /// The reader's form of a stored event ([`act::full`]).
+    fn full(e: &OwnEvent) -> Value {
+        act::full(
+            e.event_type,
+            &e.payload,
+            e.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
     }
 
     fn mine(seen: &Mutex<Vec<OwnEvent>>) -> Vec<OwnEvent> {
@@ -660,14 +700,20 @@ mod tests {
         assert_eq!(seen.len(), 1);
         let e = &seen[0];
         assert_eq!(e.event_type, "ACT.PROCESS.STARTED");
-        assert!(act::missing_fields(&e.payload).is_empty(), "{}", e.payload);
+        let full = full(e);
+        assert!(act::missing_fields(&full).is_empty(), "{full}");
         assert!(act::content_keys(&e.payload).is_empty(), "{}", e.payload);
-        assert_eq!(e.payload["actionId"], "git.read");
-        assert_eq!(e.payload["level"], 1);
-        assert_eq!(e.payload["decidedBy"], "tamma");
-        assert_eq!(e.payload["workflowId"], "wf-1");
-        assert_eq!(e.payload["threadId"], "wf-1");
+        assert_eq!(full["actionId"], "git.read");
+        assert_eq!(full["level"], 1);
+        assert_eq!(full["decidedBy"], "tamma");
+        assert_eq!(full["workflowId"], "wf-1");
+        assert_eq!(full["threadId"], "wf-1");
+        assert_eq!(full["turnId"], Value::Null);
         assert!(e.tags.contains(&("projectId".into(), "p-1".into())));
+        // Stored small: the ids live in the tags, and nulls and defaults are left out.
+        for left_out in ["workflowId", "threadId", "turnId", "toolCallId", "decision", "decidedBy", "actor"] {
+            assert!(e.payload.get(left_out).is_none(), "{left_out}: {}", e.payload);
+        }
     }
 
     /// Lets `n` acts on `key` through the limiter; returns how many passed.
@@ -774,14 +820,14 @@ mod tests {
     }
 
     #[test]
-    fn only_probes_and_known_low_level_acts_are_coalesced() {
+    fn only_marked_and_known_low_level_acts_are_coalesced() {
         let low = act("x");
         assert!(coalescable(&low, |_| Some(COALESCE_MAX_LEVEL)));
         assert!(!coalescable(&low, |_| Some(COALESCE_MAX_LEVEL + 1)));
         assert!(!coalescable(&low, |_| Some(40)));
         assert!(!coalescable(&low, |_| None), "an id with no level never is");
         let probe = OwnAct {
-            probe: true,
+            fold: true,
             ..act("ps")
         };
         assert!(coalescable(&probe, |_| Some(40)));
@@ -881,7 +927,7 @@ mod tests {
         flush();
         let seen = mine(&seen);
         assert_eq!(seen.len(), 1, "only the outside act: {seen:?}");
-        assert_eq!(seen[0].payload["level"], Value::Null);
+        assert_eq!(full(&seen[0])["level"], Value::Null);
     }
 
     #[test]
@@ -942,7 +988,7 @@ mod tests {
                 .sum::<u64>()
         );
         assert_eq!(r["actionId"], "plumbing.events");
-        assert!(act::missing_fields(r).is_empty(), "{r}");
+        assert!(act::missing_fields(&act::full(act::ACTS_DROPPED, r, [])).is_empty(), "{r}");
         assert!(r.get("dropped").is_none(), "every field is allowed: {r}");
         // Reported once: the next act brings no second report.
         record(act("after"));
@@ -1092,5 +1138,32 @@ mod tests {
         );
         // The storm of git reads is coalesced; every other act is its own event.
         assert!(events.len() < 200, "{}", events.len());
+    }
+
+    #[test]
+    fn a_burst_of_urgent_acts_on_a_full_queue_waits_once_not_per_act() {
+        let _l = test_lock();
+        // A queue of one that nothing drains.
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let installed = Installed {
+            id: 0,
+            sink: Arc::new(|_| Ok(())),
+            levels: |_| Some(URGENT_LEVEL),
+            tx,
+        };
+        let s = shared();
+        let before = s.drops.queue_full.load(Ordering::Relaxed);
+        enqueue(s, &installed, act("fits"), &Scope::default(), 0);
+        let started = Instant::now();
+        for _ in 0..20 {
+            enqueue(s, &installed, act("urgent"), &Scope::default(), 0);
+        }
+        let took = started.elapsed();
+        assert!(took >= URGENT_WAIT, "the first one waits: {took:?}");
+        assert!(took < URGENT_WAIT * 4, "the rest don't: {took:?}");
+        assert_eq!(s.drops.queue_full.load(Ordering::Relaxed) - before, 20);
+        s.drops.take();
+        s.queued.fetch_sub(1, Ordering::Relaxed);
+        s.stalled.store(false, Ordering::Relaxed);
     }
 }

@@ -200,6 +200,13 @@ These events carry the fields every act event carries, with `decision: "auto"`,
 scoped to one (`act_own::scope`), else `null`. `level` is the action's level in the shipped
 matrix (`null` for a plumbing id).
 
+**Stored small.** The stored payload leaves out what a reader can restore
+(`act_events::slim`): every `null` field, every id its tags carry (`workflowId`, `threadId`,
+`turnId`), `decision: "auto"`, and on Tamma's own types `decidedBy` and `actor: "tamma"`. A
+reader takes `act_events::full(type, payload, tags)`, which fills them back; an event stored
+before slimming, with every field written out, reads back as it was. The helpers live in
+`tamma-core`, so every act family can store the same envelope shape.
+
 ### `ACT.PROCESS.STARTED`
 
 | field | meaning |
@@ -211,19 +218,28 @@ matrix (`null` for a plumbing id).
 
 The action id: a git run's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
 `git.commit`, `worktree add` → `worktree.create`, `push` → `git.push`, `fetch` → `git.fetch`, …;
-the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by prefix and in
-clusters: every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
+the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by prefix, by git's
+own abbreviations (`--del` is `--delete`; an abbreviation git would find ambiguous takes the
+riskier reading) and in clusters: every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
 and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`) is
 `git.branch.delete.remote`. `config --unset` and the other config writes are config writes;
 `checkout .`, `checkout -f` and `switch --discard-changes` are `git.restore.file`;
 `reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
-`fs.delete`. A form the map doesn't know is `shell.run.local` or higher, never a lower-risk id.
+`fs.delete`; `branch -df` and `symbolic-ref -d` are `git.branch.delete.local.unmerged`;
+`checkout <commit> <path>` is `git.restore.file`. A form the map doesn't know is
+`shell.run.local` or higher, never a lower-risk id: an unknown subcommand maps to it, and an
+option outside the known list (display and selection options, and the ones the map reads) lifts
+any id below 40 to it.
 A test reads every id from the source and checks it against the matrix, and the site lint checks
 every `act_as` id. Otherwise the id is the one the call site names (`model.turn` for an agent
 CLI, `test.run` for a project check, `preview.run`, `deps.install`, `human.channel` for a
 terminal the person opens, `shell.run.elevated` for the CLI install's administrator prompt,
-`shell.run.sandboxed` for a sandboxed run); `sudo`, `doas` and an AppleScript run "with
+`shell.run.sandboxed` for a sandboxed run); `sudo`, `su`, `doas`, `pkexec`, `runas` (any
+case) and an AppleScript run "with
 administrator privileges" are `shell.run.elevated`; else `shell.run.local`.
+
+The act is recorded before the program runs, so a program that hangs or is killed is still
+recorded; its exit is an outcome, not an act, and stays with the caller's own events.
 
 ### `ACT.ACTS.DROPPED`
 
@@ -236,23 +252,25 @@ batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plum
 | `count` | Acts dropped since the last such event. |
 | `noSink` | Recorded with no sink installed (before the daemon opened its store), or queued when the sink went away. |
 | `queueFull` | Refused by a full queue. |
-| `sinkFailed` | In a batch the store failed to append, or the sink panicked on. | The act is recorded before the program runs, so a program that hangs or
-is killed is still recorded; its exit is an outcome, not an act, and stays with the caller's own
-events.
+| `sinkFailed` | In a batch the store failed to append, or the sink panicked on. |
 
 ### How own acts reach the store, and what bounds them
 
 - **Never blocking.** `act_own::record` puts the event on a bounded queue (8192) and returns. One
   writer thread appends queued events to the event store in batches (one transaction each). On a
-  full queue an act above level 40 waits up to 100 ms for room; whatever the queue still can't
-  take is counted (`ACT.ACTS.DROPPED`). A sink that panics is caught and counted, and the writer
+  full queue an act at or above level 40 waits up to 100 ms for room, once per burst: after one
+  wait in vain the next urgent acts don't wait until the queue takes an event again, so a burst
+  never stalls its caller for longer. Whatever the queue can't take is counted
+  (`ACT.ACTS.DROPPED`). `flush` never blocks either: past its 10-second limit it gives up and
+  reports what is still queued. A sink that panics is caught and counted, and the writer
   carries on.
 - **No recursion.** The sink (the store's append) runs only on the writer thread, and `record`
   on that thread returns at once. So the event store's own write path (its SQLite writes, its
   blob files) never records an act, and recording can never feed itself.
 - **Coalescing is opt-in and fails closed.** Only an act whose action id has a known level of at
   most 3 (`git.read`, `git.fetch`, `fs.read`, `forge.read`, `model.turn`), or that its site
-  marks as a probe (`Cmd::probe`), is ever folded. Every other act, and every act whose id has no
+  marks as foldable (`Cmd::foldable`: probes, a run's repeated project checks, `git add`), is
+  ever folded. Every other act, and every act whose id has no
   level (`human.channel`), is its own event. A foldable act has a key: program, subcommand,
   action id, folder, and the run it belongs to, so a storm in one checkout or run never hides
   acts in another. A key passes 10 events one by one per 10-minute window. Past that, the
@@ -264,7 +282,8 @@ events.
   coalesced count still waiting for its window to end. The daemon closes the sink before the
   store shuts down, and a failed start drops it, which does the same. If the writer doesn't
   finish within 10 seconds, the daemon logs how many queued events were lost.
-- **Probes** (`Cmd::probe`, folded whatever their level): the run-ports `lsof`/`ps` snapshots,
+- **Marked sites** (`Cmd::foldable`, folded whatever their level): a run's project checks
+  (`test.run`, `tamma-workflows/src/ports.rs`), `git add` (in `process.rs`), the run-ports `lsof`/`ps` snapshots,
   the daemon's memory samples (`ps`/`tasklist`, `telemetry.rs`), the peer checks on each
   native-host connection (`ps`/`lsof`, `ipc/native.rs`), the Desktop app's service check
   (`daemon_service.rs`) and the terminal process table (`tamma-pty/src/process.rs`). The checkout

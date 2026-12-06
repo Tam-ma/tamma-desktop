@@ -306,7 +306,7 @@ pub fn published_service_pid(
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let out = tamma_core::process::Cmd::new("ps")
-        .probe()
+        .foldable()
         .args(["-p", &pid.to_string(), "-o", field])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
