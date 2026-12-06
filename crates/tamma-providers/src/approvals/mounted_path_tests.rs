@@ -23,6 +23,7 @@ fn file_and_search_tools_pass_the_correct_mounted_path_to_review() {
             input: json!({field:"/tmp/notes","pattern":"find /tmp/notes"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let rewrite = |enabled| {
             policy.rewrite_mounted_tmp_request(
@@ -67,6 +68,7 @@ fn reviewing_a_patch_retains_the_metadata_and_order_of_each_change() {
         input: json!({"changes":[{"path":"/tmp/log","kind":"add"},{"path":"notes.md","kind":"update"}]}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let MountedTmpRequest::Translated(mapped) =
         policy.rewrite_mounted_tmp_request(Some(folder.path()), Some(&scratch), &[], &req, true)
@@ -101,6 +103,7 @@ fn a_mounted_scratch_note_is_in_scope_for_the_runs_file_tools() {
             input: json!({"file_path":"/tmp/notes.md"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         assert!(policy.in_scope(Some(&run), &req), "{tool}");
         assert!(
