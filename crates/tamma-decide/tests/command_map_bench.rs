@@ -154,14 +154,17 @@ fn command_map_latency_benchmark() {
         "per-miss median too slow: {per_miss_med:?}"
     );
     // A single run of a stress input is at the mercy of the runner's load, so these check how
-    // the cost grows instead: 8x the input, up to the sizes above, must not cost much more than
-    // 8x.
-    scaling::assert_no_blowup("deep path must fail closed in linear time", 250, |n| {
+    // the cost grows instead: 8x the input must not cost much more than 8x. Every call carries a
+    // fixed cost, so the large sizes are as large as each check allows, where a quadratic has
+    // the most room to show: a path up to the 16 KiB command cap (it fails closed past
+    // MAX_PATH_COMPONENTS), and a command from under the cap to well past it, which the
+    // normalizer still reads whole.
+    scaling::assert_no_blowup("deep path must fail closed in linear time", 340, |n| {
         check_shell_command(matrix, &map, &ctx, &deep_path(n));
     });
     scaling::assert_no_blowup(
         "long command must hit the cap in linear time",
-        2 * 1024,
+        12 * 1024,
         |n| {
             check_shell_command(matrix, &map, &ctx, &long_echo(n));
         },

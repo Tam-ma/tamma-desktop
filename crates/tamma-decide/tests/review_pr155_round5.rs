@@ -247,9 +247,11 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101()
             ("unknown", 101),
             "over expanded-path budget must fail closed to unknown (101)"
         );
-        // The budget also stops the work: 8x the operands must not cost much more than 8x (an
-        // unbounded expansion through the 60-deep chain would). A 1 s bound failed at 1.3 s on a
-        // loaded runner; the growth rate is the same on any machine.
+        // The level above is what shows the budget fired: an unbounded expansion would still
+        // grow only linearly with the operands, so no timing check could tell. This one catches
+        // superlinear work on the way, like re-expanding earlier operands: 8x the operands must
+        // not cost much more than 8x. A 1 s bound failed at 1.3 s on a loaded runner; the growth
+        // rate is the same on any machine.
         scaling::assert_no_blowup("brace bomb through 60-deep chain", 20, |n| {
             brace_bomb("c59", n);
         });
