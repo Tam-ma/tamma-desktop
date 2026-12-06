@@ -147,6 +147,9 @@ pub const FAULT_POINTS: &[&str] = &[
     "effect.after_dispatch",
     "schedule.after_claim",
     "cancel.remote_check",
+    "workflow.auto_continue.before_resume",
+    "workflow.auto_continue.resume",
+    "workflow.failed.remove",
 ];
 
 impl Faults {
@@ -909,6 +912,17 @@ impl Workflows {
             }
             if let Err(e) = self.rearm_pending_backoffs() {
                 tracing::warn!(error = %e, "re-arming pending backoff wakes failed");
+            }
+            // A failed run Tamma was about to continue by itself when the daemon stopped.
+            match self.auto_continues_pending() {
+                Ok(pending) => {
+                    for wf in pending {
+                        if let Err(e) = self.auto_continue(&wf) {
+                            tracing::warn!(workflow_id = %wf, error = %e, "auto-continue failed");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "listing runs to continue failed"),
             }
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
