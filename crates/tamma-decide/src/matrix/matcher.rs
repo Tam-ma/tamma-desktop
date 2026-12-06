@@ -14590,7 +14590,8 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
 /// - `npm` with an install subcommand (or one of npm's spellings of it) and `-g` (alone or in a
 ///   short-flag cluster such as `-gD`), `--global`, `--location=global` anywhere, or with
 ///   `npm_config_global` / `npm_config_location=global` set in its environment;
-/// - `pnpm` / `bun` `add`, `install` or `i` with `-g` (or a cluster with it) or `--global`;
+/// - `pnpm` / `bun` `add`, `install` or `i` with `-g` (or a cluster with it) or `--global`, and
+///   `pnpm` with that same environment (it reads `npm_config_*` as npm does);
 /// - `yarn global add`.
 fn installs_globally(cmd0: &str, argv: &[String], env: &[(String, String)]) -> bool {
     const NPM_INSTALL: &[&str] = &[
@@ -14621,7 +14622,9 @@ fn installs_globally(cmd0: &str, argv: &[String], env: &[(String, String)]) -> b
     };
     match cmd0 {
         "npm" => has(NPM_INSTALL) && (flag || env_global()),
-        "pnpm" | "bun" => has(&["add", "install", "i"]) && flag,
+        // pnpm reads `npm_config_*` from its environment as npm does.
+        "pnpm" => has(&["add", "install", "i"]) && (flag || env_global()),
+        "bun" => has(&["add", "install", "i"]) && flag,
         "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
         _ => false,
     }

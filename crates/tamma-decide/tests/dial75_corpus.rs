@@ -644,6 +644,8 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "bun add -g wrangler",
         "bun install --global wrangler",
         "yarn global add wrangler",
+        "npm_config_global=true pnpm add wrangler",
+        "npm_config_location=global pnpm i wrangler",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
@@ -663,6 +665,7 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm i -D wrangler",
         "npm i --no-save -E wrangler",
         "pnpm add wrangler",
+        "npm_config_global=false pnpm add wrangler",
         "pnpm -g ls",
         "bun add wrangler",
         "yarn add wrangler",
