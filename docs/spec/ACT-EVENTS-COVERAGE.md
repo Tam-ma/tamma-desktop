@@ -145,7 +145,7 @@ recorded under ([ACT-EVENTS.md](ACT-EVENTS.md#tammas-own-acts)): every git subco
 | `doc.accept.design` | 55 | Accept a design others build against. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `doc.accept.ux_spec` | 55 | Accept a UX spec others build against. | DECISION.AUDIT.MADE; DOCUMENT.ACCEPT.RECORDED/REJECTED | DOCUMENT.ACCEPT.RECORDED/REJECTED |
 | `forge.pr.label` | 55 | Set labels on a pull request. | DECISION.AUDIT.MADE when asked (cloud API route only; no Desktop code performs it) | DECISION.AUDIT.MADE when asked; on Desktop the same act through a tool call is ACT.TOOL.STARTED/COMPLETED under the action that call classifies to |
-| `git.branch.delete.local.unmerged` | 55 | Delete a local branch whose commits are not merged anywhere. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED |
+| `git.branch.delete.local.unmerged` | 55 | Delete a local branch whose commits are not merged anywhere. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED; ACT.GIT.BRANCH_DELETED; ACT.PROCESS.STARTED when Tamma itself runs it |
 | `orc.raise_limits` | 55 | Give a stuck step more rounds or more time. | DECISION.AUDIT.MADE + TURN.STREAMED (name, bytes) | ACT.TOOL.STARTED/COMPLETED |
 | `tracker.issue.label` | 55 | Add or remove labels on an issue. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |
 | `tracker.issue.reparent` | 55 | Set or clear an item's parent. | DECISION.AUDIT.MADE; TRACKER.MUTATION.SETTLED | TRACKER.MUTATION.SETTLED |

@@ -110,8 +110,8 @@ threads. Older events aren't retagged.
 |---|---|
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
-| `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. |
-| `decidedBy` | `tamma` (Tamma's gate decided) or `harness` (the provider ran it without asking Tamma: its own allowed tools). |
+| `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. |
+| `decidedBy` | `tamma` (Tamma's gate decided), `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
 
 | event | gate fields |
 |---|---|
@@ -147,54 +147,59 @@ the act. Fields are read only from the input fields named here, never from the w
 
 ### Command lines
 
-`act_events::shown_command` keeps what tracing needs and drops every secret. It reads the whole
-input as a shell would: quotes may span lines, a `#` comment runs to the end of its line, and a
-newline is a `;`. Then, for each simple command:
+`act_events::shown_command` is **default deny**: it shows what tracing needs and nothing that
+could be a secret or content. It reads the whole input as a shell would: quotes may span lines,
+a `#` comment runs to the end of its line, and a newline is a `;`.
 
-- **Kept:** each program, operators (`|`, `&&`, `;`, redirections such as `2>`) and redirect
-  targets, option names, and an environment variable's name.
-- **Always `<arg>`:** an environment value (`NAME=<arg>`, quoted or not), a here-string, and the
-  value of an option that carries a secret or content. That covers credentials and headers
-  (`curl -u`, `-H`, `--user`, `--header`, `--password`, `-p` attached for the mysql clients,
-  `sshpass -p`, `docker -e` and `--env`), any option whose name the redaction treats as
-  sensitive, messages and bodies (`git -m`, `git -c`, `gh -b`, `--message`, `--body`, `--data`),
-  and inline code (`python -c`, `node -e`, `php -r`, `pwsh -Command`). A value in the same word
-  keeps only the option's name (`--password=<arg>`, `-p<arg>`, `-m<arg>`).
-- **Left out:** heredoc bodies and comments.
-- **Programs are allowlisted (fail closed).**
-  - A program whose options Tamma understands (git, cargo, npm, pnpm, curl, ls, grep, sed, and
-    the rest of `UNDERSTOOD`) keeps its arguments, except the values above. After `--`,
-    `find -exec`, or a subcommand that sets credentials or configuration (`config`, `auth`,
-    `login`, `secret`, `token`, …), the rest is read as for an unknown program. A
-    `NAME=value` argument (`make NAME=value`) shows only its name.
-  - A program that runs something named by its first argument (`LEADING`: `ssh`, `mosh`,
-    `sshpass`, the interpreters `python`, `node`, `ruby`, …, and `npx`, `uv`, `docker`,
-    `podman`, `helm`) shows its options before that argument (their secret values hidden, long
-    option values never shown), then the argument itself when it is a plain name, path, package
-    or `user@host`. Everything after it belongs to what was run and is read as for an unknown
-    program: `ssh host '<remote command>'` is `ssh host <arg>`, and `docker run img sh -c …` is
-    `docker run <arg> <arg> -c <arg>`.
-  - Any other program, wrappers such as `timeout`, `xargs` and `watch` included, shows only its
-    option names: every other word, and a value in the same word as its option (`-pX`,
-    `--name=X`), is `<arg>`, because nothing says which of them is a secret.
-- **Prefixes** (`sudo`, `env`, `nice`, `time`, `exec`, …) are read per prefix. `sudo -u root`
-  keeps its user, but a value in the same word (`-uroot`, `-S'…'`, `--chdir=…`) is `<arg>`.
-  `sudo -S` and `sudo -n` take no value. `env -S` takes a command line, shown the same way.
-- **A shell's own script** (`bash -lc '…'`) is shown the same way, two levels deep.
-- **A URL** loses its credentials, query and fragment; a bare login (`name:password@host`) becomes
-  `<arg>@host`.
+**Shown:**
+- each program, when its name is plain (letters, digits, `-_./@:+~^`);
+- operators (`|`, `&&`, `;`) and redirections, with a redirect's file;
+- option names (`--force`, `-u`, `--title`). A cluster of short options is shown whole only
+  when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
+  first letter (`-p<arg>`);
+- an environment variable's name, and the name in an argument such as `make NAME=value`;
+- URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
+  (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
+  records its `host` and redacted `path` separately.);
+- these argument positions, and only when the word is plain:
+
+  | program | shown |
+  |---|---|
+  | `git` | a known subcommand, then refs, paths and remote names (`git push origin main`) |
+  | `ls`, `cat`, `rm`, `cp`, `mv`, `mkdir`, … | paths |
+  | `cargo`, `npm`, `pnpm`, `make`, `docker`, `gh`, `uv`, … | the subcommand |
+  | `ssh`, `mosh` | the destination |
+  | `python`, `node`, `bash`, … | the script's path |
+
+  An argument after an option that may have taken it as its value is not shown.
+- the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
+  the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
+
+**Everything else is `<arg>`:** every option value (`curl -u <arg>`, `--password <arg>`,
+`--token=<arg>`), every other argument, environment values (quoted or not), search patterns
+(`grep`, `rg`, `sed`, `find -name`, `git log --grep`, `git grep`), a script's arguments,
+and the words of a command another program runs (`docker exec`, `find -exec`,
+`cargo run --`, `npx`). A shell's `-c` script, `python -c`, `env -S` and
+`git rebase --exec` are content: only that a script ran is kept. A word that expands a command
+(`$(…)`, backticks, `<(…)`) is one word and never shown. After `--`, `find -exec`, a git
+subcommand that isn't a refs-and-paths one (`config`, `grep`, `credential`, `bisect`,
+`submodule`, an alias), and a script or destination, nothing more is shown. Heredoc bodies and
+comments are left out.
 
 Then the checkout becomes `.`, home folders `~`, the line passes the secret redaction, and it is
 clipped to 300 characters. For example (with angle brackets for the values written):
 
 | written | recorded |
 |---|---|
-| `curl -u <login> 'https://<login>@api.vendor.example/v1?sig=<s>#f'` | `curl -u <arg> https://api.vendor.example/v1` |
-| `git commit -am '<message>'` | `git commit -am <arg>` |
-| `python3 -c "<code>"` | `python3 -c <arg>` |
-| `bash -lc "git commit -m '<m>' && curl -u <login> https://x.example/a?t=1"` | `bash -lc 'git commit -m <arg> && curl -u <arg> https://x.example/a'` |
-| `redis-cli -h cache.internal -a <password> GET k` | `redis-cli -h <arg> -a <arg> <arg> <arg>` |
+| `curl -u <login> 'https://<login>@api.vendor.example/v1?sig=<s>#f'` | `curl -u <arg> https://api.vendor.example/<arg>` |
+| `git commit -am '<message>'` | `git commit -a<arg> <arg>` |
+| `git push origin main --force` | `git push origin main --force` |
+| `ls -la src \| wc -l` | `ls -la src \| wc -l` |
+| `bash -lc "<script>"` | `bash -lc <arg>` |
+| `docker exec c curl -u <login> https://h.example/x` | `docker exec <arg> <arg> -u <arg> https://h.example/<arg>` |
+| `grep -rn <pattern> src` | `grep -r<arg> <arg> <arg>` |
 | `ssh -i <key> deploy@build.vendor.io '<remote command>'` | `ssh -i <arg> deploy@build.vendor.io <arg>` |
+| `cat "$(<command>)"` | `cat <arg>` |
 | `cat <<'EOF' > notes.txt` + body + `EOF` | `cat << EOF > notes.txt` |
 
 `COMPLETED` carries `status` (`ok`, `error`, `denied`, or `cut_off` when the turn ended first),
@@ -439,8 +444,8 @@ today:
 - **Content, until store B exists.** Output, inline code, heredoc bodies, messages and prompts
   are shown as `<arg>`, left out, or kept only in `PROVIDER_RUN.TURN.STREAMED` (tool output,
   `turn_finished`). Store B (#525) is where they go.
-- **Arguments of programs Tamma doesn't understand** are `<arg>` in store A. Store B keeps the
-  full command.
+- **Arguments and option values** are `<arg>` in store A unless a named position shows them
+  (default deny). Store B keeps the full command.
 - **What a harness doesn't report** (see the provider table below): hooks, MCP lifecycle for most
   providers, skills used.
 - **What git doesn't record** and **what the sandbox doesn't report**: see the two sections at

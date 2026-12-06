@@ -3211,8 +3211,8 @@ mod tests {
         assert_eq!(completed(&format!("a{}", many - 1))["decision"], "denied");
         assert_eq!(
             completed("a0")["decision"],
-            "auto",
-            "the oldest answer was forgotten"
+            "unknown",
+            "the oldest answer was forgotten, so its decision is not known"
         );
         // A completion with no start.
         exec.sink.on_event(TurnEvent::ToolCallCompleted {
@@ -3255,6 +3255,19 @@ mod tests {
             "{o0}"
         );
         assert!(o0["durationMs"].is_u64(), "{o0}");
+        // Calls still open when the turn ends are cut off; their answers may have been
+        // forgotten too.
+        ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "completed"})));
+        let o1 = completed("o1");
+        assert_eq!(
+            (o1["status"].as_str(), o1["decision"].as_str()),
+            (Some("cut_off"), Some("unknown"))
+        );
+        // A ghost after evictions: no start and no answer on record.
+        assert_eq!(
+            (ghost["decision"].as_str(), ghost["decidedBy"].as_str()),
+            (Some("unknown"), Some("unknown"))
+        );
         drop(turn);
     }
 
@@ -3454,8 +3467,12 @@ mod tests {
             serde_json::to_string(&shown).unwrap(),
             serde_json::to_string(&rest).unwrap()
         );
-        for needle in [NET_HOST, "vendor-two", "example", token.as_str()] {
-            assert!(!all.contains(needle), "{needle} leaked");
+        for (i, needle) in [NET_HOST, "vendor-two", "example", token.as_str()]
+            .iter()
+            .enumerate()
+        {
+            // Named by place: the last is the token, never printed.
+            assert!(!all.contains(needle), "needle #{i} leaked");
         }
         assert!(!acts.is_empty());
         assert!(!serde_json::to_string(&acts)

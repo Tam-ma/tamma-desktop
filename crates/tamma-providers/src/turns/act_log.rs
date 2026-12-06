@@ -125,6 +125,8 @@ pub(super) struct ActState {
     gates: HashMap<String, Gate>,
     /// `gates` keys, oldest first.
     gate_order: VecDeque<String>,
+    /// An answer was dropped from `gates`: a call with none on record may have had one.
+    gates_evicted: bool,
     snapshot: Option<RepoSnapshot>,
     calls: u32,
     observations: u32,
@@ -509,6 +511,7 @@ impl LiveTurn {
                 break;
             };
             st.act.gates.remove(&oldest);
+            st.act.gates_evicted = true;
         }
     }
 
@@ -580,8 +583,9 @@ impl LiveTurn {
         is_error: bool,
         exit_code: Option<i32>,
     ) {
-        let (open, gate, observe) = {
+        let (open, gate, observe, evicted) = {
             let mut st = self.lock();
+            let evicted = st.act.gates_evicted;
             let open = st.act.open.remove(call_id);
             let gate = st.act.gates.remove(call_id);
             if gate.is_some() {
@@ -594,7 +598,7 @@ impl LiveTurn {
             } else if wants {
                 st.act.observations_skipped += 1;
             }
-            (open, gate, wants.then_some(observe))
+            (open, gate, wants.then_some(observe), evicted)
         };
         // A completion with no start (the harness never reported one, or it started past
         // MAX_OPEN) still gets its event: without a tool name or duration.
@@ -605,6 +609,7 @@ impl LiveTurn {
             });
         let (action_id, level, decision, by) = match &gate {
             Some(g) => (g.action_id.clone(), g.level, g.decision, "tamma"),
+            None if evicted => (open_action.0, open_action.1, Decision::Unknown, "unknown"),
             None => (open_action.0, open_action.1, Decision::Auto, "harness"),
         };
         let mut body = Map::new();
@@ -659,18 +664,22 @@ impl LiveTurn {
     /// The turn ended (completed, failed or cut off): open calls are closed as `cut_off`, the
     /// checkout is read a last time, and the session's end is recorded.
     pub(super) fn act_finish(&self, status: LiveTurnStatus) {
-        let (open, mut gates): (Vec<(String, OpenCall)>, HashMap<String, Gate>) = {
+        let (open, mut gates, evicted): (Vec<(String, OpenCall)>, HashMap<String, Gate>, bool) = {
             let mut st = self.lock();
             st.act.gate_order.clear();
             (
                 st.act.open.drain().collect(),
                 std::mem::take(&mut st.act.gates),
+                std::mem::take(&mut st.act.gates_evicted),
             )
         };
+        let unanswered = if evicted {
+            Decision::Unknown
+        } else {
+            Decision::Auto
+        };
         for (call_id, call) in open {
-            let decision = gates
-                .remove(&call_id)
-                .map_or(Decision::Auto, |g| g.decision);
+            let decision = gates.remove(&call_id).map_or(unanswered, |g| g.decision);
             let mut body = Map::new();
             body.insert("status".into(), json!("cut_off"));
             body.insert(
@@ -778,6 +787,9 @@ fn change_event(
 ) -> (&'static str, Option<&'static str>, Map<String, Value>) {
     let mut m = Map::new();
     let name = |s: &str| json!(act::clip(s, act::MAX_NAME_CHARS));
+    // Branch names are clipped like any name; `null` stays `null` (detached).
+    let optional_name =
+        |s: &Option<String>| json!(s.as_deref().map(|b| act::clip(b, act::MAX_NAME_CHARS)));
     let (event_type, action_id) = match change {
         RepoChange::Files(files) => {
             let deleted = files
@@ -816,7 +828,7 @@ fn change_event(
         } => {
             m.insert("sha".into(), json!(sha));
             m.insert("parents".into(), json!(parents));
-            m.insert("branch".into(), json!(branch));
+            m.insert("branch".into(), optional_name(&branch));
             m.insert("via".into(), json!(via));
             if truncated {
                 m.insert("truncated".into(), json!(true));
@@ -842,8 +854,8 @@ fn change_event(
             (act::GIT_BRANCH_DELETED, Some("git.branch.delete.local"))
         }
         RepoChange::BranchSwitched { from, to, sha } => {
-            m.insert("from".into(), json!(from));
-            m.insert("to".into(), json!(to));
+            m.insert("from".into(), optional_name(&from));
+            m.insert("to".into(), optional_name(&to));
             m.insert("sha".into(), json!(sha));
             // No action id names a switch to an existing branch: the tool call's own stands.
             (act::GIT_BRANCH_SWITCHED, None)
@@ -854,20 +866,20 @@ fn change_event(
             to,
             fast_forward,
         } => {
-            m.insert("branch".into(), json!(branch));
+            m.insert("branch".into(), optional_name(&branch));
             m.insert("from".into(), json!(from));
             m.insert("sha".into(), json!(to));
             m.insert("fastForward".into(), json!(fast_forward));
             (act::GIT_MERGED, Some("git.merge.local"))
         }
         RepoChange::Rebased { branch, from, to } => {
-            m.insert("branch".into(), json!(branch));
+            m.insert("branch".into(), optional_name(&branch));
             m.insert("from".into(), json!(from));
             m.insert("sha".into(), json!(to));
             (act::GIT_REBASED, Some("git.rebase"))
         }
         RepoChange::Reset { branch, from, to } => {
-            m.insert("branch".into(), json!(branch));
+            m.insert("branch".into(), optional_name(&branch));
             m.insert("from".into(), json!(from));
             m.insert("sha".into(), json!(to));
             // A reset's kind (soft, mixed, hard) is the tool call's own action id.
@@ -899,7 +911,7 @@ fn change_event(
             (act::GIT_FETCHED, Some("git.fetch"))
         }
         RepoChange::Pulled { branch, from, to } => {
-            m.insert("branch".into(), json!(branch));
+            m.insert("branch".into(), optional_name(&branch));
             m.insert("from".into(), json!(from));
             m.insert("sha".into(), json!(to));
             (act::GIT_PULLED, Some("git.pull"))
@@ -933,4 +945,43 @@ fn change_event(
         }
     };
     (event_type, action_id, m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names_are_clipped_like_any_name() {
+        let long = "b".repeat(act::MAX_NAME_CHARS + 50);
+        let (_, _, body) = change_event(
+            RepoChange::Committed {
+                sha: "a".repeat(40),
+                parents: Vec::new(),
+                branch: Some(long.clone()),
+                via: "commit",
+                truncated: false,
+            },
+            Path::new("/w"),
+            false,
+        );
+        assert_eq!(
+            body["branch"].as_str().map(|b| b.chars().count()),
+            Some(act::MAX_NAME_CHARS)
+        );
+        let (_, _, body) = change_event(
+            RepoChange::BranchSwitched {
+                from: Some(long),
+                to: None,
+                sha: Some("a".repeat(40)),
+            },
+            Path::new("/w"),
+            false,
+        );
+        assert_eq!(
+            body["from"].as_str().map(|b| b.chars().count()),
+            Some(act::MAX_NAME_CHARS)
+        );
+        assert_eq!(body["to"], Value::Null);
+    }
 }
