@@ -729,7 +729,11 @@ impl ReadPolicy {
                 let mut abs = AbstractContext::from_classification(&cls);
                 abs.traits.insert(ActionTrait::OutOfScope);
                 abs.traits.insert(ActionTrait::AlwaysHuman);
-                guard = Some(AskReason::OutsideCheckout);
+                guard = Some(if canonical_root.is_none() {
+                    AskReason::NoCheckout
+                } else {
+                    AskReason::OutsideCheckout
+                });
                 (
                     ActionEntry::always_human(&cls.action_id, &cls.about)
                         .with_out_of_scope(true)
@@ -9052,6 +9056,59 @@ mod ask_reasons {
         );
     }
 
+    /// With no checkout every file tool names that, the searches too.
+    #[test]
+    fn a_call_with_no_checkout_names_no_checkout_for_every_file_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("a.rs");
+        let edits = policy(75, true);
+        let rows: Vec<(&str, ApprovalRequest)> = vec![
+            ("read", tool("Read", json!({"file_path": file}))),
+            ("write", tool("Write", json!({"file_path": file}))),
+            (
+                "patch",
+                tool(
+                    "apply_patch",
+                    json!({"changes": [{"path": file, "kind": "add"}]}),
+                ),
+            ),
+            ("grep", tool("Grep", json!({"pattern": "x"}))),
+            ("glob", tool("Glob", json!({"pattern": "**/*.rs"}))),
+            ("shell", bash("ls")),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(_, r)| edits.baseline(None, r) != Baseline::Ask(Some(AskReason::NoCheckout)))
+            .map(|(n, r)| format!("{n}: {:?}", edits.baseline(None, r)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A shell write into a protected dependency tree forces a person with the policy's own
+    /// reason, the code the audit records.
+    #[test]
+    fn a_protected_dependency_write_forces_a_person_with_the_policy_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let req = policy(75, true).classify_decision(
+            "p",
+            "r",
+            Some(&root),
+            &bash("cp a.txt node_modules/.bin/tool"),
+        );
+        let primary = &req.action.primary;
+        assert!(primary.force_human, "{primary:?}");
+        assert_eq!(
+            primary.force_reason.as_ref().map(DecisionReason::code),
+            Some(ReasonCode::PolicyHumanRequired),
+            "{primary:?}"
+        );
+    }
+
     /// The reason follows the rules' own order and their winning entry.
     #[test]
     fn the_reason_follows_the_rules_order() {
@@ -9067,6 +9124,12 @@ mod ask_reasons {
             Some(AskReason::AccessFloor)
         );
         assert_eq!(ask_reason_of(&entry(10), None, &[], None, None, 75), None);
+        // The floor and the spend limit at the same level: the floor is named, as listed.
+        let spend = ActionEntry::known("spend.over_limit", "spend", 90);
+        assert_eq!(
+            ask_reason_of(&entry(10), None, &[], Some(&floor), Some(&spend), 75),
+            Some(AskReason::AccessFloor)
+        );
         // A floor that always asks wins over a primary within the dial.
         let human_floor = ActionEntry::always_human("fs.read.outside", "floor");
         assert_eq!(
