@@ -17,6 +17,7 @@
     NO_DOCUMENTS,
     devruns,
     keyDocuments,
+    type CodingSummary,
     type DevChoice,
     type DevDetail,
     type DevRun,
@@ -149,9 +150,14 @@
     return yesNo(v);
   }
 
-  function lintStatus(v: boolean | null, ran: boolean | null): string {
-    if (v === null && !active && run.status === "completed") return i18n.t("devruns.notConfigured");
-    return testsStatus(v, ran);
+  /**
+   * What Tamma measured with the run's lint command: a pass or a failure, or that it did not
+   * run. "Not configured" for a run that has no lint command at all: the command is fixed when
+   * the run starts, so that holds whether the run is still going, ended, or was stopped.
+   */
+  function lintStatus(c: CodingSummary): string {
+    if (c.lintCommand === null) return i18n.t("devruns.notConfigured");
+    return testsStatus(c.lintPassed, c.lintRan);
   }
 
   function hypothesisStatus(status: string): string {
@@ -233,7 +239,9 @@
       <dt class="text-muted">{i18n.t("devruns.coding.testsPassed")}</dt>
       <dd data-testid="devrun-tests-passed">{testsStatus(run.coding.testsPassed, run.coding.testsRan)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
-      <dd data-testid="devrun-lint-passed">{lintStatus(run.coding.lintPassed, run.coding.lintRan)}</dd>
+      <dd data-testid="devrun-lint-passed">
+        {lintStatus(run.coding)}{#if run.coding.lintCommand}<span class="text-muted"> · <code dir="ltr" data-testid="devrun-lint-command">{run.coding.lintCommand}</code></span>{/if}
+      </dd>
     </dl>
     {#if run.stage === "red" && run.coding.redRefused}
       <p class="mt-1 text-2xs text-warn" role="status" data-testid="devrun-red-refused" data-code={run.coding.redRefused}>
