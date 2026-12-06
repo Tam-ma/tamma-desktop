@@ -147,10 +147,11 @@
 
   /**
    * What Tamma measured with the run's lint command: a pass or a failure, or that it did not
-   * run. "Not configured" only for an ended run that had no lint command at all.
+   * run. "Not configured" for a run that has no lint command at all: the command is fixed when
+   * the run starts, so that holds whether the run is still going, ended, or was stopped.
    */
   function lintStatus(c: CodingSummary): string {
-    if (c.lintPassed === null && c.lintCommand === null && !active && run.status === "completed") return i18n.t("devruns.notConfigured");
+    if (c.lintPassed === null && c.lintCommand === null) return i18n.t("devruns.notConfigured");
     return testsStatus(c.lintPassed, c.lintRan);
   }
 
@@ -233,7 +234,7 @@
       <dd data-testid="devrun-tests-passed">{testsStatus(run.coding.testsPassed, run.coding.testsRan)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
       <dd data-testid="devrun-lint-passed">
-        {lintStatus(run.coding)}{#if run.coding.lintCommand}<span class="text-muted"> · <code data-testid="devrun-lint-command">{run.coding.lintCommand}</code></span>{/if}
+        {lintStatus(run.coding)}{#if run.coding.lintCommand}<span class="text-muted"> · <code dir="ltr" data-testid="devrun-lint-command">{run.coding.lintCommand}</code></span>{/if}
       </dd>
     </dl>
     {#if run.stage === "red" && run.coding.redRefused}

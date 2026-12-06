@@ -200,7 +200,7 @@ describe("DevRunCard", () => {
       waiting_for: "human",
       waiting_for_you: true,
       wait: { wait_id: "wait-shell-3", stage_id: "red", kind: "escalation", reason_code: "cannot_run_commands", question, options: [{ id: "retry" }, { id: "abort" }], questions: [] },
-      summary: { tests_passed: null, tests_ran: false, lint_passed: null, lint_ran: false },
+      summary: { tests_passed: null, tests_ran: false, lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false },
     };
     const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
     render(DevRunCard, { props: { run: normalizeRun(run)! } });
@@ -241,13 +241,38 @@ describe("DevRunCard", () => {
       const { unmount } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
       const cell = screen.getByTestId("devrun-lint-passed");
       expect(cell).toHaveTextContent(catalog[key]);
-      if (command) expect(screen.getByTestId("devrun-lint-command")).toHaveTextContent(command);
-      else expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
+      if (command) {
+        const code = screen.getByTestId("devrun-lint-command");
+        expect(code).toHaveTextContent(command);
+        // A command stays left-to-right in the Arabic view.
+        expect(code).toHaveAttribute("dir", "ltr");
+      } else expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
       if (key !== "devruns.notConfigured") expect(cell).not.toHaveTextContent(catalog["devruns.notConfigured"]);
       unmount();
     }
     i18n.setLocale("en");
     i18n.setExperimental([]);
+  });
+
+  // The lint command is fixed when the run starts, so a run without one says so before it ends
+  // and after it is stopped, not "Did not run".
+  it.each(["active", "cancelled"] as const)("says a %s coding run with no lint command has none configured", (status) => {
+    const run = {
+      run_id: `cod-nolint-${status}`,
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status,
+      stage: "green",
+      waiting_for: status === "active" ? "agent" : "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_passed: null, tests_ran: false, lint_command: null, lint_passed: null, lint_ran: false },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-lint-passed")).toHaveTextContent(en["devruns.notConfigured"]);
+    expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
   });
 
   it("asks with what keeps happening when a stage gets the same result again and again", () => {
