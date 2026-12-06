@@ -304,7 +304,7 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
         ],
         ("coding", "red_review") => &[Request, Requirements, Design, DesignNotes, Diff, Checks],
         ("coding", "refactor") => &[Request, Requirements, Design, DesignNotes, Checks],
-        ("coding", "verify") => &[Request, Requirements, Design, DesignNotes],
+        ("coding", "verify") => &[Request, Requirements, Design, DesignNotes, Checks],
         ("coding", "self_review") => &[
             Request,
             Requirements,
