@@ -59,7 +59,7 @@ impl ChatModel for ClaimsDone {
                 return Ok(next);
             }
             return Ok(ChatReply {
-                model: None,
+                models: Default::default(),
                 text: "Noted.".into(),
                 tool_calls: vec![],
                 provider_instance_id: Some("tamma-chat".into()),
@@ -75,7 +75,7 @@ impl ChatModel for ClaimsDone {
             .collect();
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],
@@ -1069,7 +1069,7 @@ fn propose_flow(chat: &ClaimsDone, wf: &Workflows, flow: &str, input: Value) -> 
         }],
         provider_instance_id: Some("tamma-chat".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
