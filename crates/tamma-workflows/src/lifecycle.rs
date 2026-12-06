@@ -750,14 +750,34 @@ struct SettleTurn {
 }
 
 impl SettleTurn {
-    /// Answered on exactly `pin`'s account and model: the reported model when the provider
-    /// reported one, else the one Tamma asked for.
-    fn answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> bool {
-        self.instance_id
+    /// Why this turn is not `pin`'s vote, if it is not: it must be answered on exactly `pin`'s
+    /// account and model (the reported model when the provider reported one, else the one Tamma
+    /// asked for). A vote stored before the kinds of model were named has no known model.
+    fn not_answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> Option<&'static str> {
+        let account = self
+            .instance_id
             .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id))
-            && self.models.route() == Some(pin.model.as_str())
+            .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id));
+        match self.models.route() {
+            _ if !account => Some("Another account or model answered this vote."),
+            None => Some("The model that answered this vote is not known."),
+            Some(model) if model != pin.model => {
+                Some("Another account or model answered this vote.")
+            }
+            Some(_) => None,
+        }
     }
+}
+
+/// A review panel's independence basis: `reported` or `resolved` when every reviewer's check
+/// used that kind, `mixed` when they differ or one was mixed.
+fn panel_basis<'a>(mut bases: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let first = bases.next()?;
+    Some(if bases.all(|b| b == first) {
+        first
+    } else {
+        "mixed"
+    })
 }
 
 fn team_routes(
@@ -2317,13 +2337,12 @@ impl Workflows {
             {
                 review_event["reviewer_independence"] = json!(weakest);
             }
-            // Which kind of model the checks compared: `resolved` when any reviewer's check
-            // did, else `reported` (metadata only).
-            if let Some(basis) = reviewer_routes
-                .iter()
-                .filter_map(|r| r["reviewer_independence_basis"].as_str())
-                .max_by_key(|b| *b == "resolved")
-            {
+            // Which kind of model the checks compared (metadata only).
+            if let Some(basis) = panel_basis(
+                reviewer_routes
+                    .iter()
+                    .filter_map(|r| r["reviewer_independence_basis"].as_str()),
+            ) {
                 review_event["reviewer_independence_basis"] = json!(basis);
             }
             // A reviewer the reported models show ran on an author's model: an independence
@@ -2795,16 +2814,17 @@ impl Workflows {
             )?;
             votes.push(match turn {
                 None => settle::Vote::invalid(slot, "The vote turn failed."),
-                // A pinned member's vote answered by another account or model is not its vote.
-                Some(t) if expected.as_ref().is_some_and(|p| !t.answered_on(p)) => {
-                    settle::Vote::invalid(slot, "Another account or model answered this vote.")
-                }
-                Some(t) => {
-                    let mut vote = settle::read_vote(slot, &t.text, input.options, &open);
-                    // Who answered: seats of one account and model are one voter.
-                    vote.identity = t.instance_id.zip(t.models.route().map(str::to_owned));
-                    vote
-                }
+                // A pinned member's vote answered by another account or model, or by a model
+                // not known, is not its vote.
+                Some(t) => match expected.as_ref().and_then(|p| t.not_answered_on(p)) {
+                    Some(why) => settle::Vote::invalid(slot, why),
+                    None => {
+                        let mut vote = settle::read_vote(slot, &t.text, input.options, &open);
+                        // Who answered: seats of one account and model are one voter.
+                        vote.identity = t.instance_id.zip(t.models.route().map(str::to_owned));
+                        vote
+                    }
+                },
             });
         }
         let (flag_slots, flag_ids) = settle::red_flags(&open, &votes);
@@ -3954,6 +3974,55 @@ mod tests {
         assert_eq!(
             review_title(&failed),
             "Review by Claude, which ran on the author's model"
+        );
+    }
+
+    #[test]
+    fn a_panel_basis_is_mixed_unless_every_reviewer_used_one_kind() {
+        assert_eq!(
+            panel_basis(["reported", "reported"].into_iter()),
+            Some("reported")
+        );
+        assert_eq!(panel_basis(["resolved"].into_iter()), Some("resolved"));
+        assert_eq!(
+            panel_basis(["reported", "resolved"].into_iter()),
+            Some("mixed")
+        );
+        assert_eq!(
+            panel_basis(["resolved", "reported"].into_iter()),
+            Some("mixed")
+        );
+        assert_eq!(panel_basis(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_vote_is_its_members_only_on_the_pinned_account_and_a_known_model() {
+        let pin = tamma_providers::hub::ModelPin {
+            instance_id: "acct".into(),
+            model: "m".into(),
+        };
+        let turn = |id: &str, models: TurnModels| SettleTurn {
+            text: String::new(),
+            instance_id: Some(id.into()),
+            models,
+        };
+        let other = "Another account or model answered this vote.";
+        assert_eq!(
+            turn("ACCT", TurnModels::new(None, Some("m"), None)).not_answered_on(&pin),
+            None
+        );
+        // The reported model decides when there is one.
+        assert_eq!(
+            turn("acct", TurnModels::new(None, Some("m"), Some("m2"))).not_answered_on(&pin),
+            Some(other)
+        );
+        assert_eq!(
+            turn("b", TurnModels::new(None, Some("m"), None)).not_answered_on(&pin),
+            Some(other)
+        );
+        assert_eq!(
+            turn("acct", TurnModels::default()).not_answered_on(&pin),
+            Some("The model that answered this vote is not known.")
         );
     }
 

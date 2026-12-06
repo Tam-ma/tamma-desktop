@@ -687,6 +687,8 @@ pub struct ScriptedAgent {
     reviewer_independence: Mutex<Option<String>>,
     /// What reviews report as their independence basis and failure (as the hub would).
     review_check: Mutex<(Option<String>, bool)>,
+    /// Per-review overrides of `review_check`, taken one per review in order.
+    review_checks: Mutex<VecDeque<(Option<String>, bool)>>,
     /// The model every turn's provider reports running; `None`: nothing reported.
     reported_model: Mutex<Option<String>>,
     reviewer_model_listed: Mutex<Option<bool>>,
@@ -730,6 +732,11 @@ impl ScriptedAgent {
     /// the reported models showed an independence failure (as the provider hub would).
     pub fn set_review_check(&self, basis: Option<&str>, failed: bool) {
         *lock(&self.review_check) = (basis.map(str::to_owned), failed);
+    }
+
+    /// The next review reports this basis and failure instead of [`Self::set_review_check`]'s.
+    pub fn push_review_check(&self, basis: &str, failed: bool) {
+        lock(&self.review_checks).push_back((Some(basis.to_owned()), failed));
     }
 
     /// The model each turn's provider reports running (`None`: nothing reported).
@@ -858,6 +865,13 @@ impl Agent for ScriptedAgent {
                 (Some(b.clone()), b.to_string())
             }
         };
+        let review_check = if req.review_authors.is_empty() {
+            (None, false)
+        } else {
+            lock(&self.review_checks)
+                .pop_front()
+                .unwrap_or_else(|| lock(&self.review_check).clone())
+        };
         Ok(AgentOutput {
             account_label: None,
             provider: None,
@@ -873,13 +887,8 @@ impl Agent for ScriptedAgent {
             } else {
                 lock(&self.reviewer_independence).clone()
             },
-            reviewer_independence_basis: if req.review_authors.is_empty() {
-                None
-            } else {
-                lock(&self.review_check).0.clone()
-            },
-            reviewer_independence_failed: !req.review_authors.is_empty()
-                && lock(&self.review_check).1,
+            reviewer_independence_basis: review_check.0,
+            reviewer_independence_failed: review_check.1,
             reviewer_model_listed: if req.review_authors.is_empty() {
                 None
             } else {
@@ -1152,6 +1161,8 @@ pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
     route: Mutex<Option<(String, Option<String>)>>,
+    /// The model each implement turn's provider reports running; `None`: nothing reported.
+    reported_model: Mutex<Option<String>>,
     failures: Mutex<VecDeque<PortError>>,
 }
 
@@ -1177,6 +1188,11 @@ impl ScriptedImplementer {
     /// Runs implementer turns on `instance_id` and `model`.
     pub fn set_route(&self, instance_id: &str, model: &str) {
         *lock(&self.route) = Some((instance_id.to_owned(), Some(model.to_owned())));
+    }
+
+    /// The model each implement turn's provider reports running (`None`: nothing reported).
+    pub fn set_reported_model(&self, model: Option<&str>) {
+        *lock(&self.reported_model) = model.map(str::to_owned);
     }
 
     /// Runs implementer turns on `instance_id` with no recorded model.
@@ -1231,8 +1247,13 @@ impl Implementer for ScriptedImplementer {
             derived: false,
             provider: Some("Scripted implementer".into()),
             provider_instance_id: Some(instance_id),
-            // The scripted implementer's route is the model asked for, never a reported one.
-            models: TurnModels::new(None, model.as_deref(), None),
+            // The scripted implementer's route is the model asked for; it reports one only
+            // when told to.
+            models: TurnModels::new(
+                None,
+                model.as_deref(),
+                lock(&self.reported_model).as_deref(),
+            ),
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })

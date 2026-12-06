@@ -133,6 +133,8 @@ fn the_code_review_knows_the_authors_and_their_models() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     h.agent.set_reviewer_independence(Some("cross_model"));
+    // The implementer's provider reports the model it ran: the code review is told it.
+    h.implementer.set_reported_model(Some("claude-opus-4-1"));
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let s = wf
@@ -170,6 +172,24 @@ fn the_code_review_knows_the_authors_and_their_models() {
         code_review.review_authors.len(),
         code_review.review_author_models.len(),
         "{code_review:?}"
+    );
+    assert_eq!(
+        code_review.review_authors.len(),
+        code_review.review_author_reported_models.len(),
+        "{code_review:?}"
+    );
+    let at = code_review
+        .review_authors
+        .iter()
+        .position(|a| a == "scripted-implementer")
+        .unwrap();
+    assert_eq!(
+        code_review.review_author_models[at],
+        "scripted-implementer-model"
+    );
+    assert_eq!(
+        code_review.review_author_reported_models[at],
+        "claude-opus-4-1"
     );
 }
 

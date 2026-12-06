@@ -752,12 +752,14 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
     }
 }
 
-/// "Your chosen account is out of quota; used Codex (personal) gpt-5 instead."
+/// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
+/// before the turn runs, so it names the account and the model Tamma asks for (requested),
+/// never a model that ran.
 fn pin_fallback_note(
     inner: &Inner,
     fallback: &Value,
-    used_instance: &str,
-    used_model: &str,
+    fallback_instance: &str,
+    requested_model: &str,
 ) -> String {
     let label = |id: &str| -> String {
         inner
@@ -780,16 +782,15 @@ fn pin_fallback_note(
     };
     let chosen = fallback["instance_id"].as_str().unwrap_or_default();
     let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
-    let used = label(used_instance);
     let mut note = format!(
-        "Your chosen account {} {}; used {}{} instead",
+        "Your chosen account {} {}; switched to {}{} instead",
         label(chosen),
         pin_fallback_phrase(reason),
-        used,
-        if used_model.is_empty() {
+        label(fallback_instance),
+        if requested_model.is_empty() {
             String::new()
         } else {
-            format!(" {used_model}")
+            format!(" {requested_model}")
         }
     );
     // Options the fallback model does not support were dropped: say which.
@@ -3032,9 +3033,6 @@ struct Dispatch {
     prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
-    /// For a review: how independent the selected reviewer is from the authors, judged on the
-    /// models Tamma is about to ask for (nothing is reported yet).
-    review_check: Option<crate::roles::IndependenceCheck>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -6771,10 +6769,6 @@ impl ProviderHub {
                         other.clone()
                     }
                 };
-                let review_check =
-                    inner
-                        .state
-                        .review_check(&selection.instance_id, &selection.model, None, &spec);
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -7048,7 +7042,6 @@ impl ProviderHub {
                     prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
-                    review_check,
                     sandbox_candidate,
                 }
             };
@@ -7568,15 +7561,14 @@ impl ProviderHub {
             completed.payload["actualModel"] = json!(m);
         }
         completed.payload["modelSource"] = json!(record.model_source);
-        let review = inner
-            .state
-            .review_check(
-                inst.instance_id.as_str(),
-                models.resolved.as_deref().unwrap_or_default(),
-                models.reported.as_deref(),
-                spec,
-            )
-            .or(d.review_check);
+        // A removed reviewer account fences its attempt before this point, so the account is
+        // always found here.
+        let review = inner.state.review_check(
+            inst.instance_id.as_str(),
+            models.resolved.as_deref().unwrap_or_default(),
+            models.reported.as_deref(),
+            spec,
+        );
         if let Some(review) = review {
             completed.payload["reviewer_independence"] = json!(review.independence);
             completed.payload["reviewer_independence_basis"] = json!(review.basis);
@@ -10237,19 +10229,19 @@ mod own_sign_in_tests {
         };
         assert_eq!(
             make(json!([])),
-            "Your chosen account a is out of quota; used b m1 instead."
+            "Your chosen account a is out of quota; switched to b m1 instead."
         );
         assert_eq!(
             make(json!(["Fast mode"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode isn't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode isn't available there."
         );
         assert_eq!(
             make(json!(["Fast mode", "Reasoning effort"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode and Reasoning effort aren't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode and Reasoning effort aren't available there."
         );
         assert_eq!(
             make(json!(["Fast mode", "Reasoning effort", "Extra"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
         );
     }
 }
