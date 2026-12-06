@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use crate::error::{ContextError, Result};
 use crate::names::{project_dir_name, ContextRef};
 use crate::perms::Owner;
-use crate::project::{now_ms, Project, SegCache, INDEX};
+use crate::project::{now_ms, Project, SegCache};
 use crate::record::{Receipt, Record};
 use crate::ContextConfig;
 
@@ -98,7 +98,8 @@ impl Writer {
     }
 
     /// The open project `id`, moved to the front. `create` makes it on first use; otherwise a
-    /// project with no index is [`ContextError::NotFound`].
+    /// project with no folder is [`ContextError::NotFound`]. A folder whose index was lost is
+    /// opened, so recovery indexes its segments again.
     fn project(&mut self, id: &str, create: bool) -> Result<&mut Project> {
         match self.projects.iter().position(|p| p.id == id) {
             Some(i) => {
@@ -107,7 +108,7 @@ impl Writer {
             }
             None => {
                 let dir = self.context.join(project_dir_name(id));
-                if !create && !dir.join(INDEX).is_file() {
+                if !create && !dir.is_dir() {
                     return Err(ContextError::NotFound);
                 }
                 let p = Project::open(dir, id, self.owner)?;

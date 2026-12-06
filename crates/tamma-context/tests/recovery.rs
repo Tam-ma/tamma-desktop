@@ -520,3 +520,157 @@ async fn a_read_checks_the_record_is_the_one_asked_for() {
         Err(ContextError::Corrupt(_))
     ));
 }
+
+/// Where each frame of a whole segment starts.
+fn frame_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut pos = 16;
+    while pos + 8 <= bytes.len() {
+        out.push(pos);
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 8 + len;
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_damaged_length_in_the_middle_is_not_taken_for_a_torn_tail() {
+    for byte in [2, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 5).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        // Record 2's length now reaches past the end of the file.
+        let at = frame_offsets(&bytes)[1] + byte;
+        bytes[at] ^= 0x01;
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        assert!(matches!(
+            store.read(&refs[1].context_ref()).await,
+            Err(ContextError::NotFound)
+        ));
+        for i in [0, 2, 3, 4] {
+            let rec = store.read(&refs[i].context_ref()).await.unwrap();
+            assert_eq!(rec.data["text"], format!("entry {i}"), "length byte {byte}");
+        }
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 6);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_longer_than_one_frame_keeps_a_copy_of_what_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    let seg = live_seg(&ctx(&dir), "p", "t");
+    let mut bytes = std::fs::read(&seg).unwrap();
+    let whole = bytes.len() as u64;
+    bytes.extend(std::iter::repeat_n(b'x', (1 << 20) + 64));
+    std::fs::write(&seg, &bytes).unwrap();
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert_eq!(std::fs::metadata(&seg).unwrap().len(), whole);
+    let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+    assert_eq!(
+        store.read(&refs[1].context_ref()).await.unwrap().data["text"],
+        "entry 1"
+    );
+}
+
+#[tokio::test]
+async fn quarantine_keeps_only_the_newest_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Vec::new();
+    for round in 0..6 {
+        {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await;
+        }
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        bytes[16 + 8 + 4] ^= 0x20;
+        std::fs::write(&seg, &bytes).unwrap();
+        made.push(bytes);
+        drop(ContextStore::open_with(&ctx(&dir), quick()).unwrap());
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(copies.len(), (round + 1).min(4), "round {round}");
+    }
+    let mut copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+    copies.sort();
+    let kept: Vec<Vec<u8>> = copies.iter().map(|c| std::fs::read(c).unwrap()).collect();
+    assert_eq!(kept, made[2..]);
+}
+
+#[tokio::test]
+async fn a_read_after_a_lost_index_recovers_without_waiting_for_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert_eq!(
+        store.read(&refs[1].context_ref()).await.unwrap().data["text"],
+        "entry 1"
+    );
+    // A project that was never written stays absent: a read makes no folder.
+    let ghost = tamma_context::ContextRef {
+        project_id: "ghost".into(),
+        thread_key: tamma_context::ThreadKey::thread("t"),
+        seq: 1,
+    };
+    assert!(matches!(
+        store.read(&ghost).await,
+        Err(ContextError::NotFound)
+    ));
+    assert!(!project_path(&ctx(&dir), "ghost").exists());
+}
+
+#[tokio::test]
+async fn a_rolled_back_index_that_knows_the_thread_still_skips_sealed_seqs() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 1).await;
+    }
+    // The index as it stood at seq 1: it knows the thread, with next_seq 2.
+    let at_one = snapshot_index(&dir);
+    {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await;
+    }
+    {
+        let store = ContextStore::open_with(&ctx(&dir), sealing()).unwrap();
+        settle(&store).await;
+    }
+    let zst = sealed(&ctx(&dir), "p", "t");
+    assert_eq!(zst.len(), 1);
+    std::fs::write(&zst[0], b"no longer zstd").unwrap();
+    restore_index(&dir, &at_one);
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 4, "seqs 2 and 3 are named by the sealed file");
+}

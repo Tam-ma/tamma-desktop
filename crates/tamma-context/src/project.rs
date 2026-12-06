@@ -28,6 +28,8 @@ pub(crate) const BLOB_MIN: usize = 4096;
 /// A value above this is cut to it before hashing.
 pub(crate) const BLOB_CAP: usize = 32 << 20;
 const HEAD_CHARS: usize = 512;
+/// Copies kept in `quarantine/<thread_dir>/`; older ones are deleted.
+const QUARANTINE_KEEP: usize = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -356,6 +358,10 @@ impl Project {
             return self.quarantine(dir, first, seg, &bytes);
         }
         if !whole {
+            if bytes.len() as u64 - scan.valid_end > FRAME_HEAD + MAX_BODY as u64 {
+                // More is cut than one frame can hold: keep a copy of what goes.
+                self.keep_copy(dir, first, seg, &bytes)?;
+            }
             let file = perms::private_options().write(true).open(seg)?;
             file.set_len(scan.valid_end)?;
             file.sync_all()?;
@@ -384,12 +390,28 @@ impl Project {
 
     /// A live segment damaged in the middle: a copy goes to `quarantine/<dir>/`, and the live
     /// file is rebuilt from every frame that is still whole, so intact records stay readable.
-    fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
+    /// Copies a damaged segment to `quarantine/<thread_dir>/`, keeping the newest
+    /// [`QUARANTINE_KEEP`] copies of the thread.
+    fn keep_copy(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
         let qdir = self.ensure_sub("quarantine", dir)?;
         let tmp = self.tmp_path();
-        let name = format!("{}-{}.seg", pad(first), now_ms());
+        // Time first, so names sort oldest first.
+        let name = format!("{}-{}.seg", pad(now_ms() as u64), pad(first));
         perms::write_atomic(&tmp, &qdir, &name, bytes)?;
-        tracing::warn!(segment = %seg.display(), copy = %qdir.join(&name).display(), "context: damaged segment quarantined");
+        tracing::warn!(segment = %seg.display(), copy = %qdir.join(&name).display(), "context: damaged segment copied to quarantine");
+        let mut copies: Vec<PathBuf> = std::fs::read_dir(&qdir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        copies.sort();
+        let excess = copies.len().saturating_sub(QUARANTINE_KEEP);
+        for old in &copies[..excess] {
+            std::fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+
+    fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
+        self.keep_copy(dir, first, seg, bytes)?;
         let frames = frame::salvage(bytes);
         let mut rebuilt = frame::header().to_vec();
         for f in &frames {
@@ -1001,5 +1023,20 @@ fn read_dir_or_empty(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
     match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         other => Ok(other?.collect::<std::io::Result<_>>()?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_commits_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_index(dir.path()).unwrap();
+        let level: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(level, 2, "FULL");
     }
 }

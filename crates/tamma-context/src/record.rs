@@ -97,26 +97,38 @@ impl Receipt {
     }
 }
 
-/// Characters that render as nothing, beyond the control and BiDi set: zero-width spaces and
-/// joiners, word joiner and invisible operators, BOM, soft hyphen, grapheme joiner, Mongolian
-/// selectors, Hangul fillers, variation selectors, shorthand-format and musical controls, and
-/// tag characters. Left in, one of them splits a token so redaction misses it.
+/// Characters that render as nothing, beyond the control and BiDi set: every format character
+/// (general category Cf, Unicode 16: soft hyphen, Arabic and Syriac marks, zero-width spaces
+/// and joiners, invisible operators, BOM, interlinear annotation, Kaithi, Egyptian hieroglyph,
+/// shorthand-format and musical controls, tag characters), plus the grapheme joiner, Mongolian
+/// selectors, Hangul fillers, the blank Braille pattern, variation selectors and the object
+/// replacement character. Left in, one of them splits a token so redaction misses it.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
             | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{FFF0}'..='\u{FFFC}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'
@@ -232,6 +244,20 @@ mod tests {
         let body = "Z9y8X7w6".repeat(5);
         let splits = [
             '\u{7}',
+            '\u{0600}',
+            '\u{061C}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{2800}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{FFFC}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1343F}',
             '\u{00AD}',
             '\u{034F}',
             '\u{115F}',
@@ -264,7 +290,18 @@ mod tests {
 
     #[test]
     fn a_credential_key_split_by_an_invisible_character_is_still_one() {
-        for split in ['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{E0020}'] {
+        for split in [
+            '\u{200B}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{E0020}',
+            '\u{070F}',
+            '\u{FFFA}',
+            '\u{13431}',
+            '\u{2800}',
+            '\u{FFFC}',
+        ] {
             let key = format!("pass{split}word");
             let out = redact_value(json!({ key.clone(): "plain-value-123" }), None);
             assert!(!out.to_string().contains("plain-value-123"), "{out}");

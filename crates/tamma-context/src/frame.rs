@@ -86,40 +86,49 @@ fn frame_at(bytes: &[u8], pos: usize) -> Option<u32> {
     (whole && crc32fast::hash(&bytes[head_end..end]) == u32_at(bytes, pos + 4)).then_some(len)
 }
 
+/// The first valid frame at or after `from` whose body is a JSON object, as every record is.
+/// Finds where frames resume after a damaged one, whose own length cannot be trusted.
+fn next_frame(bytes: &[u8], from: usize) -> Option<usize> {
+    (from..bytes.len()).find(|&p| {
+        bytes.get(p + FRAME_HEAD as usize) == Some(&b'{') && frame_at(bytes, p).is_some()
+    })
+}
+
 /// Whether what follows `valid_end` is a torn tail, a write that never finished: a header
 /// shorter than 16 bytes that is a prefix of the real one, or a frame head that is cut short or
-/// whose length reaches the end of the file. Anything else is damage in the middle.
+/// whose length reaches the end of the file, with no valid frame anywhere after it. A length
+/// that reaches the end but has whole frames after it was damaged, and is not a tail.
 pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
     let at = valid_end as usize;
     if at == 0 {
         return bytes.len() < HEADER_LEN as usize && header().starts_with(bytes);
     }
     let head_end = at + FRAME_HEAD as usize;
-    head_end > bytes.len() || head_end + u32_at(bytes, at) as usize >= bytes.len()
+    let reaches_end =
+        head_end > bytes.len() || head_end + u32_at(bytes, at) as usize >= bytes.len();
+    reaches_end && next_frame(bytes, at + 1).is_none()
 }
 
-/// Every whole frame of a damaged segment. A bad frame is stepped over when its length leads
-/// to a valid frame or to the end of the file; where the next frame cannot be found, it stops.
+/// Every whole frame of a damaged segment. Past a bad frame it searches for the next valid one.
 pub fn salvage(bytes: &[u8]) -> Vec<Frame> {
     if bytes.len() < HEADER_LEN as usize || bytes[..16] != header() {
         return Vec::new();
     }
     let mut frames = Vec::new();
     let mut pos = HEADER_LEN as usize;
-    while pos + FRAME_HEAD as usize <= bytes.len() {
-        let len = u32_at(bytes, pos);
-        let next = pos + FRAME_HEAD as usize + len as usize;
-        if frame_at(bytes, pos).is_some() {
+    loop {
+        if let Some(len) = frame_at(bytes, pos) {
             frames.push(Frame {
                 offset: pos as u64,
                 len,
             });
-        } else if next != bytes.len() && (next > bytes.len() || frame_at(bytes, next).is_none()) {
-            break;
+            pos += FRAME_HEAD as usize + len as usize;
+        } else if let Some(next) = next_frame(bytes, pos + 1) {
+            pos = next;
+        } else {
+            return frames;
         }
-        pos = next;
     }
-    frames
 }
 
 /// The body of the frame at `offset` with body length `len`, checked against its CRC.
@@ -214,9 +223,11 @@ mod tests {
         assert!(scan(&foreign).frames.is_empty());
     }
 
+    const RECORDS: [&[u8]; 4] = [b"{\"a\":1}", b"{\"b\":2}", b"{\"c\":3}", b"{\"d\":4}"];
+
     #[test]
     fn a_torn_tail_is_told_from_damage_in_the_middle() {
-        let seg = segment(&[b"one", b"two", b"three"]);
+        let seg = segment(&RECORDS[..3]);
         let frames = scan(&seg).frames;
         // Cut short anywhere in the last frame, or inside a frame head: torn.
         for cut in [seg.len() - 1, frames[2].offset as usize + 3] {
@@ -232,6 +243,15 @@ mod tests {
         let mut mid = seg.clone();
         mid[frames[0].offset as usize + 8] ^= 1;
         assert!(!torn_tail(&mid, scan(&mid).valid_end));
+        // A middle length whose high byte flipped reaches past the end, but whole frames
+        // follow it: damage, not a tail.
+        for byte in [2, 3] {
+            let mut long = seg.clone();
+            long[frames[1].offset as usize + byte] ^= 0x01;
+            let s = scan(&long);
+            assert_eq!(s.valid_end, frames[1].offset);
+            assert!(!torn_tail(&long, s.valid_end), "length byte {byte}");
+        }
         // Headers: a torn prefix is a tail; anything foreign is not.
         assert!(torn_tail(&seg[..5], 0));
         assert!(!torn_tail(b"XYZ", 0));
@@ -239,21 +259,24 @@ mod tests {
     }
 
     #[test]
-    fn salvage_steps_over_bad_frames_while_it_can_find_the_next() {
-        let seg = segment(&[b"one", b"two", b"three", b"four"]);
+    fn salvage_finds_the_next_frame_past_any_damage() {
+        let seg = segment(&RECORDS);
         let frames = scan(&seg).frames;
+        let offsets =
+            |bytes: &[u8]| -> Vec<u64> { salvage(bytes).iter().map(|f| f.offset).collect() };
         let mut bad = seg.clone();
         bad[frames[1].offset as usize + 8] ^= 1; // a middle body
         let last = bad.len() - 1;
-        bad[last] ^= 1; // the last body: stepping over it reaches the end of the file
-        let kept: Vec<u64> = salvage(&bad).iter().map(|f| f.offset).collect();
-        assert_eq!(kept, vec![frames[0].offset, frames[2].offset]);
+        bad[last] ^= 1; // the last body
+        assert_eq!(offsets(&bad), vec![frames[0].offset, frames[2].offset]);
 
-        // A damaged length leads nowhere valid: stop there.
+        // A damaged length: its own hop leads nowhere, the search finds the next frame.
         let mut lost = seg.clone();
-        lost[frames[1].offset as usize] ^= 0x40;
-        let kept: Vec<u64> = salvage(&lost).iter().map(|f| f.offset).collect();
-        assert_eq!(kept, vec![frames[0].offset]);
+        lost[frames[1].offset as usize + 3] ^= 0x40;
+        assert_eq!(
+            offsets(&lost),
+            vec![frames[0].offset, frames[2].offset, frames[3].offset]
+        );
         assert!(salvage(b"not a segment at all").is_empty());
     }
 
