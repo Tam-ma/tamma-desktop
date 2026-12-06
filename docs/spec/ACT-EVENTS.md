@@ -140,7 +140,7 @@ characters). `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` an
 | `shell` | `program` (the first program run, after env assignments and `sudo`/`env`; `null` when it isn't a plain name), `command` (the redacted command line, at most 300 characters: see below), `cwd`. A call whose input has no command field records neither. |
 | `file_write` / `file_read` | `paths` from the input's path fields (`file_path`, `path`, `notebook_path`, a patch's changed paths, ACP `locations`; never a search pattern, `target` or `destination`), relative to the checkout (outside it home folders become `~` and other absolute paths are redacted). At most 50 paths and 2 KB; `more` counts the rest. |
 | `search` | none (patterns are content) |
-| `web_fetch` | `scheme`, `host`, `path` (`/<arg>`, or `/` when the URL has none: a path can be a secret, as in command lines), `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). Never the URL's credentials, path, query or fragment. A URL that doesn't parse records only `hostClass`. |
+| `web_fetch` | `scheme`, `host`, `path` (`/<arg>`, or `/` when the URL has none: a path can be a secret, as in command lines), `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). Never the URL's credentials, path, query or fragment. A URL with no host Tamma can read (`file:`, `data:`, no scheme, or one that doesn't parse) records only `kind`. |
 | `web_search` | none (the query is content) |
 | `mcp` | `server`, `tool` (Claude `mcp__server__tool`, Codex `mcp:server/tool`) |
 | `tamma` | `server: "tamma"`, `tool`, `targetThreadId` when the tool names another thread (reading another thread's history is recorded this way) |
