@@ -56,6 +56,7 @@ OWN = [
     ("orchestrator.config.change", "CONFIG.CHANGE.APPLIED"),
     ("account.switch", "THREAD.PROVIDER.SWITCHED"),
     ("net.request.lan.approved", "NET.HOST.GRANTED"),
+    ("design.generation.create", "CONNECTOR.MUTATION.*; DESIGN.BUDGET.APPROVED when the Juice budget answers the ask; DESIGN.BUDGET.SPENT"),
     ("design.generation.", "CONNECTOR.MUTATION.*"),
     ("orc.ask", "THREAD.AGENT_WAIT.STARTED/FINISHED"),
     ("orc.answer", "ORC.MESSAGE.APPENDED"),

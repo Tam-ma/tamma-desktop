@@ -20,6 +20,22 @@ export interface EscalationContext {
   reviews: { valid: number; expected: number } | null;
   reviewKind: ReviewKind | null;
   reviewId: string | null;
+  /**
+   * Set when Tamma asks before a Juice design and a budget would stop the asking: no budget is
+   * set, or this month's is used up. The card then links to the Juice budget setting.
+   */
+  designBudget?: DesignBudgetAsk | null;
+}
+
+export type DesignBudgetAsk = "none" | "used_up";
+/** Where the Juice budget setting lives: Settings → Agents → Juice budget. */
+export const DESIGN_BUDGET_SETTING = { section: "agents", page: "design-budget" } as const;
+
+/** Only an ask the budget could have answered links to the setting (tammad names the page). */
+function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | null {
+  const budget = obj(evidence["designBudget"]);
+  const linked = budget["settings"] === `${DESIGN_BUDGET_SETTING.section}/${DESIGN_BUDGET_SETTING.page}`;
+  return linked && (budget["state"] === "none" || budget["state"] === "used_up") ? budget["state"] : null;
 }
 
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
@@ -66,6 +82,7 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
     reviewKind: stage?.toLowerCase() === "plan" ? "plan"
       : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
     reviewId: text(evidence["review_id"]) ?? text(fields["review_id"]) ?? previous?.reviewId ?? null,
+    designBudget: readDesignBudget(evidence) ?? previous?.designBudget ?? null,
   };
 }
 

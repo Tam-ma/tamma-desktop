@@ -20,7 +20,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { DecisionOption, LawhDecision } from "../../ipc/types";
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
-  import { escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
+  import { DESIGN_BUDGET_SETTING, escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
@@ -412,6 +412,12 @@
   {#if escalation}
     {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
     {#if reason && reason !== displaySummary && reason !== displayTitle}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
+    {#if escalation.designBudget}
+      <p class="mt-1 text-muted" data-testid="decision-design-budget">
+        {i18n.t(escalation.designBudget === "used_up" ? "designBudget.card.usedUp" : "designBudget.card.none")}
+        <button type="button" class="underline hover:text-fg" data-testid="decision-design-budget-link" onclick={() => ui.showSettings(DESIGN_BUDGET_SETTING.section, DESIGN_BUDGET_SETTING.page)}>{i18n.t("designBudget.card.link")}</button>
+      </p>
+    {/if}
     {#if question && displaySummary !== question}
       <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
     {/if}

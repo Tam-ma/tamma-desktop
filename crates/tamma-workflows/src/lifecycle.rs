@@ -1617,8 +1617,14 @@ impl Workflows {
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
-            if let Some(question) =
-                design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
+            if let Some(evidence) = design_stop
+                .as_ref()
+                .map(crate::design_tools::DesignStop::evidence)
+                .or_else(|| {
+                    body.as_ref()
+                        .and_then(crate::ports::needs_person)
+                        .map(|question| json!({"question": question}))
+                })
             {
                 op_annotate(tx, &op_id, &[], None)?;
                 self.escalate(
@@ -1627,7 +1633,7 @@ impl Workflows {
                     spec,
                     &mut run,
                     LifecycleOutcome::NeedsPerson,
-                    json!({"question": question}),
+                    evidence,
                     &now,
                 )?;
                 return Ok(true);
