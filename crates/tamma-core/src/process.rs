@@ -217,7 +217,19 @@ impl Cmd {
                     .collect(),
             ),
         };
-        let mut act = started(&program, &args, self.inner.get_current_dir(), self.action);
+        // A git work tree or folder set for this run moves where a path resolves.
+        let moved = sets_git_place(
+            self.inner
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|_| k.to_os_string())),
+        );
+        let mut act = started_in(
+            &program,
+            &args,
+            self.inner.get_current_dir(),
+            self.action,
+            moved,
+        );
         act.fold |= self.fold;
         act_own::record(act);
     }
@@ -231,6 +243,31 @@ pub fn started(
     cwd: Option<&Path>,
     action: Option<&'static str>,
 ) -> OwnAct {
+    started_in(program, args, cwd, action, false)
+}
+
+/// Whether these environment names set where git finds its work tree or folder.
+fn sets_git_place(names: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    names.into_iter().any(|name| {
+        let name = name.to_string_lossy();
+        ["GIT_WORK_TREE", "GIT_DIR"].iter().any(|place| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(place)
+            } else {
+                name == *place
+            }
+        })
+    })
+}
+
+/// [`started`], told whether the run's own environment sets `GIT_WORK_TREE` or `GIT_DIR`.
+fn started_in(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    action: Option<&'static str>,
+    git_place_set: bool,
+) -> OwnAct {
     let name = program_name(program);
     let is_git = name.eq_ignore_ascii_case("git");
     let sub = if is_git {
@@ -242,7 +279,9 @@ pub fn started(
     };
     let action_id = action.unwrap_or_else(|| {
         if is_git {
-            git_action(args, cwd)
+            // Where git resolves a path is known only when nothing else sets its work tree.
+            let moved = git_place_set || sets_git_place(std::env::vars_os().map(|(k, _)| k));
+            git_action(args, if moved { None } else { cwd })
         } else if elevated(&name, args) {
             "shell.run.elevated"
         } else {
@@ -979,10 +1018,16 @@ fn classify_git(args: &[String], cwd: Option<&Path>) -> &'static str {
         "checkout" if rest.len() >= 2 => "git.restore.file",
         // Moving HEAD to a commit or the previous branch.
         "checkout" if opts.exact("--detach") || opts.has("-") => "git.switch.ref",
-        // One word is a path when it names something where git runs, else a ref; with no
-        // folder to look in, the riskier reading.
+        // One word is a path when it names something where git runs, else a ref. A word
+        // with glob or pathspec magic (`*.rs`, `:(top)x`) names files whatever exists, and
+        // with no folder to look in, the riskier reading.
         "checkout" if rest.len() == 1 => match work_dir(args, cwd) {
-            Some(dir) if std::fs::symlink_metadata(dir.join(rest[0])).is_err() => "git.switch.ref",
+            Some(dir)
+                if !rest[0].contains([':', '*', '?', '[', '\\'])
+                    && std::fs::symlink_metadata(dir.join(rest[0])).is_err() =>
+            {
+                "git.switch.ref"
+            }
             _ => "git.restore.file",
         },
         "checkout" => "git.switch.ref",
@@ -1079,12 +1124,16 @@ fn classify_git(args: &[String], cwd: Option<&Path>) -> &'static str {
     }
 }
 
-/// The folder git runs in: `cwd`, moved by each global `-C <dir>` before the subcommand.
+/// The folder git resolves paths in: `cwd`, moved by each global `-C <dir>` before the
+/// subcommand. Not known (`None`) with `--work-tree` or `--git-dir`, which set it elsewhere.
 fn work_dir(args: &[String], cwd: Option<&Path>) -> Option<std::path::PathBuf> {
     let mut dir = cwd.map(Path::to_path_buf);
     let end = git_subcommand_at(args).unwrap_or(args.len());
     let mut i = 0;
     while i < end {
+        if args[i].starts_with("--work-tree") || args[i].starts_with("--git-dir") {
+            return None;
+        }
         if GIT_VALUE_OPTIONS.contains(&args[i].as_str()) {
             if args[i] == "-C" {
                 let to = Path::new(args.get(i + 1)?);
@@ -1839,6 +1888,25 @@ mod tests {
         assert_eq!(id_in(cwd, &["checkout", "a.txt"]), "git.restore.file");
         assert_eq!(id_in(cwd, &["checkout", "."]), "git.restore.file");
         assert_eq!(id_in(cwd, &["checkout", "sub"]), "git.restore.file");
+        // A glob or pathspec magic names files whatever exists.
+        assert_eq!(id_in(cwd, &["checkout", "*.rs"]), "git.restore.file");
+        assert_eq!(id_in(cwd, &["checkout", ":(top)x"]), "git.restore.file");
+        assert_eq!(id_in(cwd, &["checkout", "src/[ab].rs"]), "git.restore.file");
+        assert_eq!(id_in(cwd, &["checkout", "a?"]), "git.restore.file");
+        // A work tree or git folder set elsewhere: where the word resolves isn't known.
+        assert_eq!(
+            id_in(cwd, &["--work-tree=/w", "checkout", "main"]),
+            "git.restore.file"
+        );
+        assert_eq!(
+            id_in(cwd, &["--git-dir", "/w/.git", "checkout", "main"]),
+            "git.restore.file"
+        );
+        let set = started_in("git", &args(&["checkout", "main"]), Some(cwd), None, true);
+        assert_eq!(set.action_id, "git.restore.file");
+        assert!(sets_git_place(["PATH".into(), "GIT_WORK_TREE".into()]));
+        assert!(sets_git_place(["GIT_DIR".into()]));
+        assert!(!sets_git_place(["PATH".into(), "GIT_DIRS".into()]));
         // `-C` moves where the word is looked for.
         assert_eq!(
             id_in(cwd, &["-C", "sub", "checkout", "b.txt"]),

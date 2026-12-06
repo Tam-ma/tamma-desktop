@@ -343,7 +343,9 @@ existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout
 `checkout -`, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
 `git.branch.create`. A one-word `checkout <word>` is a ref when nothing by that name is in the
 folder git runs in (the act's `cwd`, moved by `-C`), and `git.restore.file` when something is,
-or when there is no folder to look in. `switch -C`/`--force-create` is `git.reset.hard`;
+when the word has glob or pathspec magic (`:`, `*`, `?`, `[`, `\`), or when where it resolves
+isn't known: no folder, or a work tree set by `--work-tree`, `--git-dir`, `GIT_WORK_TREE` or
+`GIT_DIR`. `switch -C`/`--force-create` is `git.reset.hard`;
 `update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
 `git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
 refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
