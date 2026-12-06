@@ -317,21 +317,17 @@ fn tokens(command: &str) -> Vec<Token> {
                     w.flush();
                 }
                 w.in_word = true;
-                // Up to the matching `)`, skipping quoted text and escaped characters, which
-                // may hold a `)` of their own.
+                // Up to the matching `)`. Quotes or backticks inside may hold a `)` or another
+                // substitution of their own, so where it ends can't be shown: then it runs to
+                // the end of the input (fail closed).
                 let mut depth = 0usize;
                 let mut end = i + 1;
                 while end < chars.len() {
                     match chars[end] {
                         '\\' => end += 1,
-                        q @ ('\'' | '"') => {
-                            end += 1;
-                            while end < chars.len() && chars[end] != q {
-                                if q == '"' && chars[end] == '\\' {
-                                    end += 1;
-                                }
-                                end += 1;
-                            }
+                        '\'' | '"' | '`' => {
+                            end = chars.len();
+                            break;
                         }
                         '(' => depth += 1,
                         ')' => {
@@ -1304,10 +1300,15 @@ mod tests {
                 format!("ls `cat a {pw}` x && ls $(cat {pw} b) y"),
                 "ls <arg> x && ls <arg> y",
             ),
-            // A `)` or backtick inside quotes or escaped doesn't end the substitution.
+            // An escaped `)` or backtick doesn't end a substitution; one holding quotes runs to
+            // the end of the input, since where it ends can't be shown.
             (
-                format!("ls $(echo ')' \"(\" \\) {pw}) x && ls `echo \\` {pw}` y"),
+                format!("ls $(echo \\) {pw}) x && ls `echo \\` {pw}` y"),
                 "ls <arg> x && ls <arg> y",
+            ),
+            (
+                format!("ls $(echo \"$(echo \")\")\" {pw}) x && cat {pw}"),
+                "ls <arg>",
             ),
             // A URL's path may be the secret (a webhook's): only its scheme and host.
             (
