@@ -538,7 +538,7 @@ fn a_glob_that_matches_nothing_in_a_big_directory_exhausts_the_path_evaluation_b
         }
         let c = MatchContext::for_run(&run)
             .with_project_root(&run)
-            .with_home_dir(&tmp.p().join("home"))
+            .with_home_dir(tmp.p().join("home"))
             .with_log_fallbacks(false);
         bash_with(&c, "cat big/z*")
     };
