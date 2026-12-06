@@ -85,3 +85,24 @@ fn every_type_registers_validates_and_survives_restart() {
     let missing = wf.document_get(json!({"document_id": "nope"})).unwrap_err();
     assert_eq!(missing.code, tamma_core::ErrorCode::NotFound);
 }
+
+/// A test spec over the prompt bound is refused when it is registered, saying what is too big.
+#[test]
+fn an_oversized_test_spec_is_refused_at_registration() {
+    let h = Harness::new();
+    let wf = h.open();
+    let cases: Vec<_> = (1..=60)
+        .map(|n| json!({"id": format!("TC-{n}"), "taskId": "T1", "behavior": "b".repeat(2000), "expected": "Passes."}))
+        .collect();
+    let body = json!({"cases": cases});
+    assert!(body.to_string().len() > tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES);
+    let err = wf
+        .document_register(json!({"document_type": "test-spec", "body": body}))
+        .unwrap_err();
+    let data = err.to_string() + &format!("{:?}", err);
+    assert!(data.contains("TEST_SPEC.TOO_LARGE"), "{data}");
+    assert!(
+        data.contains("test spec") && data.contains("at most 96 KiB"),
+        "{data}"
+    );
+}

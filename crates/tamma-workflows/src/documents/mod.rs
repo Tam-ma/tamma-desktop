@@ -144,6 +144,39 @@ impl ValidationReport {
     }
 }
 
+/// The largest plan or test spec Tamma accepts, as compact JSON. Every later stage gets these
+/// two documents whole (`ports::AgentRequest::render_prompt`, `ImplementRequest::render_prompt`),
+/// so their size is bounded here, where they are accepted, rather than cut in a prompt. At about
+/// 4 bytes a token, 96 KiB is about 25k tokens: the implementer's largest prompt (the plan, the
+/// test spec and the 60 KiB requirements, `requirements::stages::MAX_DOCUMENT_BYTES`) stays near
+/// 65k tokens, about half of a 128k-token context, which leaves room for the code it reads. The
+/// largest benchmark plan so far was 21 KB. This is Tamma's prompt budget, not a wire-contract
+/// rule, so [`validate_body`] does not apply it.
+pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 96 * 1024;
+
+/// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
+/// big; `None` for every other document and for one within the bound.
+pub fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
+    let (code, what) = match key {
+        DocumentTypeKey::Plan => ("PLAN.TOO_LARGE", "plan"),
+        DocumentTypeKey::TestSpec => ("TEST_SPEC.TOO_LARGE", "test spec"),
+        _ => return None,
+    };
+    let size = body.to_string().len();
+    (size > MAX_PROMPT_DOCUMENT_BYTES).then(|| {
+        Violation::new(
+            code,
+            String::new(),
+            format!(
+                "The {what} is {} KiB; a {what} may be at most {} KiB, because every later step reads it whole. Shorten it: tighter summaries and descriptions, and fewer, larger items.",
+                size.div_ceil(1024),
+                MAX_PROMPT_DOCUMENT_BYTES / 1024
+            ),
+            true,
+        )
+    })
+}
+
 /// Shape → semantic → caller reference sets, each layer only on a clean previous layer.
 pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -> ValidationReport {
     let mut out = Vec::new();

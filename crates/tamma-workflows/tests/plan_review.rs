@@ -2281,3 +2281,41 @@ fn spec_without_settler_escalates_rounds_exhausted_and_resets_budget_on_revision
     common::assert_ended(&status(&wf, id));
     assert_eq!(calls_of(&h, K::Review).len(), 7);
 }
+
+/// Every later stage gets the plan whole, so its size is bounded where it is accepted: a plan
+/// over the bound goes back to the planner with a violation that says what is too big, and is
+/// never stored.
+#[test]
+fn an_oversized_plan_is_sent_back_and_never_stored() {
+    let h = Harness::new();
+    let wf = h.open();
+    let tasks: Vec<Value> = (1..=60)
+        .map(|n| {
+            json!({"id": format!("T{n}"), "title": format!("Step {n}"), "files": ["src/a.rs"],
+                   "testIntent": "t".repeat(2000), "dependsOn": []})
+        })
+        .collect();
+    let oversized = json!({"summary": "Too long.", "tasks": tasks});
+    assert!(oversized.to_string().len() > tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES);
+    h.agent.push_body(K::Plan, oversized);
+    let s = start_from_chat(&wf);
+    common::assert_ended(&s);
+    let repairs = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
+    assert!(
+        repairs
+            .iter()
+            .any(|r| r["violation_codes"] == json!(["PLAN.TOO_LARGE"])),
+        "{repairs:?}"
+    );
+    let plans = calls_of(&h, K::Plan);
+    let repair = plans[1].render_prompt();
+    assert!(
+        repair.contains("PLAN.TOO_LARGE") && repair.contains("at most 96 KiB"),
+        "{repair}"
+    );
+    let stored = wf
+        .document_list(json!({"document_type": "plan"}))
+        .unwrap()
+        .to_string();
+    assert!(!stored.contains("Too long."), "{stored}");
+}

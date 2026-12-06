@@ -1586,6 +1586,13 @@ impl Workflows {
                 None => ValidationReport::from_violations(vec![output_violation()]),
             };
             let mut report = report;
+            if let Some(too_large) = body
+                .as_ref()
+                .filter(|_| report.ok)
+                .and_then(|b| crate::documents::prompt_budget_violation(spec.document_type, b))
+            {
+                report = ValidationReport::from_violations(vec![too_large]);
+            }
             if spec.role == crate::ux_design::ROLE {
                 if let Some(b) = &body {
                     report
