@@ -58,7 +58,7 @@ harnesses, the HTTP API drivers, and Tamma's own Orchestrator chat. Every driver
 into the same `ToolCallStarted` / `ToolCallCompleted` events, and the registry records each one,
 so no tool, by any name, is left out.
 
-Repo-derived events (`ACT.FILES.CHANGED`, `ACT.GIT.*`) come from reading the checkout itself
+Repo-derived acts (the files a call changed, `ACT.FILES.CHANGED`, `ACT.GIT.*`) come from reading the checkout itself
 (`crates/tamma-git/src/observe.rs`). The checkout's own git settings are the agent's, so they are
 untrusted:
 
@@ -81,9 +81,10 @@ untrusted:
 After each tool call that may change something (every tool
 but the read-only ones: `Read`, `Grep`, `Glob`, `LS`, web fetch and search, todo lists), Tamma
 runs one `git status`, one `git for-each-ref`, and reads the reflog, `FETCH_HEAD` and the worktree
-list. It compares that with the previous read and records the difference against that tool call.
-The turn's end reads once more (`toolCallId: null`), so a turn that is cut off still records what
-it changed. Changes made by shell commands (`sed`, `git commit`, a build) are caught the same way
+list. It compares that with the previous read and records the difference against that tool call:
+the files it changed on its own `ACT.TOOL.COMPLETED` (`changed`), and each git act as an event of
+its own. The turn's end reads once more (no `toolCallId`), so a turn that is cut off still records
+what it changed. Changes made by shell commands (`sed`, `git commit`, a build) are caught the same way
 as `Edit`.
 
 ## Fields every act event carries
@@ -95,8 +96,23 @@ as `Edit`.
 | `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by `turnId` and `toolCallId` (a harness's ids are unique only within its session), and repo-derived events name the call they followed. `null` for turn-level facts, for what the turn's end read, and for a call whose harness gave it no id (an empty one): such a call can't be paired, and a reader treats its events as unpaired. |
 | `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
-These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test checks them per
-type (`missing_fields`).
+Every payload has `turnId`; the contract test checks the required fields per type
+(`missing_fields`).
+
+**Defaults are left out** (`tamma_core::act_events::slim`, read back by `envelope` and
+`sandboxed`). A writer stores none of these, and a reader fills them in:
+
+| left out | read as |
+|---|---|
+| any field whose value is `null` (but a start-less completion's `toolName`) | `null` |
+| `workflowId` when the `threadId` tag names it (the tag itself, or its part before the first `:` for a stage's sub-thread) | from the tag |
+| `decision: pending` on `ACT.TOOL.STARTED`; `decision: auto` on every other type that carries one | that default |
+| `decidedBy: harness` on an event with the gate's fields | `harness` |
+| `decidedBy: tamma` and `actor: tamma` on Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `tamma` |
+| `sandboxed: false` on `ACT.TOOL.COMPLETED` | `false` |
+
+Events written before this (every field in full) read the same way, so readers never branch on
+the form.
 
 **One tag: `threadId`.** It is the delegated thread's id for a thread turn, the workflow's
 sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route).
@@ -105,7 +121,7 @@ acts are one tag query (`threadId = …`, type prefix `ACT.`). A tag costs about
 so the other ids are payload fields, not tags; a run's or turn's acts are found through its
 threads. Older events aren't retagged.
 
-**The gate's fields** (`GATE_FIELDS`), only where they are new:
+**The gate's fields**, only where they are new:
 
 | field | meaning |
 |---|---|
@@ -116,7 +132,7 @@ threads. Older events aren't retagged.
 
 | event | gate fields |
 |---|---|
-| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four |
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
 | Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
@@ -135,7 +151,10 @@ where the call ran, for timing: `stageId` (the stage, `TurnSpec::stage_id`, boun
 runtime) and `phase` (the step within it, `TurnSpec::phase`), each only when the turn has one and
 it is a name without spaces (`name_of`: letters, digits and `_ . : / + -`, at most 120
 characters). `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` and
-`toolCallId`, and both carry `workflowId`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
+`toolCallId`, and both have the workflow (`workflowId`, or the `threadId` tag that names it:
+`envelope`). A completion whose start was never recorded carries `stageId` and `phase` itself,
+since no start says where it ran. A tool's time is its pair's: `STARTED`'s and `COMPLETED`'s
+recorded times, and `durationMs`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|
@@ -162,8 +181,8 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 - operators (`|`, `&&`, `;`) and redirections, with a redirect's file;
 - option names (`--force`, `-u`, `--title`). A cluster of short options is shown whole only
   when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
-  first letter (`-p<arg>`). A count given as an option (`head -20`, at most 4 digits) is shown
-  whole;
+  first letter (`-p<arg>`). A count given to `head` or `tail` (`head -20`, at most 4 digits) is
+  shown whole; any other option starting with a digit is `-<arg>` (it may be a PIN);
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
 - URLs as their scheme and host (and port); the path is `/<arg>` (`/` when there is none), since
   a path can be a secret (a webhook's, a signed link's). Never credentials, query or fragment. A
@@ -181,9 +200,11 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   | `python`, `node`, `bash`, … | the script's path |
 
   An argument after an option that may have taken it as its value is not shown. A login is
-  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`, `host:<arg>`) and
-  another user's home (`~name/…` is `<arg>`). A word with more than one `@`, or with a `:` before its
-  `@` (`user:password@host`, or a path holding `@`), is `<arg>`.
+  hidden (`<arg>@host`), as is a login's scp-style path (`<arg>@github.com:<arg>`) and
+  another user's home (`~name/…` is `<arg>`). An scp-style path with no login (`host:path`), a
+  word with more than one `@`, and one with a `:` before its `@` (`user:password@host`, or a path
+  holding `@`) are `<arg>`. A word holding a backslash is never read as a URL (a URL parser takes
+  a backslash for a path separator: `https://u:1234\@h` would show `u:1234` as a host and port).
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
@@ -198,8 +219,20 @@ read only through plain content (letters, digits, blanks, `-_./=:,+@%^~*!?[]` an
 brackets, as in `$((1 + 2))`); anything else inside it (a quote, an escape, another expansion,
 a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letters) may hold a
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
-is exactly its delimiter (after leading tabs, for `<<-`). So do ANSI-C quoting holding a backslash (`$'it\'s'`) and a
-heredoc whose delimiter holds one (`<<\EOF`, `<<'E\OF'`). A
+is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
+(`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). In an unquoted delimiter's body a line
+ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so such a body runs to the end of the input. Only a space or a tab separates words, so
+a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
+Every other character, a control or BiDi character included, is part of its word as it is to the
+shell, and such a word is never shown: it neither joins two words nor splits one
+(`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`). That
+includes a `\r`, so a heredoc opened by a `\n` line doesn't end at `EOF\r`, and two different
+control characters never spell the same delimiter. A line continuation (`\` then `\n` or
+`\r\n`) is removed before words and operators are read, inside an operator too (`<\⏎<EOF` is
+`<<EOF`).
+ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
+`$"EOF"`. A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
@@ -230,22 +263,30 @@ clipped to 300 characters. For example (with angle brackets for the values writt
 `Exit code N` on a failed command; otherwise `null`), `sandboxed` (Tamma's verified OS sandbox
 confined the turn and the call didn't ask to leave it), and `observed` (`true` when the checkout
 was read after the call, `false` when the turn's read budget was spent, `null` for a read-only
-tool or a call cut off at the turn's end).
+tool or a call cut off at the turn's end). When that read found files the call changed, it also
+carries `changed: {files, more?, truncated?}` (see below).
 
-A completion whose start Tamma never saw is still recorded as `COMPLETED`, with `toolName: null`,
-`durationMs: null`, and the gate's decision for that call if there was one (else `tool:unknown`
+A completion whose start Tamma never saw is still recorded as `COMPLETED`, with `toolName: null`
+(kept, though nulls are otherwise left out: it marks the call as having no recorded start), no
+`durationMs`, and the gate's decision for that call if there was one (else `tool:unknown`
 at level 101). Tamma keeps at most 256 open calls and 256 gate answers per turn, dropping the
 oldest; a completion past that is recorded the same way.
 
-### `ACT.FILES.CHANGED`
+### Changed files: `changed` on `ACT.TOOL.COMPLETED`, or `ACT.FILES.CHANGED`
 
-At most one per tool call. `files`: `[{path, kind, from?}]`, where `kind` is `created`,
-`modified`, `deleted`, `renamed` (with `from`) or `restored` (back to its committed state). At
-most 50 entries; `count` is the total and `more` how many were left out. `truncated` means
-`git status` output was larger than 8 MiB. When the checkout can't be read after a call (a
-refused or changed git folder, a timeout, a failed command), the event is still recorded with
-`files: []`, `count: null`, `more: 0` and `truncated: true`. `actionId` is `fs.write`, or `fs.delete` when every
-change is a deletion. Files committed in the same tool call are named by the commit instead.
+A file list is `[{path, kind, from?}]`, where `kind` is `created`, `modified`, `deleted`,
+`renamed` (with `from`) or `restored` (back to its committed state), at most 50 entries. Files
+committed in the same tool call are named by the commit instead. Which event carries the list:
+
+| case | carried by | fields |
+|---|---|---|
+| the read after a tool call found changes | that call's `ACT.TOOL.COMPLETED`, as `changed` | `files`; `more` (how many were left out) only when some were; `truncated` only when `git status` output was larger than 8 MiB. The total is `files` plus `more`, and the action is `fs.delete` when every file is deleted, else `fs.write`, so neither is stored. |
+| the turn's end found changes (a call cut off, or a change after the last call) | `ACT.FILES.CHANGED`, with no `toolCallId` | `files`, `count` (the total), `more`, `truncated`; `actionId` `fs.write` or `fs.delete` as above |
+| the checkout couldn't be read after a call (a refused or changed git folder, a timeout, a failed command) | `ACT.FILES.CHANGED` for that call | `files: []`, no `count` (unknown), `more: 0`, `truncated: true` |
+
+`tamma_core::act_events::changed_files` reads either form the same: the files, the total, whether
+it was cut, and the action. A completion that changed nothing carries no `changed`. Events
+recorded before this rule have an `ACT.FILES.CHANGED` for each call's changes, and read the same.
 
 ### `ACT.GIT.*`
 
@@ -331,7 +372,7 @@ plumbing id), `decision: "auto"`, `decidedBy: "tamma"` and `actor: "tamma"`. The
 any run, so `workflowId`, `turnId` and `toolCallId` are `null`, and they have no tag.
 
 **Stored small.** The stored payload leaves out what a reader can restore
-(`act_events::slim`): every `null` field, `decision: "auto"`, and on Tamma's own types
+(`act_events::slim`, the same rules as "Defaults are left out" above): every `null` field, `decision: "auto"`, and on Tamma's own types
 `decidedBy` and `actor: "tamma"`. A reader takes an absent field as that default (`null`,
 `"auto"`, `"tamma"`); the tests read events through `act_events::full`, which fills them back.
 An event stored before slimming, with every field written out, reads the same. A stored
@@ -468,7 +509,7 @@ written (`sanitize`), not only by the recorder:
 | tags | one (`threadId`) |
 | checkout reads | 400 per turn; each git command bounded in time and output |
 
-- 2 events per tool call, plus at most one `FILES.CHANGED` and one event per git act it caused.
+- 2 events per tool call (its changed files ride on the completion), plus one event per git act it caused.
 - No payload field holds content, so no event grows with a tool's output.
 - Read-only tools trigger no checkout read.
 - Configuration is stored by hash, not repeated each turn.
@@ -533,7 +574,7 @@ the act was done, and limits them to what the repository records:
   A fetch with `--no-write-fetch-head` that moves refs looks like a push. Rare, and the command
   line tells them apart.
 - **Pop or drop.** `git stash pop` and `git stash drop` both shorten the stash reflog. A pop also
-  shows its restored files in `ACT.FILES.CHANGED`.
+  shows its restored files (`changed`, or `ACT.FILES.CHANGED` at the turn's end).
 - **Reflog off** (`core.logAllRefUpdates=false`) or expired: commits, branches and resets are
   still seen from refs, but `via` falls back to `commit` / `merge`, and merges vs. resets of the
   current branch are told apart by ancestry only.

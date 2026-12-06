@@ -15,6 +15,8 @@ use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::turns::{replay_turn, replay_turns};
 
 /// Text a tool's output and input carry in these tests: none of it may reach an event.
+/// The thread `replay_turns` tags its turns with: a stage's delegated thread.
+const REPLAY_THREAD: &str = "wf-replay:implement";
 const SECRET_OUTPUT: &str = "OUTPUT-CONTENT-7f3a";
 const FILE_CONTENT: &str = "FILE-CONTENT-91bc";
 const ENV_VALUE: &str = "ENV-VALUE-55d0";
@@ -114,11 +116,31 @@ fn assert_contract(events: &[ProviderEvent]) {
         // One tag, the thread: small, and a thread's acts are one tag query.
         assert_eq!(
             e.tags,
-            vec![(act::TAG_THREAD, "thread-replay".to_owned())],
+            vec![(act::TAG_THREAD, REPLAY_THREAD.to_owned())],
             "{}",
             e.event_type
         );
-        assert_eq!(e.payload["workflowId"], "wf-replay");
+        // The thread names the workflow, so it is read from the tag, not stored.
+        assert!(e.payload.get("workflowId").is_none(), "{}", e.payload);
+        assert_eq!(
+            act::envelope(e.event_type, &e.payload, Some(REPLAY_THREAD)).workflow_id,
+            Some("wf-replay")
+        );
+        // What a reader fills back in is never stored (`act::slim`), but for the null
+        // `toolName` that marks a completion with no recorded start.
+        let p = e.payload.as_object().unwrap();
+        assert!(
+            p.iter()
+                .all(|(k, v)| !v.is_null()
+                    || (e.event_type == act::TOOL_COMPLETED && k == "toolName")),
+            "{}",
+            e.payload
+        );
+        assert_ne!(
+            p.get("decision").and_then(Value::as_str),
+            Some(act::default_decision(e.event_type))
+        );
+        assert_ne!(p.get("decidedBy"), Some(&json!(act::DEFAULT_DECIDED_BY)));
         if let Some(decision) = e.payload.get("decision") {
             assert!(
                 ["auto", "asked", "denied", "pending", "unknown"]
@@ -203,9 +225,15 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(ends.len(), 6);
     for (s, e) in starts.iter().zip(&ends) {
         assert_eq!(s["toolCallId"], e["toolCallId"], "start and end pair up");
-        // Timing ids: both carry the workflow and turn; the start names the stage and step.
+        let (se, ee) = (
+            act::envelope(act::TOOL_STARTED, s, Some(REPLAY_THREAD)),
+            act::envelope(act::TOOL_COMPLETED, e, Some(REPLAY_THREAD)),
+        );
+        // Timing ids: both carry the workflow and turn; the start names the stage and phase,
+        // which its completion (paired on `turnId` and `toolCallId`) doesn't repeat.
         assert_eq!(s["turnId"], e["turnId"]);
-        assert_eq!(s["workflowId"], e["workflowId"]);
+        assert_eq!(se.workflow_id, Some("wf-replay"));
+        assert_eq!(ee.workflow_id, Some("wf-replay"));
         assert_eq!(
             (&s["stageId"], &s["phase"]),
             (&json!("implement"), &json!("implement"))
@@ -213,8 +241,13 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
         assert!(e.get("stageId").is_none() && e.get("phase").is_none());
         assert_eq!(e["status"], "ok");
         assert_eq!(e["outputBytes"], SECRET_OUTPUT.len());
-        assert_eq!(e["decision"], "auto", "no one was asked: {e}");
-        assert_eq!(s["decidedBy"], "harness");
+        assert_eq!(se.decision, Some("pending"), "no one was asked: {s}");
+        assert_eq!(ee.decision, Some("auto"), "no one was asked: {e}");
+        assert_eq!(se.decided_by, Some("harness"));
+        assert_eq!(
+            ee.decided_by, None,
+            "a completion with a start names no decider"
+        );
         assert!(
             e.get("actionId").is_none() && e.get("toolName").is_none(),
             "a completion with a start repeats none of it: {e}"
@@ -235,21 +268,25 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(starts[2]["actionId"], "fs.read");
     assert_eq!(ends[1]["exitCode"], 0);
 
-    // Exactly one file event per editing call, attributed to that call; none for the read.
-    let files = of_type(&events, act::FILES_CHANGED);
-    assert_eq!(files.len(), 2, "{files:?}");
-    assert_eq!(files[0]["toolCallId"], "t-edit");
-    assert_eq!(
-        files[0]["files"],
-        json!([{"path": "a.txt", "kind": "modified"}])
-    );
-    assert_eq!(files[0]["actionId"], "fs.write");
-    assert_eq!(files[0]["toolActionId"], "fs.write");
-    assert_eq!(files[1]["toolCallId"], "t-sed");
-    assert_eq!(
-        files[1]["files"],
-        json!([{"path": "b.txt", "kind": "modified"}])
-    );
+    // Each editing call's completion carries the files it changed; the read's carries none, and
+    // no standalone file event repeats them.
+    assert!(of_type(&events, act::FILES_CHANGED).is_empty());
+    let completion = |id: &str| -> &Value {
+        of_type(&events, act::TOOL_COMPLETED)
+            .into_iter()
+            .find(|e| e["toolCallId"] == id)
+            .unwrap()
+    };
+    for (id, path) in [("t-edit", "a.txt"), ("t-sed", "b.txt")] {
+        let changed = act::changed_files(act::TOOL_COMPLETED, completion(id)).unwrap();
+        assert_eq!(
+            changed.files,
+            [json!({"path": path, "kind": "modified"})],
+            "{id}"
+        );
+        assert_eq!((changed.total, changed.action_id), (Some(1), "fs.write"));
+    }
+    assert!(completion("t-read").get("changed").is_none());
 
     // The commits, with their real shas and parents, each on its own tool call.
     let commits = of_type(&events, act::GIT_COMMITTED);
@@ -366,9 +403,18 @@ fn calls_without_an_id_are_recorded_unpaired() {
     for e in starts.iter().chain(&ends) {
         assert_eq!(e["toolCallId"], Value::Null, "{e}");
     }
-    // The end is recorded as one with no start: it names nothing it can't know.
-    assert_eq!(ends[0]["toolName"], Value::Null);
+    // The end is recorded as one with no start: it names nothing it can't know, but says
+    // where it ran, since no start does.
+    assert_eq!(
+        ends[0].get("toolName"),
+        Some(&Value::Null),
+        "kept: it marks no start"
+    );
     assert_eq!(ends[0]["durationMs"], Value::Null);
+    assert_eq!(
+        (&ends[0]["stageId"], &ends[0]["phase"]),
+        (&json!("implement"), &json!("implement"))
+    );
 }
 
 /// A harness's own tool name is read against its own tool set, as the gate reads its approval
@@ -671,15 +717,48 @@ fn path_lists_are_capped_with_a_count_for_the_rest() {
         emit(completed("rm"));
     });
     assert_contract(&events);
-    let files = of_type(&events, act::FILES_CHANGED);
-    assert_eq!(files[0]["files"].as_array().unwrap().len(), act::MAX_PATHS);
-    assert_eq!(files[0]["count"], act::MAX_PATHS + 7);
-    assert_eq!(files[0]["more"], 7);
-    assert_eq!(files[1]["actionId"], "fs.delete");
+    let done = of_type(&events, act::TOOL_COMPLETED);
+    let generated = act::changed_files(act::TOOL_COMPLETED, done[0]).unwrap();
+    assert_eq!(generated.files.len(), act::MAX_PATHS);
+    assert_eq!(generated.total, Some(act::MAX_PATHS as u64 + 7));
+    assert_eq!(done[0]["changed"]["more"], 7);
+    let removed = act::changed_files(act::TOOL_COMPLETED, done[1]).unwrap();
+    assert_eq!(removed.action_id, "fs.delete");
+    assert_eq!(removed.files, [json!({"path": "b.txt", "kind": "deleted"})]);
+}
+
+/// The same change reads the same whether a tool call made it (its completion carries the
+/// files) or the turn's end found it with no call to carry it (a standalone
+/// `ACT.FILES.CHANGED`).
+#[test]
+fn a_change_reads_the_same_from_its_call_or_from_the_turns_end() {
+    let change = |r: &Path| {
+        std::fs::write(r.join("a.txt"), FILE_CONTENT).unwrap();
+        std::fs::remove_file(r.join("b.txt")).unwrap();
+    };
+    let (_dir, root) = repo();
+    let r = root.clone();
+    let by_call = replay_turn(Some(root), false, |emit| {
+        emit(started("t-edit", "Bash", json!({"command": "./edit.sh"})));
+        change(&r);
+        emit(completed("t-edit"));
+    });
+    let (_dir, root) = repo();
+    let r = root.clone();
+    let at_end = replay_turn(Some(root), false, |_| change(&r));
+    assert_contract(&by_call);
+    assert_contract(&at_end);
+    assert!(of_type(&by_call, act::FILES_CHANGED).is_empty());
+    let folded = of_type(&by_call, act::TOOL_COMPLETED)[0];
+    let standalone = of_type(&at_end, act::FILES_CHANGED);
+    assert_eq!(standalone.len(), 1);
+    assert!(standalone[0].get("toolCallId").is_none());
+    let read = act::changed_files(act::TOOL_COMPLETED, folded).unwrap();
     assert_eq!(
-        files[1]["files"],
-        json!([{"path": "b.txt", "kind": "deleted"}])
+        read,
+        act::changed_files(act::FILES_CHANGED, standalone[0]).unwrap()
     );
+    assert_eq!((read.files.len(), read.total), (2, Some(2)));
 }
 
 /// Twenty tool calls of every common kind, file changes and a commit: one realistic turn
@@ -766,11 +845,24 @@ fn stored_bytes(e: &ProviderEvent) -> usize {
             .sum::<usize>()
 }
 
-/// Store A's budget for act events: per tool call (its start and completion), and per turn on
-/// top (session start and end, file and git acts, and the configuration once per thread). A
-/// recorded run that outgrows it fails here, so growth is a decision, not an accident.
-const TOOL_CALL_BUDGET: usize = 1_400;
-const TURN_BUDGET: usize = 20 * TOOL_CALL_BUDGET + 9_000;
+/// Store A's budget for act events per tool call (its start and completion, the files it changed
+/// riding on the completion). A recorded run that outgrows it fails here, so growth is a decision,
+/// not an accident.
+const TOOL_CALL_BUDGET: usize = 1_300;
+/// Store A's bytes per turn today (before #532), on the three bench runs: the smallest,
+/// tabby-currency's 2,878,594 B over 69 turns, counted as [`stored_bytes`] counts. A turn may
+/// store no more than that, every event included. To be lowered when `turn_finished`'s output
+/// moves to store B.
+const TURN_BUDGET: usize = 41_700;
+/// The streamed chunks #554 stops storing (its `LIVE_ONLY`, but for the deltas a replay doesn't
+/// store), since `ACT.*` and `COST.TURN.RECORDED` record them. Left out of a turn's bytes here
+/// until #554 is on main; then this list goes and the count is what the store holds.
+const LIVE_ONLY_WITH_554: [&str; 4] = [
+    "session_started",
+    "tool_call_started",
+    "tool_call_completed",
+    "usage_updated",
+];
 
 #[test]
 fn a_turn_stays_within_its_store_budget_and_repeats_no_configuration() {
@@ -791,20 +883,21 @@ fn a_turn_stays_within_its_store_budget_and_repeats_no_configuration() {
     let bytes = |evs: &[ProviderEvent], f: &dyn Fn(&ProviderEvent) -> bool| -> usize {
         evs.iter().filter(|e| f(e)).map(stored_bytes).sum()
     };
+    let kept = |e: &ProviderEvent| {
+        e.event_type != "PROVIDER_RUN.TURN.STREAMED"
+            || !LIVE_ONLY_WITH_554.contains(&e.payload["event"]["type"].as_str().unwrap_or(""))
+    };
     for (i, turn) in [first, second].iter().enumerate() {
         let tools = bytes(turn, &|e| {
             e.event_type == act::TOOL_STARTED || e.event_type == act::TOOL_COMPLETED
         });
-        let all_acts = bytes(turn, &|e| e.event_type.starts_with("ACT."));
-        eprintln!("turn {i}: tool events {tools} B for 20 calls, all act events {all_acts} B");
+        let stored = bytes(turn, &kept);
+        eprintln!("turn {i}: tool events {tools} B for 20 calls, the turn {stored} B");
         assert!(
             tools <= 20 * TOOL_CALL_BUDGET,
             "turn {i}: {tools} B of tool events"
         );
-        assert!(
-            all_acts <= TURN_BUDGET,
-            "turn {i}: {all_acts} B of act events"
-        );
+        assert!(stored <= TURN_BUDGET, "turn {i}: {stored} B stored");
     }
     // The configuration is stored with the first turn; the second only refers to it.
     for t in [act::MCP_STATUS, act::PLUGINS_LOADED] {
