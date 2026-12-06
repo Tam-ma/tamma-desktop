@@ -54,6 +54,12 @@ struct State {
     rotate_refresh: bool,
     minted: u64,
     credits: u64,
+    /// The account balance and each design's price, in micro-dollars (Juice bills in USD).
+    balance_micros: u64,
+    price_micros: u64,
+    /// Whether `get_account` names the balance and the per-design price.
+    account_balance: bool,
+    account_price: bool,
     max_active: usize,
     checks_to_finish: u32,
     job_error: Option<String>,
@@ -84,6 +90,10 @@ fn error_body(code: &str, details: Value) -> Value {
         "request_id": "req_fake",
         "details": details,
     }})
+}
+
+fn usd(micros: u64) -> Value {
+    json!(micros as f64 / 1_000_000.0)
 }
 
 fn tool_ok(value: &Value) -> Value {
@@ -172,12 +182,21 @@ impl State {
             return tool_error("NOT_FOUND", json!({}));
         }
         match name {
-            "get_account" => tool_ok(&json!({
-                "object": "account",
-                "credits": self.credits,
-                "active_jobs": self.active(),
-                "limits": {"max_active_jobs": self.max_active},
-            })),
+            "get_account" => {
+                let mut account = json!({
+                    "object": "account",
+                    "credits": self.credits,
+                    "active_jobs": self.active(),
+                    "limits": {"max_active_jobs": self.max_active},
+                });
+                if self.account_balance {
+                    account["balance_usd"] = usd(self.balance_micros);
+                }
+                if self.account_price {
+                    account["estimated_per_design_usd"] = usd(self.price_micros);
+                }
+                tool_ok(&account)
+            }
             "list_models" => tool_ok(&json!({"object": "list", "data": [
                 {"id": "juice-1", "object": "model", "default": true, "aliases": ["juice-latest"]}
             ]})),
@@ -323,7 +342,13 @@ impl State {
         if self.credits < count {
             return tool_error(
                 "INSUFFICIENT_FUNDS",
-                json!({"balance_usd": 0, "in_flight_designs": self.active(), "billing_url": BILLING}),
+                json!({
+                    // What is left is short of this create: the designs it still covers.
+                    "balance_usd": usd(self.credits * self.price_micros),
+                    "in_flight_designs": self.active(),
+                    "estimated_per_design_usd": usd(self.price_micros),
+                    "billing_url": BILLING,
+                }),
             );
         }
         if self.active() + count as usize > self.max_active {
@@ -333,6 +358,10 @@ impl State {
             );
         }
         self.credits -= count;
+        // Each design is billed on its own.
+        self.balance_micros = self
+            .balance_micros
+            .saturating_sub(count * self.price_micros);
         let mut made = Vec::new();
         for _ in 0..count {
             let id = format!("gen_{:04}", self.generations.len() + 1);
@@ -398,6 +427,10 @@ impl FakeJuice {
                 rotate_refresh: true,
                 minted: 0,
                 credits: 100,
+                balance_micros: 4_000_000,
+                price_micros: 40_000,
+                account_balance: true,
+                account_price: true,
                 max_active: 12,
                 checks_to_finish: 1,
                 job_error: None,
@@ -424,6 +457,26 @@ impl FakeJuice {
     pub fn set_credits(&self, credits: u64) -> &Self {
         self.lock().credits = credits;
         self
+    }
+
+    /// The price of one design, in US dollars (each of a create's `count` is billed).
+    pub fn set_price_usd(&self, usd: f64) -> &Self {
+        self.lock().price_micros = (usd * 1_000_000.0).round() as u64;
+        self
+    }
+
+    /// Whether `get_account` names the balance (`balance_usd`) and the per-design price
+    /// (`estimated_per_design_usd`).
+    pub fn set_account_money(&self, balance: bool, price: bool) -> &Self {
+        let mut state = self.lock();
+        state.account_balance = balance;
+        state.account_price = price;
+        self
+    }
+
+    /// The balance left, in micro-dollars.
+    pub fn balance_micros(&self) -> u64 {
+        self.lock().balance_micros
     }
 
     pub fn set_max_active(&self, max: usize) -> &Self {

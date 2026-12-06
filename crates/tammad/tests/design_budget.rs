@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 //! The Juice budget through the running daemon: the person sets it, it survives a restart,
-//! and it is read per project with used and remaining for the month.
+//! and it is read per project with what is used and remaining this month, in US dollars.
 mod common;
 use common::{client, Home};
 use serde_json::json;
@@ -14,14 +14,14 @@ async fn the_juice_budget_is_set_read_and_kept_across_a_restart() {
     let set = c
         .call(
             "governance.design_budget.set",
-            json!({"project_id": "shop", "credits": 12}),
+            json!({"project_id": "shop", "usd": 12.5}),
         )
         .await
         .unwrap();
-    assert_eq!(set["credits"], 12, "{set}");
+    assert_eq!(set["limit_usd"], 12.5, "{set}");
     c.call(
         "governance.design_budget.set",
-        json!({"project_id": "shop", "credits": -1}),
+        json!({"project_id": "shop", "usd": -1}),
     )
     .await
     .unwrap_err();
@@ -39,11 +39,11 @@ async fn the_juice_budget_is_set_read_and_kept_across_a_restart() {
     assert_eq!(
         (
             &read["state"],
-            &read["credits"],
-            &read["used"],
-            &read["remaining"]
+            &read["limit_usd"],
+            &read["used_usd"],
+            &read["remaining_usd"]
         ),
-        (&json!("within"), &json!(12), &json!(0), &json!(12)),
+        (&json!("within"), &json!(12.5), &json!(0.0), &json!(12.5)),
         "{read}"
     );
     assert_eq!(read["period"], "month");

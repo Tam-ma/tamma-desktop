@@ -5635,6 +5635,16 @@
       "site": "tx.execute_batch(MIGRATION_2_STATE)?;"
     },
     {
+      "count": 1,
+      "events": [
+        "DESIGN.APPROVAL.ALLOWED"
+      ],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "allow_held",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 2,
       "events": [
         "DESIGN.BUDGET.SET"
@@ -5646,6 +5656,22 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "hold",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "learn_price",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
       "events": [
         "DESIGN.BUDGET.SPENT"
       ],
@@ -5653,6 +5679,14 @@
       "function": "record_design_spend",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "take_allowed",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM design_held WHERE workflow_id = ?1\", [workflow_id])?;"
     },
     {
       "count": 1,

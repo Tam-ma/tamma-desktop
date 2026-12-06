@@ -25,6 +25,8 @@ export interface EscalationContext {
    * set, or this month's is used up. The card then links to the Juice budget setting.
    */
   designBudget?: DesignBudgetAsk | null;
+  /** The ask is before one Juice design: its accept runs exactly that design, once. */
+  designAllow?: boolean;
 }
 
 export type DesignBudgetAsk = "none" | "used_up";
@@ -83,6 +85,9 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
       : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
     reviewId: text(evidence["review_id"]) ?? text(fields["review_id"]) ?? previous?.reviewId ?? null,
     designBudget: readDesignBudget(evidence) ?? previous?.designBudget ?? null,
+    designAllow: evidence["designBudget"] !== null && typeof evidence["designBudget"] === "object"
+      ? true
+      : previous?.designAllow ?? false,
   };
 }
 

@@ -20,7 +20,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { DecisionOption, LawhDecision } from "../../ipc/types";
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
-  import { DESIGN_BUDGET_SETTING, escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
+  import { escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
@@ -415,7 +415,7 @@
     {#if escalation.designBudget}
       <p class="mt-1 text-muted" data-testid="decision-design-budget">
         {i18n.t(escalation.designBudget === "used_up" ? "designBudget.card.usedUp" : "designBudget.card.none")}
-        <button type="button" class="underline hover:text-fg" data-testid="decision-design-budget-link" onclick={() => ui.showSettings(DESIGN_BUDGET_SETTING.section, DESIGN_BUDGET_SETTING.page)}>{i18n.t("designBudget.card.link")}</button>
+        <button type="button" class="underline hover:text-fg" data-testid="decision-design-budget-link" onclick={() => ui.openDesignBudget(decision.projectId)}>{i18n.t("designBudget.card.link")}</button>
       </p>
     {/if}
     {#if question && displaySummary !== question}
@@ -771,6 +771,8 @@
                   ? i18n.t("decision.recording")
                   : isRequestChangesReview && o.id === "accept"
                     ? i18n.t(reviewKind === "plan" ? "decision.acceptAnywayPlan" : "decision.acceptAnyway")
+                  : escalation?.designAllow && o.id === "accept"
+                    ? i18n.t("designBudget.card.allow")
                   : escalation?.question && o.id === "request_revision"
                     ? i18n.t("decision.escalation.reply")
                   : questions.length && o.id === "request_revision"

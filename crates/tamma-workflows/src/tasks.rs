@@ -382,6 +382,14 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
             {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
     }
+    // A Juice design held for the person: Allow runs exactly that design once.
+    if kind == "escalation" && subject["evidence"]["designBudget"].is_object() {
+        return json!([
+            {"id": "accept", "label": "Allow this design", "votes": 0, "recommended": true},
+            {"id": "request_revision", "label": "Reply in your own words", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Reject", "votes": 0, "recommended": false},
+        ]);
+    }
     let accept_label = if kind == "escalation" {
         "Approve and continue"
     } else {

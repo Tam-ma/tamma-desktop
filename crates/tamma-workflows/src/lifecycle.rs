@@ -1519,6 +1519,14 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        // The design the person allowed on the design step's card runs once, before the
+        // turn that follows the answer, and the designer is told it was made.
+        if spec.role == crate::ux_design::ROLE {
+            if let Some(note) = self.run_allowed_design(&ctx.workflow_id)? {
+                brief.push('\n');
+                brief.push_str(&note);
+            }
+        }
         let review = run
             .last_review_id
             .as_deref()
@@ -3277,6 +3285,20 @@ impl Workflows {
         self.tx(|tx| {
             run.context.bookmark_id = None;
             run.context.gate = None;
+            // Allow on a held Juice design's card approves exactly that create, once: the step
+            // runs it before its next turn.
+            if gate == "escalation"
+                && decision == "accept"
+                && bm.request["evidence"]["designBudget"].is_object()
+            {
+                if let Some(person) = bm
+                    .consumed_by
+                    .as_deref()
+                    .filter(|by| crate::done_gates::by_person(by))
+                {
+                    crate::design_budget::allow_held(tx, &ctx.workflow_id, person)?;
+                }
+            }
             let doc = match &run.current_document_id {
                 Some(id) => get_document(tx, id)?,
                 None => None,

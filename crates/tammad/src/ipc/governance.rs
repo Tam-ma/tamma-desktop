@@ -190,7 +190,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.grant" => Some("approve a site for secrets"),
         "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
-        // The Juice budget lets the designer spend credits without asking: only the person
+        // The Juice budget lets the designer spend money without asking: only the person
         // sets it, never an agent. Reading it (used and remaining) is open.
         "governance.design_budget.set" => Some("set the Juice budget"),
         "task.respond" => Some("respond to approval tasks"),
@@ -406,8 +406,10 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
-            // Only the daemon records a Juice budget, its answers and the credits spent.
+            // Only the daemon records a Juice budget, its answers, the money spent and a
+            // held design the person allowed.
             || ty.starts_with("DESIGN.BUDGET.")
+            || ty.starts_with("DESIGN.APPROVAL.")
             // Only the daemon records what a storage clear removed.
             || ty.starts_with("STORAGE.")
     })
@@ -1817,7 +1819,7 @@ mod tests {
             std::time::Duration::from_secs(5),
         );
         let me = std::process::id();
-        let set = json!({"project_id": "p", "credits": 20});
+        let set = json!({"project_id": "p", "usd": 20});
         let cli = Peer {
             principal: tamma_core::PrincipalId::local_user("test"),
             pid: Some(me),
@@ -1849,6 +1851,7 @@ mod tests {
             "DESIGN.BUDGET.SET",
             "DESIGN.BUDGET.APPROVED",
             "DESIGN.BUDGET.SPENT",
+            "DESIGN.APPROVAL.ALLOWED",
         ] {
             assert!(submit_contains_governance_event(Some(
                 &json!({"events": [{"type": ty}]})

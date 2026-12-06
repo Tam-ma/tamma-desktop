@@ -1,7 +1,7 @@
-# Juice budget (`DESIGN.BUDGET.*`)
+# Juice budget (`DESIGN.BUDGET.*`, `DESIGN.APPROVAL.ALLOWED`)
 
 The optional Juice budget lets a project's designer make Juice designs without asking, up to a
-number of Juice credits per calendar month. It answers exactly one ask: the always-ask level of
+number of US dollars per calendar month. It answers exactly one ask: the always-ask level of
 `design.generation.create`. Code: `crates/tamma-workflows/src/design_budget.rs`, called from
 `Workflows::design_tool_call` (`design_tools.rs`) through `govern_tool_call_with` (`tools.rs`).
 The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-connector.md).
@@ -11,43 +11,61 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
 | Case | What happens |
 | --- | --- |
 | No budget set (the default) | The design asks, as before. The answer carries `budget.state = "none"` and `budget.settings = "agents/design-budget"`. |
-| Budget set, the design fits in what is left this month | The budget answers the ask and the design runs. The answer carries `approved_by = "budget"`. |
-| Budget set, the design would go over | The design asks. The answer carries `budget.state = "used_up"`, the settings page, and a message that the budget is used up. |
-| A managed rule asks (a person's own `alwaysEscalate` entry for the action with `source` other than `shipped`, or the automation tutorial not finished) | The design asks. `budget.state = "managed"`, with no settings page: a budget would not help. |
+| Budget set, the whole create fits in what is left this month | The budget answers the ask and the create runs. The answer carries `approved_by = "budget"`. |
+| Budget set, the whole create would go over | The create asks, even when some of its designs would fit. The answer carries `budget.state = "used_up"`, the settings page, and a message that the budget is used up. |
+| Budget set, but no price per design is known yet | The create asks. `budget.state = "unpriced"`, with no settings page: a bigger budget would not help. |
+| A managed rule asks (an admin's own `alwaysEscalate` entry for the action, `source` other than `shipped`) | The create asks. `budget.state = "managed"`, with no settings page. The automation tutorial is not a managed rule. |
 | The action is turned off in the policy | Refused, as before. The budget is never asked. |
 | Any other action, including `design.generation.share` | Unchanged. The budget is never asked. |
 | A person confirms the call (`confirmed: true` from Desktop) | Unchanged: the person's own approval. The spend still counts. |
 
-- **Unit.** Juice credits. A create costs `count` credits (1 to 4, default 1): one per design.
-  This is inferred from Juice's public docs and the fake; it has not been checked against a real
-  account.
+- **Unit.** US dollars, stored in micro-dollars. Juice bills each design on its own: a create with
+  `count` N (1 to 4, default 1) is N designs, and the check uses the whole create's cost:
+  N × the known price per design.
+- **Price.** The last price per design Tamma learned, from the first source available: the
+  account (`get_account`'s `estimated_per_design_usd`), a refused create's
+  `INSUFFICIENT_FUNDS` details (`estimated_per_design_usd`), or a measured spend divided by its
+  designs. `get` shows it as `per_design_usd`.
+- **Spend.** Measured as the drop in `balance_usd` from `get_account` (a read-only call) before
+  and after the create; source `measured`. When the drop can't be measured (the balance was not
+  readable, or did not drop), it is designs × the known price; source `estimated`. With neither,
+  the designs count at $0; source `unknown`. Each spend records its source.
+- **What counts.** Every create Juice may have charged for: outcome `ok`, and `outcome_unknown`
+  (the reply was lost: counted as spent). A create that failed in a way that spent nothing
+  (`out_of_credits`, `prompt_refused`, ...) is not recorded.
 - **Period.** The calendar month in UTC, from the daemon's clock (`YYYY-MM`). Used resets at
   `00:00:00Z` on the first.
-- **Spend.** Every create Juice may have charged for is recorded: outcome `ok`, and
-  `outcome_unknown` (the reply was lost). A create that failed in a way that spent nothing
-  (`out_of_credits`, `prompt_refused`, ...) is not recorded.
-- **One at a time.** A create holds a lock across the budget check, the Juice call and its spend
-  record, so two designs at once cannot both fit in the last of a budget.
-- **Design step.** When a design step's create is held for the person (`none`, `used_up` or
-  `managed`), the step stops and asks. The escalation task's `subject.evidence` carries
-  `question` and `designBudget` (the same object as the tool answer's `budget`). Desktop shows a
-  line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
-  `agents/design-budget` and the state is `none` or `used_up`.
+- **One at a time.** A create holds a lock across the account read, the budget check, the Juice
+  call and its spend record, so two creates at once cannot both fit in the last of a budget.
+- **Design step.** When a design step's create is held for the person (`none`, `used_up`,
+  `unpriced` or `managed`), the held create (its exact arguments) is kept in `design_held` and
+  the step stops and asks. The escalation task's `subject.evidence` carries `question` and
+  `designBudget` (the same object as the tool answer's `budget`); its options are `accept`
+  ("Allow this design"), `request_revision` ("Reply in your own words") and `reject`. Desktop
+  shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
+  `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
+  card's project, whichever project is active.
+- **Allow.** The person's `accept` on that card approves exactly the held create: in the answer's
+  transaction Tamma records the person's resolution (`DECISION.AUDIT.MADE`, decider `user`,
+  choice `allow_once`) and `DESIGN.APPROVAL.ALLOWED`. The step's next turn runs that create once,
+  before the designer's turn, records its spend (answered by `person`), and tells the designer it
+  was made so it does not create it again. A reply or reject runs nothing.
 
 ## RPCs
 
 | Method | Who | Params | Answer |
 | --- | --- | --- | --- |
-| `governance.design_budget.get` | anyone | `project_id` | `project_id`, `state` (`none`, `within`, `used_up`), `credits` (absent when none), `used`, `remaining` (absent when none), `period: "month"`, `period_key`, `resets_at`, `max_credits` |
-| `governance.design_budget.set` | the person at Tamma Desktop only (agents get `GOVERNANCE.AGENT_FORBIDDEN`) | `project_id`, `credits` (0 to 100000; 0 turns it off) | as `get` |
+| `governance.design_budget.get` | anyone | `project_id` | `project_id`, `state` (`none`, `within`, `used_up`), `limit_usd` and `remaining_usd` (absent when none), `used_usd`, `designs`, `per_design_usd` (absent until known), `period: "month"`, `period_key`, `resets_at`, `max_usd` |
+| `governance.design_budget.set` | the person at Tamma Desktop only (agents get `GOVERNANCE.AGENT_FORBIDDEN`) | `project_id`, `usd` (a number, 0 to 10000; 0 turns it off) | as `get` |
 
-Neither is on the remote device allowlist. `DESIGN.BUDGET.*` events cannot be submitted through
-`command.submit`.
+Neither is on the remote device allowlist. `DESIGN.BUDGET.*` and `DESIGN.APPROVAL.*` events
+cannot be submitted through `command.submit`.
 
 ## Events
 
-All three are written in the same transaction as their rows (the workflow outbox), carry no JSON
-null, and are tagged `projectId`; the last two also carry the tag `decisionId`.
+All four are written in the same transaction as their rows (the workflow outbox), carry no JSON
+null, and are tagged `projectId`; all but `SET` also carry the tag `decisionId`. Amounts are US
+dollars as numbers.
 
 ### `DESIGN.BUDGET.SET`
 
@@ -56,7 +74,7 @@ The person set or turned off a project's budget.
 | Field | Meaning |
 | --- | --- |
 | `projectId` | The project |
-| `credits` | Credits per month; `0` means no budget |
+| `limitUsd` | Dollars per month; `0` means no budget |
 | `setBy` | The principal who set it |
 | `period` | Always `"month"` |
 
@@ -74,11 +92,26 @@ follows the ask it answers.
 | `answeredBy` | Always `"budget"` |
 | `rule` | Always `"design_budget"` |
 | `budgetSetBy` | Who set the budget |
-| `credits` | What this design costs |
-| `limit` | The monthly budget |
-| `used` | Credits used this month before this design |
-| `remaining` | Credits left after this design |
+| `designs` | Designs in this create |
+| `estimatedUsd` | Designs × the known price |
+| `limitUsd` | The monthly budget |
+| `usedUsd` | Used this month before this create |
+| `remainingUsd` | Left after this create, at the estimate |
 | `period` | `YYYY-MM` (UTC) |
+
+### `DESIGN.APPROVAL.ALLOWED`
+
+The person answered Allow on a design step's card for a held create. It follows the person's
+resolution record (`DECISION.AUDIT.MADE`) in the same transaction.
+
+| Field | Meaning |
+| --- | --- |
+| `projectId` | The project |
+| `workflowId` | The run whose design step held the create |
+| `decisionId` | The `auditId` of the ask that held it |
+| `resolutionId` | The `auditId` of the person's resolution |
+| `actionId` | Always `design.generation.create` |
+| `answeredBy` | The person's principal |
 
 ### `DESIGN.BUDGET.SPENT`
 
@@ -88,20 +121,33 @@ Juice may have charged for a create.
 | --- | --- |
 | `projectId` | The project |
 | `decisionId` | The decision that let the create run |
-| `credits` | Credits counted |
+| `designs` | Designs in the create |
+| `spentUsd` | Dollars counted |
+| `source` | `measured`, `estimated` or `unknown` (see Spend) |
 | `answeredBy` | `"budget"` or `"person"` |
 | `outcome` | `ok` or `outcome_unknown` |
-| `used` | Credits used this month, this design included |
-| `limit`, `remaining` | Present only when a budget is set |
+| `monthUsedUsd`, `monthDesigns` | Used this month, this create included |
+| `limitUsd`, `remainingUsd` | Present only when a budget is set |
 | `period` | `YYYY-MM` (UTC) |
+
+## Known limits
+
+- Juice may bill after the create returns; then the drop is not seen and the spend is estimated.
+- Spend elsewhere on the same Juice account during the create (the Playground, another project)
+  shows in the measured drop.
+- The field names read from `get_account` (`balance_usd`, `estimated_per_design_usd`) come from
+  Juice's public docs; they have not been checked against a real account. Tests use the fake.
 
 ## Tests
 
-- `crates/tamma-workflows/tests/design_budget.rs`: each rule above, the records, the period
-  boundary, and the design step's card evidence (with no budget, used up, and room left).
-- `crates/tamma-workflows/src/design_budget.rs` unit tests: the month and its edge, the cost, the
-  link only where a budget helps.
+- `crates/tamma-workflows/tests/design_budget.rs`: each rule above, spend sources, the price
+  learned from a 402, the records, the period boundary, the design step's card evidence (no
+  budget, used up, room left), Allow running exactly the held create once, and a reply running
+  nothing.
+- `crates/tamma-workflows/src/design_budget.rs` unit tests: the month and its edge, dollar
+  parsing, the account answer, settling a spend, the link only where a budget helps.
 - `crates/tammad/src/ipc/governance.rs` `only_the_person_sets_the_juice_budget`, and
   `crates/tammad/tests/design_budget.rs`: the gate and the RPCs through a running daemon.
-- `apps/desktop/src/lib/components/__tests__/design-budget.test.ts`: the settings page and the
-  card's line and link, in English and Arabic.
+- `apps/desktop/src/lib/components/__tests__/design-budget.test.ts`: the settings page in
+  dollars, the card's line, link and Allow label in English and Arabic, and the link opening the
+  card's project while another is active.

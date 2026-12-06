@@ -32,17 +32,18 @@ Every Juice operation is one Tamma action with a level on the [autonomy dial](au
 | Make a design (spends Juice credits) | `design.generation.create` | always asks |
 | Delete a design from Juice for good | `design.generation.delete` | always asks |
 
-Making a design spends Juice credits, so Tamma asks you first, at any dial, unless you set a Juice budget (below). At the default dial of 75, the designer can read and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher, budget or not. Deleting always asks.
+Making a design costs money on Juice, so Tamma asks you first, at any dial, unless you set a Juice budget (below). At the default dial of 75, the designer can read and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher, budget or not. Deleting always asks.
 
 ### An optional Juice budget
 
-**Settings → Agents → Juice budget** sets how many Juice credits a project's designer may spend each month without asking you.
+**Settings → Agents → Juice budget** sets how many US dollars a project's designer may spend on Juice designs each month without asking you.
 
 - **No budget (the default).** Every design asks you first. The card that asks has a link to the Juice budget setting, in case you want designs to run without asking.
-- **Budget set.** While a design fits in what is left this month, it runs without asking. The design that would go over asks you again and says the budget is used up, with the same link.
-- **What counts.** Each design counts as one credit (a request for four directions counts four). The budget is per project and per calendar month in UTC; it starts again at midnight UTC on the first of the month. Designs you approve yourself count too. So does a request whose reply was lost, because Juice may have charged for it.
-- **What it does not cover.** Sharing a design publicly, deleting one, and every other action ask as before. If you turned making designs off, or added your own rule to always ask before a design, that rule wins over the budget. Until you finish the automation tutorial, every design asks.
+- **Budget set.** While a request fits in what is left this month, it runs without asking. The request that would go over asks you again and says the budget is used up, with the same link. Until Tamma knows what one design costs (Juice tells it the first time it looks at your account), it asks.
+- **What counts.** Juice bills each design on its own, so a request for four directions costs four times as much, and it runs only if all of it fits. Tamma reads your Juice balance before and after each request and counts the difference; when it can't, it counts Juice's price per design. The budget is per project and per calendar month in UTC; it starts again at midnight UTC on the first of the month. Designs you approve yourself count too. So does a request whose reply was lost, because Juice may have charged for it.
+- **What it does not cover.** Sharing a design publicly, deleting one, and every other action ask as before. If you turned making designs off, or added your own rule to always ask before a design, that rule wins over the budget.
 - **On record.** When the budget answers instead of you, Tamma records the ask, that the budget answered it, who set the budget, what the design cost and what is left. The setting shows what is used and left this month.
+- **Allow on the card.** When the design step asks, **Allow this design** makes exactly the design the designer asked for, once, and the step goes on. **Reply in your own words** tells the designer something else instead; nothing is made.
 
 Only you can set the budget, from Tamma Desktop. Agents cannot change it. **Turn off** goes back to asking every time.
 

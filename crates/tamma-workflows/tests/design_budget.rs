@@ -1,9 +1,11 @@
-//! The optional Juice budget: with no budget every design asks; inside the budget a designer's
-//! design runs without asking and the budget's answer is recorded like a person's; the design
-//! that would go over asks and says the budget is used up; sharing always asks; managed rules
-//! win; and spend is recorded per project, per calendar month (UTC).
+//! The optional Juice budget, in US dollars: with no budget every design asks; inside the
+//! budget a designer's create runs without asking and the budget's answer is recorded like a
+//! person's; the create that would go over (all its designs together) asks and says the budget
+//! is used up; sharing always asks; managed rules win; spend is the measured balance drop or
+//! else count × the known price, recorded per project and calendar month (UTC); and Allow on a
+//! design step's card runs exactly the held create, once.
 //!
-//! Every call goes to the fake Juice. No test reaches the real service or spends credits.
+//! Every call goes to the fake Juice. No test reaches the real service or spends money.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -39,9 +41,11 @@ struct Fx {
     fake: Arc<FakeJuice>,
 }
 
+/// The fake bills $0.04 a design from a $4.00 balance, and its account names both.
 fn install(h: Harness, wf: Workflows) -> Fx {
     let fake = Arc::new(FakeJuice::new());
     fake.add_api_key(&key());
+    fake.set_price_usd(0.04);
     let juice = Juice::new(fake.clone(), Some(Arc::new(MemoryVault::new())));
     juice.set_api_key(&key()).unwrap();
     wf.set_design_service(juice);
@@ -86,6 +90,11 @@ fn person(confirmed: bool) -> ToolCaller {
     }
 }
 
+/// US dollars as the answers carry them (rounded to the micro-dollar).
+fn usd(v: &Value) -> f64 {
+    (v.as_f64().unwrap_or(f64::NAN) * 1e6).round() / 1e6
+}
+
 impl Fx {
     fn design(&self, count: u64) -> Value {
         let (caller, access) = designer(None);
@@ -99,12 +108,20 @@ impl Fx {
             .unwrap()
     }
 
-    fn set_budget(&self, credits: Value) -> Value {
+    fn confirmed(&self, count: u64) -> Value {
         self.wf
-            .design_budget_set(
-                json!({"project_id": PROJECT, "credits": credits}),
-                "local:person",
+            .design_tool_call(
+                &person(true),
+                &DesignAccess::default(),
+                CREATE,
+                json!({"prompt": "A page", "count": count}),
             )
+            .unwrap()
+    }
+
+    fn set_budget(&self, usd: Value) -> Value {
+        self.wf
+            .design_budget_set(json!({"project_id": PROJECT, "usd": usd}), "local:person")
             .unwrap()
     }
 
@@ -112,6 +129,10 @@ impl Fx {
         self.wf
             .design_budget_get(json!({"project_id": PROJECT}))
             .unwrap()
+    }
+
+    fn spent(&self) -> Vec<Value> {
+        self.h.events_of("DESIGN.BUDGET.SPENT")
     }
 
     fn policy(&self, change: impl FnOnce(&mut tamma_workflows::governance::AutonomyPolicy)) {
@@ -150,20 +171,22 @@ fn with_no_budget_every_design_still_asks() {
         assert_eq!(out["budget"]["settings"], "agents/design-budget");
     }
     assert_eq!(f.fake.count("create_generation"), 0);
-    assert_eq!(f.fake.credits(), 100, "no credits were spent");
+    assert_eq!(f.fake.balance_micros(), 4_000_000, "no money was spent");
     assert!(f.h.events_of("DESIGN.BUDGET.APPROVED").is_empty());
-    assert!(f.h.events_of("DESIGN.BUDGET.SPENT").is_empty());
+    assert!(f.spent().is_empty());
     let shown = f.budget();
     assert_eq!(shown["state"], "none", "{shown}");
-    assert_eq!(shown["used"], 0);
-    assert!(shown.get("credits").is_none() && shown.get("remaining").is_none());
+    assert_eq!(usd(&shown["used_usd"]), 0.0);
+    assert!(shown.get("limit_usd").is_none() && shown.get("remaining_usd").is_none());
+    // The price the account named is known now, and shown.
+    assert_eq!(usd(&shown["per_design_usd"]), 0.04);
 }
 
 #[test]
 fn inside_the_budget_a_design_runs_without_asking_and_the_budget_answer_is_recorded() {
     let f = fx();
-    let set = f.set_budget(json!(3));
-    assert_eq!(set["credits"], 3, "{set}");
+    let set = f.set_budget(json!(0.10));
+    assert_eq!(usd(&set["limit_usd"]), 0.10, "{set}");
     let out = f.design(2);
     assert_eq!(
         (&out["status"], &out["outcome"]),
@@ -171,9 +194,9 @@ fn inside_the_budget_a_design_runs_without_asking_and_the_budget_answer_is_recor
         "{out}"
     );
     assert_eq!(f.fake.count("create_generation"), 1);
-    assert_eq!(f.fake.credits(), 98);
+    assert_eq!(f.fake.balance_micros(), 3_920_000);
     assert_eq!(out["approved_by"], "budget");
-    assert_eq!(out["budget"]["remaining"], 1, "{out}");
+    assert_eq!(usd(&out["budget"]["remaining_usd"]), 0.02, "{out}");
 
     // The rules still asked; the budget answered that ask, and both are on record.
     let decision_id = out["decision_id"].as_str().unwrap();
@@ -192,22 +215,33 @@ fn inside_the_budget_a_design_runs_without_asking_and_the_budget_answer_is_recor
     assert_eq!(a["rule"], "design_budget");
     assert_eq!(a["budgetSetBy"], "local:person");
     assert_eq!(a["actionId"], "design.generation.create");
-    assert_eq!((&a["credits"], &a["limit"]), (&json!(2), &json!(3)));
-    assert_eq!((&a["used"], &a["remaining"]), (&json!(0), &json!(1)));
+    assert_eq!(a["designs"], 2);
+    assert_eq!(usd(&a["estimatedUsd"]), 0.08);
+    assert_eq!(usd(&a["limitUsd"]), 0.10);
+    assert_eq!(usd(&a["usedUsd"]), 0.0);
+    assert_eq!(usd(&a["remainingUsd"]), 0.02);
     assert_eq!(a["period"], "2026-11");
     assert_eq!(a["projectId"], PROJECT);
+    // What it spent is the balance drop across the call.
+    let spent = f.spent();
+    assert_eq!(spent.len(), 1);
+    assert_eq!(
+        (&spent[0]["source"], usd(&spent[0]["spentUsd"])),
+        (&json!("measured"), 0.08)
+    );
+    assert_eq!(spent[0]["decisionId"], decision_id);
 }
 
 #[test]
-fn the_design_that_would_cross_the_budget_asks_and_says_the_budget_is_used_up() {
+fn the_create_that_would_cross_the_budget_asks_and_says_the_budget_is_used_up() {
     let f = fx();
-    f.set_budget(json!(3));
+    f.set_budget(json!(0.12));
     assert_eq!(f.design(2)["outcome"], "ok");
-    // Two more would make four of three: asks, nothing runs.
+    // Two more designs would be $0.16 of $0.12: the whole create asks, though one would fit.
     let over = f.design(2);
     held(&over);
     assert_eq!(over["budget"]["state"], "used_up", "{over}");
-    assert_eq!(over["budget"]["remaining"], 1);
+    assert_eq!(usd(&over["budget"]["remaining_usd"]), 0.04);
     assert_eq!(over["budget"]["settings"], "agents/design-budget");
     assert!(
         over["message"]
@@ -217,14 +251,15 @@ fn the_design_that_would_cross_the_budget_asks_and_says_the_budget_is_used_up() 
         "{over}"
     );
     assert_eq!(f.fake.count("create_generation"), 1);
-    // One still fits, and then the next asks.
+    // One design still fits, and then the next asks.
     assert_eq!(f.design(1)["outcome"], "ok");
     let last = f.design(1);
     held(&last);
     assert_eq!(last["budget"]["state"], "used_up");
-    assert_eq!(last["budget"]["remaining"], 0);
-    assert_eq!(f.fake.credits(), 97);
+    assert_eq!(usd(&last["budget"]["remaining_usd"]), 0.0);
+    assert_eq!(f.fake.balance_micros(), 3_880_000);
     assert_eq!(f.h.events_of("DESIGN.BUDGET.APPROVED").len(), 2);
+    assert_eq!(f.budget()["state"], "used_up");
 }
 
 #[test]
@@ -232,7 +267,11 @@ fn sharing_a_design_always_asks_whatever_the_budget() {
     let f = fx();
     f.set_budget(json!(50));
     let made = f.design(1);
-    let id = made["result"]["id"].as_str().unwrap().to_owned();
+    let id = made["result"]["data"][0]["id"]
+        .as_str()
+        .or_else(|| made["result"]["id"].as_str())
+        .unwrap()
+        .to_owned();
     for value in [75, 94] {
         dial(&f.wf, value);
         let (caller, access) = designer(None);
@@ -254,7 +293,7 @@ fn sharing_a_design_always_asks_whatever_the_budget() {
 
 #[test]
 fn managed_rules_win_over_the_budget() {
-    // A person's own always-ask rule for making designs.
+    // The admin's own always-ask rule for making designs.
     let f = fx();
     f.set_budget(json!(10));
     f.policy(|p| {
@@ -269,8 +308,9 @@ fn managed_rules_win_over_the_budget() {
     held(&out);
     assert_eq!(out["budget"]["state"], "managed", "{out}");
     assert!(out["budget"].get("settings").is_none());
+    assert_eq!(f.fake.count("create_generation"), 0);
 
-    // Making designs turned off: refused, budget or not, even for a confirmed person.
+    // Making designs turned off: refused, budget or not.
     let f = fx();
     f.set_budget(json!(10));
     f.policy(|p| {
@@ -287,39 +327,71 @@ fn managed_rules_win_over_the_budget() {
         (&json!("denied"), &json!("refused")),
         "{out}"
     );
-
-    // Before the automation tutorial is finished nothing runs by itself, budget included.
-    let h = Harness::new();
-    let wf = h.open_before_tutorial();
-    let f = install(h, wf);
-    f.set_budget(json!(10));
-    let out = f.design(1);
-    held(&out);
-    assert_eq!(out["budget"]["state"], "managed", "{out}");
-
     assert_eq!(f.fake.count("create_generation"), 0);
     assert!(f.h.events_of("DESIGN.BUDGET.APPROVED").is_empty());
 }
 
 #[test]
+fn the_unfinished_automation_tutorial_is_not_a_managed_rule() {
+    let h = Harness::new();
+    let wf = h.open_before_tutorial();
+    let f = install(h, wf);
+    f.set_budget(json!(10));
+    let out = f.design(1);
+    assert_eq!(out["outcome"], "ok", "{out}");
+    assert_eq!(out["approved_by"], "budget");
+}
+
+#[test]
+fn without_a_known_price_the_budget_cannot_answer_and_a_402_teaches_the_price() {
+    let f = fx();
+    // An account that names neither its balance nor a price.
+    f.fake.set_account_money(false, false);
+    f.set_budget(json!(1));
+    let out = f.design(1);
+    held(&out);
+    assert_eq!(out["budget"]["state"], "unpriced", "{out}");
+    assert!(out["budget"].get("settings").is_none());
+    // A confirmed create made with no price and no balance: the design counts, the dollars
+    // are not known.
+    assert_eq!(f.confirmed(1)["outcome"], "ok");
+    let unknown = f.spent().pop().unwrap();
+    assert_eq!(
+        (
+            &unknown["source"],
+            usd(&unknown["spentUsd"]),
+            &unknown["designs"]
+        ),
+        (&json!("unknown"), 0.0, &json!(1))
+    );
+    // Out of money: Juice's 402 names the price per design, and Tamma keeps it.
+    f.fake.set_credits(0);
+    assert_eq!(f.confirmed(1)["outcome"], "out_of_credits");
+    f.fake.set_credits(100);
+    assert_eq!(usd(&f.budget()["per_design_usd"]), 0.04);
+    // Now the budget can answer, and with no balance to measure, the spend is the estimate.
+    let ran = f.design(3);
+    assert_eq!(ran["approved_by"], "budget", "{ran}");
+    let estimated = f.spent().pop().unwrap();
+    assert_eq!(
+        (&estimated["source"], usd(&estimated["spentUsd"])),
+        (&json!("estimated"), 0.12)
+    );
+}
+
+#[test]
 fn spend_is_recorded_and_used_and_remaining_follow_the_calendar_month() {
     let f = fx();
-    f.set_budget(json!(5));
+    f.set_budget(json!(0.20));
     // A design the person confirmed counts against the month too.
-    let confirmed =
-        f.wf.design_tool_call(
-            &person(true),
-            &DesignAccess::default(),
-            CREATE,
-            json!({"prompt": "A page", "count": 2}),
-        )
-        .unwrap();
-    assert_eq!(confirmed["outcome"], "ok", "{confirmed}");
+    assert_eq!(f.confirmed(2)["outcome"], "ok");
     assert_eq!(f.design(1)["outcome"], "ok");
-    // A create whose reply was lost may have spent: counted. A refused one spent nothing.
+    // A create whose reply was lost may have spent: counted. With every read lost too, it is
+    // counted at the known price.
     f.fake.set_lose_replies(true);
     assert_eq!(f.design(1)["outcome"], "outcome_unknown");
     f.fake.set_lose_replies(false);
+    // A create refused for want of money spent nothing.
     f.fake.set_credits(0);
     assert_eq!(f.design(1)["outcome"], "out_of_credits");
     f.fake.set_credits(100);
@@ -328,104 +400,83 @@ fn spend_is_recorded_and_used_and_remaining_follow_the_calendar_month() {
     assert_eq!(november["period"], "month", "{november}");
     assert_eq!(november["period_key"], "2026-11");
     assert_eq!(november["resets_at"], "2026-12-01T00:00:00Z");
-    assert_eq!(
-        (
-            &november["credits"],
-            &november["used"],
-            &november["remaining"]
-        ),
-        (&json!(5), &json!(4), &json!(1))
-    );
-    let spent = f.h.events_of("DESIGN.BUDGET.SPENT");
-    let by: Vec<(&str, u64, &str)> = spent
+    assert_eq!(usd(&november["limit_usd"]), 0.20);
+    assert_eq!(usd(&november["used_usd"]), 0.16);
+    assert_eq!(usd(&november["remaining_usd"]), 0.04);
+    assert_eq!(november["designs"], 4);
+    let by: Vec<(String, u64, String, String, f64)> = f
+        .spent()
         .iter()
         .map(|e| {
             (
-                e["answeredBy"].as_str().unwrap(),
-                e["credits"].as_u64().unwrap(),
-                e["outcome"].as_str().unwrap(),
+                e["answeredBy"].as_str().unwrap().to_owned(),
+                e["designs"].as_u64().unwrap(),
+                e["outcome"].as_str().unwrap().to_owned(),
+                e["source"].as_str().unwrap().to_owned(),
+                usd(&e["spentUsd"]),
             )
         })
         .collect();
+    let row = |a: &str, n: u64, o: &str, s: &str, d: f64| {
+        (a.to_owned(), n, o.to_owned(), s.to_owned(), d)
+    };
     assert_eq!(
         by,
         [
-            ("person", 2, "ok"),
-            ("budget", 1, "ok"),
-            ("budget", 1, "outcome_unknown")
+            row("person", 2, "ok", "measured", 0.08),
+            row("budget", 1, "ok", "measured", 0.04),
+            row("budget", 1, "outcome_unknown", "estimated", 0.04),
         ]
     );
-    assert!(spent.iter().all(|e| e["period"] == "2026-11"));
-    assert_eq!(spent[2]["used"], 4);
-    assert_eq!(spent[2]["remaining"], 1);
+    let last = f.spent().pop().unwrap();
+    assert_eq!(last["period"], "2026-11");
+    assert_eq!(usd(&last["monthUsedUsd"]), 0.16);
+    assert_eq!(usd(&last["remainingUsd"]), 0.04);
 
     // Past midnight UTC on the first: a new month, nothing used yet.
     f.h.clock.advance(HOUR);
     let december = f.budget();
     assert_eq!(december["period_key"], "2026-12", "{december}");
-    assert_eq!(
-        (&december["used"], &december["remaining"]),
-        (&json!(0), &json!(5))
-    );
+    assert_eq!(usd(&december["used_usd"]), 0.0);
+    assert_eq!(usd(&december["remaining_usd"]), 0.20);
     assert_eq!(f.design(3)["outcome"], "ok");
     let december = f.budget();
-    assert_eq!(
-        (&december["used"], &december["remaining"]),
-        (&json!(3), &json!(2))
-    );
-    assert_eq!(
-        f.h.events_of("DESIGN.BUDGET.SPENT").last().unwrap()["period"],
-        "2026-12"
-    );
+    assert_eq!(usd(&december["used_usd"]), 0.12);
+    assert_eq!(usd(&december["remaining_usd"]), 0.08);
+    assert_eq!(f.spent().pop().unwrap()["period"], "2026-12");
     // Another project's budget and spend are its own.
     let other =
         f.wf.design_budget_get(json!({"project_id": "other"}))
             .unwrap();
-    assert_eq!(
-        (&other["state"], &other["used"]),
-        (&json!("none"), &json!(0))
-    );
+    assert_eq!(other["state"], "none");
+    assert_eq!(usd(&other["used_usd"]), 0.0);
 }
 
 #[test]
 fn the_budget_is_set_and_cleared_by_the_person_and_bad_values_are_refused() {
     let f = fx();
     let set = f.set_budget(json!(20));
-    assert_eq!(
-        (&set["state"], &set["credits"]),
-        (&json!("within"), &json!(20))
-    );
+    assert_eq!(set["state"], "within", "{set}");
+    assert_eq!(usd(&set["limit_usd"]), 20.0);
     let events = f.h.events_of("DESIGN.BUDGET.SET");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["projectId"], PROJECT);
-    assert_eq!(events[0]["credits"], 20);
+    assert_eq!(usd(&events[0]["limitUsd"]), 20.0);
     assert_eq!(events[0]["setBy"], "local:person");
 
     // Off again: every design asks.
     let cleared = f.set_budget(json!(0));
     assert_eq!(cleared["state"], "none", "{cleared}");
-    assert_eq!(f.h.events_of("DESIGN.BUDGET.SET")[1]["credits"], 0);
+    assert_eq!(usd(&f.h.events_of("DESIGN.BUDGET.SET")[1]["limitUsd"]), 0.0);
     held(&f.design(1));
 
-    for bad in [
-        json!(-1),
-        json!("10"),
-        json!(1.5),
-        json!(100_001),
-        Value::Null,
-    ] {
+    for bad in [json!(-1), json!("10"), json!(10_000.01), Value::Null] {
         let error =
-            f.wf.design_budget_set(
-                json!({"project_id": PROJECT, "credits": bad}),
-                "local:person",
-            )
-            .unwrap_err();
+            f.wf.design_budget_set(json!({"project_id": PROJECT, "usd": bad}), "local:person")
+                .unwrap_err();
         assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams, "{bad}");
     }
-    for raw in [
-        json!({"credits": 3}),
-        json!({"project_id": "../x", "credits": 3}),
-    ] {
+    for raw in [json!({"usd": 3}), json!({"project_id": "../x", "usd": 3})] {
         assert!(
             f.wf.design_budget_set(raw.clone(), "local:person").is_err(),
             "{raw}"
@@ -435,7 +486,7 @@ fn the_budget_is_set_and_cleared_by_the_person_and_bad_values_are_refused() {
     assert_eq!(f.h.events_of("DESIGN.BUDGET.SET").len(), 2);
 }
 
-// The design step: what the person sees when Tamma asks.
+// The design step: what the person sees when Tamma asks, and what Allow does.
 
 fn ui_project(repo: &std::path::Path) {
     std::fs::create_dir(repo.join("src")).unwrap();
@@ -494,13 +545,15 @@ fn run_at_design(f: &Fx, repo: &std::path::Path) -> (String, Value) {
     (id, task)
 }
 
-/// The design step's turn asks Juice for `count` designs; then the step's answer is read.
-fn design_step(budget: Option<u64>, spent_before: u64) -> (Fx, Value, Value) {
+const STEP_ARGS: &str = r#"{"prompt": "A settings screen with two panes", "count": 2}"#;
+
+/// The design step's turn asks Juice for a create; then the step's answer is read.
+fn design_step(budget: Option<f64>, spent_before: u64) -> (Fx, Value, Value) {
     let (h, repo) = Harness::new().with_git();
     ui_project(&repo);
     let f = fx_on(h);
-    if let Some(credits) = budget {
-        f.set_budget(json!(credits));
+    if let Some(usd) = budget {
+        f.set_budget(json!(usd));
     }
     if spent_before > 0 {
         assert_eq!(f.design(spent_before)["outcome"], "ok");
@@ -513,12 +566,21 @@ fn design_step(budget: Option<u64>, spent_before: u64) -> (Fx, Value, Value) {
             &caller,
             &access,
             CREATE,
-            json!({"prompt": "A settings screen"}),
+            serde_json::from_str(STEP_ARGS).unwrap(),
         )
         .unwrap();
     let after = respond(&f.wf, &approval, "accept", json!({}));
     let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
     (f, out, run)
+}
+
+fn design_prompts(h: &Harness) -> Vec<String> {
+    h.agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::UxSpec)
+        .map(|c| c.render_prompt())
+        .collect()
 }
 
 #[test]
@@ -533,21 +595,28 @@ fn with_no_budget_the_design_step_asks_and_points_at_the_budget_setting() {
     assert_eq!(budget["state"], "none", "{task}");
     assert_eq!(budget["settings"], "agents/design-budget");
     assert!(run["accepted"]["ux_design"].is_null());
+    // The card's first choice is Allow for this one design.
+    let card =
+        f.h.events_of("LAWH.DECISION.PUBLISHED")
+            .into_iter()
+            .find(|d| d["decisionId"] == task["task_id"])
+            .expect("the card is published");
+    assert_eq!(card["options"][0]["id"], "accept", "{card}");
+    assert_eq!(card["options"][0]["label"], "Allow this design");
+    assert_eq!(f.fake.count("create_generation"), 0);
 }
 
 #[test]
 fn with_the_budget_used_up_the_design_step_asks_and_points_at_the_budget_setting() {
-    let (f, out, run) = design_step(Some(2), 2);
+    let (f, out, run) = design_step(Some(0.08), 2);
     held(&out);
     let workflow_id = run["workflow_id"].as_str().unwrap();
     let task = pending_task(&f.wf, workflow_id);
     let budget = &task["subject"]["evidence"]["designBudget"];
     assert_eq!(budget["state"], "used_up", "{task}");
     assert_eq!(budget["settings"], "agents/design-budget");
-    assert_eq!(
-        (&budget["limit"], &budget["remaining"]),
-        (&json!(2), &json!(0))
-    );
+    assert_eq!(usd(&budget["limit_usd"]), 0.08);
+    assert_eq!(usd(&budget["remaining_usd"]), 0.0);
     assert!(task["summary"]
         .as_str()
         .unwrap()
@@ -556,7 +625,7 @@ fn with_the_budget_used_up_the_design_step_asks_and_points_at_the_budget_setting
 
 #[test]
 fn with_room_in_the_budget_the_design_step_does_not_ask() {
-    let (f, out, run) = design_step(Some(5), 0);
+    let (f, out, run) = design_step(Some(5.0), 0);
     assert_eq!(out["outcome"], "ok", "{out}");
     assert_eq!(out["approved_by"], "budget");
     let workflow_id = run["workflow_id"].as_str().unwrap();
@@ -577,4 +646,85 @@ fn with_room_in_the_budget_the_design_step_does_not_ask() {
                 && t["subject"]["evidence"].get("designBudget").is_none()),
         "{open}"
     );
+}
+
+#[test]
+fn allow_on_the_card_runs_exactly_that_create_once() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    assert_eq!(f.fake.count("create_generation"), 0);
+
+    // The person answers Allow. The step's next turn finds the design already made.
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let after = respond(&f.wf, &card, "accept", json!({}));
+    let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
+    assert!(!run["accepted"]["ux_design"].is_null(), "{run}");
+
+    // Exactly that create, once: the same prompt and count the designer asked for.
+    let creates: Vec<Value> = f
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|(tool, _)| tool == "create_generation")
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    let asked: Value = serde_json::from_str(STEP_ARGS).unwrap();
+    assert_eq!(creates[0]["prompt"], asked["prompt"]);
+    assert_eq!(creates[0]["count"], asked["count"]);
+    assert_eq!(f.fake.balance_micros(), 3_920_000);
+
+    // The designer was told, so it does not create it again.
+    let prompts = design_prompts(&f.h);
+    assert!(
+        prompts.last().unwrap().contains("Tamma made it once"),
+        "{}",
+        prompts.last().unwrap()
+    );
+
+    // On record like a person's approval: who answered the ask, then what it spent.
+    let allowed = f.h.events_of("DESIGN.APPROVAL.ALLOWED");
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0]["answeredBy"], "local:test");
+    assert_eq!(allowed[0]["decisionId"], out["decision_id"]);
+    let resolution = allowed[0]["resolutionId"].as_str().unwrap();
+    let audit =
+        f.h.events_of(DECISION_MADE_EVENT)
+            .into_iter()
+            .find(|a| a["auditId"] == resolution)
+            .unwrap();
+    assert_eq!(
+        (&audit["outcome"], &audit["decider"], &audit["choice"]),
+        (&json!("proceed"), &json!("user"), &json!("allow_once")),
+        "{audit}"
+    );
+    let spent = f.spent();
+    assert_eq!(spent.len(), 1);
+    assert_eq!(spent[0]["answeredBy"], "person");
+    assert_eq!(spent[0]["designs"], 2);
+    assert_eq!(spent[0]["decisionId"], out["decision_id"]);
+
+    // Nothing runs it again: driving the run on makes no further create.
+    f.wf.workflow_resume(json!({"workflow_id": workflow_id}), "local:test")
+        .ok();
+    assert_eq!(f.fake.count("create_generation"), 1);
+}
+
+#[test]
+fn a_reply_on_the_card_does_not_run_the_design() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(
+        &f.wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Use one pane."}),
+    );
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty());
 }

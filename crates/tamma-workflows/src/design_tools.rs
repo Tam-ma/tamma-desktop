@@ -77,6 +77,9 @@ pub const DESIGN_TOOLS: [BuiltinTool; 13] = [
     tool("juice.delete_generation", "design.generation.delete", false, "Delete a Juice design", "Delete a design and its images from Juice for good. Args: id."),
 ];
 
+/// The create tool, for the create the person allowed on a design step's card.
+const CREATE_TOOL: &BuiltinTool = &DESIGN_TOOLS[8];
+
 /// The registry action that governs `op`. Every operation has exactly one.
 pub const fn action_id(op: JuiceOp) -> &'static str {
     match op {
@@ -478,7 +481,14 @@ impl Workflows {
         let (request, dial) = self.tool_request(&project_id, tool, subject)?;
         let creates = op == JuiceOp::CreateGeneration;
         let _spending = creates.then(|| crate::service::lock(&self.design_spend));
-        let credits = crate::design_budget::credits_for(&juice_args);
+        let designs = crate::design_budget::designs_for(&juice_args);
+        // The balance before a create, to measure what it spends (a read-only call).
+        let juice = self.design_service();
+        let before = match (&juice, creates) {
+            (Some(juice), true) => self.read_account(juice)?,
+            _ => crate::design_budget::Account::default(),
+        };
+        let cost = self.design_price()?.map(|p| p.saturating_mul(designs));
         let now_ms = self.now_ms();
         let mut verdict = None;
         let governed = if creates {
@@ -488,7 +498,8 @@ impl Workflows {
                     &crate::design_budget::Ask {
                         project_id: &project_id,
                         decision_id,
-                        credits,
+                        designs,
+                        cost,
                         now_ms,
                     },
                 )?;
@@ -511,14 +522,21 @@ impl Workflows {
                     };
                     return Ok(answer(held, outcome, json!({})));
                 };
-                // A held design says why, and where to stop being asked.
+                // A held design says why, and where to stop being asked. In a design step it
+                // stops the step, and Allow on the card approves exactly this create.
                 let budget = v.to_json();
                 if let Some(workflow_id) = access.workflow_id.as_deref() {
+                    self.hold_design(
+                        workflow_id,
+                        &project_id,
+                        &juice_args,
+                        held["decision_id"].as_str().unwrap_or_default(),
+                    )?;
                     crate::service::lock(&self.design_stops).insert(
                         workflow_id.to_owned(),
                         DesignStop {
                             question: format!(
-                                "{} The design step stopped so it does not design without Juice. Answer here to run the design step again.",
+                                "{} Allow runs this design once and the design step goes on; reply to tell the designer something else.",
                                 v.message()
                             ),
                             budget: Some(budget.clone()),
@@ -541,48 +559,31 @@ impl Workflows {
         }
         // 3. Juice.
         let ran =
-            match self.design_service() {
-                Some(juice) => self.run_design(&juice, &project_id, op, &juice_args)?,
-                None => Err(JuiceError::new(JuiceFailure::Unavailable)
+            match (&juice, creates) {
+                (Some(juice), true) => self.create_and_settle(
+                    juice,
+                    &Settle {
+                        project_id: &project_id,
+                        args: &juice_args,
+                        before,
+                        decision_id: base["decision_id"].as_str().unwrap_or_default(),
+                        answered_by: if approved_by_budget {
+                            "budget"
+                        } else {
+                            "person"
+                        },
+                    },
+                )?,
+                (Some(juice), false) => self.run_design(juice, &project_id, op, &juice_args)?,
+                (None, _) => Err(JuiceError::new(JuiceFailure::Unavailable)
                     .with("reason", "connector_unavailable")),
             };
         let outcome = match &ran {
             Ok(_) => DesignOutcome::Ok,
             Err(error) => DesignOutcome::Failed(error.failure),
         };
-        // Every create Juice may have charged for counts against the month, however it was
-        // approved: a finished one, and one whose reply was lost.
-        let spent = match outcome {
-            DesignOutcome::Ok | DesignOutcome::Failed(JuiceFailure::OutcomeUnknown) => credits,
-            _ => 0,
-        };
-        if creates && spent > 0 {
-            self.record_design_spend(&crate::design_budget::Spend {
-                project_id: &project_id,
-                decision_id: base["decision_id"].as_str().unwrap_or_default(),
-                credits: spent,
-                answered_by: if approved_by_budget {
-                    "budget"
-                } else {
-                    "person"
-                },
-                outcome: outcome.as_str(),
-            })?;
-        }
         if let Some(workflow_id) = access.workflow_id.as_deref() {
-            let mut stops = crate::service::lock(&self.design_stops);
-            if outcome.stops_design_step() {
-                stops.insert(
-                    workflow_id.to_owned(),
-                    DesignStop {
-                        question: stop_question(outcome),
-                        budget: None,
-                    },
-                );
-            } else if outcome == DesignOutcome::Ok && op == JuiceOp::CreateGeneration {
-                // Juice works again: an earlier stop no longer holds.
-                stops.remove(workflow_id);
-            }
+            self.note_design_outcome(workflow_id, op, outcome);
         }
         self.tool_event(caller, tool, json!({"outcome": outcome.as_str()}))?;
         Ok(match ran {
@@ -598,6 +599,141 @@ impl Workflows {
                 }),
             ),
         })
+    }
+
+    /// A design step's stop follows its Juice calls: one only the person can clear stops it,
+    /// and a design made again clears an earlier stop.
+    fn note_design_outcome(&self, workflow_id: &str, op: JuiceOp, outcome: DesignOutcome) {
+        let mut stops = crate::service::lock(&self.design_stops);
+        if outcome.stops_design_step() {
+            stops.insert(
+                workflow_id.to_owned(),
+                DesignStop {
+                    question: stop_question(outcome),
+                    budget: None,
+                },
+            );
+        } else if outcome == DesignOutcome::Ok && op == JuiceOp::CreateGeneration {
+            stops.remove(workflow_id);
+        }
+    }
+
+    /// The account's balance and price, read-only. A failed read measures nothing; it is never
+    /// an error of the call that wanted it. A price the account names is remembered.
+    fn read_account(&self, juice: &Juice) -> Result<crate::design_budget::Account> {
+        let account = juice
+            .call(JuiceOp::GetAccount, &json!({}))
+            .map(|v| crate::design_budget::Account::read(&v))
+            .unwrap_or_default();
+        if let Some(price) = account.per_design {
+            self.learn_design_price(price, "account")?;
+        }
+        Ok(account)
+    }
+
+    /// Runs one approved create and records what it may have spent: the balance drop across
+    /// it, or else `count` × the known price. A `402` teaches the price it names.
+    fn create_and_settle(
+        &self,
+        juice: &Juice,
+        settle: &Settle<'_>,
+    ) -> Result<std::result::Result<Value, JuiceError>> {
+        let ran = juice.call(JuiceOp::CreateGeneration, settle.args);
+        let outcome = match &ran {
+            Ok(_) => DesignOutcome::Ok,
+            Err(error) => DesignOutcome::Failed(error.failure),
+        };
+        match &ran {
+            Err(error) if error.failure == JuiceFailure::OutOfCredits => {
+                if let Some(price) =
+                    crate::design_budget::usd_micros(&error.detail["estimated_per_design_usd"])
+                {
+                    self.learn_design_price(price, "insufficient_funds")?;
+                }
+            }
+            // A finished create and one whose reply was lost may both have been charged.
+            Ok(_)
+            | Err(JuiceError {
+                failure: JuiceFailure::OutcomeUnknown,
+                ..
+            }) => {
+                let after = self.read_account(juice)?;
+                self.record_design_spend(&crate::design_budget::Spend {
+                    project_id: settle.project_id,
+                    decision_id: settle.decision_id,
+                    designs: crate::design_budget::designs_for(settle.args),
+                    before: settle.before.balance,
+                    after: after.balance,
+                    answered_by: settle.answered_by,
+                    outcome: outcome.as_str(),
+                })?;
+            }
+            Err(_) => {}
+        }
+        Ok(ran)
+    }
+
+    /// Runs, once, the create the person allowed on this design step's card, before the step's
+    /// next turn. Returns what the designer is told about it.
+    pub(crate) fn run_allowed_design(&self, workflow_id: &str) -> Result<Option<String>> {
+        let _spending = crate::service::lock(&self.design_spend);
+        let Some(allowed) = self.take_allowed_design(workflow_id)? else {
+            return Ok(None);
+        };
+        let ran =
+            match self.design_service() {
+                Some(juice) => {
+                    let before = self.read_account(&juice)?;
+                    self.create_and_settle(
+                        &juice,
+                        &Settle {
+                            project_id: &allowed.project_id,
+                            args: &allowed.args,
+                            before,
+                            decision_id: &allowed.decision_id,
+                            answered_by: "person",
+                        },
+                    )?
+                }
+                None => Err(JuiceError::new(JuiceFailure::Unavailable)
+                    .with("reason", "connector_unavailable")),
+            };
+        let outcome = match &ran {
+            Ok(_) => DesignOutcome::Ok,
+            Err(error) => DesignOutcome::Failed(error.failure),
+        };
+        self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
+        let tool = CREATE_TOOL;
+        let caller = ToolCaller::Person {
+            project_id: allowed.project_id.clone(),
+            principal: allowed.allowed_by.clone(),
+            confirmed: true,
+        };
+        self.tool_event(
+            &caller,
+            tool,
+            json!({"outcome": outcome.as_str(), "allowedOnCard": true}),
+        )?;
+        Ok(Some(match ran {
+            Ok(result) => {
+                let ids: Vec<&str> = result["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(std::iter::once(&result))
+                    .filter_map(|g| g["id"].as_str())
+                    .collect();
+                format!(
+                    "The person allowed the Juice design you asked for, and Tamma made it once: {}. Do not create it again. Wait for it with tamma_juice_wait_for_generation, then read it with tamma_juice_get_generation_html.",
+                    ids.join(", ")
+                )
+            }
+            Err(error) => format!(
+                "The person allowed the Juice design you asked for. Tamma asked Juice once and it answered {}: {}",
+                error.failure.as_str(),
+                error.message()
+            ),
+        }))
     }
 
     /// Runs an already governed design call. The outer error is this computer's (the page
@@ -735,6 +871,15 @@ fn untrusted_design(id: &str, path: &std::path::Path, page: &str, truncated: boo
     )
 }
 
+/// One approved create to run and settle.
+struct Settle<'a> {
+    project_id: &'a str,
+    args: &'a Value,
+    before: crate::design_budget::Account,
+    decision_id: &'a str,
+    answered_by: &'static str,
+}
+
 /// What a stopped design step asks the person, and the Juice budget facts when the stop is a
 /// design that needs the person's OK (the card links to the budget setting from them).
 #[derive(Debug, Clone, PartialEq)]
@@ -770,6 +915,12 @@ const DESIGN_NOTE: &str = "Juice, the design service, is connected for this proj
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_create_tool_is_the_one_an_allowed_design_runs_as() {
+        assert_eq!(CREATE_TOOL.name, "juice.create_generation");
+        assert_eq!(CREATE_TOOL.action_id, crate::design_budget::BUDGET_ACTION);
+    }
 
     #[test]
     fn every_juice_operation_has_one_tool_and_one_registry_action() {

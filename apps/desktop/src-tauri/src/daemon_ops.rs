@@ -743,10 +743,10 @@ pub enum DaemonOp {
     GovernanceDesignBudgetGet {
         project_id: String,
     },
-    /// The person sets the project's monthly Juice budget in credits; 0 turns it off.
+    /// The person sets the project's monthly Juice budget in US dollars; 0 turns it off.
     GovernanceDesignBudgetSet {
         project_id: String,
-        credits: u64,
+        usd: f64,
     },
     /// Settings → Storage: the last measured sizes (measured in the background).
     StorageReport,
@@ -3011,15 +3011,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "governance.design_budget.get"
         }
-        DaemonOp::GovernanceDesignBudgetSet {
-            project_id,
-            credits,
-        } => {
-            if *credits > 100_000 {
-                return Err(bad("credits must be 0 to 100000"));
+        DaemonOp::GovernanceDesignBudgetSet { project_id, usd } => {
+            if !(0.0..=10_000.0).contains(usd) {
+                return Err(bad("usd must be 0 to 10000"));
             }
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            m.insert("credits".into(), json!(credits));
+            m.insert("usd".into(), json!(usd));
             "governance.design_budget.set"
         }
         DaemonOp::GovernanceDialSet { value, surface } => {
@@ -4879,7 +4876,7 @@ mod tests {
                 "governance.design_budget.get",
             ),
             (
-                json!({"op":"governance_design_budget_set","project_id":"p1","credits":20}),
+                json!({"op":"governance_design_budget_set","project_id":"p1","usd":20.0}),
                 "governance.design_budget.set",
             ),
             (
@@ -5615,8 +5612,9 @@ mod tests {
             json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
             json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
             json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
-            json!({"op": "governance_design_budget_set", "project_id": "p", "credits": 100_001}),
-            json!({"op": "governance_design_budget_set", "project_id": "", "credits": 5}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": 10_000.01}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": -0.5}),
+            json!({"op": "governance_design_budget_set", "project_id": "", "usd": 5}),
             json!({"op": "governance_design_budget_get", "project_id": ""}),
         ] {
             let o = op(bad_host.clone()).unwrap();

@@ -216,7 +216,7 @@ cases! {
     GovernanceHostsRevoke "governance_hosts_revoke" => "governance.hosts.revoke", r#"{"project_id":"p1","entry_id":"ah-1"}"#;
     GovernanceHostsClear "governance_hosts_clear" => "governance.hosts.clear", r#"{"project_id":"p1","entry_id":"ci-1"}"#;
     GovernanceDesignBudgetGet "governance_design_budget_get" => "governance.design_budget.get", r#"{"project_id":"p1"}"#;
-    GovernanceDesignBudgetSet "governance_design_budget_set" => "governance.design_budget.set", r#"{"project_id":"p1","credits":20}"#;
+    GovernanceDesignBudgetSet "governance_design_budget_set" => "governance.design_budget.set", r#"{"project_id":"p1","usd":20.0}"#;
     StorageReport "storage_report" => "storage.report", "{}";
     StorageRefresh "storage_refresh" => "storage.refresh", "{}";
     StorageClearPreview "storage_clear_preview" => "storage.clear.preview", r#"{"section":"logs","row":"old_logs"}"#;
