@@ -32,12 +32,9 @@ fn recording_waker(wf: &Workflows) -> Woken {
     woken
 }
 
-/// The benchmark's failure: the reviewer's provider answered "Model is unavailable".
-fn model_unavailable() -> Scripted {
-    fail(
-        Some("unknown"),
-        "Upstream request failed: Model is unavailable.",
-    )
+/// A provider failure Tamma could not put a kind on.
+fn provider_error() -> Scripted {
+    fail(Some("unknown"), "Upstream request failed: internal error.")
 }
 
 /// A provider turn that failed with `reason` (`None`: a provider failure with no kind).
@@ -118,7 +115,7 @@ fn a_run_that_fails_once_for_a_provider_error_continues_by_itself_to_the_end() {
         let wf = opened(&h);
         h.agent.push(
             DocumentTypeKey::Review,
-            fail(reason, "Upstream request failed: Model is unavailable"),
+            fail(reason, "Upstream request failed: internal error"),
         );
 
         let run = start(&wf, &repo);
@@ -142,6 +139,36 @@ fn a_run_that_fails_once_for_a_provider_error_continues_by_itself_to_the_end() {
 }
 
 #[test]
+fn a_model_the_account_cannot_use_is_not_asked_for_again() {
+    // The hub already moved past every account that could not use the model; running the
+    // step again would ask the same account for the same model.
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let woken = recording_waker(&wf);
+    project_folder(&wf, &repo);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some("model_unavailable"),
+            "Upstream request failed: Model is unavailable.",
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        1,
+        "the Orchestrator is woken to fix the cause"
+    );
+}
+
+#[test]
 fn a_step_that_keeps_failing_stops_at_the_cap_and_says_why() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -150,7 +177,7 @@ fn a_step_that_keeps_failing_stops_at_the_cap_and_says_why() {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     for _ in 0..=AUTO_CONTINUE_LIMIT {
-        h.agent.push(DocumentTypeKey::Review, model_unavailable());
+        h.agent.push(DocumentTypeKey::Review, provider_error());
     }
 
     let run = start(&wf, &repo);
@@ -297,7 +324,7 @@ fn before_the_tutorial_is_finished_the_run_is_not_continued() {
     recording_waker(&wf);
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.agent.push(DocumentTypeKey::Findings, model_unavailable());
+    h.agent.push(DocumentTypeKey::Findings, provider_error());
 
     // Until then Tamma asks before every step: the person allows each one.
     let mut run = start(&wf, &repo);
@@ -317,7 +344,7 @@ fn before_the_tutorial_is_finished_the_run_is_not_continued() {
 /// The daemon stops after the failure is recorded and before Tamma resumes the run.
 fn stopped_before_the_resume(h: &Harness, repo: &std::path::Path) -> String {
     let wf = opened(h);
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.auto_continue.before_resume", 1);
     let err = wf
         .workflow_start(
@@ -382,7 +409,7 @@ fn a_persons_resume_before_tamma_resumes_the_run_is_the_only_resume() {
 fn a_cleanup_that_fails_still_continues_the_run() {
     let (h, repo) = Harness::new().with_git();
     let wf = opened(&h);
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.failed.remove", 1);
 
     let run = start(&wf, &repo);
@@ -402,7 +429,7 @@ fn a_resume_that_fails_stops_the_run_out_loud() {
     let woken = recording_waker(&wf);
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.auto_continue.resume", 1);
 
     let run = start(&wf, &repo);

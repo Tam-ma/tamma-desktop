@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 /// Bound on the injected summary.
 pub const SUMMARY_BUDGET: usize = 16 * 1024;
 const RUN_TEXT_BUDGET: usize = 2 * 1024;
+/// Bound on what an attempt that stopped partway hands the next account.
+const INTERRUPTION_TEXT_BUDGET: usize = 6 * 1024;
+/// Changed files and tool calls an interruption names (the rest are counted).
+const INTERRUPTION_FILES_MAX: usize = 40;
+const INTERRUPTION_TOOLS_MAX: usize = 20;
 
 /// Optional, untrusted reference material provided by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +179,145 @@ impl SuppliedContext {
     }
 }
 
+/// What an attempt that stopped partway had already done, for the account that continues it.
+/// Recorded as a run of its own ([`CanonicalRun::interrupted`]) so every later handoff can
+/// carry it; the request itself is sent again in full, so the run keeps no copy of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interruption {
+    /// Why the account stopped (the error kind's wire name: `quota_exhausted`,
+    /// `model_unavailable`).
+    pub reason: String,
+    /// The workflow step the attempt belonged to: only that step continues it.
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    /// The checked-out branch when the attempt stopped.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The commit the request started from (what `files_changed` is measured against).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// `git diff --name-status` lines against `base`, plus `?? path` for new untracked files.
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    /// Changed files past [`INTERRUPTION_FILES_MAX`] (counted, not named).
+    #[serde(default)]
+    pub more_files: usize,
+    /// The tools the attempt used, oldest first (the newest [`INTERRUPTION_TOOLS_MAX`]).
+    #[serde(default)]
+    pub tools: Vec<crate::driver::ToolLogEntry>,
+    /// Tool calls before the ones kept in `tools`.
+    #[serde(default)]
+    pub more_tools: usize,
+}
+
+impl Interruption {
+    pub fn new(
+        reason: crate::driver::ErrorKind,
+        stage_id: Option<String>,
+        mut files_changed: Vec<String>,
+        mut tools: Vec<crate::driver::ToolLogEntry>,
+    ) -> Self {
+        let reason = serde_json::to_value(reason)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let more_files = files_changed.len().saturating_sub(INTERRUPTION_FILES_MAX);
+        files_changed.truncate(INTERRUPTION_FILES_MAX);
+        let more_tools = tools.len().saturating_sub(INTERRUPTION_TOOLS_MAX);
+        tools.drain(..more_tools);
+        Interruption {
+            reason,
+            stage_id,
+            branch: None,
+            base: None,
+            files_changed,
+            more_files,
+            tools,
+            more_tools,
+        }
+    }
+
+    /// Commands a shell tool ran (the tool log's shell calls).
+    pub fn commands(&self) -> usize {
+        self.tools.iter().filter(|t| is_shell_tool(&t.name)).count()
+    }
+
+    /// Changed files, named and counted.
+    pub fn file_count(&self) -> usize {
+        self.files_changed.len() + self.more_files
+    }
+
+    /// The account that continues is told this (inside the quoted handoff block).
+    pub fn describe(&self, account: &str, model: &str) -> String {
+        use std::fmt::Write;
+        let why = match self.reason.as_str() {
+            "quota_exhausted" => "the account ran out of usage",
+            "model_unavailable" => "the account could not use its model",
+            _ => "the account stopped",
+        };
+        let model = if model.is_empty() {
+            String::new()
+        } else {
+            format!(" ({model})")
+        };
+        let mut out = format!(
+            "This same request was already started by {account}{model}, which stopped before it \
+             finished: {why}. Continue the task from where it stopped, in the same working folder. \
+             Do not start over and do not redo work that is already done: check the files and \
+             the results below first.\n"
+        );
+        if let Some(branch) = &self.branch {
+            let _ = writeln!(out, "Branch: {branch}");
+        }
+        if self.files_changed.is_empty() {
+            let _ = writeln!(out, "Files changed since the request started: none found.");
+        } else {
+            let base = self
+                .base
+                .as_deref()
+                .map(|b| format!(" (against commit {})", &b[..b.len().min(12)]))
+                .unwrap_or_default();
+            let _ = writeln!(out, "Files changed since the request started{base}:");
+            for line in &self.files_changed {
+                let _ = writeln!(out, "  {line}");
+            }
+            if self.more_files > 0 {
+                let _ = writeln!(out, "  … and {} more", self.more_files);
+            }
+        }
+        if self.tools.is_empty() {
+            let _ = writeln!(out, "Tools it used: none recorded.");
+        } else {
+            let _ = writeln!(out, "Tools it used, oldest first:");
+            if self.more_tools > 0 {
+                let _ = writeln!(out, "  … {} earlier call(s)", self.more_tools);
+            }
+            for tool in &self.tools {
+                let target = if tool.target.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", tool.target)
+                };
+                let result = match &tool.outcome {
+                    None => " → did not finish".to_owned(),
+                    Some(o) if o.is_error => format!(" → failed: {}", o.first_line),
+                    Some(o) if o.first_line.is_empty() => " → done".to_owned(),
+                    Some(o) => format!(" → {}", o.first_line),
+                };
+                let _ = writeln!(out, "  - {}{target}{result}", tool.name);
+            }
+        }
+        out
+    }
+}
+
+fn is_shell_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "exec" | "exec_command" | "command" | "run_command" | "local_shell"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalRun {
     pub ordinal: u64,
@@ -190,6 +334,13 @@ pub struct CanonicalRun {
     pub at_ms: i64,
     #[serde(default)]
     pub handoff_id: Option<String>,
+    /// The attempt stopped partway; `output` says what it had done (see [`Interruption`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<Interruption>,
+    /// The turn asked for a fresh session (a workflow step): the next one on this lineage
+    /// starts fresh too, with only what [`Lineage::pending_interruptions`] carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +496,39 @@ impl Lineage {
         })
     }
 
+    /// What a fresh-session turn of `stage_id` is handed: the attempts at it that stopped
+    /// partway since the lineage's last finished run (none once a run finished after them).
+    /// Everything else stays out, as for any fresh session.
+    pub fn pending_interruptions(&self, stage_id: Option<&str>) -> Lineage {
+        let last_finished = self
+            .runs
+            .iter()
+            .rposition(|r| r.interrupted.is_none())
+            .map_or(0, |i| i + 1);
+        Lineage {
+            workflow_id: self.workflow_id.clone(),
+            project_id: self.project_id.clone(),
+            branch_generation: self.branch_generation,
+            runs: self.runs[last_finished..]
+                .iter()
+                .filter(|r| {
+                    r.interrupted
+                        .as_ref()
+                        .is_some_and(|i| i.stage_id.as_deref() == stage_id)
+                })
+                .cloned()
+                .collect(),
+            threads: Vec::new(),
+            handoffs: Vec::new(),
+        }
+    }
+
+    /// The lineage's turns start fresh sessions (its newest run asked for one): a preview of a
+    /// switch plans the way the next such turn will.
+    pub fn uses_fresh_sessions(&self) -> bool {
+        self.runs.last().is_some_and(|r| r.fresh_session)
+    }
+
     /// Missed canonical runs for a thread (exact set difference, gaps included).
     pub fn gaps(&self, thread: &ProviderThread) -> Vec<u64> {
         self.all_ordinals()
@@ -417,11 +601,15 @@ impl Lineage {
             .runs
             .iter()
             .filter(|r| wanted.contains(&r.ordinal))
-            .map(|r| {
-                format!(
+            .map(|r| match r.interrupted {
+                Some(_) => format!(
+                    "Run {} ({} / {}), stopped before it finished:\n{}\n",
+                    r.ordinal, r.instance_id, r.model, r.output
+                ),
+                None => format!(
                     "Run {} ({} / {}):\nUser: {}\nResult: {}\n",
                     r.ordinal, r.instance_id, r.model, r.input, r.output
-                )
+                ),
             })
             .collect();
         // Drop the oldest blocks first until the digest fits.
@@ -449,7 +637,12 @@ impl Lineage {
     ) -> u64 {
         run.ordinal = self.head() + 1;
         run.input = clip(&run.input, RUN_TEXT_BUDGET);
-        run.output = clip(&run.output, RUN_TEXT_BUDGET);
+        let output_budget = if run.interrupted.is_some() {
+            INTERRUPTION_TEXT_BUDGET
+        } else {
+            RUN_TEXT_BUDGET
+        };
+        run.output = clip(&run.output, output_budget);
         let ordinal = run.ordinal;
         if let Some(native) = run.native_thread_id.clone() {
             let idx = self.threads.iter().position(|t| {
@@ -544,6 +737,8 @@ mod tests {
             checkpoint_id: Some(format!("cp-{input}")),
             at_ms: 0,
             handoff_id: None,
+            interrupted: None,
+            fresh_session: false,
         }
     }
 
@@ -717,5 +912,133 @@ mod tests {
             ..h
         };
         assert_eq!(empty.framed_prompt("x"), "x");
+    }
+
+    fn tool(
+        name: &str,
+        target: &str,
+        outcome: Option<(bool, &str)>,
+    ) -> crate::driver::ToolLogEntry {
+        crate::driver::ToolLogEntry {
+            call_id: target.into(),
+            name: name.into(),
+            target: target.into(),
+            outcome: outcome.map(|(is_error, line)| crate::driver::ToolOutcome {
+                is_error,
+                first_line: line.into(),
+            }),
+        }
+    }
+
+    fn interrupted(instance: &str, stage: &str) -> CanonicalRun {
+        let i = Interruption::new(
+            crate::driver::ErrorKind::QuotaExhausted,
+            Some(stage.into()),
+            vec!["M\tsrc/lib.rs".into()],
+            vec![tool("Bash", "cargo test", Some((false, "ok")))],
+        );
+        CanonicalRun {
+            native_thread_id: None,
+            input: String::new(),
+            output: i.describe(instance, "m"),
+            interrupted: Some(i),
+            fresh_session: true,
+            ..run(instance, "", stage)
+        }
+    }
+
+    #[test]
+    fn an_interruption_names_what_was_done_and_counts_what_it_leaves_out() {
+        let files: Vec<String> = (0..45).map(|i| format!("M\tf{i}")).collect();
+        let mut tools: Vec<_> = (0..24)
+            .map(|i| tool("Read", &format!("r{i}"), None))
+            .collect();
+        tools.push(tool("bash", "make", Some((true, "error: boom"))));
+        tools.push(tool("Edit", "", Some((false, ""))));
+        let mut i = Interruption::new(
+            crate::driver::ErrorKind::ModelUnavailable,
+            Some("implement".into()),
+            files,
+            tools,
+        );
+        i.branch = Some("feature".into());
+        i.base = Some("0123456789abcdef0123".into());
+        assert_eq!(
+            (i.reason.as_str(), i.file_count(), i.commands()),
+            ("model_unavailable", 45, 1)
+        );
+        assert_eq!((i.files_changed.len(), i.more_files), (40, 5));
+        assert_eq!((i.tools.len(), i.more_tools), (20, 6));
+        let text = i.describe("work", "opus");
+        for told in [
+            "started by work (opus)",
+            "the account could not use its model",
+            "Branch: feature",
+            "(against commit 0123456789ab):",
+            "  M\tf39\n  … and 5 more",
+            "  … 6 earlier call(s)",
+            "  - Read r6 → did not finish",
+            "  - bash make → failed: error: boom",
+            "  - Edit → done",
+        ] {
+            assert!(text.contains(told), "missing {told:?} in:\n{text}");
+        }
+
+        let bare = Interruption::new(crate::driver::ErrorKind::Unknown, None, vec![], vec![]);
+        let text = bare.describe("work", "");
+        assert!(text.contains("started by work, which stopped"), "{text}");
+        assert!(text.contains("the account stopped."), "{text}");
+        assert!(text.contains("Files changed since the request started: none found."));
+        assert!(text.contains("Tools it used: none recorded."));
+        assert!(!text.contains("Branch:"));
+    }
+
+    #[test]
+    fn a_fresh_step_is_handed_only_its_own_attempts_since_the_last_finished_run() {
+        let mut l = Lineage::new("wf");
+        l.record_run(interrupted("a", "implement"), 1, None);
+        l.record_run(run("b", "t-b", "plan"), 1, None);
+        assert!(l.pending_interruptions(Some("implement")).runs.is_empty());
+        assert!(!l.uses_fresh_sessions());
+
+        l.record_run(interrupted("b", "review-fix"), 1, None);
+        l.record_run(interrupted("b", "implement"), 1, None);
+        assert!(l.uses_fresh_sessions());
+        let pending = l.pending_interruptions(Some("implement"));
+        assert_eq!(pending.runs.len(), 1);
+        assert_eq!(pending.runs[0].ordinal, 4);
+        let handoff = pending.plan("h".into(), "c", 1, true, 0);
+        assert_eq!(handoff.strategy, HandoffStrategy::Full);
+        assert_eq!(handoff.covered_runs, vec![4]);
+        assert!(handoff
+            .summary
+            .contains("Run 4 (b / m), stopped before it finished:"));
+        assert!(handoff.summary.contains("- Bash cargo test → ok"));
+        assert!(!handoff.summary.contains("User:"));
+        assert!(l.pending_interruptions(None).runs.is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_run_keeps_more_of_its_text_than_a_finished_one() {
+        let mut l = Lineage::new("wf");
+        let long = "x".repeat(10 * 1024);
+        l.record_run(
+            CanonicalRun {
+                output: long.clone(),
+                ..interrupted("a", "s")
+            },
+            1,
+            None,
+        );
+        l.record_run(
+            CanonicalRun {
+                output: long,
+                ..run("a", "t", "s")
+            },
+            1,
+            None,
+        );
+        assert!(l.runs[0].output.len() > 5 * 1024 && l.runs[0].output.len() <= 6 * 1024 + 8);
+        assert!(l.runs[1].output.len() <= 2 * 1024 + 8);
     }
 }

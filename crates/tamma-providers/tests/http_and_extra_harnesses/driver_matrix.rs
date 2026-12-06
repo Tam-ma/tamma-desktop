@@ -213,6 +213,8 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
                 checkpoint_id: None,
                 at_ms: 1,
                 handoff_id: None,
+                interrupted: None,
+                fresh_session: false,
             },
             1,
             None,

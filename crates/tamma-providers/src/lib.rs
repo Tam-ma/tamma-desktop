@@ -41,6 +41,7 @@ pub mod approvals;
 pub mod chains;
 pub mod clock;
 mod codex_overlay;
+mod continuation;
 pub mod cost;
 pub mod credits;
 pub mod detect;

@@ -881,6 +881,12 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
+        // The endpoint serves no such model (or the account may not use it): another model or
+        // account takes the work.
+        404 => ProviderError::new(ErrorKind::ModelUnavailable, &msg),
+        400 | 422 if crate::drivers::harness::mentions_model_unavailable(&lc) => {
+            ProviderError::new(ErrorKind::ModelUnavailable, &msg)
+        }
         408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
         _ => ProviderError::new(ErrorKind::Unknown, &msg),
     };
@@ -1773,6 +1779,24 @@ mod tests {
         let h = vec![("retry-after".to_owned(), "7".to_owned())];
         assert_eq!(classify_http(401, &[], "{}").kind, ErrorKind::AuthExpired);
         assert_eq!(classify_http(403, &[], "{}").kind, ErrorKind::AuthExpired);
+        assert_eq!(
+            classify_http(
+                404,
+                &[],
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: x"}}"#
+            )
+            .kind,
+            ErrorKind::ModelUnavailable
+        );
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"error":{"code":"model_not_found","message":"The model `x` does not exist"}}"#
+            )
+            .kind,
+            ErrorKind::ModelUnavailable
+        );
         let rl = classify_http(
             429,
             &h,

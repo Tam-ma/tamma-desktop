@@ -45,12 +45,25 @@ pub enum ErrorKind {
     /// separate Antigravity account on an `agy` that shares one sign-in). Not a sign-in
     /// problem: the account is set aside, with [`ProviderError::code`] saying why.
     CannotRun,
+    /// The account cannot serve the model the turn asked for ("model is unavailable", "model
+    /// not found", HTTP 404): another model or account takes the work, and this account's
+    /// model is set aside for a while ([`crate::usage::UsageState::model_unavailable`]).
+    ModelUnavailable,
     Unknown,
 }
 
 impl ErrorKind {
     pub fn is_transient(self) -> bool {
         matches!(self, ErrorKind::RateLimited | ErrorKind::Unavailable)
+    }
+
+    /// The account stopped for a reason another account does not share: the work moves on and
+    /// continues there, even when tools already ran (the next account is told what was done).
+    pub fn hands_over_mid_work(self) -> bool {
+        matches!(
+            self,
+            ErrorKind::QuotaExhausted | ErrorKind::ModelUnavailable
+        )
     }
 }
 
@@ -1284,6 +1297,9 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
+    /// The tools the current attempt used, in order (bounded): what a next account is told
+    /// when this attempt stops partway.
+    tool_log: Arc<Mutex<Vec<ToolLogEntry>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1327,11 +1343,62 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
+/// One tool call of an attempt, as a next account is told about it: the tool, what it was
+/// aimed at (a command or a path) and how it ended. Bounded text only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLogEntry {
+    pub call_id: String,
+    pub name: String,
+    /// The command a shell tool ran, or the path a file tool used (empty when neither).
+    pub target: String,
+    /// `None` while the call had not finished when the attempt stopped.
+    pub outcome: Option<ToolOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutcome {
+    pub is_error: bool,
+    /// The first line of the tool's output (bounded).
+    pub first_line: String,
+}
+
+/// Calls kept per attempt (the newest are kept).
+pub const TOOL_LOG_MAX: usize = 64;
+const TOOL_TEXT_MAX: usize = 200;
+
+fn tool_target(input: &serde_json::Value) -> String {
+    let field = [
+        "command",
+        "cmd",
+        "file_path",
+        "path",
+        "notebook_path",
+        "pattern",
+        "url",
+    ]
+    .iter()
+    .find_map(|k| match &input[*k] {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    })
+    .unwrap_or_default();
+    let line = field.lines().next().unwrap_or_default();
+    tamma_core::redact::sanitize(line, TOOL_TEXT_MAX)
+}
+
 /// Passes every event on and keeps a copy of rate-limit reports for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
     tool_activity: Arc<AtomicBool>,
+    tool_log: Arc<Mutex<Vec<ToolLogEntry>>>,
 }
 
 impl TurnEventSink for RateLimitTap {
@@ -1354,8 +1421,39 @@ impl TurnEventSink for RateLimitTap {
                     }
                 }
             }
-            TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
+            TurnEvent::ToolCallStarted {
+                call_id,
+                name,
+                input,
+            } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if log.len() == TOOL_LOG_MAX {
+                        log.remove(0);
+                    }
+                    log.push(ToolLogEntry {
+                        call_id: call_id.clone(),
+                        name: tamma_core::redact::sanitize(name, TOOL_TEXT_MAX),
+                        target: tool_target(input),
+                        outcome: None,
+                    });
+                }
+            }
+            TurnEvent::ToolCallCompleted {
+                call_id,
+                output,
+                is_error,
+            } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+                if let Ok(mut log) = self.tool_log.lock() {
+                    if let Some(entry) = log.iter_mut().rev().find(|e| &e.call_id == call_id) {
+                        let line = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        entry.outcome = Some(ToolOutcome {
+                            is_error: *is_error,
+                            first_line: tamma_core::redact::sanitize(line.trim(), TOOL_TEXT_MAX),
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -1367,14 +1465,17 @@ impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
         let tool_activity = Arc::new(AtomicBool::new(false));
+        let tool_log = Arc::new(Mutex::new(Vec::new()));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
             tool_activity: tool_activity.clone(),
+            tool_log: tool_log.clone(),
         });
         TurnExecutionContext {
             rate_limits,
             tool_activity,
+            tool_log,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1457,9 +1558,21 @@ impl TurnExecutionContext {
             .unwrap_or_default()
     }
 
-    /// Resets per-attempt tool activity tracking before a dispatch attempt starts.
+    /// Resets per-attempt tool activity tracking (and the attempt's tool log) before a dispatch
+    /// attempt starts.
     pub fn reset_tool_activity(&self) {
         self.tool_activity.store(false, Ordering::Relaxed);
+        if let Ok(mut log) = self.tool_log.lock() {
+            log.clear();
+        }
+    }
+
+    /// Takes the tools the last attempt used, in order.
+    pub fn take_tool_log(&self) -> Vec<ToolLogEntry> {
+        self.tool_log
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     /// Returns whether any tool call event has streamed during the current attempt without
@@ -1564,6 +1677,80 @@ pub fn replay_outcome(sink: &dyn TurnEventSink, outcome: &TurnOutcome) {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn the_tool_log_keeps_each_calls_target_and_first_result_line_per_attempt() {
+        let exec = TurnExecutionContext::default();
+        let start = |id: &str, name: &str, input: serde_json::Value| {
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: id.into(),
+                name: name.into(),
+                input,
+            });
+        };
+        let done = |id: &str, output: &str, is_error: bool| {
+            exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                call_id: id.into(),
+                output: output.into(),
+                is_error,
+            });
+        };
+        start(
+            "1",
+            "Bash",
+            serde_json::json!({"command": "cargo test\n--quiet"}),
+        );
+        start(
+            "2",
+            "exec_command",
+            serde_json::json!({"cmd": ["git", "status"]}),
+        );
+        start("3", "Read", serde_json::json!({"file_path": "src/lib.rs"}));
+        done("1", "\n  test result: ok\nmore", false);
+        done("2", "fatal: not a repo", true);
+        done("unknown", "ignored", false);
+        let log = exec.take_tool_log();
+        let seen: Vec<_> = log
+            .iter()
+            .map(|t| (t.name.as_str(), t.target.as_str(), t.outcome.clone()))
+            .collect();
+        let ok = |line: &str, is_error| {
+            Some(ToolOutcome {
+                is_error,
+                first_line: line.into(),
+            })
+        };
+        assert_eq!(
+            seen,
+            vec![
+                ("Bash", "cargo test", ok("test result: ok", false)),
+                ("exec_command", "git status", ok("fatal: not a repo", true)),
+                ("Read", "src/lib.rs", None),
+            ]
+        );
+        assert!(exec.take_tool_log().is_empty());
+
+        // The newest calls are kept, and a new attempt starts with an empty log.
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        exec.reset_tool_activity();
+        assert!(exec.take_tool_log().is_empty());
+        for i in 0..=TOOL_LOG_MAX {
+            start(
+                &i.to_string(),
+                "Read",
+                serde_json::json!({"path": format!("f{i}")}),
+            );
+        }
+        let log = exec.take_tool_log();
+        assert_eq!(log.len(), TOOL_LOG_MAX);
+        assert_eq!(log[0].target, "f1");
+    }
 
     #[test]
     fn fail_closed_without_handler_and_on_timeout() {

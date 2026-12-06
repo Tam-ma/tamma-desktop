@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
-use tamma_providers::driver::ProviderError;
+use tamma_providers::driver::{
+    CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
+};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
@@ -540,11 +542,6 @@ fn empty_output_never_replays_unrestricted_tool_using_turn() {
 
 #[test]
 fn error_after_tool_activity_never_rotates_to_fallback_account() {
-    use std::sync::Arc;
-    use tamma_providers::driver::{
-        CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
-    };
-
     let rig = Rig::new();
     rig.hub
         .register(spec(json!({
@@ -590,9 +587,11 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
             input: json!({"cmd": "echo hi"}),
         });
     });
+    // An error after tools ran that says nothing about how far the turn got (not a used-up
+    // account, which hands over: see `quota_mid_work_continues_the_same_task_on_the_next_account`).
     rig.factory.account("a").fail_next_turn(ProviderError::new(
-        ErrorKind::QuotaExhausted,
-        "hit usage limit mid-turn after tool call",
+        ErrorKind::Unknown,
+        "the tool crashed mid-turn after a tool call",
     ));
 
     let r = rig
@@ -638,7 +637,291 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         prompt.contains("Never replay a prior tool-using turn"),
         "{prompt}"
     );
+    // The failed attempt is recorded: the next account is told what it did, not what it was
+    // asked (that request is not sent again here).
+    assert!(prompt.contains("stopped before it finished"), "{prompt}");
+    assert!(
+        prompt.contains("- bash echo hi → did not finish"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("Edit the file."));
+}
+
+/// A Git checkout for a turn's working folder: one committed file on branch `step-2`.
+fn checkout() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::PathBuf::from(tamma_core::paths::simplified(
+        &dir.path().canonicalize().unwrap(),
+    ));
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "step-2"]);
+    std::fs::write(root.join("lib.rs"), "fn a() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    (dir, root)
+}
+
+/// What account `a` does before it stops with `error`: edits a file, creates one, runs the tests.
+fn work_then_stop(
+    rig: &Rig,
+    root: &std::path::Path,
+    exec: &TurnExecutionContext,
+    error: ProviderError,
+) {
+    let sink = exec.sink.clone();
+    let root = root.to_owned();
+    rig.factory.account("a").during_next_call(move || {
+        std::fs::write(root.join("lib.rs"), "fn a() { b() }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "1".into(),
+            name: "Edit".into(),
+            input: json!({"file_path": root.join("lib.rs")}),
+        });
+        sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "1".into(),
+            output: String::new(),
+            is_error: false,
+        });
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "2".into(),
+            name: "Bash".into(),
+            input: json!({"command": "cargo test"}),
+        });
+        sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "2".into(),
+            output: "\ntest result: ok. 3 passed\n".into(),
+            is_error: false,
+        });
+    });
+    rig.factory.account("a").fail_next_turn(error);
+}
+
+fn coder_turn(wf: &str, root: &std::path::Path, input: &str) -> tamma_providers::hub::TurnSpec {
+    let mut s: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": wf, "project_id": "project", "role": "coder", "input": input,
+    }));
+    s.cwd = Some(root.to_owned());
+    s
+}
+
+fn handed_over(rig: &Rig, id: &str) -> (String, String) {
+    let requests = rig.factory.account(id).requests();
+    let last = requests.last().unwrap();
+    let handoff = last.handoff.as_ref().expect("a handoff");
+    (last.input.clone(), handoff.framed_prompt(&last.input))
+}
+
+/// What the account that continues is told, whatever lineage carried it.
+fn assert_told_to_continue(prompt: &str) {
+    for told in [
+        "This same request was already started by a (m)",
+        "the account ran out of usage",
+        "Continue the task from where it stopped, in the same working folder",
+        "Do not start over",
+        "Branch: step-2",
+        "M\tlib.rs",
+        "??\tb.rs",
+        "- Edit ",
+        "- Bash cargo test → test result: ok. 3 passed",
+    ] {
+        assert!(prompt.contains(told), "missing {told:?} in:\n{prompt}");
+    }
+}
+
+#[test]
+fn quota_mid_work_continues_the_same_task_on_the_next_account() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    // `b` starts only after `a`'s turn returned: the step never runs twice at once.
+    let a_turns = {
+        let rig_factory = rig.factory.clone();
+        let seen = Arc::new(Mutex::new(None));
+        let s = seen.clone();
+        rig.factory.account("b").during_next_call(move || {
+            *s.lock().unwrap() = Some(rig_factory.account("a").counters().turns)
+        });
+        seen
+    };
+
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-continue", &root, "Implement step 2."), &exec)
+        .unwrap();
+
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(r["attempts"][0]["outcome"], "failed", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    assert_eq!(*a_turns.lock().unwrap(), Some(1));
+    let (input, prompt) = handed_over(&rig, "b");
+    // The whole request again, in the same folder, with what `a` did.
+    assert!(input.ends_with("Implement step 2."), "{input}");
+    assert!(input.contains(&root.display().to_string()), "{input}");
+    assert_told_to_continue(&prompt);
+    // `a`'s edits stay where it left them.
+    assert_eq!(
+        std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+        "fn a() { b() }\n"
+    );
+    assert!(root.join("b.rs").exists());
+
+    let events = rig.events.lock().unwrap();
+    let prepared = events
+        .iter()
+        .find(|e| e.event_type == "CONTEXT_HANDOFF.PREPARE.SUCCEEDED")
+        .expect("handoff prepared");
+    let continues = &prepared.payload["continues"];
+    assert_eq!(continues["fromInstanceId"], "a", "{continues}");
+    assert_eq!(continues["reason"], "quota_exhausted", "{continues}");
+    assert_eq!(continues["branch"], "step-2", "{continues}");
+    assert_eq!(continues["filesChanged"], 2, "{continues}");
+    assert_eq!(continues["commandsRun"], 1, "{continues}");
+    assert_eq!(continues["toolCalls"], 2, "{continues}");
+}
+
+#[test]
+fn a_fresh_session_step_is_handed_only_its_own_interrupted_attempt() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    // An earlier step on the same lineage: a fresh step never sees it.
+    rig.hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-steps", "project_id": "project", "role": "coder",
+            "input": "Write the plan.",
+        })))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    let step = |input: &str| {
+        let mut s = coder_turn("wf-steps", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some("implement".into());
+        s
+    };
+
+    let r = rig
+        .hub
+        .run_turn_streaming(step("Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    let (_, prompt) = handed_over(&rig, "b");
+    assert_told_to_continue(&prompt);
+    assert!(!prompt.contains("Write the plan."), "{prompt}");
+
+    // Once the step finished, the next fresh turn of it starts with nothing carried.
+    rig.hub.run_turn(step("Implement step 3.")).unwrap();
+    let requests = rig.factory.account("b").requests();
+    assert!(requests.last().unwrap().handoff.is_none());
+}
+
+#[test]
+fn a_read_only_review_moves_on_after_reading_files() {
+    let rig = Rig::new();
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
+        }})))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let sink = exec.sink.clone();
+    rig.factory.account("a").during_next_call(move || {
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "1".into(),
+            name: "Read".into(),
+            input: json!({"file_path": "src/lib.rs"}),
+        });
+    });
+    rig.factory
+        .account("a")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({
+                "workflow_id": "wf-review", "project_id": "project", "role": "reviewer",
+                "input": "Review the diff.",
+            })),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(r["reconcile_required"], Value::Null, "{r}");
+    // A review starts fresh on the next account: nothing of the first attempt is carried.
+    let requests = rig.factory.account("b").requests();
+    assert!(requests[0].handoff.is_none());
+    assert_eq!(requests[0].input, "Review the diff.");
+}
+
+#[test]
+fn a_model_the_account_cannot_use_moves_on_and_stays_excluded() {
+    let rig = Rig::new();
+    rig.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::ModelUnavailable,
+        "There's an issue with the selected model (m). It may not exist or you may not have access to it.",
+    ));
+    let r = rig.agent_turn("wf-model");
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(
+        r["attempts"][0]["error"]["kind"], "model_unavailable",
+        "{r}"
+    );
+    // The next turns skip it instead of trying the same account and model again.
+    for wf in ["wf-model", "wf-model-2", "wf-model-3"] {
+        assert_eq!(rig.agent_turn(wf)["selected"]["instance_id"], "b");
+    }
+    assert_eq!(rig.turns("a"), 1);
+    // Until the mark runs out.
+    rig.clock
+        .advance(tamma_providers::usage::MODEL_UNAVAILABLE_FOR_MS + MIN);
+    assert_eq!(rig.agent_turn("wf-model-4")["selected"]["instance_id"], "a");
+}
+
+#[test]
+fn a_model_that_goes_away_mid_work_hands_the_task_over_too() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let gone = ProviderError::new(ErrorKind::ModelUnavailable, "model not found");
+    work_then_stop(&rig, &root, &exec, gone);
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            coder_turn("wf-model-mid", &root, "Implement step 2."),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    let (_, prompt) = handed_over(&rig, "b");
+    assert!(
+        prompt.contains("the account could not use its model"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("M\tlib.rs"), "{prompt}");
 }
 
 #[test]

@@ -173,6 +173,30 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// Text saying the account cannot serve the requested model (lowercase input): OpenCode's
+/// "Model is unavailable", Claude Code's "There's an issue with the selected model … It may not
+/// exist or you may not have access to it", an API's `model_not_found` / `not_found_error`.
+pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
+    [
+        "model is unavailable",
+        "model unavailable",
+        "model is not available",
+        "model not available",
+        "model not found",
+        "model_not_found",
+        "no such model",
+        "unknown model",
+        "invalid model",
+        "not a valid model",
+        "issue with the selected model",
+        "may not exist or you may not have access",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+        || (lc.contains("not_found_error") && lc.contains("model"))
+        || (lc.contains("the model") && lc.contains("does not exist or you do not have access"))
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
@@ -186,6 +210,8 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
+    } else if mentions_model_unavailable(&t) {
+        ErrorKind::ModelUnavailable
     } else if t.contains("usage limit")
         || t.contains("limit reached")
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
@@ -881,6 +907,30 @@ mod tests {
         assert_eq!(
             classify_text("prompt is too long").kind,
             ErrorKind::ContextOverflow
+        );
+    }
+
+    #[test]
+    fn a_model_the_account_cannot_use_is_its_own_kind() {
+        for text in [
+            // Claude Code's result text for a model the account may not use.
+            "There's an issue with the selected model (claude-x). It may not exist or you may \
+             not have access to it. Run /model to pick a different model.",
+            r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
+            "The model `gpt-x` does not exist or you do not have access to it.",
+            "Error: model not found: qwen-x",
+            "ProviderModelNotFoundError: unknown model",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::ModelUnavailable,
+                "{text}"
+            );
+        }
+        // A missing file that happens to be named after a model is not one.
+        assert_eq!(
+            classify_text("error: src/model.rs does not exist").kind,
+            ErrorKind::Unknown
         );
     }
 
