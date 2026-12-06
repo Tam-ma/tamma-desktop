@@ -267,6 +267,10 @@ struct HubState {
     /// not be deleted yet; retried on start and on every account change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// The person turned the local test server (`net.listen.local`) off: the confirmed test
+    /// command never gets one, and nothing asks or watches for a refused listen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_test_server_off: bool,
 }
 
 #[derive(Debug)]
@@ -550,6 +554,15 @@ pub struct TurnSpec {
     /// over `provider.turn.run`.
     #[serde(skip)]
     pub ephemeral: bool,
+    /// Start a fresh native session: never resume the route's session or hand it the route's
+    /// earlier turns. A workflow step's prompt carries everything the step needs, so resuming
+    /// only piles earlier steps' prompts into one context until the agent compacts it and
+    /// loses the inputs it was just given (a benchmark implementer lost its acceptance
+    /// criteria that way and searched its own transcript for them). The turn is still recorded
+    /// on the route, so a follow-up that names its session (`required_session`) resumes it.
+    /// Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub fresh_session: bool,
     /// Tool allowlist (`Some(vec![])` = no tools; `None` = unrestricted). Only accounts whose
     /// driver genuinely enforces it are routed to; with none available the turn fails closed
     /// (`provider_turn.restrictions_unenforced`).
@@ -2990,6 +3003,8 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
+    local_test_server_off: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -3103,6 +3118,7 @@ impl ProviderHub {
             tracing::warn!(error = %e.message, "ignoring the price override file");
             crate::pricing::Pricing::shipped()
         });
+        let local_test_server_off = std::sync::atomic::AtomicBool::new(state.local_test_server_off);
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -3130,6 +3146,7 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            local_test_server_off,
         };
         {
             let mut inner = hub.lock();
@@ -5985,6 +6002,45 @@ impl ProviderHub {
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
     }
 
+    /// `provider.sandbox.local_server`: whether the confirmed test command may be given a local
+    /// test server (`net.listen.local`) once the person allows it, and what one reaches on
+    /// this computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no
+    /// sandbox passed its self-test).
+    pub fn local_test_server(&self) -> Value {
+        let reach = self.sandbox().map_or("none", |sb| sb.local_server().code());
+        json!({"enabled": self.local_test_server_enabled(), "reach": reach})
+    }
+
+    /// Whether a turn whose sandbox reaches `reach` may give the confirmed test command a local
+    /// test server: the setting is on, and only where the allowance needs the person (in a
+    /// private network, bwrap, a test server already works confined).
+    fn turn_local_server(&self, reach: tamma_sandbox::LocalServerReach) -> bool {
+        self.local_test_server_enabled() && reach == tamma_sandbox::LocalServerReach::HostLoopback
+    }
+
+    fn local_test_server_enabled(&self) -> bool {
+        !self
+            .local_test_server_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.sandbox.local_server.set`: turns the local test server on or off. Off restores
+    /// the sandbox as it was before `net.listen.local`: no ticket, no card, no listen watch.
+    /// Applies from the next turn.
+    pub fn set_local_test_server(&self, enabled: bool) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let previous = inner.state.local_test_server_off;
+        inner.state.local_test_server_off = !enabled;
+        if let Err(error) = self.save(&inner) {
+            inner.state.local_test_server_off = previous;
+            return Err(error);
+        }
+        self.local_test_server_off
+            .store(!enabled, std::sync::atomic::Ordering::SeqCst);
+        drop(inner);
+        Ok(self.local_test_server())
+    }
+
     /// The daemon's startup-verified OS command sandbox, if available on this host.
     pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
         self.sandbox
@@ -6870,8 +6926,8 @@ impl ProviderHub {
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn).
-                let lineage = if !is_review(&spec) {
+                // authors (any reviewer-role turn). So does a turn that asks for one.
+                let lineage = if !is_review(&spec) && !spec.fresh_session {
                     match inner
                         .state
                         .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
@@ -7046,12 +7102,14 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
+                                let local_server = self.turn_local_server(sb.local_server());
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
                                         policy,
                                         read_only,
                                         receipt,
+                                        local_server,
                                     },
                                 );
                             }
@@ -9429,6 +9487,20 @@ mod account_reuse_tests {
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
         hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    #[test]
+    fn a_turn_gets_a_local_test_server_only_with_the_setting_on_and_a_shared_network() {
+        use tamma_sandbox::LocalServerReach::{HostLoopback, Private, Unsupported};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        assert!(hub.turn_local_server(HostLoopback));
+        assert!(!hub.turn_local_server(Private) && !hub.turn_local_server(Unsupported));
+        // The off switch: no turn is prepared with the files, so nothing changes from today.
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.turn_local_server(HostLoopback));
+        hub.set_local_test_server(true).unwrap();
+        assert!(hub.turn_local_server(HostLoopback));
     }
 
     #[test]

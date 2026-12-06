@@ -156,8 +156,18 @@ impl ValidationReport {
 /// bytes a token. The request, the person's answers and check output come on top, each fenced.
 /// That keeps the worst case within about two thirds of a 128k-token context, the smallest
 /// Tamma plans for, with room for the code the implementer reads. The largest benchmark plan so
-/// far was 21 KB. This is Tamma's prompt budget, not a wire-contract rule, so [`validate_body`]
-/// does not apply it; [`with_prompt_budget`] does.
+/// far was 21 KB.
+///
+/// A coding run's step (`devruns::stages::prompt`) gets the same requirements, plan and test
+/// spec, the design brief and the review it answers (32 KiB each, `Workflows::work_inputs`):
+/// 220 KiB, within the implementer's figure. The two steps that review the change add its diff
+/// (48 KiB, `devruns::driver::MAX_DIFF`): 268 KiB, about 70k–90k tokens. The run's notes and
+/// documents (20,000 characters each) and Tamma's own test and lint output come on top. Every
+/// step starts a fresh session (`ports::step_turn_spec`), so its prompt is all it starts with:
+/// it is never piled onto earlier steps' prompts and compacted away.
+///
+/// This is Tamma's prompt budget, not a wire-contract rule, so [`validate_body`] does not apply
+/// it; [`with_prompt_budget`] does.
 pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
 
 /// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too

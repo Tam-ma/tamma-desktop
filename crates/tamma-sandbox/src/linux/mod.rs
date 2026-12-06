@@ -18,6 +18,11 @@
 //!
 //! Network: neither level can let only the run's loopback ports through yet (that needs the
 //! run-port proxy forwarded into the namespace), so a policy with ports or a proxy is refused.
+//! A local test server needs no allowance at the full level: the network namespace has its own
+//! `lo`, where a server and its client meet and which nothing outside reaches
+//! ([`LocalServerReach::Private`]), so a policy asking for one
+//! ([`crate::Network::local_server`]) is refused. The reduced level blocks every `socket()` and
+//! has no namespace to keep a server private, so it can't give one either.
 
 pub mod confine;
 mod enforce;
@@ -31,7 +36,7 @@ use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{path_has_text_prefix, Deny, Policy};
 use confine::{ConfineConfig, Namespaces};
 
@@ -141,6 +146,13 @@ impl Backend for LinuxBwrap {
         match self.level {
             Level::Full => BackendKind::LinuxBwrap,
             Level::Reduced => BackendKind::LinuxLandlock,
+        }
+    }
+
+    fn local_server(&self) -> LocalServerReach {
+        match self.level {
+            Level::Full => LocalServerReach::Private,
+            Level::Reduced => LocalServerReach::Unsupported,
         }
     }
 
