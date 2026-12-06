@@ -1,4 +1,5 @@
 //! The resource compiler consumes these records verbatim for both Windows binaries.
+#![allow(clippy::disallowed_types)]
 include!("../../../../build-support/resource_script.rs");
 
 #[test]

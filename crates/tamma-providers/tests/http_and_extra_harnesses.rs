@@ -1,6 +1,7 @@
 //! Wave 13C: direct HTTP streaming API adapters against real loopback HTTP servers (no external
 //! network), and mock-peer protocol tests for the OpenCode, Pi, Cursor CLI and Gemini CLI
 //! adapters (in-process peers; no harness binaries required, so these run on every OS).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -1288,6 +1289,40 @@ fn opencode_errors_are_classified() {
         sink.events().last(),
         Some(TurnEvent::TurnFailed(_))
     ));
+}
+
+/// Each finished step reports the turn's running total, so a turn that fails after its steps
+/// still has their tokens to record.
+#[test]
+fn opencode_reports_each_steps_running_total_before_a_failure() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 5, "output": 1}}}),
+        );
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 4, "output": 2}}}),
+        );
+        p.emit(json!({"type": "error", "sessionID": "ses_1", "error": {"name": "APIError", "data": {"message": "Rate limit exceeded (429)"}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    let totals: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(5, 1), (9, 3)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (9, 3));
 }
 
 // --- Pi --------------------------------------------------------------------------------------

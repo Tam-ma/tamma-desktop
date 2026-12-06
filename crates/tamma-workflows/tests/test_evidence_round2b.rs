@@ -1,4 +1,5 @@
 //! Red and its reviewer distinguish newly failing tests from failures already on the branch.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
 use tamma_workflows::{

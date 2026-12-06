@@ -1,4 +1,5 @@
 //! Validation failures leave no schedule, work item, or approval behind.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

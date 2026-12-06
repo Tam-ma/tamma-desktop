@@ -1,6 +1,7 @@
 //! A person's answer to a saved wait, driven in the same call, leaves a command receipt that
 //! reports what driving did: a retry of the same command sees that outcome, not the snapshot
 //! taken before driving.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

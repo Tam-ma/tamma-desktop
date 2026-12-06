@@ -1,4 +1,5 @@
 //! A partial provider reply must never be recorded as a completed mutation.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{stacked_repo, Fixed, Fx};

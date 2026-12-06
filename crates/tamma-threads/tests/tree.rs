@@ -1,6 +1,7 @@
 //! D9-1 / D9-2: the durable tree, local delegation, message modes, failover handoff,
 //! restart recovery, merge-back, cancellation and review panels — against the real D3 hub
 //! (scripted drivers), a real Git workspace and a real `tamma-store`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -2,6 +2,7 @@
 //! daemon start from the folder's unattended origin. It keeps working after the folder is
 //! sealed (the first turn has started and the kit's marker is gone), also across a restart,
 //! and a normal folder never gets it.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

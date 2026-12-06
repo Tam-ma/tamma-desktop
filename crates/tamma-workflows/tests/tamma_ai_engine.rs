@@ -1,5 +1,6 @@
 //! `TAMMA_AI.RUN.ENGINE`: one event per Tamma AI run naming the engine it started on, with ids
 //! and engine names only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

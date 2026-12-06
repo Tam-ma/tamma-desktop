@@ -13,6 +13,7 @@
 //! * [`tui`] — interactive ratatui TUI and the headless service client.
 //! * [`unattended`] — setting up a marked data folder without Tamma Desktop.
 //! * [`exit`] — exit codes and structured errors.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod cli;
 pub mod commands;

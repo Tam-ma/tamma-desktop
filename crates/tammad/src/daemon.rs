@@ -60,6 +60,10 @@ pub struct DaemonConfig {
     /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Record Tamma's own acts (every program it starts) in the store. The recorder is one per
+    /// process, so a test binary that starts many daemons leaves it off ([`DaemonConfig::new`])
+    /// and a test about own acts turns it on.
+    pub record_own_acts: bool,
     /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
     /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
     pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
@@ -272,6 +276,7 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
+            record_own_acts: !test_harness,
             decision_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
@@ -474,12 +479,28 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .await
             .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))??
     };
+    // From here on, every program Tamma starts is an act event in the store. A start that fails
+    // early drops the guard, which writes out what was recorded; a late one closes it before the
+    // store shuts down (`cleanup_failed_start`).
+    let mut act_sink = config
+        .record_own_acts
+        .then(|| crate::act_sink::install(store.clone()));
     let reconcile = store.reconcile_report();
     if reconcile.orphans_removed + reconcile.temp_files_removed > 0
         || !reconcile.required_missing.is_empty()
     {
         tracing::warn!(?reconcile, "blob store reconciled at startup");
     }
+
+    // Store B right after A: its own folder, connections and lock, never ATTACHed to A. When it
+    // cannot open the daemon still runs; B writes answer Unavailable and health warns.
+    let context = {
+        let dir = root.context_dir();
+        open_context(move || {
+            tamma_context::ContextHandle::open(&dir, tamma_context::ContextConfig::default())
+        })
+        .await
+    };
 
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
@@ -503,6 +524,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    server_state.context = Some(Arc::new(context));
     // H6 secret scan: keyed HMACs of this computer's secrets and identity. The keychain entry
     // is read on a background thread (the macOS keychain waits for its start-up check).
     let net_digests = open_net_digests(&config, &user_session_secret);
@@ -801,7 +823,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let listener = match Listener::bind(&root) {
         Ok(l) => l,
         Err(e) => {
-            cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+            cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
             return Err(StartError::Bind(e));
         }
     };
@@ -815,7 +837,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     };
     if let Err(e) = lock.publish(&info) {
         listener.cleanup();
-        cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+        cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
         return Err(StartError::Publish(e));
     }
     // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
@@ -858,7 +880,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // Before the first connection is served, so `daemon.status` always knows.
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
-    let task = tokio::spawn(serve(state, listener, lock, config));
+    let task = tokio::spawn(serve(state, listener, lock, act_sink, config));
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,
@@ -873,11 +895,23 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     })
 }
 
+/// Opens store B off the async threads. B never blocks A: even a panic while opening it leaves
+/// the daemon starting, with B unavailable and the reason in health.
+async fn open_context(
+    open: impl FnOnce() -> tamma_context::ContextHandle + Send + 'static,
+) -> tamma_context::ContextHandle {
+    tokio::task::spawn_blocking(open).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "opening the context store panicked; the daemon runs without it");
+        tamma_context::ContextHandle::unavailable(format!("opening the context store failed: {e}"))
+    })
+}
+
 /// Flushes and closes subsystems opened before a late `Listener::bind` or `lock.publish` error,
 /// mirroring `serve()`'s shutdown sequence so turns started during recovery are cancelled too.
 async fn cleanup_failed_start(
     state: Arc<ServerState>,
     shutdown: &CancellationToken,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
     drain_timeout: Duration,
 ) {
     shutdown.cancel();
@@ -905,8 +939,24 @@ async fn cleanup_failed_start(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
+    }
+    close_act_sink(act_sink).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+}
+
+/// Writes out every act recorded so far, coalesced counts included, and closes the sink: called
+/// before the store shuts down, so nothing still queued is lost to a closed store.
+async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
+    let closed = tokio::task::spawn_blocking(move || act_sink.map(|g| g.close())).await;
+    if let Ok(Some(Err(lost))) = closed {
+        tracing::warn!(
+            lost,
+            "act events still queued when the store closed were lost"
+        );
+    }
 }
 
 /// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
@@ -1754,6 +1804,7 @@ fn start_watchdog(state: Arc<ServerState>, period: Option<Duration>, shutdown: C
                         let inputs = crate::telemetry::HealthInputs {
                             store: &state.store,
                             native: state.native.as_deref(),
+                            context: state.context.as_deref(),
                         };
                         state.health.watchdog_tick(&inputs);
                     })
@@ -1783,6 +1834,7 @@ async fn serve(
     state: Arc<ServerState>,
     mut listener: Listener,
     lock: InstanceLock,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
     config: DaemonConfig,
 ) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
@@ -1852,6 +1904,10 @@ async fn serve(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
+    }
+    close_act_sink(act_sink).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();
