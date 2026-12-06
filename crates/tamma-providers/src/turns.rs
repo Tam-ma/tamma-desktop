@@ -267,7 +267,54 @@ struct PendingApproval {
     /// the card words it as that action, not an ordinary command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox_off: bool,
+    /// The card asks to let the confirmed test command run a local test server for the rest
+    /// of the run (`net.listen.local`): the answer is recorded for the run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    local_server: bool,
+    /// An allowed answer gives this run of the confirmed test command its local test server
+    /// ticket (the run already allowed one, or this card asks for it).
+    #[serde(skip)]
+    local_server_ticket: bool,
 }
+
+/// Each run's answer to "run a local test server" (`net.listen.local`), by workflow id. The
+/// answer holds for the rest of the run. Kept in memory: after a restart Tamma asks again.
+#[derive(Debug, Default)]
+pub(crate) struct LocalServerAnswers(Mutex<HashMap<String, bool>>);
+
+impl LocalServerAnswers {
+    fn get(&self, workflow_id: &str) -> Option<bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(workflow_id)
+            .copied()
+    }
+
+    fn set(&self, workflow_id: &str, allowed: bool) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(workflow_id.to_owned(), allowed);
+    }
+}
+
+/// What a request does about a local test server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalServerStep {
+    /// Nothing: not the confirmed test command, no allowance possible in this turn, the run
+    /// said no, or no listen was refused yet.
+    None,
+    /// The run allowed one: an allowed request gets a ticket.
+    Ticket,
+    /// A listen was refused and the run has no answer yet: ask, unless the dial allows it.
+    Ask,
+}
+
+/// What the agent hears when the person said no to a local test server.
+pub const LOCAL_SERVER_DENIED: &str = "The person did not allow a local test server for this \
+run. Run the confirmed test command again: it runs without one (tests that need a server will \
+fail), and Tamma won't ask again in this run. Don't write a shim or another workaround.";
 
 struct Steer {
     id: String,
@@ -366,6 +413,8 @@ struct LiveTurn {
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
     approvals_listener: ApprovalsListenerSlot,
+    /// The registry's per-run local test server answers.
+    local_servers: Arc<LocalServerAnswers>,
 }
 
 fn now_ms() -> i64 {
@@ -498,6 +547,27 @@ impl LiveTurn {
         }
     }
 
+    /// Whether `req` goes with a local test server: only the confirmed test command, in a turn
+    /// whose sandbox can give one (the setting is on, macOS), after a refused listen or once
+    /// the run allowed it.
+    fn local_server_step(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+    ) -> LocalServerStep {
+        if !self.sandbox.local_server_armed()
+            || !policy.confirmed_test_only(self.cwd.as_deref(), req)
+        {
+            return LocalServerStep::None;
+        }
+        match self.local_servers.get(&self.workflow_id) {
+            Some(true) => LocalServerStep::Ticket,
+            Some(false) => LocalServerStep::None,
+            None if self.sandbox.listen_refused_seen() => LocalServerStep::Ask,
+            None => LocalServerStep::None,
+        }
+    }
+
     /// The event sink and handler may arrive in either order. Evaluate once outside the
     /// registry lock. Recheck local policy before dispatch in case a path has changed.
     fn approval(
@@ -535,8 +605,21 @@ impl LiveTurn {
             (slot.review.clone(), policy)
         };
         let refused = policy.refused(self.cwd.as_deref(), req);
+        let (local_level, local_label) = crate::approvals::local_server_action();
+        let mut local = if refused {
+            LocalServerStep::None
+        } else {
+            self.local_server_step(&policy, req)
+        };
+        if local == LocalServerStep::Ask && local_level <= self.policy.dial {
+            // The dial allows it without a person: the run has its answer.
+            self.local_servers.set(&self.workflow_id, true);
+            local = LocalServerStep::Ticket;
+        }
         let baseline = if timeout.is_none() || refused {
             Disposition::Refuse
+        } else if local == LocalServerStep::Ask {
+            Disposition::Ask
         } else if policy.allows(self.cwd.as_deref(), req) {
             Disposition::Run
         } else {
@@ -577,10 +660,19 @@ impl LiveTurn {
                         .max_by_key(|e| e.level.unwrap_or(ALWAYS_HUMAN))
                 })
                 .unwrap_or(&decision_req.action.primary);
-            let meta = DecisionMeta {
-                action_id: winning.action_id.clone(),
-                action_label: winning.label.clone(),
-                level: winning.level.unwrap_or(ALWAYS_HUMAN),
+            let meta = if local == LocalServerStep::Ask {
+                // A person answering this card answers `net.listen.local`.
+                DecisionMeta {
+                    action_id: crate::approvals::LOCAL_SERVER_ACTION.to_owned(),
+                    action_label: local_label.clone(),
+                    level: local_level,
+                }
+            } else {
+                DecisionMeta {
+                    action_id: winning.action_id.clone(),
+                    action_label: winning.label.clone(),
+                    level: winning.level.unwrap_or(ALWAYS_HUMAN),
+                }
             };
 
             let mut jev_decision_audit: Option<AuditEvent> = None;
@@ -670,11 +762,19 @@ impl LiveTurn {
             Vec::new()
         };
         let sandbox_off = crate::approvals::disables_sandbox(req);
+        let local_server_card = disposition == Disposition::Ask && local == LocalServerStep::Ask;
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
         }
         if disposition == Disposition::Run {
+            if local == LocalServerStep::Ticket
+                && !self.sandbox.mint_local_server_ticket(&req.request_id)
+            {
+                tracing::warn!(
+                    "could not write a local test server ticket; the command runs without one"
+                );
+            }
             return disposition;
         }
         let Some(slot) = state.reviews.get_mut(&req.request_id) else {
@@ -705,6 +805,8 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
+                        local_server: local_server_card,
+                        local_server_ticket: local != LocalServerStep::None,
                     },
                     tx,
                 ),
@@ -725,6 +827,9 @@ impl LiveTurn {
             }
             if sandbox_off {
                 event["sandbox_off"] = json!(true);
+            }
+            if local_server_card {
+                event["local_server"] = json!(true);
             }
             self.push(event);
         }
@@ -1137,6 +1242,8 @@ pub struct ActiveTurnRegistry {
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
     approvals_listener: ApprovalsListenerSlot,
+    /// Each run's answer to "run a local test server", shared with its turns.
+    local_servers: Arc<LocalServerAnswers>,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -1157,6 +1264,7 @@ impl ActiveTurnRegistry {
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
+            local_servers: Arc::default(),
         }
     }
 
@@ -1498,6 +1606,7 @@ impl ActiveTurnRegistry {
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
             approvals_listener: self.approvals_listener.clone(),
+            local_servers: self.local_servers.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),
@@ -1734,6 +1843,7 @@ impl ActiveTurnRegistry {
         choice: ApprovalChoice,
         decision: ApprovalDecision,
     ) -> Result<Value, HubError> {
+        let mut decision = decision;
         let (tx, meta) = {
             let mut st = turn.lock();
             let meta = st
@@ -1749,6 +1859,22 @@ impl ActiveTurnRegistry {
                     if let Some(confirmed) = approval.confirmed_checks {
                         st.confirmed_checks = Some(confirmed);
                     }
+                }
+                // "Run a local test server": the answer holds for the rest of the run.
+                if approval.local_server {
+                    let allowed = matches!(choice, ApprovalChoice::AllowOnce);
+                    turn.local_servers.set(&turn.workflow_id, allowed);
+                    if let ApprovalDecision::Deny { reason } = &mut decision {
+                        *reason = format!("{LOCAL_SERVER_DENIED} ({reason})");
+                    }
+                }
+                if approval.local_server_ticket
+                    && matches!(choice, ApprovalChoice::AllowOnce)
+                    && !turn.sandbox.mint_local_server_ticket(request_id)
+                {
+                    tracing::warn!(
+                        "could not write a local test server ticket; the command runs without one"
+                    );
                 }
                 tx
             });
@@ -2749,6 +2875,154 @@ mod tests {
             by_request("edit-out").audit.outcome,
             DecisionOutcome::Escalate
         );
+    }
+
+    /// `net.listen.local`: a turn whose sandbox can give a local test server asks once per run,
+    /// only for the confirmed test command, and only after the sandbox refused a listen. The
+    /// answer holds for the run; a refusal tells the agent why. No other command gets a ticket.
+    #[test]
+    fn a_refused_listen_asks_once_per_run_and_only_for_the_confirmed_test_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            json!({"scripts": {"test": "node --test"}}).to_string(),
+        )
+        .unwrap();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+        let weak = Arc::downgrade(&registry);
+        let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let answer = Arc::new(Mutex::new(ApprovalChoice::AllowOnce));
+        let (seen, choice) = (cards.clone(), answer.clone());
+        let notify: TurnNotifier = Arc::new(move |id, event| {
+            if kind_of(&event.event) == "approval_requested" {
+                seen.lock().unwrap().push(event.event.clone());
+                let request = event.event["request_id"].as_str().unwrap().to_owned();
+                let c = *choice.lock().unwrap();
+                weak.upgrade()
+                    .unwrap()
+                    .respond(id, &request, c, None)
+                    .unwrap();
+            }
+        });
+        let start = |workflow: &str, dial: u8| {
+            let mut spec = serde_json::from_value::<TurnStartSpec>(
+                json!({"workflow_id": workflow, "role": "implementer", "input": "fix"}),
+            )
+            .unwrap()
+            .turn_spec();
+            spec.cwd = Some(root.clone());
+            spec.approval_policy = crate::approvals::ReadPolicy {
+                dial,
+                worktree_edits: true,
+                commands: vec![vec!["npm".into(), "test".into()]],
+                ..Default::default()
+            };
+            let (turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec,
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                    None,
+                    Some(notify.clone()),
+                )
+                .unwrap();
+            let files = crate::sandbox::LocalServerFiles {
+                tickets_dir: root.join(format!("{workflow}-tickets")),
+                refused_marker: root.join(format!("{workflow}-refused")),
+            };
+            std::fs::create_dir(&files.tickets_dir).unwrap();
+            exec.sandbox_controller().arm_for_tests(files.clone());
+            (turn, exec, files)
+        };
+        // Decides `command`; returns (allowed, the ticket it carries, cards so far).
+        let run = |exec: &TurnExecutionContext, id: &str, command: &str| {
+            let req = bash(id, command);
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            let d = exec.decide(&req);
+            let ticket = exec
+                .sandbox_controller()
+                .take_local_server_ticket(id, d.is_allow());
+            (d, ticket, cards.lock().unwrap().len())
+        };
+
+        let (turn, exec, files) = start("wf-deny", 75);
+        // Before any refused listen: the test command runs as before, without a ticket.
+        let (d, ticket, n) = run(&exec, "t0", "npm test");
+        assert!(d.is_allow());
+        assert_eq!((ticket, n), (None, 0));
+        std::fs::write(&files.refused_marker, b"1").unwrap();
+        // A command other than the confirmed test command never goes with a server.
+        for (i, other) in [
+            "npm test && node server.js",
+            "PORT=1 npm test",
+            "node server.js",
+            "npm test | tee log",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, ticket, _) = run(&exec, &format!("o{i}"), other);
+            assert_eq!(ticket, None, "{other}");
+        }
+        assert!(
+            cards
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("local_server").is_none()),
+            "{:?}",
+            cards.lock().unwrap()
+        );
+        let before = cards.lock().unwrap().len();
+        // The confirmed test command asks, with the local server card. The person says no.
+        *answer.lock().unwrap() = ApprovalChoice::Deny;
+        let (d, ticket, n) = run(&exec, "t1", "npm test");
+        assert_eq!(n, before + 1);
+        assert_eq!(cards.lock().unwrap()[before]["local_server"], json!(true));
+        let ApprovalDecision::Deny { reason } = d else {
+            panic!("the person said no");
+        };
+        assert!(reason.starts_with(LOCAL_SERVER_DENIED), "{reason}");
+        assert_eq!(ticket, None);
+        // The answer holds for the run: no more cards, the tests run without a server.
+        let (d, ticket, n) = run(&exec, "t2", "npm test");
+        assert!(d.is_allow());
+        assert_eq!((ticket, n), (None, before + 1));
+        assert_eq!(turn.local_servers.get("wf-deny"), Some(false));
+
+        // Another run: the person allows it; that run and every later one carry a ticket.
+        *answer.lock().unwrap() = ApprovalChoice::AllowOnce;
+        let (_turn2, exec2, files2) = start("wf-allow", 75);
+        std::fs::write(&files2.refused_marker, b"1").unwrap();
+        let before = cards.lock().unwrap().len();
+        let (d, ticket, n) = run(&exec2, "a1", "npm test");
+        assert!(d.is_allow());
+        assert_eq!(n, before + 1);
+        assert_eq!(cards.lock().unwrap()[before]["local_server"], json!(true));
+        let ticket = ticket.expect("an allowed card gives this run its ticket");
+        assert!(files2.tickets_dir.join(&ticket).is_file());
+        let (d, again, n) = run(&exec2, "a2", "npm run test");
+        assert!(d.is_allow());
+        assert_eq!(n, before + 1, "asked once per run");
+        assert!(
+            again.is_some_and(|t| t != ticket),
+            "a new ticket for every run of the command"
+        );
+        let (_, other, _) = run(&exec2, "a3", "npm test; node server.js");
+        assert_eq!(other, None);
+
+        // At a dial that covers `net.listen.local`, nobody is asked.
+        let (_turn3, exec3, files3) = start("wf-dial", 90);
+        std::fs::write(&files3.refused_marker, b"1").unwrap();
+        let before = cards.lock().unwrap().len();
+        let (d, ticket, n) = run(&exec3, "d1", "npm test");
+        assert!(d.is_allow());
+        assert!(ticket.is_some());
+        assert_eq!(n, before);
     }
 
     /// #244: a project check whose script changed since the pin asks, and the card shows the

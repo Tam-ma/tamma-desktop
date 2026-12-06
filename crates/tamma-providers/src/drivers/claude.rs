@@ -449,6 +449,31 @@ fn rate_limit_window(kind: &str) -> String {
     }
 }
 
+/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
+/// (`net.listen.local`) runs with the ticket in front of it; any other request is unchanged.
+/// A refused request's ticket is destroyed.
+fn with_ticket(
+    req: &ApprovalRequest,
+    exec: &TurnExecutionContext,
+    allowed: bool,
+) -> ApprovalRequest {
+    let mut req = req.clone();
+    let ticket = exec
+        .sandbox_controller()
+        .take_local_server_ticket(&req.request_id, allowed);
+    if let (Some(ticket), Some(command)) = (
+        ticket,
+        req.input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ) {
+        req.input["command"] =
+            Value::String(crate::sandbox::with_local_server_ticket(&command, &ticket));
+    }
+    req
+}
+
 /// Claude Code's native bidirectional `stream-json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
@@ -984,6 +1009,7 @@ fn drive_inner(
                         }
                     }
                     let decision = crate::approvals::narrow_session_grant(&req, decision);
+                    let req = with_ticket(&req, exec, decision.is_allow());
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -1648,6 +1674,7 @@ impl ProviderDriver for ClaudeDriver {
                     &prepared.policy,
                     &prepared.read_only,
                     mcp_bypass.clone(),
+                    prepared.local_server,
                 ) {
                     Ok(guard) => {
                         if let Some(bypass) = mcp_bypass {
@@ -1712,6 +1739,12 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
+        if let (Some(_), Some(files)) = (
+            _active_sandbox.as_ref(),
+            launcher_guard.as_ref().and_then(|g| g.local_server()),
+        ) {
+            exec.sandbox_controller().arm_local_server(files.clone());
+        }
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),

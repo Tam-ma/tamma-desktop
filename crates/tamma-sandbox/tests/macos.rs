@@ -596,3 +596,101 @@ fn working_directory_and_explicit_environment_reach_the_command() {
         b"from caller"
     );
 }
+
+/// A Node-free local test server: `listen(0)` on `host`, then a client connects to it on
+/// 127.0.0.1. Prints `served` when the round trip worked.
+const SERVE: &str = r#"
+import socket, sys
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET)
+s.bind((sys.argv[1], 0))
+s.listen(1)
+c = socket.create_connection(("127.0.0.1" if ":" not in sys.argv[1] else "::1", s.getsockname()[1]), timeout=2)
+a, _ = s.accept()
+c.sendall(b"ok")
+print("served" if a.recv(2) == b"ok" else "garbled")
+"#;
+
+fn python() -> &'static str {
+    "/usr/bin/python3"
+}
+
+fn serve(sb: &Sandbox, p: &Policy, host: &str) -> (i32, String, String) {
+    std::fs::write(p.run_root().join("serve.py"), SERVE).unwrap();
+    sh(sb, p, &format!("{} serve.py {host}", python()))
+}
+
+#[test]
+fn a_local_test_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    assert_eq!(
+        sb.local_server(),
+        tamma_sandbox::LocalServerReach::HostLoopback
+    );
+    let p = policy(&f).local_test_server().build().unwrap();
+    for host in ["127.0.0.1", "0.0.0.0", "::"] {
+        let (code, out, err) = serve(&sb, &p, host);
+        assert_eq!((code, out.trim()), (0, "served"), "{host}: {err}");
+    }
+}
+
+#[test]
+fn without_the_allowance_a_command_cannot_listen() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = serve(&sb, &p, "127.0.0.1");
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("Operation not permitted"), "{err}");
+}
+
+#[test]
+fn the_sentinel_still_holds_for_a_command_without_the_allowance() {
+    // A listener outside the sandbox, like the sentinel: the allowance reaches it, a command
+    // without it doesn't (and the per-spawn probe checked that before the command started).
+    let f = fixture();
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let plain = policy(&f).build().unwrap();
+    let nc = format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");
+    assert_ne!(sh(&sb, &plain, &nc).0, 0);
+    let open = policy(&f).local_test_server().build().unwrap();
+    // The stated exposure: the test command can reach other services on this machine's
+    // loopback while the allowance holds.
+    assert_eq!(sh(&sb, &open, &nc).0, 0);
+    // Still no network beyond this computer, and still no UDP.
+    assert_ne!(sh(&sb, &open, "/usr/bin/nc -z -G 2 192.0.2.1 80").0, 0);
+    let udp = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"127.0.0.1\", {port}))'",
+        python()
+    );
+    assert_ne!(sh(&sb, &open, &udp).0, 0);
+}
+
+#[test]
+fn a_local_test_server_keeps_the_file_limits_and_creates_no_links() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_test_server().build().unwrap();
+    let (code, _, _) = sh(&sb, &p, "echo hi > made.txt && mkdir sub && echo x > sub/y");
+    assert_eq!(code, 0);
+    assert!(f.run.join("sub/y").is_file());
+    let (code, _, err) = sh(&sb, &p, "ln -s /etc/passwd link");
+    assert_ne!(code, 0, "{err}");
+    assert!(std::fs::symlink_metadata(f.run.join("link")).is_err());
+    let (code, _, _) = sh(
+        &sb,
+        &p,
+        &format!("{} -c 'import os; os.symlink(\"/etc\", \"l2\")'", python()),
+    );
+    assert_ne!(code, 0);
+    // Secrets, state and other projects stay unreadable.
+    let ssh = f.home.join(".ssh/id_test");
+    assert_ne!(sh(&sb, &p, &format!("cat '{}'", ssh.display())).0, 0);
+    let other = f.outside.join("notes.txt");
+    assert_ne!(sh(&sb, &p, &format!("cat '{}'", other.display())).0, 0);
+    // A command without the allowance still creates links in its run folder as before.
+    let plain = policy(&f).build().unwrap();
+    assert_eq!(sh(&sb, &plain, "ln -s hello.txt plain-link").0, 0);
+}

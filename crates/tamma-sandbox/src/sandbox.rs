@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdout, Output, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Policy, Purpose, RunPaths};
 use crate::probe::{self, Mode, ProbeArgs};
 
@@ -153,6 +153,11 @@ impl Sandbox {
         self.backend.kind()
     }
 
+    /// What a local test server reaches under this sandbox's backend.
+    pub fn local_server(&self) -> LocalServerReach {
+        self.backend.local_server()
+    }
+
     /// A command that runs `program args` confined by `policy`. `program` must be absolute.
     pub fn command<I, S>(
         &self,
@@ -175,6 +180,10 @@ impl Sandbox {
     fn prepare(&self, policy: &Policy, mode: Mode) -> Result<SandboxedCommand, Unavailable> {
         if policy.state_root() != self.state_root {
             return Err(Unavailable::PolicyInvalid);
+        }
+        let reach = self.backend.local_server();
+        if policy.network().local_server && reach == LocalServerReach::Unsupported {
+            return Err(Unavailable::PolicyNotExpressible);
         }
         let nonce = nonce()?;
         let write_canary = self.dir.join(format!("write-{nonce}"));
@@ -200,6 +209,9 @@ impl Sandbox {
             canary: self.canary.clone(),
             write_canary,
             sentinel_port,
+            // Only where the allowance really opens this computer's loopback; in a private
+            // network (bwrap) the sentinel must stay out of reach as for any other command.
+            loopback_open: policy.network().local_server && reach == LocalServerReach::HostLoopback,
             backend_args: Vec::new(),
             mode,
         };
@@ -832,6 +844,35 @@ mod tests {
         std::fs::create_dir(&sb.canary).unwrap();
         assert_eq!(prepare(&f.policy).unwrap_err(), Unavailable::StateDir);
         assert!(sb.canary.is_dir());
+    }
+
+    #[test]
+    fn a_backend_without_a_local_server_refuses_one() {
+        let f = fixture();
+        let sb = sandbox(&f, "exit 0".into(), Duration::from_secs(5));
+        assert_eq!(sb.local_server(), LocalServerReach::Unsupported);
+        let state = f.policy.state_root().to_path_buf();
+        let p = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: f.policy.run_root().to_path_buf(),
+                scratch: f.policy.scratch().to_path_buf(),
+                home: f.root.clone(),
+                state_root: state,
+            },
+        )
+        .without_home_toolchains()
+        .local_test_server()
+        .build()
+        .unwrap();
+        assert_eq!(
+            sb.command(&p, Path::new("/bin/true"), [""; 0]).unwrap_err(),
+            Unavailable::PolicyNotExpressible
+        );
+        // The same folders without the allowance prepare as before.
+        assert!(sb
+            .command(&f.policy, Path::new("/bin/true"), [""; 0])
+            .is_ok());
     }
 
     #[test]

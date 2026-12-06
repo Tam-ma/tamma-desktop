@@ -15,12 +15,19 @@
 //!   evaluation); no keychain service, no DNS (`mDNSResponder`), no other IPC;
 //! - outbound TCP only to `localhost` on the policy's allowed ports. No listening, no UDP,
 //!   no pseudo-terminals, no POSIX semaphores; `sysctl` reads from a short list.
+//!
+//! A policy with a local test server ([`crate::Network::local_server`]) also gets TCP bind and
+//! inbound on any port and TCP outbound to any `localhost` port, and may not create symbolic
+//! links. Measured on macOS: `(local ip "localhost:0")` does not compile and port ranges
+//! don't either, and a bind to port 0 is checked as port 0, so no port list covers the port
+//! the kernel picks for `listen(0)`. `(local ... "localhost:N")` checks only the port, so a
+//! bind to `0.0.0.0` or the LAN address passes too.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Deny, Policy};
 
 /// The only `sandbox-exec` used: never one found through `PATH` or a project.
@@ -54,6 +61,10 @@ impl Seatbelt {
 impl Backend for Seatbelt {
     fn kind(&self) -> BackendKind {
         BackendKind::Seatbelt
+    }
+
+    fn local_server(&self) -> LocalServerReach {
+        LocalServerReach::HostLoopback
     }
 
     fn check_available(&self) -> Result<(), Unavailable> {
@@ -242,6 +253,16 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         }
         p.push_str(")\n");
     }
+    if policy.network().local_server {
+        // A local test server: bind and accept on any port (the kernel picks it), connect to
+        // any port on this computer's loopback. TCP only.
+        p.push_str("(allow network-bind network-inbound (local tcp \"localhost:*\"))\n");
+        p.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
+        // Last, so it wins over the run folder's `file-write*`: no new symbolic links (a link
+        // in the run folder that Tamma's own unconfined steps later follow). Hard links and
+        // renaming an existing link are not covered.
+        p.push_str("(deny file-write-create (vnode-type SYMLINK))\n");
+    }
     Ok(p)
 }
 
@@ -297,5 +318,44 @@ mod tests {
         assert_eq!(regex_ci("a+b(1)").unwrap(), "[aA]\\+[bB]\\(1\\)");
         assert_eq!(regex_ci("/a\"b"), Err(Unavailable::PolicyNotExpressible));
         assert_eq!(regex_ci("/.Env1").unwrap(), "/\\.[eE][nN][vV]1");
+    }
+
+    #[test]
+    fn only_a_local_server_policy_listens_and_loses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (home, state) = (root.join("home"), root.join("home/.tamma"));
+        let (run, tmp) = (state.join("run"), state.join("tmp"));
+        for d in [&run, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let builder = || {
+            crate::Policy::builder(
+                crate::Purpose::AgentCommand,
+                crate::RunPaths {
+                    run_root: run.clone(),
+                    scratch: tmp.clone(),
+                    home: home.clone(),
+                    state_root: state.clone(),
+                },
+            )
+            .without_home_toolchains()
+        };
+        let probe = Path::new("/usr/bin/true");
+        let plain = render(&builder().build().unwrap(), probe).unwrap();
+        let open = render(&builder().local_test_server().build().unwrap(), probe).unwrap();
+        for rule in [
+            "network-bind",
+            "network-inbound",
+            "(remote tcp \"localhost:*\")",
+            "(deny file-write-create (vnode-type SYMLINK))",
+        ] {
+            assert!(!plain.contains(rule), "{rule}");
+            assert!(open.contains(rule), "{rule}");
+        }
+        // The symlink rule comes after every file allowance, so it wins.
+        let last_allow = open.rfind("(allow file-").unwrap();
+        assert!(open.rfind("(deny file-write-create").unwrap() > last_allow);
+        assert!(!open.contains("udp"));
     }
 }

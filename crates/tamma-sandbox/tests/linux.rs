@@ -840,3 +840,86 @@ fn scratch_working_directory_and_caller_environment_reach_the_linux_command() {
         b"from caller"
     );
 }
+
+/// `listen(0)` on 127.0.0.1, a client connects to it, and a connection to the host listener on
+/// `host_port` is tried too. Prints `served` and, if the host was reached, `host-open`.
+fn serve_script(host_port: u16) -> String {
+    format!(
+        "python3 -c \"
+import socket
+s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)
+c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2)
+a, _ = s.accept(); c.sendall(b'ok')
+print('served' if a.recv(2) == b'ok' else 'garbled')
+try:
+    socket.create_connection(('127.0.0.1', {host_port}), 2); print('host-open')
+except OSError:
+    pass
+\""
+    )
+}
+
+#[test]
+fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    assert_eq!(sb.local_server(), tamma_sandbox::LocalServerReach::Private);
+    assert!(
+        Command::new("python3")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "the full-level server test needs python3"
+    );
+    let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = host.local_addr().unwrap().port();
+    let granted = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fx.run.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .local_test_server()
+    .build()
+    .unwrap();
+    // With and without the allowance: the namespace's own `lo` carries the test server, and
+    // each spawn passed the sentinel check (the report came back), so the sentinel and this
+    // host listener stay out of reach.
+    for policy in [fx.policy(), granted] {
+        let mut cmd = sb
+            .command(&policy, Path::new("/bin/sh"), ["-c", &serve_script(port)])
+            .unwrap();
+        cmd.current_dir(&fx.run).stderr(Stdio::piped());
+        let out = cmd
+            .spawn()
+            .expect("confined spawn passed the sentinel check")
+            .wait_with_output()
+            .unwrap();
+        let text = stdout(&out);
+        assert!(
+            text.contains("served"),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("host-open"), "{text}");
+    }
+    host.set_nonblocking(true).unwrap();
+    assert!(host.accept().is_err(), "nothing may have reached the host");
+}
+
+#[test]
+fn the_reduced_level_cannot_give_a_local_test_server() {
+    assert_eq!(
+        LinuxBwrap::reduced().local_server(),
+        tamma_sandbox::LocalServerReach::Unsupported
+    );
+    assert_eq!(
+        LinuxBwrap::full().local_server(),
+        tamma_sandbox::LocalServerReach::Private
+    );
+}

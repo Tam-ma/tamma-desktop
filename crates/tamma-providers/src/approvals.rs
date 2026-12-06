@@ -1129,6 +1129,51 @@ impl ReadPolicy {
         grant_ok && !self.floor_holds(root, req)
     }
 
+    /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
+    /// else, from the run folder: the only request a local test server (`net.listen.local`)
+    /// may go with. One plain command: no variable in front, no pipe, no second command, no
+    /// redirection, nothing that asks for more than the sandbox.
+    pub fn confirmed_test_only(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
+        if !crate::env_access::is_shell(req)
+            || !posix_shell(req)
+            || shell_forces_human(req)
+            || self.refused(root, req)
+        {
+            return false;
+        }
+        let (Some(canonical_root), Some(command)) = (
+            root.and_then(|r| tamma_core::paths::canonicalize(r).ok()),
+            crate::env_access::command_of(req),
+        ) else {
+            return false;
+        };
+        let Some(words) = shlex::split(&command) else {
+            return false;
+        };
+        let one_plain = matches!(
+            command_list(&command, true).as_deref(),
+            Some([(Condition::Always, stages)]) if stages.len() == 1 && stages[0] == words.join(" ")
+        );
+        if !one_plain
+            || words.first().is_none_or(|w| is_env_assignment(w))
+            || !self
+                .confirmed_commands(&canonical_root)
+                .iter()
+                .any(|c| same_command(c, &words))
+        {
+            return false;
+        }
+        // The matcher agrees: every entry is `test.run` (so the command ran from the run
+        // folder itself, where a confirmed command counts), none refused or out of scope.
+        let decision = self.classify_decision("", "", root, req);
+        let all_test_run = decision
+            .action
+            .all_entries()
+            .all(|e| e.action_id == "test.run" && !e.refused && !e.out_of_scope && !e.force_human);
+        all_test_run
+    }
+
     /// True when the environment floor puts this request before a person at this policy's
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
@@ -2361,6 +2406,20 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
         })
     };
     paid(&entry.action_id) || parts.iter().any(|p| paid(&p.action_id))
+}
+
+/// The action a local test server for the confirmed test command is.
+pub const LOCAL_SERVER_ACTION: &str = "net.listen.local";
+
+/// `net.listen.local`'s level and label from the shipped matrix (always ask if it is missing).
+pub fn local_server_action() -> (u8, String) {
+    shipped_matrix().action_by_id(LOCAL_SERVER_ACTION).map_or(
+        (
+            tamma_decide::decision::ALWAYS_HUMAN,
+            LOCAL_SERVER_ACTION.to_owned(),
+        ),
+        |a| (a.level, a.about.clone()),
+    )
 }
 
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox

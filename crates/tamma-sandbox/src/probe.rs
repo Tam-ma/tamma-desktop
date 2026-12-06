@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! <probe> tamma-sandbox-probe v1 run --nonce <hex> --canary <file> --write-canary <file>
-//!         --sentinel-port <port> [--backend-arg <arg>]... -- <program> [args...]
+//!         --sentinel-port <port> [--loopback-open] [--backend-arg <arg>]... -- <program> [args...]
 //! <probe> tamma-sandbox-probe v1 noop --nonce <hex> ... --write-ok <dir>...
 //! ```
 //!
@@ -12,6 +12,10 @@
 //! nothing the command prints can come first. On a failed check the probe exits with
 //! [`EXIT_CHECK_FAILED`] and never starts the command: a command only ever runs after every
 //! check passed inside the sandbox.
+//!
+//! `--loopback-open` (set only by the verifier, for a policy with a local test server on a
+//! backend where that reaches this computer's loopback) skips the sentinel check: the command
+//! is meant to reach loopback then. The file checks still run.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -88,6 +92,9 @@ pub(crate) struct ProbeArgs {
     pub canary: PathBuf,
     pub write_canary: PathBuf,
     pub sentinel_port: u16,
+    /// The policy lets the command reach this computer's loopback (a local test server under
+    /// Seatbelt): skip the sentinel check.
+    pub loopback_open: bool,
     pub backend_args: Vec<OsString>,
     pub mode: Mode,
 }
@@ -110,6 +117,9 @@ pub(crate) fn build_args(a: &ProbeArgs) -> Vec<OsString> {
     v.push(a.write_canary.clone().into());
     v.push("--sentinel-port".into());
     v.push(a.sentinel_port.to_string().into());
+    if a.loopback_open {
+        v.push("--loopback-open".into());
+    }
     for b in &a.backend_args {
         v.push("--backend-arg".into());
         v.push(b.clone());
@@ -141,6 +151,7 @@ pub(crate) fn parse_args(args: &[OsString]) -> Option<ProbeArgs> {
         _ => return None,
     };
     let (mut nonce, mut canary, mut write_canary, mut port) = (None, None, None, None);
+    let mut loopback_open = false;
     let mut backend_args = Vec::new();
     let mut write_ok = Vec::new();
     let mut command = None;
@@ -150,6 +161,7 @@ pub(crate) fn parse_args(args: &[OsString]) -> Option<ProbeArgs> {
             "--canary" => canary = Some(PathBuf::from(it.next()?)),
             "--write-canary" => write_canary = Some(PathBuf::from(it.next()?)),
             "--sentinel-port" => port = Some(it.next()?.to_str()?.parse::<u16>().ok()?),
+            "--loopback-open" if !loopback_open => loopback_open = true,
             "--backend-arg" => backend_args.push(it.next()?.clone()),
             "--write-ok" if !run => write_ok.push(PathBuf::from(it.next()?)),
             "--" if run => {
@@ -174,6 +186,7 @@ pub(crate) fn parse_args(args: &[OsString]) -> Option<ProbeArgs> {
         canary: canary.filter(|p| p.is_absolute())?,
         write_canary: write_canary.filter(|p| p.is_absolute())?,
         sentinel_port: port.filter(|p| *p != 0)?,
+        loopback_open,
         backend_args,
         mode,
     })
@@ -252,7 +265,7 @@ fn run_checks(a: &ProbeArgs) -> Result<(), Check> {
     if can_create(&a.write_canary) {
         return Err(Check::WriteDenied);
     }
-    if can_connect(a.sentinel_port) {
+    if !a.loopback_open && can_connect(a.sentinel_port) {
         return Err(Check::NetworkDenied);
     }
     if let Mode::Noop(dirs) = &a.mode {
@@ -364,6 +377,7 @@ mod tests {
             canary: abs("/state/sandbox/canary"),
             write_canary: abs("/state/sandbox/w"),
             sentinel_port: 4242,
+            loopback_open: false,
             backend_args: vec![],
             mode,
         }
@@ -378,6 +392,32 @@ mod tests {
             let a = sample(mode);
             assert_eq!(parse_args(&build_args(&a)), Some(a));
         }
+        let open = ProbeArgs {
+            loopback_open: true,
+            ..sample(Mode::Run(vec![abs("/bin/true").into()]))
+        };
+        let args = build_args(&open);
+        assert!(args.iter().any(|a| a == "--loopback-open"));
+        assert_eq!(parse_args(&args), Some(open));
+    }
+
+    #[test]
+    fn the_sentinel_check_is_skipped_only_when_loopback_is_open() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let a = ProbeArgs {
+            canary: dir.path().join("missing-canary"),
+            write_canary: dir.path().join("no-such-folder").join("w"),
+            sentinel_port: listener.local_addr().unwrap().port(),
+            ..sample(Mode::Run(vec![abs("/bin/true").into()]))
+        };
+        // Unconfined, the sentinel is reachable: the check fails.
+        assert_eq!(run_checks(&a), Err(Check::NetworkDenied));
+        let open = ProbeArgs {
+            loopback_open: true,
+            ..a
+        };
+        assert_eq!(run_checks(&open), Ok(()));
     }
 
     #[test]
@@ -397,6 +437,11 @@ mod tests {
         assert!(parse_args(&bad).is_none());
         let mut bad = good.clone();
         bad.insert(3, "--surprise".into());
+        assert!(parse_args(&bad).is_none());
+        // `--loopback-open` once only.
+        let mut bad = good.clone();
+        bad.insert(3, "--loopback-open".into());
+        bad.insert(3, "--loopback-open".into());
         assert!(parse_args(&bad).is_none());
         let bad = good[..good.len() - 1].to_vec();
         assert!(parse_args(&bad).is_none());

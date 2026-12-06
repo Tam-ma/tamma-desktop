@@ -83,6 +83,7 @@ export class DemoOps {
   private decisionKeyPresent = false;
   private juiceConnected = false;
   private decisionKeyLast4: string | null = null;
+  private localServerOn = true;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
   private providerTurns = new Map<string, {
     turn_id: string;
@@ -351,6 +352,11 @@ export class DemoOps {
         };
       case "routing_switching_set":
         return { revision: 1 };
+      case "sandbox_local_server_set":
+        this.localServerOn = op.enabled;
+        return { enabled: this.localServerOn, reach: "host_loopback" };
+      case "sandbox_local_server_get":
+        return { enabled: this.localServerOn, reach: "host_loopback" };
       case "roles_set":
         for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };

@@ -64,13 +64,14 @@ fn sandbox_context_reaches_the_next_account_attempt() {
         policy,
         read_only,
         receipt,
+        local_server: false,
     });
     let attempt = controller.take_prepared().unwrap();
     assert_eq!(attempt.receipt.spawn_id(), id);
     assert_eq!(attempt.policy.run_root(), run);
     let launcher = attempt
         .sandbox
-        .prepare_launcher(&attempt.policy, &attempt.read_only, None)
+        .prepare_launcher(&attempt.policy, &attempt.read_only, None, false)
         .unwrap();
     let paths = [
         launcher.script_path(),

@@ -31,11 +31,18 @@ fn main() {
     if mode.as_deref() == Some(OsStr::new(probe::MARKER)) {
         std::process::exit(probe::main());
     }
-    let Some(turn) = Turn::start() else {
+    let Some(turn) = Turn::start(false) else {
         return;
     };
     claude_shaped_commands_run_and_return_output(&turn);
     a_failing_command_still_reports_its_own_exit_code(&turn);
+    a_turn_without_the_local_server_setting_changes_nothing(&turn);
+    if turn.local_server_reach == tamma_sandbox::LocalServerReach::HostLoopback {
+        let Some(open) = Turn::start(true) else {
+            return;
+        };
+        only_a_ticketed_command_runs_a_local_test_server(&open);
+    }
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
     }
@@ -47,10 +54,11 @@ struct Turn {
     run: PathBuf,
     outside: PathBuf,
     launcher: LauncherGuard,
+    local_server_reach: tamma_sandbox::LocalServerReach,
 }
 
 impl Turn {
-    fn start() -> Option<Self> {
+    fn start(local_server: bool) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let home = base.join("home");
@@ -82,13 +90,17 @@ impl Turn {
             return None;
         }
         sandbox.verify_turn(&policy).unwrap();
-        let launcher = sandbox.prepare_launcher(&policy, &read_only, None).unwrap();
+        let launcher = sandbox
+            .prepare_launcher(&policy, &read_only, None, local_server)
+            .unwrap();
         assert_eq!(launcher.scratch(), scratch.as_path());
+        assert_eq!(launcher.local_server().is_some(), local_server);
         Some(Self {
             _dir: dir,
             run,
             outside,
             launcher,
+            local_server_reach: sandbox.local_server(),
         })
     }
 
@@ -114,6 +126,8 @@ impl Turn {
             .outside
             .join(".claude/shell-snapshots/snapshot-zsh-1-test.sh");
         std::fs::write(&snapshot, "alias ll='ls -l'\nsetopt NO_BEEP\n").unwrap();
+        // Claude Code quotes the command for `eval '...'`.
+        let inner = inner.replace('\'', r"'\''");
         format!(
             "source {} 2>/dev/null || true && {{ \\builtin shopt -u extglob || \\builtin setopt \
              NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES \
@@ -163,6 +177,79 @@ fn a_failing_command_still_reports_its_own_exit_code(turn: &Turn) {
     let (code, stdout, _) = turn.shell(Some("/bin/zsh"), &command);
     assert_eq!(code, 7);
     assert_eq!(stdout, "before-failure\n");
+}
+
+/// A test that runs a server on a port the kernel picks, the way the roombook and gridcalc
+/// tests do (`server.listen(0)`), with python3 standing in for Node.
+const SERVER_TEST: &str = "python3 -c \"import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2); print('served')\"";
+
+fn a_turn_without_the_local_server_setting_changes_nothing(turn: &Turn) {
+    let cwd_file = turn.launcher.scratch().join("claude-off-cwd");
+    let command = turn.claude_command(SERVER_TEST, &cwd_file);
+    let (code, stdout, stderr) = turn.shell(Some("/bin/zsh"), &command);
+    if turn.local_server_reach == tamma_sandbox::LocalServerReach::HostLoopback {
+        assert_ne!(code, 0, "{stdout}");
+        // Today's behaviour exactly: no note, nothing recorded.
+        assert!(!stderr.contains("tamma: the sandbox refused"), "{stderr}");
+    }
+}
+
+fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
+    let files = turn.launcher.local_server().unwrap().clone();
+    let cwd_file = turn.launcher.scratch().join("claude-ls-cwd");
+    // 1. No ticket: the listen is refused, the agent hears why, and Tamma records it.
+    let (code, stdout, stderr) = turn.shell(
+        Some("/bin/zsh"),
+        &turn.claude_command(SERVER_TEST, &cwd_file),
+    );
+    assert_ne!(code, 0, "{stdout}");
+    assert!(
+        stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
+        "{stderr}"
+    );
+    assert!(files.refused_marker.is_file());
+    // 2. A ticket Tamma wrote: that one command runs its server.
+    let ticket = "0123456789abcdef0123456789abcdef".replace('0', "a");
+    std::fs::write(files.tickets_dir.join(&ticket), b"").unwrap();
+    let ticketed = tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket);
+    let (code, stdout, stderr) =
+        turn.shell(Some("/bin/zsh"), &turn.claude_command(&ticketed, &cwd_file));
+    assert_eq!((code, stdout.as_str()), (0, "served\n"), "{stderr}");
+    assert!(!files.tickets_dir.join(&ticket).exists(), "redeemed");
+    // 3. The same ticket again, or a forged one: refused as before.
+    for forged in [ticket.clone(), ticket.replace('a', "b")] {
+        let again = tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &forged);
+        let (code, _, stderr) =
+            turn.shell(Some("/bin/zsh"), &turn.claude_command(&again, &cwd_file));
+        assert_ne!(code, 0, "{stderr}");
+    }
+    // 4. A ticket from a subfolder of the run is spent but not honoured.
+    let sub = turn.run.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let ticket2 = ticket.replace('a', "c");
+    std::fs::write(files.tickets_dir.join(&ticket2), b"").unwrap();
+    let mut cmd = Command::new(turn.launcher.script_path());
+    cmd.arg(turn.claude_command(
+        &tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket2),
+        &cwd_file,
+    ))
+    .current_dir(&sub)
+    .env("SHELL", "/bin/zsh");
+    let out = cmd.output().unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert!(!files.tickets_dir.join(&ticket2).exists());
+    // 5. The file limits hold for the ticketed command, and it can't create links.
+    let ticket3 = ticket.replace('a', "d");
+    std::fs::write(files.tickets_dir.join(&ticket3), b"").unwrap();
+    let (code, _, _) = turn.shell(
+        Some("/bin/zsh"),
+        &turn.claude_command(
+            &tamma_providers::sandbox::with_local_server_ticket("ln -s /etc l", &ticket3),
+            &cwd_file,
+        ),
+    );
+    assert_ne!(code, 0);
+    assert!(std::fs::symlink_metadata(turn.run.join("l")).is_err());
 }
 
 fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {

@@ -40,6 +40,34 @@ pub const CLAUDE_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
 /// every agent shell command.
 pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
 
+/// The variable Tamma puts in front of an approved run of the project's confirmed test command
+/// when the person allowed a local test server (`net.listen.local`) for the run. Its value is a
+/// one-use ticket the launcher redeems: that one command runs with the allowance.
+pub const LOCAL_SERVER_TICKET_ENV: &str = "TAMMA_LOCAL_SERVER_TICKET";
+
+/// How long a ticket stays good after Tamma wrote it (the command starts right after approval).
+#[cfg(unix)]
+const LOCAL_SERVER_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What the launcher tells the agent after a listen was refused in a turn where the person may
+/// allow a local test server. Agent-facing, plain English.
+pub const LOCAL_SERVER_REFUSED_NOTE: &str = "tamma: the sandbox refused to let this command open \
+a local server (listen or bind). That is why it failed. This run is not allowed to run a local \
+test server yet. Run the project's confirmed test command again, exactly as confirmed and from \
+the run folder: Tamma then asks the person once whether the test command may run a local test \
+server, and if they allow it, the test command runs with one for the rest of the run. If they \
+already said no, tests that need a server can't run in this run. Don't write a shim or another \
+workaround for this.";
+
+/// Per-turn files for the local test server (`net.listen.local`): where Tamma leaves one-use
+/// tickets for approved test commands, and the marker the launcher writes when the sandbox
+/// refused a listen. Both under the launchers folder, which confined commands can't reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServerFiles {
+    pub tickets_dir: PathBuf,
+    pub refused_marker: PathBuf,
+}
+
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
 #[cfg(unix)]
 const LAUNCHERS_DIR: &str = "launchers";
@@ -97,6 +125,11 @@ impl CommandSandbox {
     /// Which OS confinement backend passed the self-test.
     pub fn kind(&self) -> BackendKind {
         self.sandbox.kind()
+    }
+
+    /// What a local test server reaches under this backend.
+    pub fn local_server(&self) -> tamma_sandbox::LocalServerReach {
+        self.sandbox.local_server()
     }
 
     pub fn probe(&self) -> &Path {
@@ -187,15 +220,19 @@ impl CommandSandbox {
     /// Materializes a per-turn launcher script and JSON config under
     /// `<state_root>/sandbox/launchers/` (owner-only permissions, unreadable from inside the
     /// sandbox). Cleaned up automatically when the returned [`LauncherGuard`] drops.
+    ///
+    /// With `local_server`, the turn also gets [`LocalServerFiles`]: the confirmed test command
+    /// may then run with a local test server once the person allowed it for the run.
     pub fn prepare_launcher(
         &self,
         policy: &Policy,
         read_only: &[PathBuf],
         mcp_bypass: Option<McpBypass>,
+        local_server: bool,
     ) -> Result<LauncherGuard, Unavailable> {
         #[cfg(not(unix))]
         {
-            let _ = (policy, read_only, mcp_bypass);
+            let _ = (policy, read_only, mcp_bypass, local_server);
             Err(Unavailable::UnsupportedOs)
         }
         #[cfg(unix)]
@@ -228,6 +265,26 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&seen_marker);
                 return Err(e);
             }
+            let local_server = if local_server {
+                let files = LocalServerFiles {
+                    tickets_dir: launchers_dir.join(format!("{id}.tickets")),
+                    refused_marker: launchers_dir.join(format!("{id}.listen-refused")),
+                };
+                if let Err(e) = ensure_private_dir(&files.tickets_dir) {
+                    let _ = std::fs::remove_file(&failure_marker);
+                    let _ = std::fs::remove_file(&seen_marker);
+                    let _ = std::fs::remove_dir_all(&pgids_dir);
+                    return Err(e);
+                }
+                Some(files)
+            } else {
+                None
+            };
+            let drop_local_server = || {
+                if let Some(files) = &local_server {
+                    let _ = std::fs::remove_dir_all(&files.tickets_dir);
+                }
+            };
 
             let cfg = LauncherConfig {
                 probe: self.probe.clone(),
@@ -243,6 +300,7 @@ impl CommandSandbox {
                 seen_nonce: seen_nonce.clone(),
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
+                local_server: local_server.clone(),
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
@@ -250,6 +308,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                drop_local_server();
                 return Err(e);
             }
 
@@ -278,6 +337,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                drop_local_server();
                 return Err(e);
             }
             Ok(LauncherGuard {
@@ -290,6 +350,7 @@ impl CommandSandbox {
                 seen_nonce,
                 pgids_dir,
                 scratch: policy.scratch().to_path_buf(),
+                local_server,
             })
         }
     }
@@ -360,9 +421,15 @@ pub struct LauncherGuard {
     seen_nonce: String,
     pgids_dir: PathBuf,
     scratch: PathBuf,
+    local_server: Option<LocalServerFiles>,
 }
 
 impl LauncherGuard {
+    /// The turn's local test server files, when the turn may have one.
+    pub fn local_server(&self) -> Option<&LocalServerFiles> {
+        self.local_server.as_ref()
+    }
+
     pub fn script_path(&self) -> &Path {
         &self.script_path
     }
@@ -419,6 +486,10 @@ impl Drop for LauncherGuard {
         let _ = std::fs::remove_file(&self.failure_marker);
         let _ = std::fs::remove_file(&self.seen_marker);
         let _ = std::fs::remove_dir_all(&self.pgids_dir);
+        if let Some(files) = &self.local_server {
+            let _ = std::fs::remove_dir_all(&files.tickets_dir);
+            let _ = std::fs::remove_file(&files.refused_marker);
+        }
     }
 }
 
@@ -430,6 +501,9 @@ pub struct PreparedTurnSandbox {
     pub policy: Policy,
     pub read_only: Vec<PathBuf>,
     pub receipt: Confined,
+    /// The turn may run the confirmed test command with a local test server once the person
+    /// allows it: the setting is on and the backend shares this computer's loopback.
+    pub local_server: bool,
 }
 
 #[derive(Debug, Default)]
@@ -442,6 +516,10 @@ struct ControllerInner {
     seen_marker: Option<PathBuf>,
     seen_marker_id: Option<MarkerIdentity>,
     seen_nonce: Option<String>,
+    /// The armed turn's local test server files ([`TurnSandboxController::arm_local_server`]).
+    local_server: Option<LocalServerFiles>,
+    /// Tickets minted for approved requests, by request id, until the driver takes them.
+    tickets: std::collections::HashMap<String, String>,
 }
 
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
@@ -479,6 +557,8 @@ impl TurnSandboxController {
         inner.seen_marker = None;
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
+        inner.local_server = None;
+        inner.tickets.clear();
     }
 
     /// Hands a verified turn policy to the driver about to run. Does **not** set
@@ -634,6 +714,75 @@ impl TurnSandboxController {
         self.poll_seen_marker()
     }
 
+    /// Lets the armed turn give the confirmed test command a local test server (`files` from
+    /// [`LauncherGuard::local_server`]). Cleared when the turn's sandbox guard drops.
+    pub fn arm_local_server(&self, files: LocalServerFiles) {
+        if self.active.load(Ordering::SeqCst) && !self.latched_failed.load(Ordering::SeqCst) {
+            self.lock().local_server = Some(files);
+        }
+    }
+
+    /// A verified, armed turn for tests of the approval side, which can't run a real wrapper.
+    #[cfg(test)]
+    pub(crate) fn arm_for_tests(&self, files: LocalServerFiles) {
+        self.active.store(true, Ordering::SeqCst);
+        self.wrapper_seen.store(true, Ordering::SeqCst);
+        self.lock().local_server = Some(files);
+    }
+
+    /// Whether this turn may give the confirmed test command a local test server: its sandbox
+    /// is verified and was prepared with [`LocalServerFiles`].
+    pub fn local_server_armed(&self) -> bool {
+        self.is_verified() && self.lock().local_server.is_some()
+    }
+
+    /// Whether the launcher saw the sandbox refuse a listen in this turn.
+    pub fn listen_refused_seen(&self) -> bool {
+        let marker = self
+            .lock()
+            .local_server
+            .as_ref()
+            .map(|f| f.refused_marker.clone());
+        marker.is_some_and(|m| {
+            std::fs::symlink_metadata(&m)
+                .is_ok_and(|meta| meta.is_file() && owned_by_current_user(&meta))
+        })
+    }
+
+    /// Writes a one-use ticket for `request_id` (once; later calls keep the first). `false` when
+    /// the turn has no local test server files or the ticket could not be written.
+    pub fn mint_local_server_ticket(&self, request_id: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.tickets.contains_key(request_id) {
+            return true;
+        }
+        let Some(dir) = inner.local_server.as_ref().map(|f| f.tickets_dir.clone()) else {
+            return false;
+        };
+        let Ok(nonce) = random_hex(16) else {
+            return false;
+        };
+        if write_ticket(&dir.join(&nonce)).is_err() {
+            return false;
+        }
+        inner.tickets.insert(request_id.to_owned(), nonce);
+        true
+    }
+
+    /// Takes `request_id`'s ticket for the command the driver sends back. When the request was
+    /// not allowed, the ticket is destroyed instead and `None` comes back.
+    pub fn take_local_server_ticket(&self, request_id: &str, allowed: bool) -> Option<String> {
+        let mut inner = self.lock();
+        let nonce = inner.tickets.remove(request_id)?;
+        if allowed {
+            return Some(nonce);
+        }
+        if let Some(files) = &inner.local_server {
+            let _ = std::fs::remove_file(files.tickets_dir.join(&nonce));
+        }
+        None
+    }
+
     pub fn is_latched_failed(&self) -> bool {
         self.poll_failure_marker();
         self.latched_failed.load(Ordering::SeqCst)
@@ -666,6 +815,101 @@ impl Drop for ActiveSandboxGuard {
         inner.seen_marker = None;
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
+        inner.local_server = None;
+        inner.tickets.clear();
+    }
+}
+
+/// The command an approved request runs with when it carries a local test server ticket:
+/// the ticket in front of the confirmed test command, which is otherwise unchanged.
+pub fn with_local_server_ticket(command: &str, ticket: &str) -> String {
+    format!("{LOCAL_SERVER_TICKET_ENV}={ticket} {command}")
+}
+
+/// Creates an empty owner-only ticket file; never replaces one.
+fn write_ticket(path: &Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map(|_| ())
+}
+
+/// The ticket a command carries: `TAMMA_LOCAL_SERVER_TICKET=<32 hex>` anywhere in its text.
+#[cfg(unix)]
+fn ticket_in(cmd_args: &[OsString]) -> Option<String> {
+    let needle = format!("{LOCAL_SERVER_TICKET_ENV}=");
+    cmd_args.iter().find_map(|arg| {
+        let text = arg.to_str()?;
+        let at = text.find(&needle)? + needle.len();
+        let hex = text.get(at..at + 32)?;
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            .then(|| hex.to_owned())
+    })
+}
+
+/// Redeems the command's ticket: `true` once, for a fresh ticket Tamma wrote in this turn's
+/// tickets folder. The file is removed, so a ticket never works twice.
+#[cfg(unix)]
+fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
+    let Some(nonce) = ticket_in(cmd_args) else {
+        return false;
+    };
+    let path = files.tickets_dir.join(nonce);
+    let fresh = std::fs::symlink_metadata(&path).is_ok_and(|m| {
+        m.is_file()
+            && owned_by_current_user(&m)
+            && m.modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age <= LOCAL_SERVER_TICKET_TTL)
+    });
+    // Removing it is the redemption: of two commands with the same ticket, one wins.
+    std::fs::remove_file(&path).is_ok() && fresh
+}
+
+/// Spots a listen or bind the sandbox refused, in a command's output, one line at a time.
+/// Node: `listen EPERM: operation not permitted`; Go: `bind: operation not permitted`;
+/// Python: a `PermissionError: [Errno 1] Operation not permitted` with no path after it.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct ListenRefusal {
+    line: Vec<u8>,
+    seen: bool,
+}
+
+#[cfg(unix)]
+impl ListenRefusal {
+    const MAX_LINE: usize = 4096;
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.end_line();
+            } else if self.line.len() < Self::MAX_LINE {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.trim_end_matches('\r');
+        self.seen |= line.contains("listen EPERM")
+            || line.contains("bind EPERM")
+            || line.contains("bind: operation not permitted")
+            || line.contains("listen: operation not permitted")
+            || line.ends_with("[Errno 1] Operation not permitted");
+        self.line.clear();
+    }
+
+    fn finish(mut self) -> bool {
+        self.end_line();
+        self.seen
     }
 }
 
@@ -837,6 +1081,8 @@ struct LauncherConfig {
     pgids_dir: PathBuf,
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
+    #[serde(default)]
+    local_server: Option<LocalServerFiles>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1184,7 +1430,23 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         for ro in &cfg.read_only {
             builder = builder.read_only(ro);
         }
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .ok_or(Unavailable::ProgramRejected)?;
+        // A ticket counts only from the run folder itself, where the confirmed test command
+        // was approved (in a subfolder it could run a `package.json` the agent wrote there).
+        let granted = cfg
+            .local_server
+            .as_ref()
+            .is_some_and(|files| redeem_ticket(files, cmd_args))
+            && std::fs::canonicalize(&cfg.run_root).is_ok_and(|root| root == cwd);
+        if granted {
+            builder = builder.local_test_server();
+        }
         let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        // Only a turn that could get the allowance watches for a refused listen.
+        let watch = (!granted).then_some(cfg.local_server.as_ref()).flatten();
 
         let (program, args): (PathBuf, Vec<OsString>) = if cmd_args.len() == 1 {
             (
@@ -1203,10 +1465,6 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             (PathBuf::from("/bin/sh"), argv)
         };
 
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .ok_or(Unavailable::ProgramRejected)?;
         if !(cwd.starts_with(policy.run_root()) || cwd.starts_with(policy.scratch())) {
             return Err(Unavailable::ProgramRejected);
         }
@@ -1214,7 +1472,11 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
         cmd.stdin(Stdio::inherit());
-        cmd.stderr(Stdio::inherit());
+        cmd.stderr(if watch.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        });
 
         if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
             let clean = tamma_core::tool_path::sanitize(&raw_path);
@@ -1258,12 +1520,37 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             let _ = verified.child().wait();
             return Err(e);
         }
+        // stderr passes through unchanged; with a watch it is read here to spot a refused listen.
+        let stderr_watch = verified.child().stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                let mut refusal = ListenRefusal::default();
+                let mut buf = [0u8; 4096];
+                let mut sink = std::io::stderr();
+                loop {
+                    match err.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            refusal.feed(&buf[..n]);
+                            let _ = sink.write_all(&buf[..n]);
+                            let _ = sink.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                refusal.finish()
+            })
+        });
+        let mut stdout_refusal = ListenRefusal::default();
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
         loop {
             match verified.stdout().read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if watch.is_some() {
+                        stdout_refusal.feed(&buf[..n]);
+                    }
                     let _ = out.write_all(&buf[..n]);
                     let _ = out.flush();
                 }
@@ -1276,6 +1563,14 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed)?;
+        let stderr_refused = stderr_watch.is_some_and(|h| h.join().unwrap_or(false));
+        if let Some(files) = watch {
+            if stdout_refusal.finish() || stderr_refused {
+                // Tamma asks the person on the next run of the confirmed test command.
+                let _ = write_private_file_atomic(&files.refused_marker, b"1", 0o600);
+                eprintln!("{LOCAL_SERVER_REFUSED_NOTE}");
+            }
+        }
         Ok(match status.code() {
             Some(c) => c,
             None => status.signal().map_or(1, |sig| 128 + sig),
