@@ -214,6 +214,10 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// Git in the run's repository starts no program for this read: the caller found no
+    /// external diff or text conversion program in its settings (or the command turns them off
+    /// with `--no-ext-diff --no-textconv`), and no clean filter or fsmonitor hook.
+    RequiresNoDiffProgram,
     /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
     /// its HEAD never moves the person's own checkout.
     RequiresLinkedWorktree,

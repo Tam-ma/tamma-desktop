@@ -184,6 +184,14 @@ pub struct MatchContext {
     /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
     /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
     pub private_tmp_mounted: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no external
+    /// diff or text conversion program (`diff.external`, `diff.<driver>.command`/`.textconv`,
+    /// `GIT_EXTERNAL_DIFF`). Defaults to `false`.
+    pub git_no_diff_program: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no program
+    /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
+    /// fsmonitor hook). Defaults to `false`.
+    pub git_no_other_program: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -238,6 +246,8 @@ impl Default for MatchContext {
             net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
+            git_no_diff_program: false,
+            git_no_other_program: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -483,6 +493,14 @@ impl MatchContext {
     }
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
+        self
+    }
+
+    /// What the caller found in the run's git settings: no external diff or text conversion
+    /// program, and no other program a read may start (the `requires_no_diff_program` form guard).
+    pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
+        self.git_no_diff_program = no_diff;
+        self.git_no_other_program = no_other;
         self
     }
 
@@ -5326,6 +5344,29 @@ fn classify_bash(
         resolver,
         0,
     );
+    // A process substitution (`<(…)`, `>(…)`) is outside the normalizer, so main's parser read
+    // the line without the run's scratch folder: its action may name a write outside that is
+    // only `$TMPDIR`. The line is opaque, and named so, at the higher of the two levels; the
+    // parts main's parser found stay in the audit.
+    if unread && strip_process_substitutions(command) != command {
+        if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.level = cls.level.max(whole.level);
+            let mut parts = vec![PartDecision {
+                command: "<process_substitution>".to_owned(),
+                subcommand: None,
+                action_id: cls.action_id.clone(),
+                level: cls.level,
+                reason: SHELL_OPAQUE.to_owned(),
+                raised_by: None,
+                net: None,
+            }];
+            parts.extend(whole.part_decisions);
+            cls.part_decisions = parts;
+            return cls;
+        }
+    }
     if unread && whole.level < 101 {
         let mut cls = unknown_classification(1);
         cls.part_decisions = vec![PartDecision {
@@ -7388,7 +7429,10 @@ fn classify_bash_depth(
                     && git_hooks_present(&current_ctx);
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
-                && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+                && (S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str())
+                    || current_ctx.sandbox_verified
+                        && seg_cls.action_id == "test.run"
+                        && redirects_write_only_in_run(matrix, &current_ctx, seg_clean, resolver));
             // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
             // is never exempt from S1, because an earlier segment may have staged a symlink at
             // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
@@ -7750,6 +7794,33 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .input_targets
             .iter()
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
+
+/// Whether every file a segment's redirections name is a plain write in the run's own folder
+/// or scratch folder, and it reads none (`npm test > "$TMPDIR/out.txt" 2>&1`). Used only when
+/// the whole line runs in the verified OS sandbox: there secret paths are unreadable and writes
+/// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
+/// the confirmed check's redirect counts as a write in the run, like
+/// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
+fn redirects_write_only_in_run(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    seg_clean: &str,
+    resolver: &dyn LevelResolver,
+) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    parsed
+        .input_targets
+        .iter()
+        .all(|t| matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+        && parsed
+            .output_targets
+            .iter()
+            .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+            .all(|t| {
+                let c = classify_edit(matrix, ctx, t, resolver);
+                c.action_id == "fs.write" && c.scope == ActionScope::Run && !c.elevated
+            })
 }
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
@@ -12350,6 +12421,25 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || (self.eff_ctx.sandbox_verified
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
+            }
+            FormGuard::RequiresNoDiffProgram => {
+                // The settings were read for the run's own repository: another git dir (a
+                // `-C` into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
+                    && argv.iter().any(|a| a == "--no-textconv");
+                same && self.eff_ctx.git_no_other_program
+                    && (self.eff_ctx.git_no_diff_program || flags_off)
             }
             FormGuard::RequiresLinkedWorktree => {
                 let Some(root) = self.eff_ctx.run_root.as_deref() else {

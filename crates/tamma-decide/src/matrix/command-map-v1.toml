@@ -403,6 +403,20 @@ guards = ["requires_same_repo"]
 examples = { match = ["git diff --stat"] }
 
 [[form]]
+id = "git.diff.patch"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["--cached", "--staged", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--merge-base", "--minimal", "--patience", "--histogram", "-p", "--patch", "-q", "--quiet", "--exit-code"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "one_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo", "requires_clean_index", "requires_no_diff_program"]
+examples = { match = ["git diff HEAD~1 -- src/app.js"], not_match = ["git diff --ext-diff HEAD~1", "git diff --textconv HEAD~1", "git diff --output=x HEAD~1"] }
+
+[[form]]
 id = "git.diff.worktree"
 command = "git"
 subcommand = ["diff"]
@@ -1180,6 +1194,21 @@ guards = ["requires_same_repo"]
 examples = { match = ["git rm src/old.js"] }
 
 [[form]]
+id = "git.mv"
+command = "git"
+subcommand = ["mv"]
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "--force", "-k", "-n", "--dry-run", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git mv src/a.js src/b.js", "git mv -f test/a.test.js scripts/a.js"], not_match = ["git mv src/a.js /etc/passwd", "git mv src/a.js"] }
+
+[[form]]
 id = "sleep.wait"
 command = "sleep"
 action_id = "fs.read"
@@ -1374,6 +1403,20 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
 examples = { match = ["diff -u a.txt b.txt", "diff -r src lib"] }
+
+[[form]]
+id = "comm.read"
+command = "comm"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-1", "-2", "-3", "-z", "--zero-terminated", "--check-order", "--nocheck-order", "--total"], arity = "flag" },
+  { names = ["--output-delimiter"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
+examples = { match = ["comm -13 a.txt b.txt", "comm -3 - b.txt"], not_match = ["comm a.txt"] }
 
 [[form]]
 id = "awk.read"

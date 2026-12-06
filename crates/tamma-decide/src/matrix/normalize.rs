@@ -141,6 +141,7 @@ fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Opt
         chain: 0,
         next_and: false,
         cd_chain: false,
+        sure_cd: false,
         newline_value: false,
     };
     let mut parts = Vec::new();
@@ -1131,6 +1132,9 @@ struct State {
     next_and: bool,
     /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
     cd_chain: bool,
+    /// Set after an unconditional literal `cd` into a folder that exists and can be listed:
+    /// the part right after its `&&` runs as surely as the `cd` did.
+    sure_cd: bool,
     /// Set when the word being expanded took a value with a line break (written as a space).
     newline_value: bool,
 }
@@ -1154,6 +1158,11 @@ impl State {
             };
             // Only what the `&&` chain after it runs is known to run there.
             self.cd_chain = true;
+            self.sure_cd = self.cond == 0
+                && self
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|d| std::fs::read_dir(d).is_ok());
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
             .map(|w| w.trim_matches(['\'', '"']))
@@ -1328,10 +1337,14 @@ impl State {
         while i < toks.len() {
             match &toks[i] {
                 Tok::Newline => {
+                    self.sure_cd = false;
                     sep = ";";
                     i += 1;
                 }
                 Tok::Op(op) => {
+                    if *op != "&&" {
+                        self.sure_cd = false;
+                    }
                     sep = match *op {
                         "&" => ";",
                         "|&" => "|",
@@ -1402,11 +1415,14 @@ impl State {
                     if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
                         return None;
                     }
-                    // A part joined by `&&`, `||` or `|` may not run. A pipeline stage and a
+                    // A part after `&&`, `||` or `|` may not run, unless it follows the `&&` of
+                    // a `cd` that surely succeeds (an existing folder it can list). A part
+                    // before `&&` or `||` always runs, in this shell. A pipeline stage and a
                     // background job (`… &`) run in a subshell: what they set, the commands
                     // after them never see.
-                    let chained = matches!(sep, "&&" | "||" | "|")
-                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&" | "&")));
+                    let after_sure_cd = sep == "&&" && std::mem::take(&mut self.sure_cd);
+                    let chained = matches!(sep, "&&" | "||" | "|") && !after_sure_cd
+                        || matches!(toks.get(end), Some(Tok::Op("|" | "|&" | "&")));
                     if self.cd_chain && sep != "&&" {
                         self.cd_chain = false;
                         self.cwd = None;
@@ -1720,6 +1736,19 @@ impl State {
                     continue;
                 }
             }
+            // A `sed` script on several lines: its line breaks end commands and comments, so it
+            // is checked as written, and only a script that only prints, deletes or substitutes
+            // (`sed_script_is_safe`) reads on as the same commands on one line, joined by `;`.
+            if !self.newline_value && sed_script_word(&words, n) {
+                if let Some(l) = literal(&e).filter(|l| {
+                    l.contains('\n')
+                        && !l.contains('\r')
+                        && super::command_map::sed_script_is_safe(l)
+                }) {
+                    text.push_str(&canonical(&quote(&l.replace('\n', ";")))?);
+                    continue;
+                }
+            }
             if self.newline_value || has_line_break(&e) {
                 match (plain_text_word(&words, n), literal(&e)) {
                     (true, Some(l)) => {
@@ -1874,6 +1903,35 @@ fn inline_code_word(words: &[&str], n: usize) -> bool {
         && words[1..n - 1]
             .iter()
             .all(|w| interpreter_plain_flag(interpreter, w))
+}
+
+/// Whether word `n` is the script of a plain `sed` (the command itself the first word): the
+/// value of `-e`/`--expression`, or, with neither and no `-f`, the first word after the flags
+/// that take no value.
+fn sed_script_word(words: &[&str], n: usize) -> bool {
+    const PLAIN: &[&str] = &["-n", "-E", "-r", "-s", "-u", "-z", "--quiet", "--silent"];
+    if words.first() != Some(&"sed") || n == 0 || words.get(n).is_none_or(|w| w.contains("$'")) {
+        return false;
+    }
+    let expr = |w: &&str| matches!(*w, "-e" | "--expression");
+    if expr(&words[n - 1]) {
+        // Every word before it is a plain flag or another `-e` with its script.
+        let mut i = 1;
+        while i < n - 1 {
+            if expr(&words[i]) {
+                i += 2;
+            } else if PLAIN.contains(&words[i]) {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        return i == n - 1;
+    }
+    !words
+        .iter()
+        .any(|w| expr(w) || *w == "-f" || w.starts_with("--file"))
+        && words[1..n].iter().all(|w| PLAIN.contains(w))
 }
 
 /// The interpreter's flag whose value is inline code.
@@ -2418,6 +2476,24 @@ mod tests {
 
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    /// A `sed` script on several lines is checked as written: on one line a `#` comment would
+    /// swallow the commands after it, so a write after a comment must never read as safe.
+    #[test]
+    fn a_sed_script_on_several_lines_is_checked_as_written() {
+        assert_eq!(
+            f("sed -n -e '1p\n3p' README.md").as_deref(),
+            Some("sed -n -e '1p;3p' README.md")
+        );
+        for unsafe_script in [
+            "sed -n -e '1p\n#c\nw out.txt' README.md",
+            "sed -e '1p\nw out.txt' README.md",
+            "sed -e 's/a/b\\\nc/w out.txt' README.md",
+            "sed -e '1p\r\n2p' README.md",
+        ] {
+            assert_eq!(f(unsafe_script), None, "{unsafe_script:?}");
+        }
     }
 
     #[test]

@@ -142,10 +142,11 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         );
     }
 
-    // S1 invariant: `test.run` is NOT in `S1_IN_RUN_ACTIONS` (a test runner executes project code
-    // and can create symlinks before a later file-opening read), so chaining `npm test > ...; grep`
-    // MUST stay guarded at `shell.run` (85) while standalone `npm test > ...` and in-run
-    // `echo ... > ...; cat ...` stay inside the run.
+    // S1 invariant without a sandbox: a test runner executes project code and can create
+    // symlinks before a later file-opening read, so chaining `npm test > ...; grep` MUST stay
+    // guarded at `shell.run` (85) when the line is not sandboxed, while standalone
+    // `npm test > ...` and in-run `echo ... > ...; cat ...` stay inside the run. The sandboxed
+    // twin is in `a_sandboxed_check_redirect_then_read_stays_in_the_run`.
     let (id, level) = classify_bash(
         &ctx,
         "echo ok > \"$TMPDIR/out.txt\"; cat \"$TMPDIR/out.txt\"",
@@ -162,8 +163,38 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         assert_eq!(
             (id.as_str(), level),
             ("shell.run", 85),
-            "test.run + read must remain S1-guarded for `{cmd}`"
+            "test.run + read must remain S1-guarded when not sandboxed, for `{cmd}`"
         );
+    }
+}
+
+/// The same chain inside the verified OS sandbox (secret paths unreadable, writes only in the
+/// run and its scratch folder): a link the check's code makes cannot lead the later read to a
+/// secret, so the check's redirect is a write in the run and the line stays in the run. A
+/// redirect out of the run, or code that is not the check, keeps the floor.
+#[test]
+fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
+    let f = Fixture::new();
+    let ctx = f.ctx(true, false);
+    let scratch = f.scratch.display();
+    for cmd in [
+        "npm test > \"$TMPDIR/test.log\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
+        format!(
+            "npm test > '{scratch}/test.log' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/test.log'"
+        ),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert!(level <= 75, "sandboxed `{cmd}`: got {id} ({level})");
+    }
+    for cmd in [
+        // Code the person did not confirm as the check still floors the read after it.
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        // The check writing outside the run is not a write in the run.
+        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+    ] {
+        let (id, level) = classify_bash(&ctx, cmd);
+        assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
     }
 }
 
