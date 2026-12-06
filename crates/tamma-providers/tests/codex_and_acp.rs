@@ -30,6 +30,7 @@ use tamma_providers::handoff::{ContextHandoff, HandoffStatus, HandoffStrategy};
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::DriverKind;
 
@@ -480,11 +481,13 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         text: "thinking".into()
     }));
     assert!(events.iter().any(|e| matches!(e,
-        TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "c1" && name == "shell")));
+        TurnEvent::ToolCallStarted { call_id, name, tool_set, .. }
+            if call_id == "c1" && name == "shell" && *tool_set == Some(ToolSet::Codex))));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "c1".into(),
         output: "a.rs\n".into(),
-        is_error: false
+        is_error: false,
+        exit_code: Some(0),
     }));
     assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
 
@@ -1154,11 +1157,12 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     );
     let events = sink.events();
     assert!(events.contains(&TurnEvent::ThinkingDelta { text: "hmm".into() }));
-    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "t1" && name == "read: Read file")));
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, tool_set, .. } if call_id == "t1" && name == "read: Read file" && *tool_set == Some(ToolSet::Acp))));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "fn main() {}".into(),
-        is_error: false
+        is_error: false,
+        exit_code: None,
     }));
     assert!(events.contains(&TurnEvent::RateLimitObserved {
         status: "allowed_warning".into(),
