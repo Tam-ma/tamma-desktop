@@ -47,6 +47,7 @@ fn an_external_diff_in_the_environment_needs_the_flags() {
             input: json!({ "command": command }),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         policy.allows(Some(&repo), &req)
     };

@@ -160,6 +160,7 @@ fn bash(command: &str) -> ApprovalRequest {
         input: json!({ "command": command }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     }
 }
 
