@@ -266,6 +266,15 @@ fn ran(o: &crate::ports::CommandOutcome) -> bool {
     o.exit_code.is_some() || o.timed_out
 }
 
+/// The last `max` bytes of `text` at most, cut at a character boundary.
+fn tail_bytes(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
@@ -468,6 +477,8 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
             "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
+            // Each refused red step by its code; its note and test run stay in the run's data.
+            "red_refusals": facts.red_refusals.iter().map(|r| json!({"step_seq": r.step_seq, "code": r.code})).collect::<Vec<_>>(),
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
             "tests_ran": facts.tests_ran.unwrap_or(false),
@@ -2033,7 +2044,7 @@ impl Workflows {
                 let baseline_ran: Option<std::collections::BTreeSet<String>> =
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
-                let rc = trusted::red_counts(&trusted::RedInput {
+                let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
@@ -2043,8 +2054,16 @@ impl Workflows {
                     added_text: &added_text,
                     only_tests_changed,
                     output_names_red_file,
-                });
+                };
+                let rc = trusted::red_counts(&red_input);
                 let c = receipt.coding.get_or_insert_with(Default::default);
+                // New tests that already pass are named in the note that sends red back.
+                c.already_passing = match rc {
+                    trusted::RedCounts::Counted {
+                        written, failed, ..
+                    } if failed < written => Some(trusted::passing_new_tests(&red_input)),
+                    _ => None,
+                };
                 c.tests_written = rc.tests_written();
                 c.tests_failed = rc.tests_failed();
                 // The receipt's reasons are a closed set; a refusal's own reason reaches the
@@ -2057,7 +2076,7 @@ impl Workflows {
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written();
                 facts.tests_failed = rc.tests_failed();
-                if let Some(out) = after {
+                if let Some(out) = &after {
                     let report = test_report::build_and_save(
                         root,
                         git,
@@ -2078,6 +2097,33 @@ impl Workflows {
                     docs.iter()
                         .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
                 );
+                if let Some(refused) = &facts.red_refused {
+                    let (note, names) = match refused {
+                        trusted::RedRefusal::TestsAlreadyPass { passing, written } => {
+                            let names = c.already_passing.clone().unwrap_or_default();
+                            (
+                                coding::already_passing_note(*passing, *written, Some(&names)),
+                                names,
+                            )
+                        }
+                        _ => (
+                            trusted::refusal_note(&rc).unwrap_or_else(|| refused.text()),
+                            rc.undeclared().to_vec(),
+                        ),
+                    };
+                    let output = after
+                        .as_ref()
+                        .map(crate::ports::CommandOutcome::full_text)
+                        .unwrap_or_default();
+                    facts.red_refusals.push(store::RedRefusalRecord {
+                        step_seq,
+                        code: refused.code().into(),
+                        note,
+                        names,
+                        output: tail_bytes(output, store::RedRefusalRecord::MAX_OUTPUT_BYTES)
+                            .into(),
+                    });
+                }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
