@@ -564,6 +564,15 @@ pub struct TurnSpec {
     /// over `provider.turn.run`.
     #[serde(skip)]
     pub ephemeral: bool,
+    /// Start a fresh native session: never resume the route's session or hand it the route's
+    /// earlier turns. A workflow step's prompt carries everything the step needs, so resuming
+    /// only piles earlier steps' prompts into one context until the agent compacts it and
+    /// loses the inputs it was just given (a benchmark implementer lost its acceptance
+    /// criteria that way and searched its own transcript for them). The turn is still recorded
+    /// on the route, so a follow-up that names its session (`required_session`) resumes it.
+    /// Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub fresh_session: bool,
     /// Tool allowlist (`Some(vec![])` = no tools; `None` = unrestricted). Only accounts whose
     /// driver genuinely enforces it are routed to; with none available the turn fails closed
     /// (`provider_turn.restrictions_unenforced`).
@@ -7514,8 +7523,8 @@ impl ProviderHub {
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn).
-                let lineage = if !is_review(&spec) {
+                // authors (any reviewer-role turn). So does a turn that asks for one.
+                let lineage = if !is_review(&spec) && !spec.fresh_session {
                     match inner
                         .state
                         .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
