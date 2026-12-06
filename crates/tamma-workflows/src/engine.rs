@@ -3462,6 +3462,19 @@ impl Workflows {
         }
         // Commit the recovery handle before removing anything. An interrupted
         // cleanup can leave a checkout, but cannot strand a failed run.
+        let failure = crate::orc::Failure {
+            code: e.stable_code(),
+            message: &message,
+            outcome_unknown_on_mutating_step: wf
+                .graph
+                .get(wf.stage_index)
+                .is_some_and(StageDef::mutating)
+                && e.data
+                    .as_ref()
+                    .map_or(&Value::Null, |d| &d["outcome_unknown"])
+                    != false,
+            may_continue: self.unprompted_work_allowed()?,
+        };
         let next = self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting','escalated')",
@@ -3481,7 +3494,16 @@ impl Workflows {
             if tampered {
                 return Ok(AfterFailure::Nothing);
             }
-            crate::orc::run_failed(tx, wf, e.stable_code(), &message, &now)
+            let next = crate::orc::run_failed(tx, wf, &failure, &now)?;
+            // Marks the resume to come, in the failure's own transaction: a restart finds it,
+            // and a cancel or resume by the person before it leaves nothing to resume.
+            if next == AfterFailure::Continue {
+                tx.execute(
+                    "UPDATE workflows SET escalation = json_set(escalation, '$.auto_continue', json('true')) WHERE workflow_id = ?1",
+                    [&wf.workflow_id],
+                )?;
+            }
+            Ok(next)
         })?;
         // The Orchestrator that started the run takes it from here (#255): it starts it again
         // or tells the person. Until the automation tutorial is finished, the wake waits.
@@ -3518,17 +3540,67 @@ impl Workflows {
         if next != AfterFailure::Continue {
             return Ok(false);
         }
-        // Resumed the way a person's resume does it: from the archived checkout.
-        self.tx(|tx| {
-            let failed = load_workflow(tx, &wf.workflow_id)?;
-            self.resume_failed(
-                tx,
-                &failed,
-                crate::orc::AUTO_CONTINUE_PRINCIPAL,
-                &self.now(),
-            )
+        self.cfg
+            .faults
+            .hit("workflow.auto_continue.before_resume")?;
+        self.auto_continue(&wf.workflow_id)
+    }
+
+    /// Resumes a failed run Tamma marked to continue by itself, the way a person's resume does
+    /// it (from the archived checkout). Only while the run is still failed with that mark: a
+    /// person's cancel or resume in between wins. If the resume fails, the run stays failed,
+    /// the thread says so, and the Orchestrator is woken to fix the cause. Returns true when
+    /// the run is running again.
+    pub(crate) fn auto_continue(&self, workflow_id: &str) -> Result<bool> {
+        let now = self.now();
+        let resumed = self.tx(|tx| {
+            let wf = load_workflow(tx, workflow_id)?;
+            if wf.status != "failed"
+                || wf
+                    .escalation
+                    .as_ref()
+                    .is_none_or(|e| e["auto_continue"] != true)
+            {
+                return Ok(false);
+            }
+            self.cfg.faults.hit("workflow.auto_continue.resume")?;
+            self.resume_failed(tx, &wf, crate::orc::AUTO_CONTINUE_PRINCIPAL, &now)?;
+            Ok(true)
+        });
+        let error = match resumed {
+            Ok(resumed) => return Ok(resumed),
+            Err(error) => error,
+        };
+        let (project, wake) = self.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET escalation = json_remove(escalation, '$.auto_continue') WHERE workflow_id = ?1",
+                [workflow_id],
+            )?;
+            let wf = load_workflow(tx, workflow_id)?;
+            let wake = crate::orc::auto_continue_failed(tx, &wf, &error.message, &now)?;
+            Ok((wf.project_id, wake))
         })?;
-        Ok(true)
+        if let Some(message_id) = wake {
+            if self.unprompted_work_allowed()? {
+                self.dispatch_wake(&project, &message_id);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Failed runs a restart caught between their failure and Tamma's resume of them.
+    pub(crate) fn auto_continues_pending(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows
+                 WHERE status = 'failed' AND json_extract(escalation, '$.auto_continue') = 1
+                 ORDER BY updated_at",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
     }
 
     /// Cleans up a cancelled run the way a failed run is archived: capture a viewable
@@ -6874,11 +6946,9 @@ impl Workflows {
                     },
                 })
                 .map_err(|e| {
-                    WorkflowError::coded(
-                        tamma_core::ErrorCode::Conflict,
-                        e.reason.as_deref().unwrap_or("IMPLEMENT.AGENT.FAILED"),
-                        e.message,
-                    )
+                    let code = e.reason.as_deref().unwrap_or("IMPLEMENT.AGENT.FAILED");
+                    WorkflowError::coded(tamma_core::ErrorCode::Conflict, code, e.message)
+                        .with_data(json!({"code": code, "outcome_unknown": e.outcome_unknown}))
                 })?;
             if let Some(bad) = report
                 .changed_files

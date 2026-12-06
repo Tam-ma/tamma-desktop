@@ -99,16 +99,18 @@ pub(crate) fn record_message(conn: &Connection, m: &OrcMessage<'_>, now: &str) -
     Ok(id)
 }
 
-/// A tool that only reads: it does not count toward a reply's actions.
+/// A tool that only reads: it does not count toward a reply's actions. `thread_wait` reads but
+/// blocks for up to 30 seconds, so it counts as an action, which keeps a reply short.
 fn lookup_tool(name: &str) -> bool {
-    crate::tools::builtin_tool(name).map_or_else(
-        || {
-            TOOLS
-                .iter()
-                .any(|(n, _, kind, _)| *n == name && *kind == "read")
-        },
-        |tool| tool.read_only,
-    )
+    name != "thread_wait"
+        && crate::tools::builtin_tool(name).map_or_else(
+            || {
+                TOOLS
+                    .iter()
+                    .any(|(n, _, kind, _)| *n == name && *kind == "read")
+            },
+            |tool| tool.read_only,
+        )
 }
 
 /// The project used when a caller names none.
@@ -387,19 +389,53 @@ pub(crate) enum AfterFailure {
     Nothing,
 }
 
-/// Failure codes Tamma recovers from by running the step again: the provider kinds of a turn
-/// that did not finish (the next turn may pick another account or model), and a provider
-/// failure with no kind.
-fn recoverable(code: Option<&str>) -> bool {
-    matches!(
-        code,
-        Some("unavailable" | "rate_limited" | "quota_exhausted" | "unknown")
-            | Some("LIFECYCLE.PROVIDER.FAILED")
-    )
+/// Why a provider turn stopped, in words for the thread, when Tamma recovers from it by running
+/// the step again: a turn that did not finish (the next turn may pick another account or
+/// model), or a provider failure with no kind. Closed codes only: the provider's own message
+/// never reaches the thread. An account out of usage is not here: when every account is out
+/// the step waits for a reset instead of failing, and a single account's `quota_exhausted`
+/// turn already failed over inside the hub.
+fn recoverable(code: Option<&str>) -> Option<&'static str> {
+    match code? {
+        "unavailable" => Some("its AI provider was unavailable"),
+        "rate_limited" => Some("its AI provider was rate limited"),
+        "unknown" | "LIFECYCLE.PROVIDER.FAILED" => Some("its AI provider returned an error"),
+        _ => None,
+    }
+}
+
+/// A provider error about the request itself (HTTP 400, 404 or 422, an invalid request):
+/// running the same step again sends the same request, so Tamma does not continue it.
+fn request_shaped(message: &str) -> bool {
+    let lc = message.to_ascii_lowercase();
+    [
+        "http 400",
+        "http 404",
+        "http 422",
+        "invalid_request",
+        "invalid request",
+        "bad request",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
 }
 
 /// The failure code of a step no account can run.
 const NO_ACCOUNT: &str = "provider_turn.no_ready_provider";
+
+/// A failed run's failure, as [`run_failed`] reads it.
+#[derive(Debug)]
+pub(crate) struct Failure<'a> {
+    /// The failure's stable code.
+    pub code: Option<&'a str>,
+    /// What the run reported (shown to the Orchestrator as data, never in the thread).
+    pub message: &'a str,
+    /// The step changes the checkout or the forge and its turn's outcome is not known to be
+    /// clean: running it again needs a person, as in failure triage.
+    pub outcome_unknown_on_mutating_step: bool,
+    /// Work nobody asked for at this moment may start (the automation tutorial is finished).
+    pub may_continue: bool,
+}
 
 /// Times Tamma has already continued `wf` by itself at `stage` since the person last wrote.
 fn auto_continues(tx: &Connection, wf: &crate::engine::WorkflowRow, stage: &str) -> Result<i64> {
@@ -446,50 +482,88 @@ fn thread_note(
     .emit(tx)
 }
 
+fn stage_of(wf: &crate::engine::WorkflowRow) -> &str {
+    wf.graph
+        .get(wf.stage_index)
+        .map_or("unknown", crate::engine::StageDef::id)
+}
+
 /// Decides, in the transaction that records the failure of a run the Orchestrator is
 /// responsible for, what happens next. Work goes on until it is done: a step that stopped for
 /// a reason Tamma recovers from ([`recoverable`]) is continued by Tamma itself, up to
-/// [`AUTO_CONTINUE_LIMIT`] times in a row, and the thread says so. At that bound, or when no
-/// account can run the step, the run stops: the thread says why, and the Orchestrator is woken
-/// to tell the person without resuming the run itself. Any other failure wakes the
-/// Orchestrator to fix the cause ([`run_failed_wake`]).
+/// [`AUTO_CONTINUE_LIMIT`] times per step since the person last wrote, and the thread says
+/// so. At that bound, or when no account can run the step, the run stops: the thread says
+/// why, and the Orchestrator is woken to tell the person without resuming the run itself. Any
+/// other failure wakes the Orchestrator to fix the cause ([`run_failed_wake`]).
 pub(crate) fn run_failed(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
-    code: Option<&str>,
-    message: &str,
+    failure: &Failure<'_>,
     now: &str,
 ) -> Result<AfterFailure> {
     if !orc_run(wf) {
         return Ok(AfterFailure::Nothing);
     }
-    let stage = wf
-        .graph
-        .get(wf.stage_index)
-        .map_or("unknown", crate::engine::StageDef::id);
-    let stopped = if recoverable(code) {
+    let stage = stage_of(wf);
+    let why = recoverable(failure.code).filter(|_| {
+        failure.may_continue
+            && !failure.outcome_unknown_on_mutating_step
+            && !request_shaped(failure.message)
+    });
+    let stopped = if let Some(why) = why {
         let tries = auto_continues(tx, wf, stage)?;
         if tries < AUTO_CONTINUE_LIMIT {
             let text = format!(
-                "The {stage} step stopped: {message} Tamma is continuing the run by itself (try {} of {AUTO_CONTINUE_LIMIT}).",
+                "The {stage} step stopped because {why}. Tamma is continuing the run by itself (try {} of {AUTO_CONTINUE_LIMIT}).",
                 tries + 1
             );
             thread_note(tx, wf, "run.auto_continued", stage, &text, now)?;
             return Ok(AfterFailure::Continue);
         }
         format!(
-            "The {stage} step stopped {} times in a row: {message} Tamma stopped trying by itself after {AUTO_CONTINUE_LIMIT} tries. Tell Tamma how to go on, or press Continue to try again.",
+            "The {stage} step has stopped {} times since you last wrote; this time {why}. Tamma stopped trying by itself after {AUTO_CONTINUE_LIMIT} tries. Tell Tamma how to go on, or press Continue to try again.",
             tries + 1
         )
-    } else if code == Some(NO_ACCOUNT) {
+    } else if failure.code == Some(NO_ACCOUNT) {
         format!(
-            "No account can run the {stage} step: {message} Tamma stopped the run. Sign in to an account in Settings → Providers, then press Continue."
+            "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → Providers, then press Continue."
         )
     } else {
-        return Ok(run_failed_wake(tx, wf, message, None, now)?
+        return Ok(run_failed_wake(tx, wf, failure.message, None, now)?
             .map_or(AfterFailure::Nothing, AfterFailure::Wake));
     };
-    thread_note(tx, wf, "run.stopped", stage, &stopped, now)?;
+    stop(tx, wf, &stopped, failure.message, now)
+}
+
+/// Tamma could not resume a run it was continuing by itself (`error`): the thread says it
+/// stopped, and the Orchestrator is woken to fix the cause, as for any other failure.
+pub(crate) fn auto_continue_failed(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    error: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    let stage = stage_of(wf);
+    thread_note(
+        tx,
+        wf,
+        "run.stopped",
+        stage,
+        &format!("Tamma could not continue the {stage} step by itself, so the run stopped. Tamma is looking at why."),
+        now,
+    )?;
+    run_failed_wake(tx, wf, error, None, now)
+}
+
+/// The run stops: the thread says why (`stopped`), and the Orchestrator is woken `must_ask`.
+fn stop(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    stopped: &str,
+    message: &str,
+    now: &str,
+) -> Result<AfterFailure> {
+    thread_note(tx, wf, "run.stopped", stage_of(wf), stopped, now)?;
     let reason = format!(
         "Tamma stopped continuing this run by itself, and the person was told why in the thread: {stopped} Do not resume or start it again; the person decides how to go on."
     );
@@ -515,10 +589,7 @@ fn run_failed_wake(
 ) -> Result<Option<String>> {
     let project = wf.project_id.as_str();
     let earlier = failures_in_a_row(tx, project)?;
-    let stage = wf
-        .graph
-        .get(wf.stage_index)
-        .map_or("unknown", crate::engine::StageDef::id);
+    let stage = stage_of(wf);
     let next = match stopped {
         Some(_) => "Tamma has stopped continuing it by itself. Do not resume or start it again. Tell the person in one or two sentences why it stopped and ask how to go on.",
         None => "Nothing more happens on it by itself, and the person has no question waiting. Check its status, then fix the cause and resume or start it again so work continues until it is done. Only ask the person if an external decision genuinely requires their input.",
@@ -3127,6 +3198,16 @@ mod resume_tool_tests {
     /// `note` to `workflow.resume`, because the tool's description named no arguments, and
     /// expected it to settle the person's plan card. The description names the arguments the
     /// tool takes and says a card waiting for the person is theirs to answer.
+    #[test]
+    fn only_tools_that_read_without_blocking_are_lookups() {
+        assert!(super::lookup_tool("workflow.status"));
+        assert!(super::lookup_tool("providers.limits"));
+        assert!(!super::lookup_tool("thread_wait"));
+        assert!(!super::lookup_tool("workflow.resume"));
+        assert!(!super::lookup_tool("provider.switch"));
+        assert!(!super::lookup_tool("not.a.tool"));
+    }
+
     #[test]
     fn workflow_resume_names_its_arguments_and_what_it_cannot_do() {
         let (_, _, _, description) = TOOLS
