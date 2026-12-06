@@ -140,21 +140,31 @@ impl LocalPaths {
 
     /// `text` with each project path made relative, each home folder made `~` and each other
     /// absolute path replaced by [`OUTSIDE_PROJECT`].
+    ///
+    /// Each word is also read through every escape `tamma_core::homes` decodes (percent, JSON
+    /// `\uXXXX` and `\/`, `\xHH`, shell and quote escapes, several layers deep). `Homes::scrub`
+    /// itself still finds another user's home in its usual location only as written; reading
+    /// it in every decoded layer there is a separate change to `tamma_core`.
     pub(crate) fn scrub(&self, text: &str) -> String {
-        // A percent-encoded word (`%2FUsers%2F<name>…`, `%7E<name>`, `%252F…`) is read decoded:
-        // where the decoded word has a path to rewrite, the rewritten, decoded word replaces it.
+        // An escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
+        // `\x2f…`) is read in every decoded reading `tamma_core::homes` reads: where a reading
+        // has a path to rewrite, the last such reading, rewritten, replaces the word.
         let decoded: String = text
             .split_inclusive(char::is_whitespace)
             .map(|piece| {
                 let word = piece.trim_end();
-                match percent_decoded(word) {
-                    Some(plain) => {
-                        let scrubbed = self.scrub_plain(&plain);
-                        let word = if scrubbed == plain { word } else { &scrubbed };
-                        format!("{word}{}", &piece[piece.trim_end().len()..])
+                let mut rewritten = None;
+                tamma_core::homes::for_each_decoded(word, |plain| {
+                    let scrubbed = self.scrub_plain(plain);
+                    if scrubbed != plain {
+                        rewritten = Some(scrubbed);
                     }
-                    None => piece.to_owned(),
-                }
+                });
+                format!(
+                    "{}{}",
+                    rewritten.as_deref().unwrap_or(word),
+                    &piece[word.len()..]
+                )
             })
             .collect();
         self.scrub_plain(&decoded)
@@ -168,52 +178,6 @@ impl LocalPaths {
         let out = self.homes.scrub(&out, Rules::Request).into_owned();
         outside_paths(&out)
     }
-}
-
-/// Most rounds of percent-decoding read, so an escape inside an escape (`%252F`) is read too;
-/// the same depth `tamma_core::homes` reads.
-const MAX_DECODE_ROUNDS: usize = 6;
-
-/// `word` percent-decoded round after round until a round changes nothing, when it holds at
-/// least one escape (`%XX`). Each escape is decoded on its own, and bytes that do not form
-/// UTF-8 become U+FFFD, so one bad escape (`%FF`) never leaves the rest of the word encoded.
-fn percent_decoded(word: &str) -> Option<String> {
-    let mut current = percent_round(word)?;
-    for _ in 1..MAX_DECODE_ROUNDS {
-        match percent_round(&current) {
-            Some(next) => current = next,
-            None => break,
-        }
-    }
-    Some(current)
-}
-
-/// One round of percent-decoding, or `None` when `text` holds no escape.
-fn percent_round(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut changed = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        // Two hex digits, never a sign (`from_str_radix` would take `%+F`).
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(b)) => {
-                out.push(b);
-                changed = true;
-                i += 3;
-            }
-            (b, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    changed.then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Request methods after which a `/path` is a web route (`GET /health`), not a file.
@@ -246,6 +210,9 @@ fn is_route(before: &str, path: &str) -> bool {
     });
     starts_word
 }
+
+/// How many words after a path [`absolute_path_len`] reads for the rest of a folder name.
+const RUN_ON_WORDS: usize = 6;
 
 /// Whether `word` (the rest of a folder name, then more of a path) holds a [`HOME_SEGMENTS`]
 /// folder with a name after it.
@@ -350,20 +317,36 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
         [b'/', c, ..] => *c != b'/' && !ends_path(char::from(*c)),
         [d, b':', b'/' | b'\\', ..] => d.is_ascii_alphabetic(),
         [b'\\', b'\\', c, ..] => *c != b'\\' && !ends_path(char::from(*c)),
+        // A rooted Windows path with no drive (`\Users\<name>`), only into a home, so prose
+        // escapes such as `\n` stay.
+        [b'\\', c, ..] => {
+            *c != b'\\'
+                && !ends_path(char::from(*c))
+                && enters_a_home(&rest[..rest.find(ends_path).unwrap_or(rest.len())])
+        }
         _ => false,
     };
     if !starts {
         return None;
     }
     let mut end = rest.find(ends_path).unwrap_or(rest.len());
-    // A folder name with a space in it (`/Volumes/Macintosh HD/Users/<name>`): the path runs on
-    // through a word after one space when that word goes on into a home folder and a name.
-    while let Some(word) = rest[end..].strip_prefix(' ') {
-        let len = word.find(ends_path).unwrap_or(word.len());
-        if !enters_a_home(&word[..len]) {
+    // Folder names with spaces in them (`/Volumes/My Big Disk/Users/<name>`): the path runs on
+    // through the next [`RUN_ON_WORDS`] words on its line, whatever blanks part them, up to the
+    // last that goes on into a home folder and a name.
+    let mut probe = end;
+    for _ in 0..RUN_ON_WORDS {
+        let blank = rest[probe..]
+            .find(|c: char| !c.is_whitespace() || matches!(c, '\n' | '\r'))
+            .unwrap_or(rest.len() - probe);
+        let start = probe + blank;
+        let len = rest[start..].find(ends_path).unwrap_or(rest.len() - start);
+        if blank == 0 || len == 0 {
             break;
         }
-        end += 1 + len;
+        probe = start + len;
+        if enters_a_home(&rest[start..probe]) {
+            end = probe;
+        }
     }
     // Sentence punctuation after a path is not part of it.
     Some(rest[..end].trim_end_matches(['.', ':']).len())
@@ -2109,9 +2092,10 @@ mod tests {
         let encoded = format!("{}/src/a.rs", repo()).replace('/', "%2F");
         assert_eq!(paths.scrub(&encoded), "src/a.rs");
         // Not an encoding: a lone `%`, a bad escape or a sign is read as written.
-        assert_eq!(percent_decoded("100%2"), None);
-        assert_eq!(percent_decoded("%+F"), None);
-        assert_eq!(percent_decoded("%2Fa%zz"), Some("/a%zz".to_owned()));
+        assert_eq!(
+            paths.scrub("100%2 and %+F and a%zz"),
+            "100%2 and %+F and a%zz"
+        );
     }
 
     #[test]
@@ -2135,10 +2119,63 @@ mod tests {
                 "{out}"
             );
         }
+        // A bad escape decodes to U+FFFD, after which a path may start.
+        let out = paths.scrub("read x%FF/etc/hosts today");
+        assert_eq!(out, format!("read x\u{FFFD}{OUTSIDE_PROJECT} today"));
+    }
+
+    #[test]
+    fn a_home_behind_any_escape_the_decoder_reads_loses_the_name() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let parts = ["", "Users", "probeuser", "x"];
+        let cases = [
+            // JSON `\uXXXX`.
+            parts.join("\\u002f"),
+            // JSON's escaped solidus, inside quotes.
+            format!("\"{}\"", parts.join("\\/")),
+            // A C or Python byte escape.
+            parts.join("\\x2f"),
+            // Encoded backslashes: a rooted Windows path with no drive.
+            parts.join("%5C"),
+            // A Windows home with JSON's doubled backslashes.
+            ["C:", "Users", "probeuser", "x"].join("\\\\"),
+        ];
+        for case in cases {
+            let out = paths.scrub(&format!("opened {case} today"));
+            assert!(!out.contains("probeuser"), "{case} -> {out}");
+            assert!(
+                out.starts_with("opened ") && out.ends_with(" today"),
+                "{out}"
+            );
+        }
+        // A rooted backslash path is read only into a home, so prose escapes stay.
         assert_eq!(
-            percent_decoded("%252F%2541"),
-            Some("/A".to_owned()),
-            "decoding stops only when a round changes nothing"
+            paths.scrub("split on \\n and \\t\\x"),
+            "split on \\n and \\t\\x"
+        );
+    }
+
+    #[test]
+    fn a_folder_name_with_blanks_in_it_never_hides_the_home_after_it() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        let tail = ["Users", "probeuser", "x"].join("/");
+        let cases = [
+            format!("/Volumes/My Big Disk/{tail}"),
+            format!("/Volumes/Samsung T7 Shield/{tail}"),
+            format!("/Volumes/Macintosh  HD/{tail}"),
+            format!("/Volumes/Macintosh\tHD/{tail}"),
+            format!("/Volumes/Macintosh\u{a0}HD/{tail}"),
+            format!("GET /Volumes/Macintosh  HD/{tail}"),
+        ];
+        for case in cases {
+            let out = paths.scrub(&format!("opened {case} today"));
+            assert!(!out.contains("probeuser"), "{case} -> {out}");
+            assert!(out.ends_with(&format!("{OUTSIDE_PROJECT} today")), "{out}");
+        }
+        // Words that go into no home stay, after blanks or at the end.
+        assert_eq!(
+            paths.scrub("see /etc/hosts and then a/b  "),
+            format!("see {OUTSIDE_PROJECT} and then a/b  ")
         );
     }
 
