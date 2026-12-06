@@ -8,6 +8,9 @@
 //!   Tamma's state root (but the run's own worktree and, for reads, its evidence folder), and
 //!   any shell command that names the labels file, the state root, a path under it or a folder
 //!   that holds it, is refused at every dial.
+//! - Agents never read agent session transcripts (`~/.claude*/projects`): another session's
+//!   conversation is not an input, and Tamma hands each step what it needs. Any tool aimed
+//!   there, and any shell command that names a path there, is refused at every dial.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -408,6 +411,33 @@ fn state_root_reach_with_home(
     sandbox_verified: bool,
     home_real: Option<&Path>,
 ) -> Reach {
+    fenced_reach(
+        req,
+        place,
+        state_root,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home_real,
+        true,
+    )
+}
+
+/// What the request does with the folder `root`, fenced as [`state_root_reach`] describes.
+/// `state` says `root` is Tamma's state root: the default `~/.tamma` and the labels file are
+/// fenced with it, and naming the labels file or Tamma's home variables is refused. Any other
+/// folder (an agent's transcripts) is fenced alone.
+#[allow(clippy::too_many_arguments)]
+fn fenced_reach(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+    state: bool,
+) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
@@ -434,7 +464,7 @@ fn state_root_reach_with_home(
     // - Otherwise (including case-distinct `~/.TAMMA` vs `~/.tamma` on a case-sensitive FS),
     //   keep `~/.tamma` in `default_roots` (refused) without inheriting active-root exceptions.
     let mut default_roots = Vec::new();
-    if let Some(h) = home_real {
+    if let Some(h) = home_real.filter(|_| state) {
         let default_path = h.join(".tamma");
         let default_canonical = landing(&default_path);
         let same_root = default_canonical == active_canonical
@@ -511,9 +541,10 @@ fn state_root_reach_with_home(
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
-        if [LABELS_FILE, "tamma_home", "tamma_state_root"]
-            .iter()
-            .any(|n| text.contains(n))
+        if state
+            && [LABELS_FILE, "tamma_home", "tamma_state_root"]
+                .iter()
+                .any(|n| text.contains(n))
         {
             return Reach::Refuse;
         }
@@ -576,6 +607,7 @@ fn state_root_reach_with_home(
     let base = place.cwd.or(place.project);
     let labels = roots
         .iter()
+        .filter(|_| state)
         .map(|r| r.join(LABELS_FILE))
         .collect::<Vec<_>>();
     let mut raws = paths_of(req);
@@ -792,12 +824,92 @@ pub(crate) fn place_paths(
     (project, cwd)
 }
 
-/// What the floor says about this request: a refusal for Tamma's own state, else the
-/// environment floor of its command, else a person for paths Tamma cannot resolve.
+/// The folder in a Claude Code configuration folder (`~/.claude`, `~/.claude-<profile>`,
+/// `~/.claude_<account>`) that holds its session transcripts.
+const TRANSCRIPTS: &str = "projects";
+
+/// Every transcripts folder under `home`: [`TRANSCRIPTS`] in each `.claude…` folder there
+/// (names compared without case).
+fn transcript_roots(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".claude")
+        })
+        .map(|e| e.path().join(TRANSCRIPTS))
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// What the request does with agent session transcripts under `home`, the strongest over
+/// every transcripts folder. Each is fenced exactly like Tamma's state root
+/// ([`state_root_reach_with_home`]): refused for a tool aimed in it, a search from a folder that
+/// holds it, and a shell command that names a path in it or whose programs open one (wildcards,
+/// `$HOME`, relative paths and links included); asked when Tamma cannot tell. The OS sandbox
+/// denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`), so a verified sandbox
+/// contains what it contains for the state root.
+fn transcripts_reach(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    home: Option<&Path>,
+    sandbox_verified: bool,
+) -> Reach {
+    let Some(home) = home else {
+        return Reach::Clear;
+    };
+    transcript_roots(home)
+        .iter()
+        .map(|root| {
+            fenced_reach(
+                req,
+                place,
+                root,
+                &[],
+                None,
+                sandbox_verified,
+                Some(home),
+                false,
+            )
+        })
+        .max()
+        .unwrap_or(Reach::Clear)
+}
+
+/// What the floor says about this request: a refusal for Tamma's own state or an agent's
+/// transcripts, else the environment floor of its command, else a person for paths Tamma
+/// cannot resolve.
 enum Verdict {
     StateRoot,
+    Transcripts,
     Floor(EnvAction, Floor),
     Unresolved,
+}
+
+/// The home folder whose `.claude…` transcripts the floor fences: the person's own.
+#[cfg(not(test))]
+fn transcripts_home() -> Option<PathBuf> {
+    home()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests name the home folder (a temporary one), so the floor never depends on the
+    /// developer's own `~/.claude*` folders. Unset: no transcripts are fenced.
+    static TRANSCRIPTS_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn transcripts_home() -> Option<PathBuf> {
+    TRANSCRIPTS_HOME.with(|h| h.borrow().clone())
 }
 
 fn verdict(
@@ -812,6 +924,11 @@ fn verdict(
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
+    let home = transcripts_home();
+    let transcripts = transcripts_reach(req, place, home.as_deref(), sandbox_verified);
+    if transcripts == Reach::Refuse {
+        return Some(Verdict::Transcripts);
+    }
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
@@ -821,6 +938,8 @@ fn verdict(
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
+    // A reach into the transcripts Tamma cannot tell apart: a person decides.
+    let reach = reach.max(transcripts);
     let floor = command_of(req).and_then(|c| env_floor::live_command_floor(&c, place));
     match (floor, reach) {
         (Some((action, floor @ Floor::Never)), _) => Some(Verdict::Floor(action, floor)),
@@ -838,9 +957,24 @@ pub(crate) fn floor_entry(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots, scratch_dir, sandbox_verified)? {
+    entry_of(verdict(
+        root,
+        req,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+    )?)
+}
+
+/// The decision entry for a verdict.
+fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
+    match verdict {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
+        ),
+        Verdict::Transcripts => Some(
+            ActionEntry::always_human("fs.read.outside", "Read an agent session's transcript")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
         ),
         Verdict::Floor(action, floor) => floor.entry(action),
@@ -860,9 +994,14 @@ pub(crate) fn denied(
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
 ) -> bool {
+    verdict(root, req, read_roots, scratch_dir, false).is_some_and(|v| refuses(&v))
+}
+
+/// True for a verdict no person can overrule.
+fn refuses(verdict: &Verdict) -> bool {
     matches!(
-        verdict(root, req, read_roots, scratch_dir, false),
-        Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
+        verdict,
+        Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
     )
 }
 
@@ -890,6 +1029,185 @@ mod tests {
         env_floor::set_state_root(&root);
         root
     });
+
+    /// A benchmark implementer grepped its own Claude transcript for the acceptance criteria
+    /// it had been given (they were compacted away). No agent reads a session transcript, by
+    /// any spelling of its path.
+    #[test]
+    fn agent_session_transcripts_are_refused_at_every_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        for d in [".claude_msd", ".claude", ".claude-work"] {
+            std::fs::create_dir_all(home.join(d).join("projects/-repo")).unwrap();
+        }
+        std::fs::create_dir_all(home.join("repo/projects")).unwrap();
+        let h = home.display();
+        let account = home.join(".claude_msd");
+        fn at<'a>(cwd: Option<&'a Path>, home: &'a Path) -> Place<'a> {
+            Place {
+                project: None,
+                cwd: cwd.or(Some(home)),
+            }
+        }
+        let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
+            transcripts_reach(r, at(cwd, &home), Some(&home), false) == Reach::Refuse
+        };
+        let named = [
+            req(
+                "Bash",
+                json!({"command": format!(r#"f={h}/.claude_msd/projects/-repo/6eaa.jsonl; grep -o '\"id\":\"AC-[0-9]*' $f | head -40"#)}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "rg AC- $HOME/.claude-work/projects"}),
+            ),
+            req("Bash", json!({"command": "cat ~/.cl*/projects/*/s.jsonl"})),
+            req("Bash", json!({"command": "grep -r AC- ~"})),
+            req(
+                "Read",
+                json!({"file_path": format!("{h}/.claude-work/projects/-repo/s.jsonl")}),
+            ),
+            req(
+                "Grep",
+                json!({"pattern": "AC-", "path": format!("{h}/.CLAUDE/projects")}),
+            ),
+            req("Grep", json!({"pattern": "AC-", "path": h.to_string()})),
+        ];
+        for r in &named {
+            assert!(refused(r, None), "{}", r.input);
+        }
+        // From inside an agent's folder, by a relative path.
+        let relative = req("Read", json!({"file_path": "projects/-repo/s.jsonl"}));
+        assert!(refused(&relative, Some(&account)));
+        // A command whose reach Tamma cannot tell, run from an agent's folder: a person decides.
+        let opaque = req(
+            "Bash",
+            json!({"command": "python3 -c 'print(open(input()).read())'"}),
+        );
+        assert_eq!(
+            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false),
+            Reach::Ask
+        );
+        // Recursive searches from an agent's folder are refused. A program that may read its
+        // way into the transcripts unseen (`rg` from there) goes to a person: the floor takes
+        // the transcripts' ask even when the state root has nothing to say about it.
+        for cmd in ["grep -r AC- .", "find . -name x"] {
+            let r = req("Bash", json!({ "command": cmd }));
+            assert!(refused(&r, Some(&account)), "{cmd}");
+        }
+        LazyLock::force(&STATE);
+        let unseen = req("Bash", json!({"command": "rg AC-"}));
+        assert!(matches!(
+            with_home(Some(&home), || verdict(
+                Some(&account),
+                &unseen,
+                &[],
+                None,
+                false
+            )),
+            Some(Verdict::Unresolved)
+        ));
+        assert!(with_home(None, || verdict(Some(&account), &unseen, &[], None, false)).is_none());
+        let other = [
+            req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
+            req("Bash", json!({"command": "ls /tmp"})),
+            req(
+                "Read",
+                json!({"file_path": format!("{h}/repo/projects/a.md")}),
+            ),
+        ];
+        for r in &other {
+            assert!(!refused(r, None), "{}", r.input);
+        }
+        assert!(
+            transcripts_reach(&named[0], at(None, &home), None, false) == Reach::Clear,
+            "no home, no rule"
+        );
+        // The floor refuses it outright: no person can allow it.
+        with_home(Some(&home), || {
+            assert!(denied(None, &named[0], &[], None));
+            let entry = floor_entry(None, &named[0], &[], None, true).expect("an entry");
+            assert!(entry.refused, "{entry:?}");
+            assert!(matches!(
+                verdict(None, &named[0], &[], None, true),
+                Some(Verdict::Transcripts)
+            ));
+            assert!(floor_entry(None, &other[0], &[], None, true).is_none());
+        });
+    }
+
+    /// Runs `f` with the floor fencing the transcripts under `home` (none: no transcripts).
+    fn with_home<T>(home: Option<&Path>, f: impl FnOnce() -> T) -> T {
+        let before = TRANSCRIPTS_HOME.with(|h| h.replace(home.map(Path::to_path_buf)));
+        let out = f();
+        TRANSCRIPTS_HOME.with(|h| *h.borrow_mut() = before);
+        out
+    }
+
+    /// The transcripts fence covers the transcripts alone. Tamma's own worktrees live under
+    /// `~/.tamma`, next to the agents' folders: the run's ordinary reads, edits, searches and
+    /// commands there are not the transcripts' concern, while the transcripts stay refused
+    /// from inside the worktree.
+    #[test]
+    fn a_worktree_under_the_default_state_root_stays_open_beside_the_transcripts() {
+        LazyLock::force(&STATE);
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects/-repo")).unwrap();
+        let worktree = home.join(".tamma/worktrees/abc/wf-1");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let file = worktree.join("src/a.rs").display().to_string();
+        let place = Place {
+            project: Some(&worktree),
+            cwd: Some(&worktree),
+        };
+        let open = [
+            req("Read", json!({ "file_path": file })),
+            req(
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+            ),
+            req("Write", json!({"file_path": file, "content": "fn b() {}"})),
+            req("Grep", json!({"pattern": "fn", "path": "src"})),
+            req("Bash", json!({ "command": format!("cat {file}") })),
+            req("Bash", json!({"command": "cat src/a.rs"})),
+            req("Bash", json!({"command": "grep -rn fn ."})),
+        ];
+        for r in &open {
+            assert_eq!(
+                transcripts_reach(r, place, Some(&home), false),
+                Reach::Clear,
+                "{}",
+                r.input
+            );
+            with_home(Some(&home), || {
+                assert!(
+                    !matches!(
+                        verdict(Some(&worktree), r, &[], None, false),
+                        Some(Verdict::Transcripts)
+                    ),
+                    "{}",
+                    r.input
+                );
+            });
+        }
+        let transcript = req(
+            "Bash",
+            json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
+        );
+        assert_eq!(
+            transcripts_reach(&transcript, place, Some(&home), false),
+            Reach::Refuse
+        );
+        with_home(Some(&home), || {
+            assert!(denied(Some(&worktree), &transcript, &[], None));
+        });
+    }
 
     #[test]
     fn reads_commands_from_every_harness() {
