@@ -1323,6 +1323,16 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
                     "`{key}` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
                 )));
             }
+            // The start card shows it for the person to confirm: all of it must show.
+            let shows = cmd.as_array().into_iter().flatten().all(|a| {
+                a.as_str()
+                    .is_some_and(crate::test_command::shows_as_it_runs)
+            });
+            if !shows {
+                return Err(bad_arguments(format!(
+                    "`{key}` has a character that doesn't show (a control, invisible or text-direction character)."
+                )));
+            }
         }
     }
     if let Some(lint) = out.as_object_mut().and_then(|o| o.remove("lint_command")) {

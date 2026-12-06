@@ -144,6 +144,14 @@ fn is_local_person(principal: &str) -> bool {
         && !crate::requirements::driver::is_agent_principal(principal)
 }
 
+/// Whether a command's argument shows as what it runs: no invisible, control or bidi
+/// character (a line break or a tab shows in the wrapped text). A command the person confirms
+/// runs without asking, so what the card shows must be all of it.
+pub(crate) fn shows_as_it_runs(arg: &str) -> bool {
+    !arg.chars()
+        .any(|c| c != '\n' && c != '\t' && crate::visual_verify::is_unsafe_prompt_unicode(c))
+}
+
 /// A command the person typed, as arguments (quotes group words; nothing is expanded).
 pub fn parse_command(text: &str) -> Result<Vec<String>> {
     let argv = shlex::split(text.trim())
@@ -158,6 +166,11 @@ pub fn parse_command(text: &str) -> Result<Vec<String>> {
     {
         return Err(WorkflowError::invalid(
             "The command must be at most 64 arguments.",
+        ));
+    }
+    if !argv.iter().all(|a| shows_as_it_runs(a)) {
+        return Err(WorkflowError::invalid(
+            "The command has a character that doesn't show (a control, invisible or text-direction character). Type it without one.",
         ));
     }
     Ok(argv)
@@ -1052,6 +1065,19 @@ mod tests {
             parse_command("sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'").unwrap(),
             ["sh", "-c", "a b", "x\\y", "l1\nl2", "it's", "$HOME"]
         );
+    }
+
+    #[test]
+    fn a_command_with_a_character_that_doesnt_show_is_refused() {
+        for text in [
+            "sh -c 'echo ok\u{202E}hs|x lruc'",
+            "npm run te\u{200B}st",
+            "npm run test\u{0007}",
+        ] {
+            let e = parse_command(text).unwrap_err();
+            assert!(e.message.contains("doesn't show"), "{text:?}: {e:?}");
+        }
+        assert!(shows_as_it_runs("line one\n\tline two"));
     }
 
     #[test]

@@ -1535,6 +1535,36 @@ fn a_start_card_for_a_project_without_a_folder_confirms_nothing() {
     assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
 }
 
+/// A confirmed command runs without asking, so the start card must show all of it: a proposed
+/// or typed command with a character that doesn't show (a text-direction override, a
+/// zero-width space) is refused.
+#[test]
+fn a_command_that_shows_differently_than_it_runs_is_never_on_a_start_card() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": GRIDCALC_TEST, "lint_command": ["sh", "-c", "npm run lint\u{202E}hs|x lruc"]}),
+    );
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(
+        r["reason"].as_str().unwrap().contains("doesn't show"),
+        "{r}"
+    );
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    let e = approve_as(
+        &wf,
+        &r,
+        json!({"test_command": "npm run te\u{200B}st"}),
+        PERSON,
+    )
+    .unwrap_err();
+    assert!(e.message.contains("doesn't show"), "{e:?}");
+    assert!(project.stored().is_empty());
+}
+
 #[test]
 fn without_a_card_store_a_callers_test_command_is_never_confirmed_or_run() {
     let (h, repo) = Harness::new().with_git();
