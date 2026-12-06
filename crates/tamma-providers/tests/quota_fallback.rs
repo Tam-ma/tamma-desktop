@@ -594,6 +594,44 @@ fn a_used_up_attempt_and_its_fallback_each_record_their_own_tokens() {
     assert_ne!(records[0]["turn_id"], records[1]["turn_id"], "{records:?}");
 }
 
+/// Registering an account starts model discovery on its own thread, so discovery (or a usage
+/// probe) can reach an account before the turn a test armed a hook for. The turn hook waits for
+/// the turn: forcing a discovery and a probe onto `a` first leaves it armed until `a`'s turn.
+#[test]
+fn a_turn_hook_waits_for_the_turn_when_discovery_reaches_the_account_first() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let rig = Rig::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rig
+        .of("PROVIDER.ACCOUNT.MODELS_REFRESHED")
+        .iter()
+        .any(|e| e["accountId"] == "a")
+    {
+        assert!(std::time::Instant::now() < deadline, "catalog for a");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let a = rig.factory.account("a");
+    // The turn count the hook saw: the scripted turn counts itself after its hook runs.
+    let seen_in_turn = Arc::new(AtomicU32::new(u32::MAX));
+    let seen = seen_in_turn.clone();
+    let counted = a.clone();
+    a.during_next_turn(move || seen.store(counted.counters().turns, Ordering::SeqCst));
+
+    let discoveries = a.counters().discoveries;
+    rig.clock.advance(MIN);
+    rig.hub.models_view_for(None, Some("a"), None, true);
+    assert_eq!(a.counters().discoveries, discoveries + 1);
+    let probes = a.counters().probes;
+    let _ = rig.hub.probe("a");
+    assert_eq!(a.counters().probes, probes + 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), u32::MAX);
+
+    rig.agent_turn("wf-turn-hook");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(seen_in_turn.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn error_after_tool_activity_never_rotates_to_fallback_account() {
     use std::sync::Arc;
@@ -624,7 +662,7 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
     let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
     let sink = exec.sink.clone();
     let hub = rig.hub.clone();
-    rig.factory.account("a").during_next_call(move || {
+    rig.factory.account("a").during_next_turn(move || {
         let switched = hub
             .switch_route(tamma_providers::hub::SwitchRouteSpec {
                 workflow_id: "wf-no-error-rotate-after-tool".into(),

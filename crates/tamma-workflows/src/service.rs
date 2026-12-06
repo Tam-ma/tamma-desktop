@@ -774,6 +774,18 @@ impl Workflows {
         })
     }
 
+    /// Runs `f` with the finished runs while holding this service's database, so no run can
+    /// start, resume or finish until `f` returns: whatever `f` deletes for a finished run can't
+    /// race the run coming back (a failed run can be resumed). Keep `f` short, and never call
+    /// back into this service from it.
+    pub fn with_finished_runs<T>(
+        &self,
+        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
+    ) -> T {
+        let conn = lock(&self.conn);
+        f(&crate::evidence::finished_ids(&conn))
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)
@@ -1089,6 +1101,25 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn finished_runs_are_read_with_the_database_held() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-done", "completed");
+        insert_workflow(&wf, "wf-failed", "failed");
+        insert_workflow(&wf, "wf-live", "waiting");
+        let seen = wf.with_finished_runs(|runs| {
+            // No run can start, resume or finish while the caller looks.
+            assert!(wf.conn.try_lock().is_err());
+            runs.clone()
+        });
+        let want: std::collections::HashSet<String> =
+            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        assert_eq!(seen, want);
+        assert_eq!(wf.finished_run_ids(), want);
+        // Released afterwards.
+        assert!(wf.conn.try_lock().is_ok());
     }
 
     #[allow(clippy::too_many_arguments)]
