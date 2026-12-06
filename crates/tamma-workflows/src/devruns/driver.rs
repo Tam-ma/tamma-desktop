@@ -1541,12 +1541,7 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
-        // A coding run's only lint run is the last verify's (verify clears it before each run,
-        // see `measure_coding`). It is shown to green, which that run sends back and which keeps
-        // it through its own retries, and to self-review, which follows it. Red review,
-        // refactor and verify itself (which runs lint again) are not shown it.
-        let reads_lint =
-            kind != Kind::Coding || stage == coding::GREEN || stage == coding::SELF_REVIEW;
+        let reads_lint = stages::reads_lint(kind, &stage);
         let lint_output = facts
             .last_lint_output
             .clone()

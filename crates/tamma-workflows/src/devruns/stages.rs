@@ -509,6 +509,14 @@ pub fn reads_checks(kind: Kind, stage: &str) -> bool {
     .contains(&crate::inputs::InputKind::Checks)
 }
 
+/// Whether a stage is shown Tamma's own lint output. A coding run's only lint run is the last
+/// verify's (verify clears it before each run). It is shown to green, which that run sends
+/// back and which keeps it through its own retries, and to self-review, which follows it. Red
+/// review, refactor and verify itself (which runs lint again) are not shown it.
+pub fn reads_lint(kind: Kind, stage: &str) -> bool {
+    kind != Kind::Coding || stage == coding::GREEN || stage == coding::SELF_REVIEW
+}
+
 /// Whether a stage reads the change itself (a diff).
 pub fn reads_diff(kind: Kind, stage: &str) -> bool {
     match kind {
@@ -682,8 +690,14 @@ pub fn prompt(
         ));
     }
     if let Some(out) = &inp.lint_output {
+        // Green reads the lint run of the verify that sent it back, not of its own change.
+        let when = if stage == coding::GREEN {
+            " (from the last verify, before your changes)"
+        } else {
+            ""
+        };
         context.push_str(&format!(
-            "\n### Tamma's own lint run\n{}\n",
+            "\n### Tamma's own lint run{when}\n{}\n",
             fence("tamma-lint-output", out)
         ));
     }
@@ -748,6 +762,18 @@ fn shown_command(argv: &[String]) -> String {
     static URL: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).ok()
     });
+    // `user:password@` after every `scheme://`, wherever it sits in a word (a second URL in a
+    // list, a URL inside another's query) and whatever the password holds but `/?#`, quotes
+    // included.
+    static USERINFO: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").ok()
+    });
+    // What that leaves: a password with an unencoded `/` or `#` (`u:pa/ss@host`). A `:` after
+    // the scheme and an `@` later in the word; a path's `@` with no `user:` before it is kept.
+    static USERINFO_SPLIT: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s@:/]+:[^\s@]*@").ok()
+        });
     let clip = |text: &str, max: usize| {
         if text.chars().count() <= max {
             text.to_owned()
@@ -764,6 +790,10 @@ fn shown_command(argv: &[String]) -> String {
     // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
     // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
     // Both run before clipping, since a clipped secret no longer matches.
+    let joined = [USERINFO.as_ref(), USERINFO_SPLIT.as_ref()]
+        .into_iter()
+        .flatten()
+        .fold(joined, |line, re| re.replace_all(&line, "$1").into_owned());
     let unlinked = match URL.as_ref() {
         Some(url) => url
             .replace_all(&joined, |m: &regex::Captures<'_>| {
@@ -1251,6 +1281,84 @@ mod tests {
             assert!(!shown.contains(&secret), "{args:?} → {shown}");
             assert!(shown.contains(kept), "{args:?} → {shown}");
         }
+    }
+
+    /// Every password in a shown command is removed: a second URL in one argument, a URL
+    /// nested in another's query, and a password holding a quote, `/` or `#` (review of #555).
+    #[test]
+    fn no_url_password_is_shown_wherever_it_sits() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let repos = format!("--repos=https://u:{secret}@h1/a,https://v:{secret}@h2/b");
+        let nested = format!("https://proxy.example/fetch?url=https://u:{secret}@h2/b");
+        let quoted = format!("https://u:a'{secret}@h/r.git");
+        let double = format!("https://u:a\"{secret}@h/r.git");
+        let tick = format!("https://u:a`{secret}@h/r.git");
+        let slash = format!("https://u:a/{secret}@h/r.git");
+        let hash = format!("https://u:a#{secret}@h/r.git");
+        for (args, kept) in [
+            (
+                vec!["fetch", repos.as_str()],
+                "--repos=https://h1/a,https://h2/b",
+            ),
+            (
+                vec!["curl", nested.as_str()],
+                "https://proxy.example/fetch?url=https://h2/b",
+            ),
+            (vec!["git", "clone", quoted.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", double.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", tick.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", slash.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", hash.as_str()], "https://h/r.git"),
+        ] {
+            let shown = shown_command(&argv(&args));
+            assert!(!shown.contains(&secret), "{args:?} → {shown}");
+            assert!(shown.contains(kept), "{args:?} → {shown}");
+        }
+        // A path's `@` with no `user:` before it stays.
+        assert_eq!(
+            shown_command(&argv(&["npm", "i", "https://r.example/pkg@1.2"])),
+            "`npm i https://r.example/pkg@1.2`"
+        );
+    }
+
+    /// A coding run shows the last verify's lint run to green and self-review only: red
+    /// review, refactor and verify never see it (review of #555).
+    #[test]
+    fn only_green_and_self_review_read_the_coding_lint_run() {
+        for stage in coding::STAGE_IDS {
+            assert_eq!(
+                reads_lint(Kind::Coding, stage),
+                matches!(stage, coding::GREEN | coding::SELF_REVIEW),
+                "{stage}"
+            );
+        }
+        for stage in [coding::RED_REVIEW, coding::REFACTOR, coding::VERIFY] {
+            assert!(!reads_lint(Kind::Coding, stage), "{stage}");
+        }
+        assert!(reads_lint(Kind::Debug, debug::VERIFY));
+    }
+
+    /// Green is told its lint output is the last verify's, from before its own change.
+    #[test]
+    fn green_reads_the_lint_run_as_the_last_verifys() {
+        let inp = PromptInputs {
+            lint_output: Some("src/a.js: 1 problem".into()),
+            ..Default::default()
+        };
+        let green = prompt(
+            Kind::Coding,
+            coding::GREEN,
+            None,
+            "Make the tests pass.",
+            &inp,
+        );
+        assert!(
+            green.contains("### Tamma's own lint run (from the last verify, before your changes)"),
+            "{green}"
+        );
+        let review = prompt(Kind::Coding, coding::SELF_REVIEW, None, "Review.", &inp);
+        assert!(review.contains("### Tamma's own lint run\n"), "{review}");
     }
 
     #[test]
