@@ -1724,18 +1724,6 @@ fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
     )?)
 }
 
-/// Marks a resume of the failed stage `wf` is on, so its next drive records a new start.
-fn stage_resumed(conn: &Connection, wf: &WorkflowRow, now: &str) -> Result<()> {
-    let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
-    let n = stage_resumes(conn, &stage_key)? + 1;
-    conn.execute(
-        "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
-         VALUES ('workflow.stage_resumed', ?1, '', '{}', ?2)",
-        params![format!("{stage_key}:{n}"), now],
-    )?;
-    Ok(())
-}
-
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -2626,7 +2614,15 @@ impl Workflows {
             "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
             params![wf.workflow_id, now],
         )?;
-        stage_resumed(tx, wf, now)?;
+        // A resume of the failed stage: its next drive records a new start (the event below
+        // says the run resumed).
+        let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+        let resume = stage_resumes(tx, &stage_key)? + 1;
+        tx.execute(
+            "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+             VALUES ('workflow.stage_resumed', ?1, '', '{}', ?2)",
+            params![format!("{stage_key}:{resume}"), now],
+        )?;
         crate::intake::follow_resumed_run(tx, &wf.workflow_id, now)?;
         wf_event(
             tx,

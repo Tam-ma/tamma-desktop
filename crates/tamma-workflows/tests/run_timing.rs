@@ -90,7 +90,9 @@ fn every_stage_starts_once_before_it_completes_and_a_repair_round_ends_with_its_
     assert_eq!(reruns.len(), 1, "{reruns:?}");
     assert_eq!(reruns[0]["reason"], "repair");
     assert_eq!(reruns[0]["stage_id"], "research");
-    assert_eq!(reruns[0]["attempt"], 1);
+    assert_eq!(reruns[0]["repair_attempt"], 1);
+    assert_eq!(reruns[0]["run_id"], ended[0]["run_id"]);
+    assert_eq!(reruns[0]["origin"], "direct");
     assert_eq!(reruns[0]["step_id"], ended[0]["step_id"]);
 
     // Who answered each card: rules accepted the findings, the person the plan.
@@ -179,7 +181,7 @@ fn a_plan_revised_after_review_runs_again_for_the_revision() {
     assert_eq!(reruns[0]["reason"], "revision_requested");
     assert_eq!(reruns[0]["stage_id"], "plan");
     assert_eq!(reruns[0]["round"], 1);
-    assert!(reruns[0].get("attempt").is_some());
+    assert_eq!(reruns[0]["repair_attempt"], 0);
     let revision = h
         .agent
         .calls()

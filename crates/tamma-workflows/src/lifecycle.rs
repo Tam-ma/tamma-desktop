@@ -429,31 +429,6 @@ fn rerun_reason(first: bool, retried: bool, round: u32, attempt: u32) -> Option<
     }
 }
 
-/// `WORKFLOW.LIFECYCLE.STEP_RERUN`: a document step runs again, why, and which attempt.
-fn step_rerun_event(
-    conn: &Connection,
-    req: &AgentRequest,
-    op_id: &str,
-    reason: &str,
-) -> Result<()> {
-    ev(
-        "WORKFLOW.LIFECYCLE.STEP_RERUN",
-        json!({
-            "workflow_id": req.workflow_id,
-            "status": "running",
-            "stage_id": req.stage_id,
-            "step_id": crate::ports::lifecycle_step(op_id, &req.workflow_id),
-            "reason": reason,
-            "round": req.round,
-            "attempt": req.attempt,
-        }),
-    )
-    .tag("workflowId", &req.workflow_id)
-    .tag("issueId", &req.issue_id)
-    .tag("projectId", &req.project_id)
-    .emit(conn)
-}
-
 /// Records a turn's dispatch; `true` the first time for this op.
 fn op_dispatch(
     conn: &Connection,
@@ -1416,18 +1391,24 @@ impl Workflows {
         })
     }
 
+    /// One agent turn: a producer's (`producer` names its stage and run) or a review's.
     fn call_agent(
         &self,
         op_id: &str,
         run_id: &str,
-        kind: &str,
         mut req: AgentRequest,
         integrity: Option<&dyn TurnIntegrity>,
         inputs: Option<(
             &crate::inputs::InputSet,
             &BTreeSet<crate::inputs::InputKind>,
         )>,
+        producer: Option<(&StageCtx, &Run)>,
     ) -> Result<Value> {
+        let kind = if producer.is_some() {
+            "produce"
+        } else {
+            "review"
+        };
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
         }
@@ -1464,9 +1445,20 @@ impl Workflows {
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
             let first = op_dispatch(tx, op_id, run_id, kind, &now)?;
-            if kind == "produce" {
+            // A producer turn that runs the step again says why.
+            if let Some((ctx, run)) = producer {
                 if let Some(reason) = rerun_reason(first, retried, req.round, req.attempt) {
-                    step_rerun_event(tx, &req, op_id, reason)?;
+                    lifecycle_event(
+                        tx,
+                        "WORKFLOW.LIFECYCLE.STEP_RERUN",
+                        ctx,
+                        run,
+                        "running",
+                        json!({
+                            "reason": reason,
+                            "step_id": crate::ports::lifecycle_step(op_id, &req.workflow_id),
+                        }),
+                    )?;
                 }
             }
             if let Some((set, _)) = inputs {
@@ -1567,7 +1559,14 @@ impl Workflows {
         ),
     ) -> Result<Value> {
         let integrity = ctx.turn_integrity.as_deref();
-        let result = self.call_agent(op_id, &run.run_id, "produce", req, integrity, Some(inputs));
+        let result = self.call_agent(
+            op_id,
+            &run.run_id,
+            req,
+            integrity,
+            Some(inputs),
+            Some((ctx, run)),
+        );
         if let Err(error) = &result {
             let (outcome, status) = match error.stable_code() {
                 Some(crate::ports::WAITING_FOR_LIMITS) => return result,
@@ -2116,10 +2115,10 @@ impl Workflows {
             let mut out = match self.call_agent(
                 &op_id,
                 &run.run_id,
-                "review",
                 req,
                 None,
                 Some((&turn_set, &turn_available)),
+                None,
             ) {
                 Ok(o) => o,
                 Err(e) if is_empty_output_review_err(&e) => json!({}),
@@ -2164,10 +2163,10 @@ impl Workflows {
                 let repaired = match self.call_agent(
                     &again.op_id.clone(),
                     &run.run_id,
-                    "review",
                     again,
                     None,
                     Some((&turn_set, &turn_available)),
+                    None,
                 ) {
                     Ok(o) => o,
                     Err(e) if is_empty_output_review_err(&e) => json!({}),
@@ -2192,10 +2191,10 @@ impl Workflows {
                     let repaired = self.call_agent(
                         &again.op_id.clone(),
                         &run.run_id,
-                        "review",
                         again,
                         None,
                         Some((&turn_set, &turn_available)),
+                        None,
                     )?;
                     if let Some(b) = valid_body(&repaired) {
                         body = Some(b);
