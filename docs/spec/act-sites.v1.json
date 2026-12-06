@@ -3935,6 +3935,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-providers/src/continuation.rs",
+      "function": "workspace",
+      "kind": "spawn",
+      "site": ".cmd(dir)"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-providers/src/detect.rs",
       "function": "build_command_no_window",
       "kind": "spawn",

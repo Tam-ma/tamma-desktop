@@ -37,11 +37,11 @@ acts **Tamma itself** performs outside a turn.
 
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
-| spawn | 251 | 243 |
+| spawn | 252 | 244 |
 | fs_write | 363 | 357 |
 | network | 101 | 101 |
 | durable_state | 576 | 215 |
-| **all** | **1291** | **916** |
+| **all** | **1292** | **917** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -75,6 +75,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `acp_catalog.rs` | `catalog`: 1 fs_write; `fetch`: 2 network; `url`: 1 network | none |
 | `codex_overlay.rs` | `link_directory`: 1 fs_write; `prepare`: 1 fs_write; `remove_link`: 2 fs_write | none |
+| `continuation.rs` | `workspace`: 1 spawn | none |
 | `detect.rs` | `build_command_no_window`: 1 spawn | none |
 | `hub.rs` | `load_identity_salt`: 3 fs_write; `save`: 1 fs_write | none |
 | `lease.rs` | `collect`: 1 fs_write; `install_and_promote`: 4 fs_write; `open`: 1 fs_write; `save`: 1 fs_write | none |

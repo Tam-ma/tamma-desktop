@@ -38,6 +38,7 @@ pub(crate) fn workspace(dir: &Path, base: Option<&str>) -> Workspace {
         return Workspace::default();
     };
     let run = |args: &[&str]| -> Option<Vec<u8>> {
+        // Only reads: `symbolic-ref -q`, `diff --name-status` and `ls-files` change nothing.
         let (out, _) = git
             .cmd(dir)
             .args(args)
