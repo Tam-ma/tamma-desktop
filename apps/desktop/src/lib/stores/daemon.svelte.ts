@@ -1278,6 +1278,10 @@ export class DaemonStore {
     const state = s(o["state"], "pending");
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
+    // The person's own words with the answer. A note Tamma wrote for an answer with no text
+    // (one given in Lawh) is marked `system_note` and is not theirs to show as a reply.
+    const answerNote =
+      state !== "pending" && response["system_note"] !== true ? (sOrNull(response["feedback"]) ?? sOrNull(response["reason"])) : null;
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
     const notDone = subjectKind === "not_done" || existing?.notDone === true;
@@ -1371,6 +1375,7 @@ export class DaemonStore {
       options,
       myVote: existing?.myVote ?? null,
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      ...(answerNote ? { answerNote } : {}),
       ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
@@ -1616,14 +1621,8 @@ export class DaemonStore {
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
       });
-      const confirmedTask = obj(raw)["task"];
-      const confirmed =
-        (confirmedTask ? this.normalizeTaskItem(confirmedTask, current) : null) ?? {
-          ...current,
-          status: "decided",
-          lockedOption: optionId,
-          taskRevision: current.taskRevision + 1,
-        };
+      // Every `task.respond` reply carries the answered task (`tasks.rs` `task_respond_from`).
+      const confirmed = this.normalizeTaskItem(obj(raw)["task"], current)!;
       this.upsertConfirmedDecision(confirmed);
       const escalationTask = obj(raw)["escalation_task"];
       if (escalationTask) {

@@ -8,7 +8,9 @@ it("reads the task revision before submitting an answer to a card that has not a
     if (!("op" in args)) throw new Error("Unexpected host request");
     const op = args.op;
     if (op.op === "task_inbox") return { tasks: [task] };
-    if (op.op === "task_respond" && op.task_id === task.task_id && op.expected_revision === task.revision && op.response === "accept") return {};
+    if (op.op === "task_respond" && op.task_id === task.task_id && op.expected_revision === task.revision && op.response === "accept") {
+      return { task: { ...task, state: "resolved", revision: 8, response: { decision: "accept" } } };
+    }
     throw new Error("Task revision changed");
   });
   const result = await store.answerDecision(task.task_id, "accept");
