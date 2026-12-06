@@ -217,6 +217,10 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// Git in the run's repository starts no program for this read: the caller found no
+    /// external diff or text conversion program in its settings (or the command turns them off
+    /// with `--no-ext-diff --no-textconv`), and no clean filter or fsmonitor hook.
+    RequiresNoDiffProgram,
     /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
     /// its HEAD never moves the person's own checkout.
     RequiresLinkedWorktree,
@@ -301,6 +305,11 @@ pub struct CommandFormSpec {
     pub min_level: Option<u8>,
     #[serde(default)]
     pub allow_short_clusters: bool,
+    /// When one of the form's guards fails, the form steps aside: the segment is rejected as if
+    /// this form did not exist, so another form's rejection (and whatever reads the segment
+    /// after the map) decides it. For a form added over a shape the map left unplaced.
+    #[serde(default)]
+    pub guards_step_aside: bool,
     /// Allows short numeric flags like `-5`, `-20` (and, when `allow_short_clusters` is true,
     /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
     #[serde(default)]
@@ -379,6 +388,7 @@ pub(crate) struct CompiledForm {
     pub read_only: bool,
     pub min_level: Option<u8>,
     pub allow_short_clusters: bool,
+    pub guards_step_aside: bool,
     pub short_numeric_flag: bool,
     pub options_after_positionals: bool,
     pub required_any_option: Vec<String>,
@@ -428,8 +438,14 @@ pub enum MapRejectionReason {
     PositionalCountMismatch,
     PositionalKindFailed,
     GuardFailed,
+    /// A guard of a `guards_step_aside` form failed: ranked below every other rejection.
+    GuardSteppedAside,
     WhenFactFailed,
     S1WriteThenRead,
+    /// The write-then-read floor stands only because the sandbox is not verified: every earlier
+    /// change was the confirmed check with its redirects in the run, which inside the verified
+    /// sandbox would not floor (docs/spec/SHELL-WRITE-THEN-READ.md).
+    S1SandboxUnverified,
     StructuralDisqualifier,
     Raised,
 }
@@ -450,8 +466,10 @@ impl MapRejectionReason {
             Self::PositionalCountMismatch => "positional_count_mismatch",
             Self::PositionalKindFailed => "positional_kind_failed",
             Self::GuardFailed => "guard_failed",
+            Self::GuardSteppedAside => "guard_stepped_aside",
             Self::WhenFactFailed => "when_fact_failed",
             Self::S1WriteThenRead => "s1_write_then_read",
+            Self::S1SandboxUnverified => "s1_sandbox_unverified",
             Self::StructuralDisqualifier => "structural_disqualifier",
             Self::Raised => "raised",
         }
@@ -1887,6 +1905,7 @@ fn validate_and_compile_form(
         read_only,
         min_level: spec.min_level,
         allow_short_clusters: spec.allow_short_clusters,
+        guards_step_aside: spec.guards_step_aside,
         short_numeric_flag: spec.short_numeric_flag,
         options_after_positionals: spec.options_after_positionals,
         required_any_option: spec.required_any_option,
@@ -2495,7 +2514,11 @@ fn match_compiled_form(
     // 5. Evaluate form guards (static + option-added).
     for guard in form.guards.iter().chain(dynamic_guards.iter()) {
         if !host.check_guard(*guard, argv, &all_pos, form.read_only) {
-            return Err(MapRejectionReason::GuardFailed);
+            return Err(if form.guards_step_aside {
+                MapRejectionReason::GuardSteppedAside
+            } else {
+                MapRejectionReason::GuardFailed
+            });
         }
     }
 

@@ -184,6 +184,14 @@ pub struct MatchContext {
     /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
     /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
     pub private_tmp_mounted: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no external
+    /// diff or text conversion program (`diff.external`, `diff.<driver>.command`/`.textconv`,
+    /// `GIT_EXTERNAL_DIFF`). Defaults to `false`.
+    pub git_no_diff_program: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no program
+    /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
+    /// fsmonitor hook). Defaults to `false`.
+    pub git_no_other_program: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -241,6 +249,8 @@ impl Default for MatchContext {
             net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
+            git_no_diff_program: false,
+            git_no_other_program: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -487,6 +497,14 @@ impl MatchContext {
     }
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
+        self
+    }
+
+    /// What the caller found in the run's git settings: no external diff or text conversion
+    /// program, and no other program a read may start (the `requires_no_diff_program` form guard).
+    pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
+        self.git_no_diff_program = no_diff;
+        self.git_no_other_program = no_other;
         self
     }
 
@@ -2135,6 +2153,9 @@ fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
     }
+    if cfg!(windows) && plat_path::is_verbatim(path) {
+        return path.to_path_buf();
+    }
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -2979,6 +3000,10 @@ fn path_is_inside_state_root(
     let Some(ref sr) = ctx.state_root else {
         return false;
     };
+    // A path that can't be placed has no canonical spelling to judge by: the one built for it
+    // (on Windows, `PathBuf::push` turns the `/` in `\\?\…\wt-1/x` into a separator) is not
+    // where the typed path leads. It is judged as outside, like every unplaceable path.
+    let canon_resolved = canon_resolved.filter(|_| !resolved.unplaceable);
     let norm_sr = normalize_path(sr);
     let in_state = plat_path::within(&resolved.path, &norm_sr)
         || canon_resolved.is_some_and(|cr| plat_path::within(&cr.path, &norm_sr));
@@ -5396,6 +5421,39 @@ fn classify_bash(
         resolver,
         0,
     );
+    // A process substitution (`<(…)`, `>(…)`) is outside the normalizer, so main's parser read
+    // the line without the run's scratch folder: a read or write "outside" it names may be only
+    // `$TMPDIR`. Such a line is opaque, and named so, at the higher of the two levels; the parts
+    // main's parser found stay in the audit. Any other reading (a secret sent out, a script
+    // fetched and run) keeps its own name, or is `unknown` below.
+    if unread
+        && strip_process_substitutions(command) != command
+        && matches!(
+            whole.action_id.as_str(),
+            "fs.write.outside" | "fs.read.outside"
+        )
+    {
+        if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.level = cls.level.max(whole.level);
+            let mut parts = vec![PartDecision {
+                command: "<process_substitution>".to_owned(),
+                subcommand: None,
+                action_id: cls.action_id.clone(),
+                level: cls.level,
+                reason: SHELL_OPAQUE.to_owned(),
+                raised_by: None,
+                net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
+                prefixed: false,
+            }];
+            parts.extend(whole.part_decisions);
+            cls.part_decisions = parts;
+            return cls;
+        }
+    }
     if unread && whole.level < 101 {
         let mut cls = unknown_classification(1);
         cls.part_decisions = vec![PartDecision {
@@ -5552,6 +5610,7 @@ fn classify_bash(
             .unwrap_or_else(|| "rule".to_owned());
         let raised_by = match whole.command_shape.as_ref().map(|s| s.rejection_reason) {
             Some(MapRejectionReason::S1WriteThenRead) => Some("write_then_read".to_owned()),
+            Some(MapRejectionReason::S1SandboxUnverified) => Some("no_sandbox".to_owned()),
             _ => raised_by(&whole),
         };
         parts.push(PartDecision {
@@ -7319,6 +7378,21 @@ fn classify_bash_depth(
     // An earlier part wrote in the run folder: the confirmed test command after it runs what
     // was just written, so it counts as running code too.
     let mut prior_wrote_in_run = false;
+    // An earlier part was the confirmed check with its redirects in the run: a change only
+    // because the sandbox is not verified (docs/spec/SHELL-WRITE-THEN-READ.md). The floor it
+    // causes says so (`s1_sandbox_unverified`). The first floored part names the reason (a later
+    // floor at the same level never replaces it), and any change before the check that floors
+    // floors the check itself, so when this flag is set at the first floor the check was the only
+    // such change.
+    let mut prior_unverified_check = false;
+    // The confirmed check's redirect did not count as a change because the sandbox confines it.
+    // That holds only when the check runs nothing the line writes, and in a loop, in the
+    // background or across a pipe a write after the check in the text can run before it. So the
+    // floor such a check spared a later part (`spared_read`) is applied after the loop when any
+    // other part of the line changes files or git state (`other_change`).
+    let mut prior_spared_check = false;
+    let mut spared_read = false;
+    let mut other_change = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7385,6 +7459,7 @@ fn classify_bash_depth(
             }
             if cd_had_file_write {
                 prior_mutated_general = true;
+                other_change = true;
             }
             // H18 + Round 15: Never drop prior cwds across `||`/`;`, env-prefixed `cd`, or when the
             // target is not a verified existing readable directory inside `run_root`. On a pure
@@ -7460,13 +7535,18 @@ fn classify_bash_depth(
                     "",
                     false,
                     false,
-                    MapRejectionReason::S1WriteThenRead,
+                    if prior_unverified_check {
+                        MapRejectionReason::S1SandboxUnverified
+                    } else {
+                        MapRejectionReason::S1WriteThenRead
+                    },
                     &fb.action_id,
                     fb.level,
                 ));
                 s1_floor = Some(fb);
             }
         }
+        let spared_by_check = prior_spared_check && !segment_reads_no_files(matrix, seg_clean);
 
         part_count = part_count.saturating_add(1);
         let mut seg_max_unknown: u16 = 0;
@@ -7475,6 +7555,10 @@ fn classify_bash_depth(
         // S1 relaxation: a state change that is only a write or delete inside the run's own
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
+        // What `seg_in_run_only` would be with the sandbox verified.
+        let mut seg_in_run_only_if_sandboxed = !map.is_empty();
+        // What `seg_in_run_only` would be without the sandboxed check's redirect.
+        let mut seg_in_run_only_unsandboxed = !map.is_empty();
         let mut seg_runs_code = false;
         let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
@@ -7499,9 +7583,23 @@ fn classify_bash_depth(
                     .as_deref()
                     .is_some_and(runs_git_hooks)
                     && git_hooks_present(&current_ctx);
-            seg_in_run_only &= seg_cls.scope == ActionScope::Run
-                && !seg_cls.elevated
-                && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            let in_run = seg_cls.scope == ActionScope::Run && !seg_cls.elevated;
+            let in_run_action = S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            // Only on macOS and Linux is the verified sandbox proven to keep a script the check
+            // runs from reading outside the run, even through a link it places there
+            // (`tamma-sandbox` `a_script_written_into_the_run_reads_nothing_outside_even_through_links`):
+            // only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the
+            // floor stays, verified or not.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let check_in_run = in_run
+                && seg_cls.action_id == "test.run"
+                && redirects_write_only_in_scratch(matrix, &current_ctx, seg_clean, resolver);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let check_in_run = false;
+            seg_in_run_only &=
+                (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
+            seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
+            seg_in_run_only_unsandboxed &= in_run && in_run_action;
             // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
             // is never exempt from S1, because an earlier segment may have staged a symlink at
             // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
@@ -7522,9 +7620,17 @@ fn classify_bash_depth(
                 consider(fb);
             }
         }
+        spared_read |= spared_by_check && !seg_exempt_from_s1;
 
         prior_ran_code |= seg_runs_code;
-        match classify_s1_segment_state_role(matrix, seg_clean) {
+        let role = classify_s1_segment_state_role(matrix, seg_clean);
+        // A change, or code run, by anything but the sandboxed check's redirect: in a loop or
+        // in the background it can come before the check, which then runs what it wrote.
+        let spared_check =
+            role == SegmentStateRole::Mutates && seg_in_run_only && !seg_in_run_only_unsandboxed;
+        other_change |= !spared_check && (role != SegmentStateRole::None || seg_runs_code);
+        prior_spared_check |= spared_check;
+        match role {
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
@@ -7535,7 +7641,13 @@ fn classify_bash_depth(
             {
                 prior_wrote_in_run = true;
             }
-            SegmentStateRole::Mutates => prior_mutated_general = true,
+            SegmentStateRole::Mutates => {
+                prior_mutated_general = true;
+                // Not when the check runs what the line just wrote: that floors in the sandbox too.
+                prior_unverified_check |= seg_in_run_only_if_sandboxed
+                    && !seg_runs_code
+                    && !segment_relocates_files(matrix, seg_clean);
+            }
         }
 
         // Track side effects across compound segments:
@@ -7561,6 +7673,20 @@ fn classify_bash_depth(
         {
             active_cwds.push(outside_unknown_cwd.clone());
         }
+    }
+    if spared_read && other_change {
+        let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
+        fb.command_shape = Some(build_command_shape(
+            &[],
+            "",
+            false,
+            false,
+            MapRejectionReason::S1WriteThenRead,
+            &fb.action_id,
+            fb.level,
+        ));
+        any_opaque = true;
+        consider(fb);
     }
 
     if ctx.is_path_budget_exceeded() {
@@ -7863,6 +7989,65 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .input_targets
             .iter()
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
+
+/// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
+/// Only asked on macOS and Linux, where the check's redirect may be spared.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_other_names(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
+}
+
+/// Whether every file a segment's redirections name is a plain write in the run's scratch
+/// folder (with links followed), and it reads none
+/// (`npm test > "$TMPDIR/out.txt" 2>&1`). A write into the run's own folder is not: in a loop or
+/// in the background the check may then run what it wrote (`npm test > index.js`). Used only when
+/// the whole line runs in the verified OS sandbox: there secret paths are unreadable and writes
+/// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
+/// the confirmed check's redirect counts as a write in the run, like
+/// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn redirects_write_only_in_scratch(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    seg_clean: &str,
+    resolver: &dyn LevelResolver,
+) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    // Scratch here is only the private folder Tamma made for this run (the sandbox's `$TMPDIR`):
+    // read as if no private `/tmp` were mounted, so every spelling of the shared `/tmp` stays
+    // outside the run, as `/var/tmp` and the person's own temp folder already do.
+    let mut own_scratch_only = ctx.clone();
+    own_scratch_only.private_tmp_mounted = false;
+    parsed
+        .input_targets
+        .iter()
+        .all(|t| matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+        && parsed
+            .output_targets
+            .iter()
+            .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+            .all(|t| {
+                let c = classify_edit(matrix, &own_scratch_only, t, resolver);
+                // With links followed: a link left in scratch by an earlier line may point at a
+                // file the check runs. A hard link is the same file under a second name, which
+                // following links does not reveal, so a file with more than one name is not
+                // scratch.
+                let in_scratch = ctx.scratch_root.as_deref().is_some_and(|sc| {
+                    let r = resolve_logical_path_for_ctx(t, ctx.cwd.as_deref(), ctx);
+                    let canon = (
+                        canonicalize_with_suffix(&r.path, ctx),
+                        canonicalize_with_suffix(sc, ctx),
+                    );
+                    matches!(canon, (Some(cr), Some(cs))
+                        if plat_path::within(&cr, &cs) && !has_other_names(&cr))
+                });
+                c.action_id == "fs.write"
+                    && c.scope == ActionScope::Run
+                    && !c.elevated
+                    && in_scratch
+            })
 }
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
@@ -12489,6 +12674,25 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || (self.eff_ctx.sandbox_verified
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
+            }
+            FormGuard::RequiresNoDiffProgram => {
+                // The settings were read for the run's own repository: another git dir (a
+                // `-C` into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
+                    && argv.iter().any(|a| a == "--no-textconv");
+                same && self.eff_ctx.git_no_other_program
+                    && (self.eff_ctx.git_no_diff_program || flags_off)
             }
             FormGuard::RequiresLinkedWorktree => {
                 let Some(root) = self.eff_ctx.run_root.as_deref() else {
@@ -19122,6 +19326,68 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    /// Recorded on Windows CI (PR #579, efb01b85): the typed path can't be parsed (a `/` after
+    /// `\\?\`), and rebuilding it part by part turned it into `<scratch>\test.log`, because
+    /// Windows' `PathBuf::push` onto a verbatim path splits at `/`. That spelling was in Tamma's
+    /// state root while the typed one was not carved out: `fs.write.agent_permissions` (101). It
+    /// is kept as typed. The rewrite is Windows' own `push`, so this row runs there.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed() {
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpd45OF3\state\worktrees\scratch\wt-1/test.log";
+        assert_eq!(normalize_path(Path::new(typed)), PathBuf::from(typed));
+        let dotdot = r"\\?\C:\run\..\state\tamma.db";
+        assert_eq!(normalize_path(Path::new(dotdot)), PathBuf::from(dotdot));
+    }
+
+    /// Recorded on Windows CI (PR #579): `npm test > '<scratch>/test.log'` with the run's
+    /// verbatim scratch path. After `\\?\` a `/` is part of the name, so the typed path can't be
+    /// placed, but `PathBuf::push` onto its canonical parent rebuilds it as `<scratch>\test.log`.
+    /// The state-root lock took that rebuilt spelling while the scratch carve-out also needed the
+    /// typed one, so a write that is in the run's scratch (or nowhere) locked at
+    /// `fs.write.agent_permissions` (101). A path that can't be placed has no canonical spelling
+    /// to judge by here; it is judged as outside, like every unplaceable path.
+    #[test]
+    fn an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(tmp.path()).unwrap().join("state");
+        let wt = state.join("worktrees").join("wt-1");
+        let scratch = state.join("worktrees").join("scratch").join("wt-1");
+        for d in [&wt, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ctx = MatchContext::for_run(&wt)
+            .with_scratch_root(&scratch)
+            .with_state_root(&state);
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
+        let rebuilt = scratch.join("test.log");
+        let canon = ResolvedPath {
+            path: rebuilt.clone(),
+            raw_joined: rebuilt.clone(),
+            unplaceable: true,
+            expanded_raw: rebuilt.to_string_lossy().into_owned(),
+        };
+        let mut lexical = ResolvedPath {
+            path: PathBuf::from(typed),
+            raw_joined: PathBuf::from(typed),
+            unplaceable: true,
+            expanded_raw: typed.to_owned(),
+        };
+        assert!(!path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        // A placed path keeps both spellings: in Tamma's state by either, out of it only when
+        // both are in the run's own folders.
+        lexical.unplaceable = false;
+        assert!(path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        let tamma_db = state.join("tamma.db");
+        let placed = ResolvedPath {
+            path: tamma_db.clone(),
+            raw_joined: tamma_db.clone(),
+            unplaceable: false,
+            expanded_raw: tamma_db.to_string_lossy().into_owned(),
+        };
+        assert!(path_is_inside_state_root(&placed, None, &ctx));
     }
 
     #[cfg(windows)]
