@@ -196,13 +196,23 @@ fn history_rows(conn: &Connection) -> Vec<String> {
     rows
 }
 
-/// Tries every statement form that could replace or rewrite a committed row, against an
-/// untagged event (seq 1) and a tagged one (seq 2), with foreign keys both on and off so the
-/// guard cannot lean on a per-connection PRAGMA. Each must fail and leave history untouched.
+/// Tries every statement form that could replace or rewrite a committed row, or slip a row
+/// into the past, against an untagged event (seq 1), a tagged one (seq 2) and a tagged head
+/// (seq 5, leaving a gap at 3..=4), under every combination of `foreign_keys` and
+/// `recursive_triggers` so the guard cannot lean on a per-connection PRAGMA. Each attempt
+/// must fail and leave history byte-identical; a clean append must still work afterwards.
 fn assert_history_cannot_be_rewritten(fx: &Fixture) {
     let conn = Connection::open(fx.db()).unwrap();
+    // An explicit seq above the head is still an append; it leaves a legal gap below it.
+    conn.execute_batch(
+        "INSERT INTO dcb_events (seq, event_id, type, schema_version, recorded_at, correlation_id, payload)
+         VALUES (5, '0190a0a0-0000-7000-8000-000000000005', 'LOG.WRITE.COMPLETED', 1,
+                 '2026-01-01T00:00:00.000Z', '0190a0a0-0000-7000-8000-000000000006', '{\"n\":5}');
+         INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (5, 'head', 't');",
+    )
+    .unwrap();
     let before = history_rows(&conn);
-    assert_eq!(before.len(), 3, "two events and one tag: {before:?}");
+    assert_eq!(before.len(), 5, "three events and two tags: {before:?}");
     let event_id = |seq: i64| -> String {
         conn.query_row(
             "SELECT event_id FROM dcb_events WHERE seq = ?1",
@@ -257,25 +267,70 @@ fn assert_history_cannot_be_rewritten(fx: &Fixture) {
              ON CONFLICT DO UPDATE SET tag_value = 'forged'",
             "UPDATE OR REPLACE dcb_event_tags SET tag_value = 'forged' WHERE seq = 2",
             "UPDATE OR REPLACE dcb_event_tags SET seq = 1 WHERE seq = 2",
+            // The same tag twice on the head.
+            "INSERT OR REPLACE INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (5, 'head', 't')",
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (5, 'head', 't') \
+             ON CONFLICT DO NOTHING",
+            // A new tag on an earlier event, tagged or not, or on a seq in the gap.
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (1, 'late', 'tag')",
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'late', 'tag')",
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (3, 'late', 'tag')",
+            // A tag on an event that does not exist yet.
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (6, 'early', 'tag')",
         ]
         .map(String::from),
     );
+    // A new event slipped into the gap below the head, however its seq is spelled.
+    for seq in ["3", "4", "'3'"] {
+        attempts.push(format!(
+            "INSERT INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged})"
+        ));
+    }
     for foreign_keys in ["ON", "OFF"] {
-        conn.execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys}"))
+        for recursive_triggers in ["ON", "OFF"] {
+            conn.execute_batch(&format!(
+                "PRAGMA foreign_keys = {foreign_keys}; \
+                 PRAGMA recursive_triggers = {recursive_triggers};"
+            ))
             .unwrap();
-        for sql in &attempts {
-            let err = conn.execute(sql, []).unwrap_err().to_string();
-            assert!(
-                err.contains("append-only"),
-                "foreign_keys={foreign_keys} {sql}: {err}"
-            );
-            assert_eq!(
-                history_rows(&conn),
-                before,
-                "foreign_keys={foreign_keys} {sql}"
-            );
+            let pragmas =
+                format!("foreign_keys={foreign_keys} recursive_triggers={recursive_triggers}");
+            for sql in &attempts {
+                let err = conn.execute(sql, []).unwrap_err().to_string();
+                assert!(err.contains("append-only"), "{pragmas} {sql}: {err}");
+                assert_eq!(history_rows(&conn), before, "{pragmas} {sql}");
+            }
         }
     }
+
+    // Appending still works afterwards: an explicit NULL seq is auto-assigned like an omitted
+    // one, and the new head takes its tags.
+    conn.execute_batch(&format!(
+        "INSERT INTO dcb_events (seq, {cols}) VALUES (NULL, {fresh_id}, \
+           'LOG.WRITE.COMPLETED', 1, '2026-01-01T00:00:00.000Z', \
+           '0190a0a0-0000-7000-8000-00000000ffff', '{{\"n\":6}}');
+         INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (6, 'repoId', 'r');"
+    ))
+    .unwrap();
+    drop(conn);
+    let store = fx.open();
+    let next = append_one(
+        &store,
+        ev("LOG.WRITE.COMPLETED", json!({"n": 7}), &[("repoId", "r")]),
+    );
+    assert_eq!(next, Seq::new(7).unwrap());
+    store.shutdown();
+    let after = history_rows(&Connection::open(fx.db()).unwrap());
+    let kept: Vec<&String> = after
+        .iter()
+        .filter(|row| !row.starts_with("6|") && !row.starts_with("7|"))
+        .collect();
+    assert_eq!(kept, before.iter().collect::<Vec<_>>());
+    assert_eq!(
+        after.len(),
+        before.len() + 4,
+        "two events, two tags: {after:?}"
+    );
 }
 
 fn append_untagged_then_tagged(store: &tamma_store::Store) {
@@ -326,10 +381,7 @@ fn collision_guards_use_key_lookups() {
     fx.open().shutdown();
     let conn = Connection::open(fx.db()).unwrap();
     for (sql, index) in [
-        (
-            "SELECT 1 FROM dcb_events WHERE seq = 1",
-            "INTEGER PRIMARY KEY",
-        ),
+        ("SELECT max(seq) FROM dcb_events", "dcb_events"),
         (
             "SELECT 1 FROM dcb_events WHERE event_id = 'e'",
             "sqlite_autoindex_dcb_events_1",
