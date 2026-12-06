@@ -1525,6 +1525,7 @@ fn role_resolved_event(
     inst: &ProviderInstance,
     actual_model: &str,
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
     let role = crate::turn_usage::canonical_role(spec.role.as_deref());
     let mut e = ProviderEvent::new(
@@ -1540,6 +1541,7 @@ fn role_resolved_event(
             "rankPosition": d.selection.position,
             "fellBack": d.selection.position > 0,
             "reviewer_independence": reviewer_independence,
+            "reviewer_model_listed": reviewer_model_listed,
         }),
     )
     .tag(
@@ -2068,6 +2070,21 @@ impl HubState {
         let authors =
             crate::roles::Authors::resolve(&self.registry, review_authors, review_author_models);
         Some(crate::roles::classify(account, &selection.model, &authors))
+    }
+
+    /// For a review: whether the selected reviewer runs a model Tamma suggests
+    /// ([`crate::suggestions::listed_model`]); `false` means no suggested model could review
+    /// and the run says so. `None` for other turns.
+    fn reviewer_model_listed(
+        &self,
+        selection: &Selection,
+        review_authors: &[String],
+    ) -> Option<bool> {
+        if review_authors.is_empty() {
+            return None;
+        }
+        let account = self.registry.get(&selection.instance_id)?;
+        Some(crate::suggestions::listed_model(account, &selection.model))
     }
 
     /// Account preference (fold keys, best first) for a stage the user gave no order: the
@@ -7330,19 +7347,22 @@ impl ProviderHub {
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
         completed.payload["actualModel"] = json!(record.model);
         // Judged on the model that actually ran (a driver may resolve or change it).
+        let ran = Selection {
+            model: record.model.clone(),
+            ..d.selection.clone()
+        };
         let reviewer_independence = inner
             .state
-            .reviewer_independence(
-                &Selection {
-                    model: record.model.clone(),
-                    ..d.selection.clone()
-                },
-                &spec.review_authors,
-                &spec.review_author_models,
-            )
+            .reviewer_independence(&ran, &spec.review_authors, &spec.review_author_models)
             .or(d.reviewer_independence);
         if let Some(independence) = reviewer_independence {
             completed.payload["reviewer_independence"] = json!(independence);
+        }
+        let reviewer_model_listed = inner
+            .state
+            .reviewer_model_listed(&ran, &spec.review_authors);
+        if let Some(listed) = reviewer_model_listed {
+            completed.payload["reviewer_model_listed"] = json!(listed);
         }
         events.push(completed);
         events.push(role_resolved_event(
@@ -7351,6 +7371,7 @@ impl ProviderHub {
             &inst,
             &record.model,
             reviewer_independence,
+            reviewer_model_listed,
         ));
         let record_model = record.model.clone();
         let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
@@ -7399,6 +7420,7 @@ impl ProviderHub {
             "handoff": d.request.handoff,
             "model_used": record_model,
             "reviewer_independence": reviewer_independence,
+            "reviewer_model_listed": reviewer_model_listed,
         }))
     }
 
@@ -7665,6 +7687,11 @@ impl ProviderHub {
         if let Some(s) = scope {
             crate::cost::validate_scope(s)?;
         }
+        Ok(self.budget_report(scope))
+    }
+
+    /// The budget report for a scope already validated (or for every scope with `None`).
+    pub fn budget_report(&self, scope: Option<&str>) -> Value {
         let inner = self.lock();
         let now = self.now();
         let (day, month) = crate::clock::period_keys(now);
@@ -7700,14 +7727,14 @@ impl ProviderHub {
                 })
             })
             .collect();
-        Ok(json!({
+        json!({
             "currency": "USD",
             "totals": totals,
             "budgets": budgets,
             "reservations": c.reservations.values().collect::<Vec<_>>(),
             "price_book_version": c.price_book.version,
             "note": "imputed_subscription_value_usd is informational and never counts against cash budgets",
-        }))
+        })
     }
 
     /// `provider.budget.set`.
