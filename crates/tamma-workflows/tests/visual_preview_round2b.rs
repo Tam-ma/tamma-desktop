@@ -1,4 +1,5 @@
 //! A preview command reports its own ephemeral port and stays registered until the caller drops it.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use std::{

@@ -5,6 +5,7 @@
 //! - `full` context mode: every point sends it only as untrusted data, under the request
 //!   state's `untrusted` field, never in a question or an option. P1 and P2 call Jev only in
 //!   this mode: in `abstract` mode they stay local and send nothing.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 

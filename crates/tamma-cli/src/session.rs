@@ -15,9 +15,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::json;
 use tamma_core::StateRoot;
@@ -306,16 +306,16 @@ pub fn spawn_daemon(root: &StateRoot) -> Result<(), CliError> {
 }
 
 /// The auto-started daemon's command line and environment.
-fn daemon_command(root: &StateRoot) -> Result<Command, CliError> {
+fn daemon_command(root: &StateRoot) -> Result<Cmd, CliError> {
     let mut cmd = match std::env::var_os(DAEMON_BIN_ENV).filter(|v| !v.is_empty()) {
         Some(bin) => {
-            let mut c = Command::new(bin);
+            let mut c = Cmd::new(bin);
             c.arg("run");
             c
         }
         None => {
             let exe = std::env::current_exe().map_err(executable_error)?;
-            let mut c = Command::new(exe);
+            let mut c = Cmd::new(exe);
             c.args(["daemon", "run"]);
             c
         }
@@ -339,15 +339,13 @@ fn daemon_command(root: &StateRoot) -> Result<Command, CliError> {
 }
 
 #[cfg(unix)]
-fn detach(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
+fn detach(cmd: &mut Cmd) {
     // A new process group keeps terminal Ctrl-C / job control from reaching the daemon.
     cmd.process_group(0);
 }
 
 #[cfg(windows)]
-fn detach(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
+fn detach(cmd: &mut Cmd) {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
@@ -357,7 +355,7 @@ fn detach(cmd: &mut Command) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn detach(_cmd: &mut Command) {}
+fn detach(_cmd: &mut Cmd) {}
 
 fn bootstrap_timed_out(root: &StateRoot, timeout: Duration) -> CliError {
     CliError::unavailable(format!(

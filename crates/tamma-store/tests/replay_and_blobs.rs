@@ -1,5 +1,6 @@
 //! D2-2 AC3/AC4/AC5: 128-event cursor paging, delta-vs-snapshot sync, historical replay
 //! parity, blob caps/eviction/recovery, and consistent online export.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

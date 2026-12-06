@@ -1,6 +1,7 @@
 //! D9-3: four-layer resolution with field-level provenance, validation (with line numbers),
 //! TOML / JSON round-trip, atomic local writes with generation fencing, governance floors,
 //! context mounts and pinned workflow versions.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

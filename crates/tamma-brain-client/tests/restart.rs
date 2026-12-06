@@ -1,4 +1,5 @@
 //! The run list after a crash is consumed by the daemon when it advertises recoverable work.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_brain_client::{
     store::{status::*, NewRun, RunUpdate},

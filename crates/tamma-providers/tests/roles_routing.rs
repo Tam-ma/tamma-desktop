@@ -2,6 +2,7 @@
 //! and models, falling back down the list. Reviews pick the most independent reviewer that is
 //! available — a different provider, else a different model, else the same model in a fresh
 //! session — and never block for want of a second provider.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

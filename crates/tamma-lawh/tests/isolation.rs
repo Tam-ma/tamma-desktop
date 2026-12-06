@@ -2,6 +2,7 @@
 //! project slug, page slug, bytes, decision keys and search tokens. Every registered RPC
 //! method is probed from tenant A against tenant B's resources; an uncovered method fails
 //! the suite. Unknown and unauthorized resources must be indistinguishable.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

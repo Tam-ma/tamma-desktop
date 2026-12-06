@@ -1,5 +1,6 @@
 //! D8-4 Linear sync / navigation / publication and D8-5 GitHub Projects v2 and Jira, all
 //! against hermetic fakes.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,2 +1,18 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+# Every program Tamma starts goes through tamma_core::process::Cmd, which records it as an
+# ACT.PROCESS.STARTED event (docs/spec/ACT-EVENTS.md, "Tamma's own acts"). Type-resolved, so an
+# alias or a renamed import is caught too. Only process.rs and spawn_retry.rs, and test code,
+# allow it. (`tokio::process::Command` isn't listed: clippy warns in every crate built without
+# tokio's `process` feature. The site lint, crates/tamma-store/tests/act_sites.rs, still fails on
+# its `Command::new`.)
+disallowed-types = [
+    { path = "std::process::Command", reason = "use tamma_core::process::Cmd, which records the run as an act event" },
+]
+disallowed-methods = [
+    { path = "open::that", reason = "record the act first (tamma_core::act_own), then open" },
+    { path = "open::with", reason = "record the act first (tamma_core::act_own), then open" },
+    { path = "open::that_detached", reason = "record the act first (tamma_core::act_own), then open" },
+    { path = "open::with_detached", reason = "record the act first (tamma_core::act_own), then open" },
+]

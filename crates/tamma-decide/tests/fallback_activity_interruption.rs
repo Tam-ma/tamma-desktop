@@ -1,5 +1,6 @@
 //! Its own test binary: tracing caches callsite interest process-wide, so a concurrent test
 //! that reaches the fallback log line first could hide it from this test's scoped subscriber.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_decide::decision::ActionTrait;
 use tamma_decide::matrix::{classify_step, shipped_matrix, MatchContext, ToolCall};

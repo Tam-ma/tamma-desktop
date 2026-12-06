@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use serde_json::json;
 use tamma_saqr::{
     client::{open_session, PairingClient},
