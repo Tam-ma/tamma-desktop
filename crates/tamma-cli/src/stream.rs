@@ -85,8 +85,7 @@ pub async fn logs(
         }
     }
     // Live tail: one filtered subscription resuming exactly at the replayed head.
-    let mut params =
-        serde_json::to_value(&filter).map_err(|e| CliError::internal(e.to_string()))?;
+    let mut params = json!(filter);
     params["after_seq"] = json!(head);
     let result = s.client.call("events.subscribe", params).await?;
     if let Ok(SyncResponse::Delta { events, .. }) =
