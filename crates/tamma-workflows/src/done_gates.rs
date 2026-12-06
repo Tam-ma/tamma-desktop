@@ -1483,7 +1483,7 @@ pub(crate) fn hold(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "open": open_work(&failures, &local)}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1533,6 +1533,48 @@ pub(crate) fn hold(
         )?;
     }
     crate::orc::run_not_done(tx, wf, &message, now)
+}
+
+/// The work each failing check found still open, as the person reads it, by check id: the
+/// unfinished plan tasks by name, the items still requested in their words, and each criterion
+/// without evidence with its wording (`AC-2: Admins receive the file by mail`). The card lists
+/// them instead of ids. This computer's task inbox carries it (Tamma Desktop, and the
+/// Orchestrator's `task.inbox` tool, which already reads the requirements these criteria come
+/// from). Events do not ([`crate::tasks`]). tammad's Saqr executor strips it from a paired
+/// computer's inbox and answer, and from the raw tool results of that computer's chat; the
+/// Orchestrator's reply text may still restate it. The question's summary names the plan tasks
+/// and requests too, and the criteria's wording is in the requirements document, which a paired
+/// computer that can read documents reads whole; run and inbox results do not carry the wording.
+fn open_work(failures: &[&Value], local: &Value) -> Value {
+    let wording: BTreeMap<&str, &str> = local["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["id"].as_str()?, c["text"].as_str()?.trim())))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    let mut open = serde_json::Map::new();
+    for check in failures {
+        let Some(id) = check["id"].as_str() else {
+            continue;
+        };
+        let items: Vec<String> = check["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|item| match wording.get(item) {
+                Some(text) if id == DoneGate::Acceptance.id() => {
+                    format!("{item}: {}", tamma_core::redact::sanitize(text, 240))
+                }
+                _ => item.to_owned(),
+            })
+            .collect();
+        if !items.is_empty() {
+            open.insert(id.to_owned(), json!(items));
+        }
+    }
+    Value::Object(open)
 }
 
 fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
@@ -2456,6 +2498,37 @@ mod tests {
         ]});
         assert_eq!(failure_signature(&only_skipped), Value::Null);
         assert_eq!(failure_signature(&json!({"checks": []})), Value::Null);
+    }
+
+    /// The card names the open work: task names and requests as they are, criteria with their
+    /// wording (or their id alone when the requirements give none).
+    #[test]
+    fn open_work_names_tasks_requests_and_each_criterion_with_its_wording() {
+        let tasks = failing(
+            "tasks",
+            "Plan tasks not finished: P2 Backoff.",
+            &["P2 Backoff"],
+        );
+        let ask = failing("ask_completed", "Still requested", &["validate perPage"]);
+        let acceptance = failing("acceptance", "No passing test", &["AC-1", "AC-2"]);
+        let tests = failing("tests_on_base", "exit 1", &[]);
+        let local = json!({"criteria": [
+            {"id": "AC-1", "text": "A CSV downloads", "evidence": "none"},
+            {"id": "AC-2", "text": " ", "evidence": "none"},
+            {"id": "P2 Backoff", "text": "not a criterion", "evidence": "none"},
+        ]});
+        assert_eq!(
+            open_work(&[&tasks, &ask, &acceptance, &tests], &local),
+            json!({
+                "tasks": ["P2 Backoff"],
+                "ask_completed": ["validate perPage"],
+                "acceptance": ["AC-1: A CSV downloads", "AC-2"],
+            })
+        );
+        assert_eq!(
+            open_work(&[&json!({"open": ["x"]})], &Value::Null),
+            json!({})
+        );
     }
 
     #[test]

@@ -325,10 +325,11 @@ impl StoreExecutor {
                     p,
                 )
                 .map_err(|e| failed(e.message))?;
-                if method == "task.inbox" {
-                    without_local_commands(&mut out);
-                } else if method == "orc.chat" {
-                    without_local_proposals(&mut out);
+                match method {
+                    "task.inbox" | "task.respond" => without_local_task_details(&mut out),
+                    "workflow.status" => without_local_run_details(&mut out),
+                    "orc.chat" => without_local_proposals(&mut out),
+                    _ => {}
                 }
                 Ok(out)
             }
@@ -364,21 +365,93 @@ impl StoreExecutor {
     }
 }
 
-/// A paired computer's inbox never carries a command this computer would run: a test command
-/// card's suggestions stay on this computer (it is answered here).
-fn without_local_commands(inbox: &mut Value) {
-    for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
+/// What a paired computer's inbox, and the task a `task.respond` reply returns, leave out: a test
+/// command card's suggested test and lint commands (the card is answered here), and a not-done
+/// question's `open` list (the plan tasks, the requests in their words and each acceptance
+/// criterion with its wording, which nothing else in the inbox reply names). The ids, closed codes
+/// and the question's own title and summary remain. The requirements document itself still holds
+/// the criteria, for a paired computer that can read documents.
+fn without_local_task_details(reply: &mut Value) {
+    let strip = |task: &mut Value| {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
             subject.remove("candidates");
+            subject.remove("lint_candidates");
+            subject.remove("open");
         }
+    };
+    reply
+        .get_mut("tasks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .for_each(strip);
+    if let Some(task) = reply.get_mut("task") {
+        strip(task);
+    }
+}
+
+/// What a paired computer's `workflow.read` of a run leaves out: the run's local evidence of done,
+/// and each completion check's `open` list (the plan tasks, requests and criteria it found open).
+/// The evidence (each acceptance criterion's wording, the commands run and their output) is in
+/// `outputs.done_evidence`, and copied into the repair review a completion or premerge check
+/// hands back: a stage's `pending_review` and, after its fix round, `previous_review`, or
+/// `outputs.completion_remediation.repair` for a run with no Implement stage. The verdict, each
+/// check's id, result and reason, and each review's issues remain.
+///
+/// This keeps the wording out of run results only: a paired computer that can read documents
+/// (a remote chat's `document.lineage`) can read the requirements the criteria come from.
+fn without_local_run_details(status: &mut Value) {
+    fn without_open(check: Option<&mut Value>) {
+        let checks = check
+            .and_then(|c| c.get_mut("checks"))
+            .and_then(Value::as_array_mut);
+        for check in checks
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            check.remove("open");
+        }
+    }
+    fn without_evidence(review: Option<&mut Value>) {
+        if let Some(review) = review.and_then(Value::as_object_mut) {
+            review.remove("evidence");
+        }
+    }
+    without_open(status.get_mut("completion_check"));
+    let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    outputs.remove("done_evidence");
+    without_open(outputs.get_mut("completion_check"));
+    without_evidence(
+        outputs
+            .get_mut("completion_remediation")
+            .and_then(|r| r.get_mut("repair")),
+    );
+    for stage in outputs.values_mut() {
+        without_evidence(stage.get_mut("pending_review"));
+        without_evidence(stage.get_mut("previous_review"));
     }
 }
 
 /// A paired device's chat reply never carries a start proposal's local folder path or commands
 /// (only ids and closed codes leave this computer; full proposal details are fetched locally via
-/// `orc.start_proposal`).
+/// `orc.start_proposal`), nor what [`without_local_task_details`] and
+/// [`without_local_run_details`] leave out of an inbox or a run the Orchestrator read during the
+/// turn. This covers the raw inbox and run results only: the Orchestrator's own reply text may
+/// restate what it read, and its `document.lineage` results carry the requirements document,
+/// criteria wording included, unchanged.
 fn without_local_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        let strip = match result["tool"].as_str() {
+            Some("task.inbox") => without_local_task_details,
+            Some("workflow.status") => without_local_run_details,
+            _ => |_: &mut Value| {},
+        };
+        if let Some(read) = result.get_mut("result") {
+            strip(read);
+        }
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
         }
@@ -1503,9 +1576,96 @@ mod tests {
             {"kind": "test_command", "subject": {"kind": "test_command", "candidates": [["npm", "test"]]}},
             {"kind": "acceptance", "subject": {"kind": "document"}}
         ]});
-        super::without_local_commands(&mut inbox);
+        super::without_local_task_details(&mut inbox);
         assert!(!inbox.to_string().contains("npm"), "{inbox}");
         assert_eq!(inbox["tasks"][0]["subject"]["kind"], "test_command");
+    }
+
+    fn not_done_task() -> serde_json::Value {
+        serde_json::json!({"kind": "escalation", "subject": {
+            "kind": "not_done",
+            "failed_checks": ["tasks", "acceptance"],
+            "open": {"tasks": ["P2 Backoff"], "acceptance": ["AC-2: Admins receive the file by mail"]},
+        }})
+    }
+
+    #[test]
+    fn a_paired_computers_inbox_and_answer_carry_no_open_work_of_a_run_that_is_not_done() {
+        let mut inbox = serde_json::json!({"tasks": [not_done_task()]});
+        super::without_local_task_details(&mut inbox);
+        let mut answered = serde_json::json!({"task": not_done_task(), "resumed": true});
+        super::without_local_task_details(&mut answered);
+        for (reply, subject) in [
+            (&inbox, &inbox["tasks"][0]["subject"]),
+            (&answered, &answered["task"]["subject"]),
+        ] {
+            let text = reply.to_string();
+            assert!(
+                !text.contains("Admins receive") && !text.contains("Backoff"),
+                "{text}"
+            );
+            assert_eq!(subject["kind"], "not_done");
+            assert_eq!(
+                subject["failed_checks"],
+                serde_json::json!(["tasks", "acceptance"])
+            );
+        }
+        assert_eq!(answered["resumed"], true);
+        assert!(answered.get("tasks").is_none(), "{answered}");
+    }
+
+    /// The same holds for the raw tool results when a paired computer's prompt makes the
+    /// Orchestrator read the inbox or a run's status.
+    #[test]
+    fn a_paired_devices_chat_reply_carries_no_open_work_the_orchestrator_read() {
+        let check = serde_json::json!({"verdict": "not_finished", "checks": [
+            {"id": "tasks", "ok": false, "reason": "Plan tasks not finished.", "open": ["P2 Backoff"]},
+        ]});
+        let mut reply = serde_json::json!({"reply": "One question waits.", "tool_results": [
+            {"tool": "task.inbox", "status": "completed", "result": {"tasks": [not_done_task()]}},
+            {"tool": "workflow.status", "status": "completed", "result": {
+                "workflow_id": "wf-1",
+                "completion_check": check,
+                "outputs": {
+                    "completion_check": check,
+                    "done_evidence": {"criteria": [
+                        {"id": "AC-2", "text": "Admins receive the file by mail"},
+                    ]},
+                    "implement": {"pending_review": {"verdict": "request_changes", "evidence": {
+                        "criteria": [{"id": "AC-2", "text": "Admins receive the file by mail"}],
+                    }}},
+                },
+            }},
+            {"tool": "workflow.list", "status": "completed", "result": {"workflows": [{"open": "kept"}]}},
+        ]});
+        super::without_local_proposals(&mut reply);
+        let text = reply.to_string();
+        assert!(
+            !text.contains("Admins receive") && !text.contains("Backoff"),
+            "{text}"
+        );
+        let results = &reply["tool_results"];
+        assert_eq!(
+            results[0]["result"]["tasks"][0]["subject"]["failed_checks"],
+            serde_json::json!(["tasks", "acceptance"])
+        );
+        let status = &results[1]["result"];
+        assert_eq!(status["workflow_id"], "wf-1");
+        for check in [
+            &status["completion_check"],
+            &status["outputs"]["completion_check"],
+        ] {
+            assert_eq!(check["verdict"], "not_finished");
+            assert_eq!(check["checks"][0]["id"], "tasks");
+            assert_eq!(check["checks"][0]["ok"], false);
+        }
+        assert!(status["outputs"].get("done_evidence").is_none(), "{status}");
+        assert_eq!(
+            status["outputs"]["implement"]["pending_review"]["verdict"],
+            "request_changes"
+        );
+        // Only the tools that read open work are filtered.
+        assert_eq!(results[2]["result"]["workflows"][0]["open"], "kept");
     }
 
     #[test]
