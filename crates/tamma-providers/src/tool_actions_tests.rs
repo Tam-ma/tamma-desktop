@@ -660,20 +660,23 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
 }
 
 #[test]
-fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
-    use crate::approvals::{narrow_session_grant, session_grant_key};
-    use crate::driver::ApprovalDecision;
-    // A delete is the exact `rm` line it equals, never the tool's name or free-text title.
+fn a_remembered_decision_for_a_rewritten_tool_is_keyed_by_what_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Some(dir.path());
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        ..Default::default()
+    };
+    let key = |r: &ApprovalRequest| policy.memory_key_of(root, r).map(|k| k.key);
+    // A delete is keyed as the `rm` line it equals, never by the tool's name or title.
     let delete = tool("acp", "delete: Remove file", json!({"path": "a.txt"}));
     let rm = req("Bash", json!({"command": "rm -- a.txt"}));
-    assert!(session_grant_key(&delete).is_some());
-    assert_eq!(session_grant_key(&delete), session_grant_key(&rm));
-    assert_eq!(
-        narrow_session_grant(&delete, ApprovalDecision::AllowSession),
-        ApprovalDecision::AllowOnce
-    );
+    assert!(key(&delete).is_ok());
+    assert_eq!(key(&delete), key(&rm));
+    // The shape holds no values: another file in the run has the same shape.
     let other = tool("acp", "delete: Remove file", json!({"path": "b.txt"}));
-    assert_ne!(session_grant_key(&delete), session_grant_key(&other));
+    assert_eq!(key(&delete), key(&other));
     // An ACP shell tool is keyed by its command line too.
     let run = tool(
         "acp",
@@ -681,7 +684,7 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
         json!({"command": "cargo test"}),
     );
     let bash = req("shell", json!({"command": "cargo test"}));
-    assert_eq!(session_grant_key(&run), session_grant_key(&bash));
+    assert_eq!(key(&run), key(&bash));
 }
 
 #[test]

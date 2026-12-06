@@ -624,6 +624,19 @@ pub struct PartDecision {
     /// URL, value, header name or HMAC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<crate::netscan::NetFacts>,
+    /// The part's option names and argument kinds, as [`CommandShape`] records them (no
+    /// values). Kept in memory for the remembered-decision key
+    /// ([`crate::approval_memory::shape_key`]); never serialized, so events stay as they were.
+    #[serde(skip)]
+    pub args: PartArgs,
+}
+
+/// A shell part's option names and argument kinds (`option`, `positional`, `double_dash`), as
+/// [`CommandShape`] records them: no values, paths, hosts or URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartArgs {
+    pub options: Vec<String>,
+    pub arg_kinds: Vec<String>,
 }
 
 impl Classification {
@@ -5278,6 +5291,7 @@ fn classify_bash(
                 reason: "empty".to_owned(),
                 raised_by: None,
                 net: None,
+                args: PartArgs::default(),
             }];
             return cls;
         }
@@ -5302,6 +5316,7 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            args: PartArgs::default(),
         }];
         return cls;
     }
@@ -5336,6 +5351,7 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            args: PartArgs::default(),
         }];
         return cls;
     }
@@ -5377,6 +5393,7 @@ fn classify_bash(
                             reason: "rule".to_owned(),
                             raised_by: None,
                             net: None,
+                            args: PartArgs::default(),
                         });
                     }
                     continue;
@@ -5484,6 +5501,7 @@ fn classify_bash(
             reason,
             raised_by,
             net: None,
+            args: PartArgs::default(),
         });
     }
     whole.part_decisions = parts;
@@ -6021,6 +6039,7 @@ fn redirect_parts(
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
             net: None,
+            args: PartArgs::default(),
         });
     }
 }
@@ -6172,6 +6191,10 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         reason,
         raised_by: raised,
         net: cls.net.clone(),
+        args: PartArgs {
+            options: shape.options,
+            arg_kinds: shape.arg_kinds,
+        },
     }
 }
 

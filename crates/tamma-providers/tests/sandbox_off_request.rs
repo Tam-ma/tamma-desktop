@@ -8,9 +8,7 @@
 
 use serde_json::json;
 use tamma_decide::decision::{DecisionOutcome, ReasonCode, ALWAYS_HUMAN};
-use tamma_providers::approvals::{
-    disables_sandbox, session_grant_key, without_sandbox_escape, ReadPolicy,
-};
+use tamma_providers::approvals::{disables_sandbox, without_sandbox_escape, ReadPolicy};
 use tamma_providers::driver::ApprovalRequest;
 
 const UNSANDBOXED: &str = "shell.run.unsandboxed";
@@ -105,22 +103,25 @@ fn no_dial_runs_it_and_the_audit_names_the_sandbox_off_action() {
 }
 
 #[test]
-fn an_always_or_session_rule_for_the_ordinary_command_never_covers_it() {
+fn a_remembered_decision_for_the_ordinary_command_never_covers_it() {
     let root = tempfile::tempdir().unwrap();
+    let key = |p: &ReadPolicy, r: &tamma_providers::driver::ApprovalRequest| {
+        p.memory_key(
+            Some(root.path()),
+            r,
+            &p.classify_decision("", "", Some(root.path()), r),
+        )
+    };
     let p = policy(75, true);
     let plain = bash(json!({"command": "npm run lint"}));
     let off = bash(json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}));
 
-    // The ordinary command can be remembered for the session...
-    let plain_key = session_grant_key(&plain).expect("an ordinary command has a grant key");
-    assert!(p.session_grant_applies(Some(root.path()), &plain));
-    // ...but the sandbox-off request has no grant key at all, so nothing remembered matches
-    // it, and the policy re-checks it every time.
-    assert_eq!(session_grant_key(&off), None);
-    assert_ne!(Some(plain_key), session_grant_key(&off));
-    assert!(!p.session_grant_applies(Some(root.path()), &off));
+    // The ordinary command can be remembered for the project...
+    assert!(key(&p, &plain).is_ok());
+    // ...but the sandbox-off request never can, so nothing remembered answers it.
+    assert!(key(&p, &off).is_err());
     // Not even at the top of the dial.
-    assert!(!policy(100, true).session_grant_applies(Some(root.path()), &off));
+    assert!(key(&policy(100, true), &off).is_err());
 }
 
 #[test]

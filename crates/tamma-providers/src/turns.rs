@@ -30,6 +30,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
+use tamma_decide::approval_memory::{
+    answer_from_memory_or_route, Answer, MemoryDecision, MemorySource, NewMemory, Remembered,
+    ShapeKey,
+};
 use tamma_decide::decision::{
     ActionShape, ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
     DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
@@ -198,26 +202,51 @@ impl TurnStartSpec {
 /// (`password=ab` becomes `password=[REDACTED]`), so only such a reason can still be cut here.
 pub const DENY_REASON_MAX_BYTES: usize = 2_000;
 
-/// `allow_once` | `deny` (decision 15: "allow for this session" is removed).
+/// `allow_once` | `deny` | `allow_always` | `deny_always`. The two "always" answers also keep
+/// the request's shape for the project ([`tamma_decide::approval_memory`]), so the next request
+/// of that shape there is answered without asking. Decision 15 removed "allow for this
+/// session"; remembering per project replaces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     AllowOnce,
     Deny,
+    AllowAlways,
+    DenyAlways,
 }
 
 impl ApprovalChoice {
     fn decision(self, reason: Option<&str>) -> ApprovalDecision {
         match self {
-            ApprovalChoice::AllowOnce => ApprovalDecision::AllowOnce,
-            ApprovalChoice::Deny => ApprovalDecision::deny(
+            ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways => ApprovalDecision::AllowOnce,
+            ApprovalChoice::Deny | ApprovalChoice::DenyAlways => ApprovalDecision::deny(
                 reason
                     .map(|r| tamma_core::redact::sanitize(r, DENY_REASON_MAX_BYTES))
                     .unwrap_or_else(|| "denied by the operator".into()),
             ),
         }
     }
+
+    /// What an "always" answer remembers; `None` for a one-time answer.
+    fn remembers(self) -> Option<MemoryDecision> {
+        match self {
+            ApprovalChoice::AllowAlways => Some(MemoryDecision::Allow),
+            ApprovalChoice::DenyAlways => Some(MemoryDecision::Deny),
+            ApprovalChoice::AllowOnce | ApprovalChoice::Deny => None,
+        }
+    }
+
+    fn allows(self) -> bool {
+        matches!(
+            self,
+            ApprovalChoice::AllowOnce | ApprovalChoice::AllowAlways
+        )
+    }
 }
+
+/// Told to the harness when a decision remembered for the project refuses a request.
+pub const REMEMBERED_REFUSAL: &str = "refused: the person chose to always refuse this kind of \
+request in this project";
 
 /// Lifecycle of a live turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +299,15 @@ struct PendingApproval {
     /// the card words it as that action, not an ordinary command.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox_off: bool,
+    /// The request's remembered-decision key: the card offers "Always allow this in this
+    /// project" and shows the shape (`remember: {shape}`; never the key itself). `None` for a
+    /// request that can't be remembered.
+    #[serde(
+        rename = "remember",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "remember_offer"
+    )]
+    memory_key: Option<ShapeKey>,
     /// The card asks to let the confirmed test command run a local test server for the rest
     /// of the run (`net.listen.local`): the answer is recorded for the run.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -278,6 +316,14 @@ struct PendingApproval {
     /// run already allowed one, or this card asks for it).
     #[serde(skip)]
     local_server_ticket: Option<String>,
+}
+
+/// What a pending card offers to remember: the shape in words only.
+fn remember_offer<S: serde::Serializer>(key: &Option<ShapeKey>, s: S) -> Result<S::Ok, S::Error> {
+    match key {
+        Some(k) => json!({"shape": k.shape}).serialize(s),
+        None => s.serialize_none(),
+    }
 }
 
 /// Each run's answer to "run a local test server" (`net.listen.local`), by workflow id. The
@@ -346,6 +392,10 @@ struct DecisionMeta {
     action_id: String,
     action_label: String,
     level: u8,
+    /// Set when the request would ask and can be remembered.
+    memory_key: Option<ShapeKey>,
+    /// The remembered decision that answered it, when one did.
+    remembered: Option<Remembered>,
 }
 
 /// The entry that decides a classified request (a refusal, else the highest level), so a person
@@ -367,7 +417,36 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         action_id: winning.action_id.clone(),
         action_label: winning.label.clone(),
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
+        memory_key: None,
+        remembered: None,
     }
+}
+
+/// The audit of a request answered from a remembered decision: the rules' view of the action,
+/// with the remembered outcome and the entry's id.
+fn remembered_audit(dial: u8, decision_req: &DecisionRequest, r: &Remembered) -> AuditEvent {
+    let mut audit = DecisionModule::with_rules(dial)
+        .decide_with_audit(decision_req)
+        .1;
+    let allow = r.decision == MemoryDecision::Allow;
+    audit.outcome = if allow {
+        DecisionOutcome::Proceed
+    } else {
+        DecisionOutcome::Refuse
+    };
+    audit.escalate = false;
+    audit.choice = Some(if allow {
+        ChoiceId::allow_once()
+    } else {
+        ChoiceId::deny()
+    });
+    audit.reason = DecisionReason::new(ReasonCode::RememberedDecision);
+    audit.decider = match r.source {
+        MemorySource::Person => DeciderKind::User,
+        MemorySource::Orchestrator => DeciderKind::Rules,
+    };
+    audit.remembered = Some(r.clone());
+    audit
 }
 
 #[derive(Debug)]
@@ -576,6 +655,15 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The remembered decision that answered `request_id`, when one did.
+    fn remembered(&self, request_id: &str) -> Option<Remembered> {
+        self.lock()
+            .reviews
+            .get(request_id)
+            .and_then(|s| s.review.get())
+            .and_then(|(_, m)| m.remembered.clone())
+    }
+
     fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
         let mut event = ProviderEvent::new(DECISION_MADE_EVENT, audit.to_payload())
             .tag(ev::TAG_WORKFLOW, &self.workflow_id)
@@ -732,12 +820,14 @@ impl LiveTurn {
             self.net_flagged_to_warned(&policy, req);
             let mut decision_req =
                 policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
-            let meta = if local.asks() {
+            let mut meta = if local.asks() {
                 // A person answering this card answers `net.listen.local`.
                 DecisionMeta {
                     action_id: crate::approvals::LOCAL_SERVER_ACTION.to_owned(),
                     action_label: local_label.clone(),
                     level: local_level,
+                    memory_key: None,
+                    remembered: None,
                 }
             } else {
                 decision_meta(&decision_req)
@@ -762,7 +852,30 @@ impl LiveTurn {
                 jev_decision_audit = Some(audit);
             }
 
-            let is_readonly_auto_allowed = final_disposition == Disposition::Run
+            // A request that would ask is answered from a decision the person remembered for
+            // this project, when one covers its shape. The Orchestrator reads the same memory
+            // through the same function when it answers.
+            if final_disposition == Disposition::Ask && !local.asks() {
+                meta.memory_key = policy
+                    .memory_key(self.cwd.as_deref(), req, &decision_req)
+                    .ok();
+                if let Answer::Remembered(r) = answer_from_memory_or_route(
+                    &policy.memory,
+                    meta.memory_key.as_ref(),
+                    MemorySource::Person,
+                    || (),
+                ) {
+                    final_disposition = match r.decision {
+                        MemoryDecision::Allow => Disposition::Run,
+                        MemoryDecision::Deny => Disposition::Refuse,
+                    };
+                    review.disposition = final_disposition;
+                    meta.remembered = Some(r);
+                }
+            }
+
+            let is_readonly_auto_allowed = meta.remembered.is_none()
+                && final_disposition == Disposition::Run
                 && decision_req
                     .abstract_view
                     .traits
@@ -783,7 +896,9 @@ impl LiveTurn {
                     .or_insert((meta.level, 0));
                 entry.1 = entry.1.saturating_add(1);
             } else {
-                let audit = if let Some(audit) = jev_decision_audit {
+                let audit = if let Some(r) = &meta.remembered {
+                    remembered_audit(self.policy.dial, &decision_req, r)
+                } else if let Some(audit) = jev_decision_audit {
                     audit
                 } else if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
@@ -813,10 +928,11 @@ impl LiveTurn {
 
             (review, meta)
         });
-        let disposition = if review.disposition == Disposition::Run {
-            baseline
-        } else {
-            review.disposition
+        let disposition = match meta.remembered.as_ref().map(|r| r.decision) {
+            Some(MemoryDecision::Allow) => Disposition::Run,
+            Some(MemoryDecision::Deny) => Disposition::Refuse,
+            None if review.disposition == Disposition::Run => baseline,
+            None => review.disposition,
         };
         self.act_gate(
             req,
@@ -867,9 +983,9 @@ impl LiveTurn {
             return disposition;
         }
         slot.published = true;
-        if refused {
-            // Refused by the environment access floor or the project's own scope: nothing for
-            // a person to answer.
+        if refused || meta.remembered.is_some() {
+            // Refused by the environment access floor or the project's own scope, or answered
+            // from a remembered decision: nothing for a person to answer.
             return disposition;
         }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
@@ -888,6 +1004,7 @@ impl LiveTurn {
                         confirmed_checks: checks.confirmed,
                         net_grant: net_grant.clone(),
                         sandbox_off,
+                        memory_key: meta.memory_key.clone(),
                         local_server: local_server_card,
                         local_server_ticket: local.ticket_command().cloned(),
                     },
@@ -910,6 +1027,11 @@ impl LiveTurn {
             }
             if sandbox_off {
                 event["sandbox_off"] = json!(true);
+            }
+            // The card offers "Always allow this in this project" with the shape it remembers
+            // (programs, subcommands, option names and argument kinds: no values).
+            if let Some(key) = &meta.memory_key {
+                event["remember"] = json!({"shape": key.shape});
             }
             if local_server_card {
                 event["local_server"] = json!(true);
@@ -1255,16 +1377,6 @@ impl RegistryApprovals {
 }
 
 impl ApprovalHandler for RegistryApprovals {
-    fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
-        if crate::shell_git_guard::commits_or_pushes(req) {
-            return false;
-        }
-        let confirmed = self.turn.lock().confirmed_checks.clone();
-        self.turn
-            .effective_policy(confirmed.as_ref())
-            .session_grant_applies(self.turn.cwd.as_deref(), req)
-    }
-
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         match self.turn.approval(req, Some(self.timeout), true) {
             // Even with a lowered level, a shell commit or push runs only after the check.
@@ -1278,17 +1390,17 @@ impl ApprovalHandler for RegistryApprovals {
             Disposition::Refuse => {
                 let cwd = self.turn.cwd.as_deref();
                 return crate::shell_git_guard::steer(
-                    ApprovalDecision::deny(
-                        if self.turn.policy.outside_project(cwd, req).is_some() {
-                            OUTSIDE_REFUSAL
-                        } else if self.turn.policy.env_denied(cwd, req) {
-                            ENV_REFUSAL
-                        } else if self.turn.policy.net_refused(cwd, req) {
-                            NET_REFUSAL
-                        } else {
-                            "the request is no longer available"
-                        },
-                    ),
+                    ApprovalDecision::deny(if self.turn.remembered(&req.request_id).is_some() {
+                        REMEMBERED_REFUSAL
+                    } else if self.turn.policy.outside_project(cwd, req).is_some() {
+                        OUTSIDE_REFUSAL
+                    } else if self.turn.policy.env_denied(cwd, req) {
+                        ENV_REFUSAL
+                    } else if self.turn.policy.net_refused(cwd, req) {
+                        NET_REFUSAL
+                    } else {
+                        "the request is no longer available"
+                    }),
                     req,
                 );
             }
@@ -1383,6 +1495,8 @@ impl ApprovalHandler for RegistryApprovals {
                     reason: DecisionReason::new(reason_code),
                     decider: DeciderKind::Rules,
                     count: 1,
+                    remembered: None,
+                    remembered_as: None,
                 };
                 self.turn.emit_decision_audit(&audit, Some(&req.request_id));
             }
@@ -1972,8 +2086,17 @@ impl ActiveTurnRegistry {
         request_id: &str,
         choice: ApprovalChoice,
         reason: Option<&str>,
+        decided_by: &str,
     ) -> Result<Value, HubError> {
-        self.respond_recorded(turn_id, request_id, choice, reason, &|_| Ok(()), &|| {})
+        self.respond_recorded(
+            turn_id,
+            request_id,
+            choice,
+            reason,
+            decided_by,
+            &|_| Ok(()),
+            &|| {},
+        )
     }
 
     /// [`Self::respond`], making the answer durable before the approval is consumed.
@@ -1983,12 +2106,18 @@ impl ActiveTurnRegistry {
     /// longer be delivered (it timed out or the turn ended meanwhile), `retract` undoes it.
     /// Answers to one turn are serialized, so concurrent answers cannot record one decision
     /// and deliver another.
+    ///
+    /// An "always" answer (`allow_always`, `deny_always`) also keeps the request's shape for the
+    /// project as `decided_by`'s decision. It is refused before anything is recorded when the
+    /// request can't be remembered.
+    #[allow(clippy::too_many_arguments)]
     pub fn respond_recorded(
         &self,
         turn_id: &str,
         request_id: &str,
         choice: ApprovalChoice,
         reason: Option<&str>,
+        decided_by: &str,
         record: &dyn Fn(&ApprovalDecision) -> Result<(), HubError>,
         retract: &dyn Fn(),
     ) -> Result<Value, HubError> {
@@ -1998,11 +2127,17 @@ impl ActiveTurnRegistry {
         let no_pending = || {
             HubError::not_found("no pending approval with that request_id (it may have timed out)")
         };
-        if !turn.lock().pending.contains_key(request_id) {
-            return Err(no_pending());
+        let rememberable = match turn.lock().pending.get(request_id) {
+            None => return Err(no_pending()),
+            Some((approval, _)) => approval.memory_key.is_some(),
+        };
+        if choice.remembers().is_some() && !(rememberable && turn.policy.memory.is_attached()) {
+            return Err(HubError::invalid(
+                "this request can't be remembered for the project: answer it once",
+            ));
         }
         record(&decision)?;
-        let result = Self::deliver(&turn, turn_id, request_id, choice, decision);
+        let result = Self::deliver(&turn, turn_id, request_id, choice, decision, decided_by);
         if result.is_err() {
             retract();
         }
@@ -2016,9 +2151,10 @@ impl ActiveTurnRegistry {
         request_id: &str,
         choice: ApprovalChoice,
         decision: ApprovalDecision,
+        decided_by: &str,
     ) -> Result<Value, HubError> {
         let mut decision = decision;
-        let (tx, meta) = {
+        let (tx, meta, memory_key) = {
             let mut st = turn.lock();
             let meta = st
                 .reviews
@@ -2026,17 +2162,19 @@ impl ActiveTurnRegistry {
                 .and_then(|s| s.review.get())
                 .map(|(_, m)| m.clone());
             let pending = st.pending.remove(request_id);
+            let mut memory_key = None;
             let tx = pending.map(|(approval, tx)| {
                 // "Allow once" on a changed check confirms that version for the rest of the
                 // turn; it asks again only if it changes once more.
-                if matches!(choice, ApprovalChoice::AllowOnce) {
+                if choice.allows() {
                     if let Some(confirmed) = approval.confirmed_checks {
                         st.confirmed_checks = Some(confirmed);
                     }
                 }
+                memory_key = approval.memory_key;
                 // "Run a local test server": the answer holds for the rest of the run.
                 if approval.local_server {
-                    let allowed = matches!(choice, ApprovalChoice::AllowOnce);
+                    let allowed = choice.allows();
                     turn.local_servers.set(&turn.workflow_id, allowed);
                     if let ApprovalDecision::Deny { reason } = &mut decision {
                         *reason = format!("{LOCAL_SERVER_DENIED} ({reason})");
@@ -2045,7 +2183,7 @@ impl ActiveTurnRegistry {
                 let ticket_command = approval
                     .local_server_ticket
                     .as_deref()
-                    .filter(|_| matches!(choice, ApprovalChoice::AllowOnce));
+                    .filter(|_| choice.allows());
                 if let Some(command) = ticket_command {
                     if turn.sandbox.mint_local_server_ticket(request_id, command) {
                         st.act.loosened(&approval.request);
@@ -2057,7 +2195,7 @@ impl ActiveTurnRegistry {
                 }
                 tx
             });
-            (tx, meta)
+            (tx, meta, memory_key)
         };
         let Some(tx) = tx else {
             return Err(HubError::not_found(
@@ -2065,10 +2203,22 @@ impl ActiveTurnRegistry {
             ));
         };
         let delivered = tx.send(decision.clone()).is_ok();
+        // An "always" answer keeps the shape for the project, as the person's decision.
+        let remembered_as = match (delivered, choice.remembers(), memory_key.as_ref()) {
+            (true, Some(remember), Some(key)) => turn.policy.memory.remember(&NewMemory {
+                key,
+                decision: remember,
+                source: MemorySource::Person,
+                decided_by,
+                source_request_id: Some(request_id),
+            }),
+            _ => None,
+        };
         if delivered {
-            let (choice_id, outcome) = match choice {
-                ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
-                ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
+            let (choice_id, outcome) = if choice.allows() {
+                (ChoiceId::allow_once(), DecisionOutcome::Proceed)
+            } else {
+                (ChoiceId::deny(), DecisionOutcome::Refuse)
             };
             let (action_id, action_label, level) = meta
                 .map(|m| (m.action_id, m.action_label, m.level))
@@ -2090,6 +2240,10 @@ impl ActiveTurnRegistry {
                 outcome,
                 choice_id,
             );
+            let audit = AuditEvent {
+                remembered_as: remembered_as.clone(),
+                ..audit
+            };
             turn.emit_decision_audit(&audit, Some(request_id));
         }
         turn.push(json!({
@@ -2099,7 +2253,12 @@ impl ActiveTurnRegistry {
         if !delivered {
             return Err(HubError::conflict("the approval was no longer awaited"));
         }
-        Ok(json!({"turn_id": turn_id, "request_id": request_id, "decision": decision}))
+        let mut out = json!({"turn_id": turn_id, "request_id": request_id, "decision": decision});
+        if choice.remembers().is_some() {
+            // `null` when the store refused it: the answer itself was delivered.
+            out["remembered_as"] = json!(remembered_as);
+        }
+        Ok(out)
     }
 
     /// `provider.turn.events`: events with `seq > after_seq`, waiting up to `wait` for the
@@ -2223,7 +2382,7 @@ mod tests {
                 if kind_of(&event.event) == "approval_requested" {
                     weak.upgrade()
                         .unwrap()
-                        .respond(id, "1", ApprovalChoice::AllowOnce, None)
+                        .respond(id, "1", ApprovalChoice::AllowOnce, None, "desktop")
                         .unwrap();
                 }
             });
@@ -2303,6 +2462,7 @@ mod tests {
                 "1",
                 ApprovalChoice::AllowOnce,
                 None,
+                "desktop",
                 record,
                 &retract,
             )
@@ -2330,6 +2490,7 @@ mod tests {
             "2",
             ApprovalChoice::Deny,
             None,
+            "desktop",
             &online,
             &retract,
         );
@@ -2431,7 +2592,10 @@ mod tests {
                     let id = id.to_owned();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(50));
-                        let _ = weak.upgrade().unwrap().respond(&id, "1", choice, None);
+                        let _ = weak
+                            .upgrade()
+                            .unwrap()
+                            .respond(&id, "1", choice, None, "desktop");
                     });
                 }
             });
@@ -2528,6 +2692,7 @@ mod tests {
                             "1",
                             ApprovalChoice::AllowOnce,
                             None,
+                            "desktop",
                         );
                     });
                 }
@@ -2697,6 +2862,7 @@ mod tests {
                 "req-tighten",
                 ApprovalChoice::AllowOnce,
                 Some(OPERATOR_SECRET),
+                "desktop",
             )
             .unwrap();
         assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
@@ -3084,7 +3250,7 @@ mod tests {
                 let c = *choice.lock().unwrap();
                 weak.upgrade()
                     .unwrap()
-                    .respond(id, &request, c, None)
+                    .respond(id, &request, c, None, "desktop")
                     .unwrap();
             }
         });
@@ -3319,7 +3485,7 @@ mod tests {
                 let request = event.event["request_id"].as_str().unwrap().to_owned();
                 weak.upgrade()
                     .unwrap()
-                    .respond(id, &request, ApprovalChoice::AllowOnce, None)
+                    .respond(id, &request, ApprovalChoice::AllowOnce, None, "desktop")
                     .unwrap();
             }
         });
@@ -3491,7 +3657,7 @@ mod tests {
                 let request = event.event["request_id"].as_str().unwrap().to_owned();
                 weak.upgrade()
                     .unwrap()
-                    .respond(id, &request, ApprovalChoice::AllowOnce, None)
+                    .respond(id, &request, ApprovalChoice::AllowOnce, None, "desktop")
                     .unwrap();
             }
         });
@@ -3927,5 +4093,7 @@ mod tests {
 
 mod act_log;
 
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod registry_contract_tests;

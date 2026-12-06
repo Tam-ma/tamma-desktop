@@ -1,5 +1,5 @@
 //! Narrow approval rules for a daemon-owned project turn.
-use crate::driver::{ApprovalDecision, ApprovalRequest};
+use crate::driver::ApprovalRequest;
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use crate::tool_actions::{Own, ToolAction};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,10 @@ pub struct ReadPolicy {
     /// no host is approved and nothing is listed.
     #[serde(skip)]
     pub net: tamma_decide::netscan::NetHosts,
+    /// The project's remembered approval decisions ([`tamma_decide::approval_memory`]). Read
+    /// when a request would ask; never serialized. Empty: every ask asks.
+    #[serde(skip)]
+    pub memory: tamma_decide::approval_memory::ApprovalMemory,
     /// Anchor (PID + start time recorded at spawn) for this run's agent process, used to verify
     /// that a loopback listener belongs to this run rather than another run or a reused PID.
     #[serde(skip)]
@@ -815,17 +819,19 @@ impl ReadPolicy {
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
-                let out_of_scope = canonical_root.is_none()
+                let guard_failed = canonical_root.is_none()
                     || validated_cwd.is_none()
                     || !posix_shell(req)
                     || foreign_revision
-                    || mutates_protected_dep
-                    || (!self.worktree_edits && !shell_reads_only(&cls));
+                    || mutates_protected_dep;
+                let read_only_step = !self.worktree_edits && !shell_reads_only(&cls);
+                let out_of_scope = guard_failed || read_only_step;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
-                    .with_out_of_scope(out_of_scope);
+                    .with_out_of_scope(out_of_scope)
+                    .with_read_only_turn(read_only_step && !guard_failed);
                 abs.traits.insert(ActionTrait::Command);
                 if shell_part_ids(&cls).contains(&"test.run") {
                     abs.traits.insert(ActionTrait::ConfiguredCommand);
@@ -1104,28 +1110,66 @@ impl ReadPolicy {
         out
     }
 
-    /// Whether an earlier "allow for this session" may answer this request without asking.
-    /// A refusal, a changed pinned check and anything that must ask a person (ACTION.MISSING,
-    /// extra permissions, no sandbox, network approval) are checked again every time.
-    pub fn session_grant_applies(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+    /// The remembered-decision key of a request this policy classified as `decision_req`
+    /// ([`tamma_decide::approval_memory::shape_key`], which is also the guard), with where it
+    /// runs. `Err` when the request can't be remembered.
+    pub fn memory_key(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        decision_req: &DecisionRequest,
+    ) -> Result<
+        tamma_decide::approval_memory::ShapeKey,
+        tamma_decide::approval_memory::NotRememberable,
+    > {
+        tamma_decide::approval_memory::shape_key(decision_req, self.cwd_class(root, req))
+    }
+
+    /// [`Self::memory_key`] of a request this policy classifies here (tests).
+    #[cfg(test)]
+    pub(crate) fn memory_key_of(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Result<
+        tamma_decide::approval_memory::ShapeKey,
+        tamma_decide::approval_memory::NotRememberable,
+    > {
+        let canonical = crate::tool_actions::canonical(req);
+        self.memory_key(root, req, &self.classify_decision("", "", root, &canonical))
+    }
+
+    /// Where a request runs: the run's folder (the default), its scratch folder, or outside.
+    fn cwd_class(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> tamma_decide::approval_memory::CwdClass {
+        use tamma_decide::approval_memory::CwdClass;
         let req = &*crate::tool_actions::canonical(req);
-        if self.refused(root, req)
-            || shell_forces_human(req)
-            || self.check_review(root, req).is_some()
+        let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+            return CwdClass::Outside;
+        };
+        let cwd = match req.input.get("cwd") {
+            None | Some(serde_json::Value::Null) => return CwdClass::Run,
+            Some(v) => match v.as_str() {
+                Some(s) => tamma_core::paths::canonicalize(root.join(s)).ok(),
+                None => None,
+            },
+        };
+        let Some(cwd) = cwd else {
+            return CwdClass::Outside;
+        };
+        if self
+            .validated_scratch(&root)
+            .is_some_and(|s| cwd.starts_with(s))
         {
-            return false;
+            CwdClass::Scratch
+        } else if cwd.starts_with(&root) {
+            CwdClass::Run
+        } else {
+            CwdClass::Outside
         }
-        // Every entry counts, not just the primary one: a grant for `Read` never covers a
-        // `Read` of `.env` (101) or of a path the floor cannot resolve.
-        let decision_req = self.classify_decision("", "", root, req);
-        let grant_ok = decision_req.action.all_entries().all(|e| {
-            !(e.refused
-                || e.force_human
-                || e.out_of_scope
-                || e.level.is_none()
-                || e.is_always_human())
-        });
-        grant_ok && !self.floor_holds(root, req)
     }
 
     /// Whether `req` runs exactly the project's confirmed test command (`test.run`) and nothing
@@ -2351,50 +2395,6 @@ fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> b
 
 /// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
 /// path on Unix/Windows, sidecar triple name like `tamma-aarch64-apple-darwin`, or `.exe`/`.cmd`).
-/// What an "allow for this session" grant remembers (item 6). A shell request is remembered
-/// as that exact command in that folder, with the permissions it asks for, never its program
-/// or the tool, so allowing `git status` never covers `git push`. `None` when a shell request
-/// has no command text or asks for more than the run's folder gives ([`shell_forces_human`]):
-/// the grant then covers only this one request. Other tools keep their name.
-pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
-    // Keyed as the gate judges it: a delete or move is the exact `rm`/`mv` line it equals.
-    let req = &*crate::tool_actions::canonical(req);
-    if !crate::env_access::is_shell(req) {
-        return Some(req.tool_name.clone());
-    }
-    if shell_forces_human(req) {
-        return None;
-    }
-    let command = crate::env_access::command_of(req)?;
-    let cwd = req.input.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-    let extra = |k: &str| {
-        req.input
-            .get(k)
-            .map(ToString::to_string)
-            .unwrap_or_default()
-    };
-    Some(format!(
-        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}\u{0}{}",
-        req.tool_name,
-        extra("dangerouslyDisableSandbox"),
-        extra("additionalPermissions"),
-        extra("networkApprovalContext"),
-    ))
-}
-
-/// A harness that is told "allow for this session" remembers a whole tool or a command
-/// prefix of its own choosing. For a shell request that is wider than item 6 allows, so the
-/// harness hears a single allow; Tamma's own drivers remember the exact command
-/// ([`session_grant_key`]).
-pub fn narrow_session_grant(req: &ApprovalRequest, decision: ApprovalDecision) -> ApprovalDecision {
-    let req = &*crate::tool_actions::canonical(req);
-    if decision == ApprovalDecision::AllowSession && crate::env_access::is_shell(req) {
-        ApprovalDecision::AllowOnce
-    } else {
-        decision
-    }
-}
-
 /// Whether a request costs money (its action, or any shell part's, has `cost` medium or high).
 fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
     let paid = |id: &str| {
@@ -5293,8 +5293,18 @@ mod tests {
         }
     }
 
+    /// A remembered decision is keyed by the request's shape: `git status` never covers
+    /// `git push`, the same command run outside the run is its own shape, and a tool other
+    /// than the shell is keyed by its action.
     #[test]
-    fn a_session_grant_covers_only_that_command() {
+    fn the_remembered_key_follows_the_command_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path());
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
         let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
             request_id: "id".into(),
             tool_name: tool.into(),
@@ -5303,32 +5313,24 @@ mod tests {
             suggestions: None,
             tool_set: None,
         };
-        let status = session_grant_key(&req("Bash", json!({"command": "git status"})));
-        let push = session_grant_key(&req("Bash", json!({"command": "git push"})));
-        assert!(status.is_some());
+        let key = |r: &ApprovalRequest| policy.memory_key_of(root, r).map(|k| k.key);
+        let status = key(&req("Bash", json!({"command": "git status"})));
+        let push = key(&req("Bash", json!({"command": "git push"})));
+        assert!(status.is_ok());
         assert_ne!(status, push);
+        assert_eq!(status, key(&req("shell", json!({"command": "git status"}))));
+        let outside = std::env::temp_dir();
         assert_ne!(
             status,
-            session_grant_key(&req(
+            key(&req(
                 "Bash",
-                json!({"command": "git status", "cwd": "/elsewhere"})
+                json!({"command": "git status", "cwd": outside.to_string_lossy()})
             ))
         );
-        assert_ne!(status, Some("Bash".to_owned()));
-        assert_eq!(
-            session_grant_key(&req("Read", json!({"file_path": "a"}))),
-            Some("Read".to_owned())
-        );
-        let shell = req("Bash", json!({"command": "git status"}));
-        assert_eq!(
-            narrow_session_grant(&shell, ApprovalDecision::AllowSession),
-            ApprovalDecision::AllowOnce
-        );
-        let read = req("Read", json!({"file_path": "a"}));
-        assert_eq!(
-            narrow_session_grant(&read, ApprovalDecision::AllowSession),
-            ApprovalDecision::AllowSession
-        );
+        let read = policy
+            .memory_key_of(root, &req("Read", json!({"file_path": "a"})))
+            .expect("an in-run read can be remembered");
+        assert_eq!(read.shape, read.action_id);
     }
 
     /// A generic Windows shell is never split into parts: it asks. `Bash` is POSIX everywhere.
@@ -6805,20 +6807,20 @@ fn v2_shell_decides_live_part_by_part() {
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
     assert_eq!(d.reason.code(), ReasonCode::PolicyHumanRequired);
 
-    // M12: an "allow for this session" never answers a request that must ask a person: it
-    // has no grant key, and the policy re-checks it (and ACTION.MISSING) every time.
-    assert!(session_grant_key(&wide).is_none());
+    // M12: a remembered decision never answers a request that must ask a person: no
+    // sandbox, the network, extra permissions and ACTION.MISSING can't be remembered.
     let p75 = policy(75);
-    assert!(!p75.session_grant_applies(Some(root.path()), &wide));
-    assert!(!p75.session_grant_applies(Some(root.path()), &bash("frobnicate --all")));
-    assert!(p75.session_grant_applies(Some(root.path()), &bash("ls")));
+    assert!(p75.memory_key_of(Some(root.path()), &wide).is_err());
+    assert!(p75
+        .memory_key_of(Some(root.path()), &bash("frobnicate --all"))
+        .is_err());
+    assert!(p75.memory_key_of(Some(root.path()), &bash("ls")).is_ok());
     let mut net = bash("ls");
     net.input["networkApprovalContext"] = json!({"host": "example.com"});
     let mut perms = bash("ls");
     perms.input["additionalPermissions"] = json!(["network"]);
     for r in [&net, &perms] {
-        assert!(session_grant_key(r).is_none());
-        assert!(!p75.session_grant_applies(Some(root.path()), r));
+        assert!(p75.memory_key_of(Some(root.path()), r).is_err());
     }
 
     // Events carry ids, levels and program words only: app · verb · where and the parts.
@@ -7275,22 +7277,28 @@ mod review_pr320_round4 {
         assert!(research.allows(root, &bash("npm test")));
     }
 
-    /// R4-M2: a session grant answers a request only when every entry may be granted: never
-    /// a secret read (101) or a path the floor cannot resolve.
+    /// R4-M2: a request is remembered only when every entry may be: never a secret read (101)
+    /// or a path the floor cannot resolve.
     #[test]
-    fn r4_m2_session_grants_check_every_entry() {
+    fn r4_m2_remembering_checks_every_entry() {
         let repo = Repo::new();
         std::fs::write(repo.root.join(".env"), "API_KEY=x\n").unwrap();
         let policy = repo.policy(75);
         let read = |p: &str| req("Read", json!({ "file_path": p }));
         let root = Some(repo.root.as_path());
         let env = repo.root.join(".env");
-        assert!(!policy.session_grant_applies(root, &read(&env.to_string_lossy())));
-        assert!(!policy.session_grant_applies(root, &read("/proc/self/environ")));
-        assert!(!policy.session_grant_applies(root, &bash("cat .env")));
+        assert!(policy
+            .memory_key_of(root, &read(&env.to_string_lossy()))
+            .is_err());
+        assert!(policy
+            .memory_key_of(root, &read("/proc/self/environ"))
+            .is_err());
+        assert!(policy.memory_key_of(root, &bash("cat .env")).is_err());
         let src = repo.root.join("src/a.rs");
-        assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
-        assert!(policy.session_grant_applies(root, &bash("ls")));
+        assert!(policy
+            .memory_key_of(root, &read(&src.to_string_lossy()))
+            .is_ok());
+        assert!(policy.memory_key_of(root, &bash("ls")).is_ok());
     }
     #[cfg(unix)]
     #[test]
@@ -7659,7 +7667,7 @@ mod review_pr320_round4 {
             );
             assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN));
             assert!(!p_write_100.allows(Some(&wt), &r));
-            assert!(!p_write_100.session_grant_applies(Some(&wt), &r));
+            assert!(p_write_100.memory_key_of(Some(&wt), &r).is_err());
         }
 
         // 5. Symlinks escaping orig, `.env.example -> .env` alias, and hard links inside orig

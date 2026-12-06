@@ -257,6 +257,7 @@ struct EventsParams {
 fn call(
     state: &ServerState,
     hub: &Arc<ProviderHub>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -337,6 +338,7 @@ fn call(
                 &p.request_id,
                 p.decision,
                 p.reason.as_deref(),
+                principal,
                 &record_answer,
                 &retract_answer,
             )
@@ -604,8 +606,10 @@ fn install_gate(state: &ServerState) -> super::cli_install::Gate {
         })
 }
 
+/// `principal` is who called: an "always" approval answer is remembered as theirs.
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -629,10 +633,11 @@ pub(crate) async fn dispatch(
     let hub = hub_of(state)?;
     let permit = probe_permit(method)?;
     let method = method.to_owned();
+    let principal = principal.to_owned();
     let state = state.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        call(&state, &hub, &method, raw)
+        call(&state, &hub, &principal, &method, raw)
     })
     .await
     {
@@ -700,7 +705,6 @@ fn approval_decision_name(decision: &tamma_providers::driver::ApprovalDecision) 
     use tamma_providers::driver::ApprovalDecision;
     match decision {
         ApprovalDecision::AllowOnce => "allow_once",
-        ApprovalDecision::AllowSession => "allow_session",
         ApprovalDecision::Deny { .. } => "deny",
     }
 }
@@ -711,11 +715,7 @@ mod approval_decision_name_tests {
 
     #[test]
     fn every_decision_records_its_serde_tag() {
-        for d in [
-            ApprovalDecision::AllowOnce,
-            ApprovalDecision::AllowSession,
-            ApprovalDecision::deny("no"),
-        ] {
+        for d in [ApprovalDecision::AllowOnce, ApprovalDecision::deny("no")] {
             let tag = serde_json::to_value(&d).unwrap()["decision"]
                 .as_str()
                 .unwrap()

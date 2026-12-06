@@ -17,6 +17,7 @@
 //! outbox into `tamma-store`.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
+pub mod approval_memory;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;

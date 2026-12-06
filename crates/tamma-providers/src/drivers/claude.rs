@@ -532,13 +532,6 @@ impl Wire for StreamJsonWire {
         let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
             ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
-            ApprovalDecision::AllowSession => {
-                let mut r = json!({"behavior": "allow", "updatedInput": input});
-                if let Some(s) = &req.suggestions {
-                    r["updatedPermissions"] = s.clone();
-                }
-                r
-            }
             ApprovalDecision::Deny { reason } => json!({"behavior": "deny", "message": reason}),
         };
         json!({
@@ -789,13 +782,6 @@ impl Wire for BridgeWire {
                 f["behavior"] = json!("allow");
                 f["scope"] = json!("once");
             }
-            ApprovalDecision::AllowSession => {
-                f["behavior"] = json!("allow");
-                f["scope"] = json!("session");
-                if let Some(s) = &req.suggestions {
-                    f["updatedPermissions"] = s.clone();
-                }
-            }
             ApprovalDecision::Deny { reason } => {
                 f["behavior"] = json!("deny");
                 f["message"] = json!(reason);
@@ -984,7 +970,6 @@ fn drive_inner(
         }
     }
     let mut st = StreamState::default();
-    let mut session_allowed: HashSet<String> = HashSet::new();
     let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
     let mut legacy: Option<Value> = None;
     // Every result's tokens so far, failed ones included: reported as a running total, as
@@ -1044,22 +1029,9 @@ fn drive_inner(
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
-                    } else if crate::approvals::session_grant_key(&req)
-                        .is_some_and(|k| session_allowed.contains(&k))
-                        && exec.session_grant_applies(&req)
-                    {
-                        ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
-                    if decision == ApprovalDecision::AllowSession {
-                        // Item 6: the exact command (or the tool, for other tools), never
-                        // Claude's own wider rule suggestions for a shell request.
-                        if let Some(k) = crate::approvals::session_grant_key(&req) {
-                            session_allowed.insert(k);
-                        }
-                    }
-                    let decision = crate::approvals::narrow_session_grant(&req, decision);
                     let req = with_ticket(&req, exec, decision.is_allow());
                     peer.send(&wire.approval_frame(&req, &decision));
                 }

@@ -502,6 +502,25 @@ batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plum
   until those processes forward them to the daemon (a later change). [ACT-SITES.md](ACT-SITES.md)
   counts them separately.
 
+### Remembered approval decisions
+
+A project remembers an answer to a tool approval when the person picks "Always allow / Always
+refuse this in this project", or when the Orchestrator decides one
+(`tamma_decide::approval_memory`, the `approval_memory` table in the workflow database). These
+are governance events, written to the workflow outbox:
+
+| type | fields |
+|---|---|
+| `APPROVAL.MEMORY.REMEMBERED` | `project_id`, `entry_id` (`am-<n>`), `decision` (`allow`, `deny`), `source` (`person`, `orchestrator`), `action_id` |
+| `APPROVAL.MEMORY.REMOVED` | `project_id`, `entry_id`, `reason`: `removed` (the person removed it in Settings) or `replaced` (a newer decision for the same shape) |
+
+The shape and the request id stay in the table. They never go into the events. A tool call that
+a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code
+`remembered_decision` and `remembered: {entryId, decision, source}`. The answer that created an
+entry carries `rememberedAs: "<entry id>"`. Clients can't submit `APPROVAL.MEMORY.*` events.
+`tamma watch-commands` lists the commands that can never be remembered (unknown, opaque or
+unmapped parts), by shape and count.
+
 ## Size
 
 Store A keeps act events forever, so each one is bounded, and the bounds are checked when it is

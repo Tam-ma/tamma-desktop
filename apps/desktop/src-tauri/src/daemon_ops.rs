@@ -65,11 +65,15 @@ pub struct TutorialTick {
 }
 
 /// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
+/// `AllowAlways` / `DenyAlways` remember the decision for the request's command shape in its
+/// project; tammad refuses them for a request it cannot remember.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
     Deny,
+    AllowAlways,
+    DenyAlways,
 }
 
 impl ApprovalDecisionChoice {
@@ -77,6 +81,8 @@ impl ApprovalDecisionChoice {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
             ApprovalDecisionChoice::Deny => "deny",
+            ApprovalDecisionChoice::AllowAlways => "allow_always",
+            ApprovalDecisionChoice::DenyAlways => "deny_always",
         }
     }
 }
@@ -737,6 +743,15 @@ pub enum DaemonOp {
     /// The person takes a site off the warn or block list.
     GovernanceHostsClear {
         project_id: String,
+        entry_id: String,
+    },
+    /// Remembered approval decisions (a project's, or every project's). Desktop only.
+    GovernanceMemoryList {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// The person removes a remembered decision; Tamma asks again for that shape.
+    GovernanceMemoryRemove {
         entry_id: String,
     },
     /// Settings → Storage: the last measured sizes (measured in the background).
@@ -2997,6 +3012,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
             "governance.hosts.clear"
+        }
+        DaemonOp::GovernanceMemoryList { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "governance.memory.list"
+        }
+        DaemonOp::GovernanceMemoryRemove { entry_id } => {
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.memory.remove"
         }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {

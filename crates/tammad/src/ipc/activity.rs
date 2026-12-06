@@ -849,6 +849,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::ActionMissing) => {
             "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }
+        Some(ReasonCode::RememberedDecision) => {
+            "answered from a decision you remembered for this project".into()
+        }
         None => "the reason was not recorded.".into(),
     }
 }

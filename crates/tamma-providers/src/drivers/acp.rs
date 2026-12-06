@@ -285,7 +285,6 @@ pub fn acp_permission_outcome(options: &Value, decision: &ApprovalDecision) -> V
     };
     let chosen = match decision {
         ApprovalDecision::AllowOnce => find(&["allow_once"]),
-        ApprovalDecision::AllowSession => find(&["allow_always", "allow_once"]),
         ApprovalDecision::Deny { .. } => find(&["reject_once", "reject_always"]),
     };
     let chosen = match (chosen, decision) {
@@ -978,7 +977,6 @@ impl AcpDriver {
                 } else {
                     exec.decide(&req)
                 };
-                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, acp_permission_outcome(&options, &decision));
             }
             "fs/read_text_file" => {

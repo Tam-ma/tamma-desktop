@@ -966,7 +966,7 @@ async fn dispatch(
         return super::activity::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
-        return super::providers::dispatch(state, method, raw).await;
+        return super::providers::dispatch(state, peer.principal.as_str(), method, raw).await;
     }
     if super::environments::handles(method) {
         return super::environments::dispatch(state, method, raw).await;
