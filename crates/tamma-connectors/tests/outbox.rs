@@ -1,4 +1,5 @@
 //! Outbox rows are the restart boundary between a connector mutation and its store append.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use serde_json::json;

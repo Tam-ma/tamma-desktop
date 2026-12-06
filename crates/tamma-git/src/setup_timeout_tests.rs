@@ -5,7 +5,7 @@ fn blocked_child(cwd: &Path) -> Child {
     #[cfg(unix)]
     let mut cmd = shell("exec /bin/cat");
     #[cfg(windows)]
-    let mut cmd = Command::new("cmd.exe");
+    let mut cmd = Cmd::new("cmd.exe");
     #[cfg(windows)]
     cmd.args(["/D", "/Q"]);
     cmd.current_dir(cwd)

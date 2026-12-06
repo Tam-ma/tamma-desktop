@@ -2,6 +2,7 @@
 //! tool-capable workflow, implement, and devrun agent prompts accurately (matching each
 //! turn's finalized `ReadPolicy`), without prescribing tools, leaking host paths, leaking
 //! into flow step definitions, or leaking into tool-less review-settlement prompts.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

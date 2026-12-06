@@ -22,7 +22,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde_json::Value;
 

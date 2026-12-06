@@ -1,4 +1,5 @@
 //! Same-user desktop peer verification and `Purpose::DesktopPeer` sealed envelopes in Saqr.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};

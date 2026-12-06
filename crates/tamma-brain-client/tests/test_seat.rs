@@ -2,6 +2,7 @@
 //! enrollment code, bound to the device key made in this data folder, then refreshing with a
 //! key proof. Runs against the loopback mock identity portal and mock Brain; every key is
 //! generated at runtime and nothing touches the OS keychain.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

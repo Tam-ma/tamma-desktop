@@ -1,6 +1,7 @@
 //! "Use my existing sign-in" over IPC: Settings lists the sign-ins already on this computer,
 //! an account can use one, the default folder chosen by path is the normal sign-in, and an
 //! email never reaches an event or a saved file.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

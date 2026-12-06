@@ -1,4 +1,5 @@
 //! D2-1 in-process integration tests against the real store and Unix socket transport.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

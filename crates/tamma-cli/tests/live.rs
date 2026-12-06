@@ -1,4 +1,5 @@
 //! Live round-trips against a real `tammad` (in-process or spawned by the CLI itself).
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

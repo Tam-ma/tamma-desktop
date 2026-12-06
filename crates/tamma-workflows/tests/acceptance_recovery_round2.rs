@@ -1,4 +1,5 @@
 //! Old acceptance requests did not name their project. Recovery assigns one inbox owner.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

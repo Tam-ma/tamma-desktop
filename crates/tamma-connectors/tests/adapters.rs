@@ -1,4 +1,5 @@
 //! GitLab and Gitea adapter mappings over a scripted transport (no network).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;

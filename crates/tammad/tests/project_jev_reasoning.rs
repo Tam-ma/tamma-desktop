@@ -2,6 +2,7 @@
 //! it on by project id, the daemon keeps it in its own runtime config, and the project's next
 //! chat gets the `jev.decide` tool with no other parameter. A client without the Desktop
 //! session (outside unattended setup) and any agent process are refused.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

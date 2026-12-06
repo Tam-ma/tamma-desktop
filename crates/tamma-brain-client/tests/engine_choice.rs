@@ -2,6 +2,7 @@
 //! to Lite through the ordinary paths; a paid seat goes to the full Brain by default, or to
 //! `/v1/lite/devices/register` and `/v1/lite/workflows/start` when it chose Lite. Each run is
 //! reported once with the engine it started on.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
