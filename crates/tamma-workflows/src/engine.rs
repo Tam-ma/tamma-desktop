@@ -21,6 +21,7 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
 use crate::lifecycle::{settle, Settle, StageCtx, StageOutcome, StageSpec};
+use crate::orc::AfterFailure;
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 use crate::tasks::{
@@ -2451,25 +2452,7 @@ impl Workflows {
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 "running" | "waiting" | "escalated" => Ok(()),
-                "failed" => {
-                    if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
-                        if let Some(cp) = error["checkpoint_id"].as_str() {
-                            let row = serde_json::from_value(error["archived_worktree"].clone())?;
-                            ws.resume_archived(&row, cp).map_err(|e| WorkflowError::conflict(e.to_string()))?;
-                            if let Some(StageDef::Implement {stage_id,..}) = wf.graph.get(wf.stage_index) {
-                                let mut outputs = wf.outputs.clone();
-                                outputs.entry(stage_id.clone()).or_insert_with(|| json!({}))["failure_baseline"] = json!(cp);
-                                tx.execute("UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1", params![wf.workflow_id,serde_json::to_string(&outputs)?])?;
-                            }
-                        }
-                    }
-                    tx.execute(
-                        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
-                        params![wf.workflow_id, now],
-                    )?;
-                    crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
-                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
-                }
+                "failed" => self.resume_failed(tx, &wf, principal, &now),
                 "completed"
                     if wf
                         .outputs
@@ -2496,6 +2479,44 @@ impl Workflows {
             self.kick(&p.workflow_id);
         }
         self.workflow_status(json!({"workflow_id": p.workflow_id}))
+    }
+
+    /// Sets a failed run running again from its archived checkout (if it had one).
+    fn resume_failed(
+        &self,
+        tx: &Connection,
+        wf: &WorkflowRow,
+        principal: &str,
+        now: &str,
+    ) -> Result<()> {
+        if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
+            if let Some(cp) = error["checkpoint_id"].as_str() {
+                let row = serde_json::from_value(error["archived_worktree"].clone())?;
+                ws.resume_archived(&row, cp)
+                    .map_err(|e| WorkflowError::conflict(e.to_string()))?;
+                if let Some(StageDef::Implement { stage_id, .. }) = wf.graph.get(wf.stage_index) {
+                    let mut outputs = wf.outputs.clone();
+                    outputs.entry(stage_id.clone()).or_insert_with(|| json!({}))
+                        ["failure_baseline"] = json!(cp);
+                    tx.execute(
+                        "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+                        params![wf.workflow_id, serde_json::to_string(&outputs)?],
+                    )?;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
+            params![wf.workflow_id, now],
+        )?;
+        crate::intake::follow_resumed_run(tx, &wf.workflow_id, now)?;
+        wf_event(
+            tx,
+            "WORKFLOW.RUN.RESUMED",
+            wf,
+            "running",
+            json!({"resumed_by": principal}),
+        )
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -2683,7 +2704,10 @@ impl Workflows {
                         Some("waiting") => return Ok("waiting".into()),
                         _ => {}
                     }
-                    self.fail_workflow(&wf, &e)?;
+                    // Tamma continues a run that stopped for a reason it recovers from.
+                    if self.fail_workflow(&wf, &e)? {
+                        continue;
+                    }
                     return self.read(|c| Ok(load_workflow(c, workflow_id)?.status));
                 }
             }
@@ -3377,7 +3401,9 @@ impl Workflows {
         Ok(())
     }
 
-    fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {
+    /// Records `wf` as failed and archives its checkout. Returns true when Tamma continues the
+    /// run by itself ([`crate::orc::run_failed`]): it is then running again from the archive.
+    fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<bool> {
         let now = self.now();
         let worktree = self
             .cfg
@@ -3436,12 +3462,12 @@ impl Workflows {
         }
         // Commit the recovery handle before removing anything. An interrupted
         // cleanup can leave a checkout, but cannot strand a failed run.
-        let wake = self.tx(|tx| {
+        let next = self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting','escalated')",
                 params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
-            if changed == 0 { return Ok(None); }
+            if changed == 0 { return Ok(AfterFailure::Nothing); }
             if let Some(payload) = capture {
                 ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload).tag("projectId", &wf.project_id).tag("workflowId", &wf.workflow_id).emit(tx)?;
             }
@@ -3453,15 +3479,15 @@ impl Workflows {
             }
             // A run stopped for changing the live repository wakes nobody: a person looks.
             if tampered {
-                return Ok(None);
+                return Ok(AfterFailure::Nothing);
             }
-            crate::orc::run_failed_wake(tx, wf, &message, &now)
+            crate::orc::run_failed(tx, wf, e.stable_code(), &message, &now)
         })?;
         // The Orchestrator that started the run takes it from here (#255): it starts it again
-        // or asks the person. Until the automation tutorial is finished, the wake waits.
-        if let Some(message_id) = wake {
+        // or tells the person. Until the automation tutorial is finished, the wake waits.
+        if let AfterFailure::Wake(message_id) = &next {
             if self.unprompted_work_allowed()? {
-                self.dispatch_wake(&wf.project_id, &message_id);
+                self.dispatch_wake(&wf.project_id, message_id);
             }
         }
         if let Some((ws, cp, path)) = cleanup {
@@ -3489,7 +3515,20 @@ impl Workflows {
             })?;
         }
         self.cleanup_run_temp(&wf.workflow_id);
-        Ok(())
+        if next != AfterFailure::Continue {
+            return Ok(false);
+        }
+        // Resumed the way a person's resume does it: from the archived checkout.
+        self.tx(|tx| {
+            let failed = load_workflow(tx, &wf.workflow_id)?;
+            self.resume_failed(
+                tx,
+                &failed,
+                crate::orc::AUTO_CONTINUE_PRINCIPAL,
+                &self.now(),
+            )
+        })?;
+        Ok(true)
     }
 
     /// Cleans up a cancelled run the way a failed run is archived: capture a viewable
