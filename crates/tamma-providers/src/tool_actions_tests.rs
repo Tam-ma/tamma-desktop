@@ -1107,7 +1107,6 @@ fn an_ordinary_acp_text_query_runs() {
         "a..b",
         "T: Clone",
         "a: i32",
-        "C:x",
     ] {
         for key in ["query", "pattern", "regex"] {
             assert_eq!(
@@ -1151,6 +1150,9 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "@(.?)/x", "path": "src"}),
         json!({"query": "a/!(x|..)/y", "path": "src"}),
         json!({"query": "{/etc,src}/*{", "path": "src"}),
+        // A drive-relative path.
+        json!({"query": "C:x", "path": "src"}),
+        json!({"query": "C:..", "path": "src"}),
         // A leading extglob group around a home.
         json!({"query": "@(~root)", "path": "src"}),
         // A `]` right after `[` is a member, so this class holds `/`.

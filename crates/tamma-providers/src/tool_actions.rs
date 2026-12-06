@@ -547,7 +547,7 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 }
 
 /// Whether a text pattern is spelled like a place outside its folder, in any form its braces
-/// expand to: a root (`/`, a `\\server` share, a drive letter with `:` and a separator), a
+/// expand to: a root (`/`, a `\\server` share, a drive letter and `:`), a
 /// home (`~`), a variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the
 /// gate's [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a
 /// leading extglob group or class around a root. Leading whitespace is skipped. This is
@@ -590,12 +590,15 @@ fn spelled_like_a_place(p: &str) -> bool {
         })
 }
 
-/// A root (`/`, a `\\server` share, a drive letter with `:` and a separator), a home (`~`),
+/// A root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`),
 /// or a variable that opens a path.
 fn opens_at_a_root(p: &str) -> bool {
     p.starts_with(['/', '~'])
         || p.starts_with(r"\\")
-        || matches!(p.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+        // A drive: `C:\x`, and the drive-relative `C:x` and `C:..`; not `T: Clone` or `e::f`.
+        || matches!(p.as_bytes(), [d, b':', rest @ ..]
+            if d.is_ascii_alphabetic()
+                && !rest.first().is_some_and(|c| *c == b':' || c.is_ascii_whitespace()))
         || opens_with_variable(p)
 }
 
