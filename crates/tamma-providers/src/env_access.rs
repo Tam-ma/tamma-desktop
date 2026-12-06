@@ -411,6 +411,33 @@ fn state_root_reach_with_home(
     sandbox_verified: bool,
     home_real: Option<&Path>,
 ) -> Reach {
+    fenced_reach(
+        req,
+        place,
+        state_root,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home_real,
+        true,
+    )
+}
+
+/// What the request does with the folder `root`, fenced as [`state_root_reach`] describes.
+/// `state` says `root` is Tamma's state root: the default `~/.tamma` and the labels file are
+/// fenced with it, and naming the labels file or Tamma's home variables is refused. Any other
+/// folder (an agent's transcripts) is fenced alone.
+#[allow(clippy::too_many_arguments)]
+fn fenced_reach(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+    state: bool,
+) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
@@ -437,7 +464,7 @@ fn state_root_reach_with_home(
     // - Otherwise (including case-distinct `~/.TAMMA` vs `~/.tamma` on a case-sensitive FS),
     //   keep `~/.tamma` in `default_roots` (refused) without inheriting active-root exceptions.
     let mut default_roots = Vec::new();
-    if let Some(h) = home_real {
+    if let Some(h) = home_real.filter(|_| state) {
         let default_path = h.join(".tamma");
         let default_canonical = landing(&default_path);
         let same_root = default_canonical == active_canonical
@@ -514,9 +541,10 @@ fn state_root_reach_with_home(
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
-        if [LABELS_FILE, "tamma_home", "tamma_state_root"]
-            .iter()
-            .any(|n| text.contains(n))
+        if state
+            && [LABELS_FILE, "tamma_home", "tamma_state_root"]
+                .iter()
+                .any(|n| text.contains(n))
         {
             return Reach::Refuse;
         }
@@ -579,6 +607,7 @@ fn state_root_reach_with_home(
     let base = place.cwd.or(place.project);
     let labels = roots
         .iter()
+        .filter(|_| state)
         .map(|r| r.join(LABELS_FILE))
         .collect::<Vec<_>>();
     let mut raws = paths_of(req);
@@ -839,7 +868,16 @@ fn transcripts_reach(
     transcript_roots(home)
         .iter()
         .map(|root| {
-            state_root_reach_with_home(req, place, root, &[], None, sandbox_verified, Some(home))
+            fenced_reach(
+                req,
+                place,
+                root,
+                &[],
+                None,
+                sandbox_verified,
+                Some(home),
+                false,
+            )
         })
         .max()
         .unwrap_or(Reach::Clear)
@@ -855,6 +893,25 @@ enum Verdict {
     Unresolved,
 }
 
+/// The home folder whose `.claude…` transcripts the floor fences: the person's own.
+#[cfg(not(test))]
+fn transcripts_home() -> Option<PathBuf> {
+    home()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests name the home folder (a temporary one), so the floor never depends on the
+    /// developer's own `~/.claude*` folders. Unset: no transcripts are fenced.
+    static TRANSCRIPTS_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn transcripts_home() -> Option<PathBuf> {
+    TRANSCRIPTS_HOME.with(|h| h.borrow().clone())
+}
+
 fn verdict(
     root: Option<&Path>,
     req: &ApprovalRequest,
@@ -862,31 +919,13 @@ fn verdict(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<Verdict> {
-    verdict_in(
-        root,
-        req,
-        read_roots,
-        scratch_dir,
-        sandbox_verified,
-        home().as_deref(),
-    )
-}
-
-/// [`verdict`] with the home folder the agents' transcripts are under.
-fn verdict_in(
-    root: Option<&Path>,
-    req: &ApprovalRequest,
-    read_roots: &[PathBuf],
-    scratch_dir: Option<&Path>,
-    sandbox_verified: bool,
-    home: Option<&Path>,
-) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
-    let transcripts = transcripts_reach(req, place, home, sandbox_verified);
+    let home = transcripts_home();
+    let transcripts = transcripts_reach(req, place, home.as_deref(), sandbox_verified);
     if transcripts == Reach::Refuse {
         return Some(Verdict::Transcripts);
     }
@@ -1063,10 +1102,16 @@ mod tests {
         LazyLock::force(&STATE);
         let unseen = req("Bash", json!({"command": "rg AC-"}));
         assert!(matches!(
-            verdict_in(Some(&account), &unseen, &[], None, false, Some(&home)),
+            with_home(Some(&home), || verdict(
+                Some(&account),
+                &unseen,
+                &[],
+                None,
+                false
+            )),
             Some(Verdict::Unresolved)
         ));
-        assert!(verdict_in(Some(&account), &unseen, &[], None, false, None).is_none());
+        assert!(with_home(None, || verdict(Some(&account), &unseen, &[], None, false)).is_none());
         let other = [
             req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
             req("Bash", json!({"command": "ls /tmp"})),
@@ -1083,12 +1128,85 @@ mod tests {
             "no home, no rule"
         );
         // The floor refuses it outright: no person can allow it.
+        with_home(Some(&home), || {
+            assert!(denied(None, &named[0], &[], None));
+            let entry = floor_entry(None, &named[0], &[], None, true).expect("an entry");
+            assert!(entry.refused, "{entry:?}");
+            assert!(matches!(
+                verdict(None, &named[0], &[], None, true),
+                Some(Verdict::Transcripts)
+            ));
+            assert!(floor_entry(None, &other[0], &[], None, true).is_none());
+        });
+    }
+
+    /// Runs `f` with the floor fencing the transcripts under `home` (none: no transcripts).
+    fn with_home<T>(home: Option<&Path>, f: impl FnOnce() -> T) -> T {
+        let before = TRANSCRIPTS_HOME.with(|h| h.replace(home.map(Path::to_path_buf)));
+        let out = f();
+        TRANSCRIPTS_HOME.with(|h| *h.borrow_mut() = before);
+        out
+    }
+
+    /// The transcripts fence covers the transcripts alone. Tamma's own worktrees live under
+    /// `~/.tamma`, next to the agents' folders: the run's ordinary reads, edits, searches and
+    /// commands there are not the transcripts' concern, while the transcripts stay refused
+    /// from inside the worktree.
+    #[test]
+    fn a_worktree_under_the_default_state_root_stays_open_beside_the_transcripts() {
         LazyLock::force(&STATE);
-        let v = verdict_in(None, &named[0], &[], None, true, Some(&home)).expect("a verdict");
-        assert!(matches!(v, Verdict::Transcripts) && refuses(&v));
-        let entry = entry_of(v).expect("an entry");
-        assert!(entry.refused, "{entry:?}");
-        assert!(verdict_in(None, &other[0], &[], None, true, Some(&home)).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects/-repo")).unwrap();
+        let worktree = home.join(".tamma/worktrees/abc/wf-1");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let file = worktree.join("src/a.rs").display().to_string();
+        let place = Place {
+            project: Some(&worktree),
+            cwd: Some(&worktree),
+        };
+        let open = [
+            req("Read", json!({ "file_path": file })),
+            req(
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+            ),
+            req("Write", json!({"file_path": file, "content": "fn b() {}"})),
+            req("Grep", json!({"pattern": "fn", "path": "src"})),
+            req("Bash", json!({ "command": format!("cat {file}") })),
+            req("Bash", json!({"command": "cat src/a.rs"})),
+            req("Bash", json!({"command": "grep -rn fn ."})),
+        ];
+        for r in &open {
+            assert_eq!(
+                transcripts_reach(r, place, Some(&home), false),
+                Reach::Clear,
+                "{}",
+                r.input
+            );
+            with_home(Some(&home), || {
+                assert!(
+                    !matches!(
+                        verdict(Some(&worktree), r, &[], None, false),
+                        Some(Verdict::Transcripts)
+                    ),
+                    "{}",
+                    r.input
+                );
+            });
+        }
+        let transcript = req(
+            "Bash",
+            json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
+        );
+        assert_eq!(
+            transcripts_reach(&transcript, place, Some(&home), false),
+            Reach::Refuse
+        );
+        with_home(Some(&home), || {
+            assert!(denied(Some(&worktree), &transcript, &[], None));
+        });
     }
 
     #[test]
