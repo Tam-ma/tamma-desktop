@@ -235,7 +235,7 @@
         {/if}
       </div>
       {#if decided}<span class="chip shrink-0 border-ok/40 bg-ok/10 text-ok" data-testid="orc-row-decided"><Icon name="lock" size={11} />{decided}</span>{/if}
-      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }} data-testid="orc-row-review"><Icon name={decided ? "arrowRight" : "vote"} size={13} />{decided ? i18n.t("decision.openDecided") : i18n.t("decision.reviewAndDecide")}</button>
+      <button type="button" class="btn btn-sm shrink-0" onclick={() => ui.openDecision(item.decisionId)} data-testid="orc-row-review"><Icon name={decided ? "arrowRight" : "vote"} size={13} />{decided ? i18n.t("decision.openDecided") : i18n.t("decision.reviewAndDecide")}</button>
     </div>
   </div>
 {/if}
