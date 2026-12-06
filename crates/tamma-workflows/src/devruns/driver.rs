@@ -1949,15 +1949,13 @@ impl Workflows {
                 base: &base,
             });
             // Design changes no files: there is no change to check yet.
-            let diff = match &repo {
-                Some(r) if stage != coding::DESIGN => {
-                    Some(trusted::diff_against(r.git, root, &base))
-                }
+            let change = match &repo {
+                Some(r) if stage != coding::DESIGN => Some(r.change()),
                 _ => None,
             };
             let mut notes = Vec::new();
             for claim in na_claims {
-                if let Some(note) = trusted::na_refusal(claim, diff.as_deref(), repo.as_ref()) {
+                if let Some(note) = trusted::na_refusal(claim, change.as_ref(), repo.as_ref()) {
                     stages::set_check(receipt, facts, stage, &claim.id, false, &note);
                     notes.push(note);
                 }

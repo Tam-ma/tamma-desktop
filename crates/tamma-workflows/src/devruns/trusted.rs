@@ -1292,9 +1292,27 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
 const MAX_NA_FILE_BYTES: u64 = 1_000_000;
 /// How long a quoted repository rule may be, in characters.
 const NA_QUOTE_CHARS: std::ops::RangeInclusive<usize> = 4..=300;
-/// The logging and output markers, as one extended regular expression `git grep` and Rust
-/// both read.
-const LOGGING_RE: &str = r"console\.[a-z]+\(|process\.std(out|err)|logger\.[a-z]+\(|log::|tracing::|e?println!|logging\.[a-z]+\(|System\.(out|err)\.|fmt\.(Print|Fprint)|(^|[^A-Za-z0-9_.])print\(";
+/// The logging and output markers, as one POSIX extended regular expression that `git grep -E`
+/// and Rust both read (so no `\b`: a word start is `(^|[^A-Za-z0-9_.])`).
+const LOGGING_RE: &str = concat!(
+    r"console\.[a-z]+\(|Console\.Write(Line)?\(|process\.std(out|err)|sys\.std(out|err)\.write\(",
+    r"|(logger|LOGGER|Logger)\.[a-z]+\(|logging\.[a-z]+\(|log::|tracing::|e?println!|e?print!\(",
+    r"|System\.(out|err)\.|fmt\.(Print|Fprint)",
+    r"|(^|[^A-Za-z0-9_.])(log|LOG)\.(info|warn|warning|error|debug|trace|fatal|Print[a-z]*|Fatal[a-z]*|Panic[a-z]*)\(",
+    r"|(^|[^A-Za-z0-9_.])(print|printf|fprintf|puts)\(|(^|[^A-Za-z0-9_.])puts "
+);
+
+/// What the run changed against its base, read from git's own records: every changed path
+/// (`--raw -z --no-renames`, so a rename is its old path deleted and its new path added, and
+/// a path with spaces or tabs comes through whole) with the lines each changes (a diff forced
+/// to text, with no textconv, no external diff and no colour).
+#[derive(Debug, Default)]
+pub struct RunChange {
+    files: Vec<(String, Vec<String>)>,
+    /// Git is told to hide changes to some tracked files (assume-unchanged or skip-worktree),
+    /// so the change cannot be read in full.
+    hidden: bool,
+}
 
 /// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
 #[derive(Debug)]
@@ -1305,35 +1323,88 @@ pub struct NaRepo<'a> {
 }
 
 impl NaRepo<'_> {
+    fn git_out(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.git
+            .cmd(self.root)
+            .args(args)
+            .run()
+            .ok()
+            .map(|o| o.stdout)
+    }
+
+    /// The run's change against the base commit (new files included).
+    pub fn change(&self) -> RunChange {
+        // New files show in the diff once they are known to the index (intent to add only).
+        let _ = self
+            .git
+            .cmd(self.root)
+            .args(["add", "-N", "--", "."])
+            .run_allow_fail();
+        let listed = self.git_out(&["ls-files", "-v", "-z"]).unwrap_or_default();
+        // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
+        let hidden = listed
+            .split(|b| *b == 0)
+            .filter_map(|e| e.first())
+            .any(|t| t.is_ascii_lowercase() || *t == b'S');
+        let raw = self
+            .git_out(&["diff", "--raw", "-z", "--no-renames", self.base, "--"])
+            .unwrap_or_default();
+        // ":<mode> <mode> <oid> <oid> <status>\0<path>\0", one path each with --no-renames.
+        let mut fields = raw.split(|b| *b == 0);
+        let mut files = Vec::new();
+        while let (Some(_meta), Some(path)) = (fields.next(), fields.next()) {
+            let path = String::from_utf8_lossy(path).into_owned();
+            let lines = self.changed_lines(&path);
+            files.push((path, lines));
+        }
+        RunChange { files, hidden }
+    }
+
+    /// The lines a diff of one path adds or removes, forced to text. (Every pathspec is
+    /// literal: `tamma_git` sets `GIT_LITERAL_PATHSPECS`.)
+    fn changed_lines(&self, path: &str) -> Vec<String> {
+        let out = self
+            .git_out(&[
+                "diff",
+                "--text",
+                "--no-textconv",
+                "--no-ext-diff",
+                "--no-color",
+                "-U0",
+                self.base,
+                "--",
+                path,
+            ])
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&out);
+        // Everything before the first hunk is the header (whatever its prefixes); after it,
+        // every `+` or `-` line is a change, an added line that starts with `++` included.
+        text.lines()
+            .skip_while(|l| !l.starts_with("@@"))
+            .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// A regular file tracked at the base commit, as text: no link, no folder, no file over
     /// [`MAX_NA_FILE_BYTES`]. Git never tracks anything under `.git`.
     fn base_file(&self, path: &str) -> Option<String> {
-        let tree = self
-            .git
-            .cmd(self.root)
-            .args(["ls-tree", "-l", self.base, "--", path])
-            .run()
-            .ok()?;
-        let line = String::from_utf8_lossy(&tree.stdout).into_owned();
-        // "<mode> blob <oid> <size>\t<path>\n": one regular file at exactly this path.
+        let tree = self.git_out(&["ls-tree", "-l", "-z", self.base, "--", path])?;
+        let line = String::from_utf8_lossy(&tree).into_owned();
+        // "<mode> blob <oid> <size>\t<path>\0": one regular file at exactly this path.
         let (meta, listed) = line.split_once('\t')?;
         let [mode, _, oid, size] = meta.split_whitespace().collect::<Vec<_>>()[..] else {
             return None;
         };
         let size: u64 = size.parse().ok()?;
-        if listed != format!("{path}\n")
+        if listed != format!("{path}\0")
             || !matches!(mode, "100644" | "100755")
             || size > MAX_NA_FILE_BYTES
         {
             return None;
         }
-        let blob = self
-            .git
-            .cmd(self.root)
-            .args(["cat-file", "blob", oid])
-            .run()
-            .ok()?;
-        Some(String::from_utf8_lossy(&blob.stdout).into_owned())
+        let blob = self.git_out(&["cat-file", "blob", oid])?;
+        Some(String::from_utf8_lossy(&blob).into_owned())
     }
 
     /// The first [`MAX_NA_FILE_BYTES`] of a regular worktree file that stays inside the
@@ -1360,11 +1431,11 @@ impl NaRepo<'_> {
         let out = self
             .git
             .cmd(self.root)
-            .args(["grep", "-I", "-l", "-E", "-e", LOGGING_RE, self.base])
+            .args(["grep", "-l", "-z", "-E", "-e", LOGGING_RE, self.base])
             .run_allow_fail()
             .ok()?;
         String::from_utf8_lossy(&out.stdout)
-            .lines()
+            .split('\0')
             .filter_map(|l| l.strip_prefix(&spec))
             .filter(|p| is_code_path(p))
             .find_map(|p| {
@@ -1385,77 +1456,78 @@ fn is_test_location(path: &str) -> bool {
         || file.contains(".spec.")
 }
 
+/// A path's file name and extension, lowercased.
+fn file_and_ext(path: &str) -> (String, String) {
+    let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or(&p).to_owned();
+    let ext = file.rsplit_once('.').map_or("", |(_, e)| e).to_owned();
+    (file, ext)
+}
+
 /// Whether a changed path holds code whose lines can write or fail: not a test, a document, a
 /// lock file, a generated or built file, or a style sheet.
 fn is_code_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    let file = p.rsplit('/').next().unwrap_or(&p);
-    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
-    let doc = matches!(ext, "md" | "markdown" | "txt" | "rst" | "adoc");
-    let style = matches!(ext, "css" | "scss" | "sass" | "less" | "styl");
+    let (file, ext) = file_and_ext(path);
+    let doc = matches!(ext.as_str(), "md" | "markdown" | "txt" | "rst" | "adoc");
+    let style = matches!(ext.as_str(), "css" | "scss" | "sass" | "less" | "styl");
     let lock = ext == "lock"
         || matches!(
-            file,
+            file.as_str(),
             "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum"
         );
     let generated = file.contains(".min.")
         || file.contains(".generated.")
         || file.contains("_generated.")
         || ext == "snap"
-        || p.split('/')
+        || path
+            .to_ascii_lowercase()
+            .split('/')
             .any(|c| matches!(c, "dist" | "generated" | "__generated__"));
     !(is_test_location(path) || doc || style || lock || generated)
 }
 
-/// The files a diff changes, each with its added and removed lines. The path is read from the
-/// `+++ b/` line (`--- a/` for a deleted file), and only lines inside a hunk are changes, so an
-/// added line that starts with `++` is still a change.
-fn diff_changes(diff: &str) -> Vec<(String, Vec<&str>)> {
-    let mut files: Vec<(String, Vec<&str>)> = Vec::new();
-    let mut old: Option<&str> = None;
-    let mut in_hunk = false;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            in_hunk = false;
-            old = None;
-            continue;
-        }
-        if !in_hunk {
-            if let Some(p) = line.strip_prefix("--- ") {
-                old = p.strip_prefix("a/");
-            } else if let Some(p) = line.strip_prefix("+++ ") {
-                let path = p.strip_prefix("b/").or(old).unwrap_or(p);
-                files.push((path.to_owned(), Vec::new()));
-            } else if line.starts_with("@@") {
-                in_hunk = true;
-            }
-            continue;
-        }
-        if line.starts_with("@@") {
-            continue;
-        }
-        if let Some(changed) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
-            if let Some((_, lines)) = files.last_mut() {
-                lines.push(changed);
-            }
-        }
-    }
-    files
+/// Whether a repository rule may live in `path`: a document, a config file, a dotfile, or a
+/// linter's config (`eslint.config.js`). A comment in ordinary code is not a rule.
+fn is_rule_file(path: &str) -> bool {
+    let (file, ext) = file_and_ext(path);
+    matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "xml"
+            | "properties"
+    ) || file.starts_with('.')
+        || file.contains("lint")
 }
 
-/// The shape of code that writes or fails in a changed line, by a closed name: a call that
-/// writes or runs (`.save(`, `.setItem(`, `.execute(`, `os.Create(`), Rust's `fs::`, `?;`,
-/// `panic!` and `bail!`, a `throw`, `raise`, `catch`, `try` block, `Err(`, an exit, or SQL that
-/// writes. Bare words (`update`, `open`, `error`) are not shapes.
-fn write_or_fail_shape(line: &str) -> Option<&'static str> {
+/// The shape of code that writes or fails in a changed line of `path`, by a closed name. Calls
+/// that persist (`.save(`, `.setItem(`, `redis.setex(`, `cursor.execute(`, `db.run(`,
+/// `os.Create(`, `open(path, 'w')`), error values and failure paths (`throw`, `catch`,
+/// `Promise.reject(`, `new Error(`, `fmt.Errorf(`, `if err != nil`, `assert`, `rescue`,
+/// `.unwrap()`, Rust's `?`), exits and SQL that writes. In-memory calls (`.set(`, `.delete(`,
+/// `.insert(`, `.update(`, `.remove(`, `.exec(`, `createElement(`) are not shapes.
+fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
     use regex::Regex;
     use std::sync::OnceLock;
     static SHAPES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     let shapes = SHAPES.get_or_init(|| {
         [
-            ("a write call", r"\.(?:(?i:write|save|insert|put|post|execute|exec|run|create|persist|commit)\w*|set|setItem|delete|remove|update|unlink|truncate)\("),
+            ("a write call", r"\.(?:write\w*|save\w*|persist\w*|append\w*|mkdir\w*|unlink\w*|rmSync|rmdir\w*|rename\w*|copyFile\w*|setItem|removeItem|setex|sadd|hset\w*|lpush|rpush|zadd|put|post|patch|execute\w*|commit|rollback)\("),
+            ("a database call", r"\b(?:db|database|conn|connection|client|pool|stmt|statement|tx|txn|cursor|knex)\.(?:run|exec|query|insert\w*|update\w*|delete\w*|create\w*|upsert\w*)\("),
+            ("a database call", r"\.collection\([^)]*\)\.(?:add|set|update|delete)\("),
+            ("a file write", r"\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bopen\([^)]*['\x22][wax]b?\+?['\x22]"),
             ("fs::", r"\bfs::"),
-            ("?;", r"\?;"),
             ("panic!", r"\bpanic!"),
             ("bail!", r"\bbail!"),
             ("throw", r"\bthrow\s"),
@@ -1463,7 +1535,12 @@ fn write_or_fail_shape(line: &str) -> Option<&'static str> {
             ("catch", r"\bcatch\s*[({]|\.catch\("),
             ("try", r"\btry\s*[{:]"),
             ("except", r"^\s*except\b"),
+            ("rescue", r"^\s*rescue\b"),
+            ("assert", r"^\s*assert\b"),
             ("Err(", r"\bErr\("),
+            ("an error value", r"\bnew \w*Error\(|\bPromise\.reject\(|\bfmt\.Errorf\(|\berrors\.New\("),
+            ("a Go error path", r"\berr\s*!=\s*nil|\breturn\b.*,\s*err\s*$"),
+            ("unwrap", r"\.unwrap\(\)|\.expect\("),
             ("exit", r"\b(?:process\.exit|os\.Exit|sys\.exit)\(|process::exit\("),
             ("SQL write", r"\b(?:UPDATE|INSERT|DELETE)\b"),
         ]
@@ -1471,13 +1548,17 @@ fn write_or_fail_shape(line: &str) -> Option<&'static str> {
         .map(|(name, re)| (name, Regex::new(re).expect("valid literal patterns")))
         .collect()
     });
-    shapes
-        .iter()
-        .find(|(_, re)| re.is_match(line))
-        .map(|(name, _)| *name)
+    static RUST_TRY: OnceLock<Regex> = OnceLock::new();
+    let rust_try = RUST_TRY
+        .get_or_init(|| Regex::new(r"\)\?\s*(?:[;.)]|$)").expect("a valid literal pattern"));
+    if let Some((name, _)) = shapes.iter().find(|(_, re)| re.is_match(line)) {
+        return Some(name);
+    }
+    // Rust's `?` returns the error; in JavaScript `?.` is only optional chaining.
+    (file_and_ext(path).1 == "rs" && rust_try.is_match(line)).then_some("?")
 }
 
-/// Logging or output already in a file, by the marker that shows it.
+/// Logging or output already in a file, by a closed name for the marker that shows it.
 fn logging_marker(text: &str) -> Option<&'static str> {
     use regex::Regex;
     use std::sync::OnceLock;
@@ -1486,20 +1567,25 @@ fn logging_marker(text: &str) -> Option<&'static str> {
         .get_or_init(|| Regex::new(&format!("(?m){LOGGING_RE}")).expect("a valid literal pattern"));
     let found = re.find(text)?.as_str();
     [
+        "Console.Write",
         "console.",
-        "process.stdout",
-        "process.stderr",
+        "process.std",
+        "sys.std",
         "logger.",
+        "LOGGER.",
+        "Logger.",
+        "logging.",
         "log::",
         "tracing::",
-        "eprintln!",
         "println!",
-        "logging.",
-        "System.out",
-        "System.err",
-        "fmt.Print",
-        "fmt.Fprint",
+        "print!",
+        "System.",
+        "fmt.",
+        "log.",
+        "LOG.",
+        "printf(",
         "print(",
+        "puts",
     ]
     .into_iter()
     .find(|m| found.contains(m))
@@ -1521,6 +1607,34 @@ fn rule_words(id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Words that make a quote a prohibition, not a description.
+const PROHIBITIONS: &[&str] = &[
+    "never",
+    "must not",
+    "do not",
+    "don't",
+    "shall not",
+    "may not",
+    "forbid",
+    "forbids",
+    "forbidden",
+    "disallow",
+    "disallows",
+    "disallowed",
+    "prohibit",
+    "prohibits",
+    "prohibited",
+];
+
+/// Whether a quote forbids something: a prohibition word, or a linter's `no-…` rule name.
+fn is_prohibition(quote: &str) -> bool {
+    let lower = quote.to_lowercase();
+    PROHIBITIONS.iter().any(|w| whole_words_in(&lower, w))
+        || lower
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .any(|t| t.starts_with("no-") && t.len() > 3)
+}
+
 /// Whether `needle` occurs in `hay` as whole words: neither end cuts into a letter or digit.
 fn whole_words_in(hay: &str, needle: &str) -> bool {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -1533,14 +1647,28 @@ fn whole_words_in(hay: &str, needle: &str) -> bool {
     })
 }
 
+/// The first code line the change touches that writes or fails, as (path, shape).
+fn touched_write_or_fail(change: &RunChange) -> Option<(&str, &'static str)> {
+    change
+        .files
+        .iter()
+        .filter(|(path, _)| is_code_path(path))
+        .find_map(|(path, lines)| {
+            lines
+                .iter()
+                .find_map(|l| write_or_fail_shape(path, l))
+                .map(|shape| (path.as_str(), shape))
+        })
+}
+
 /// Why an `n/a` on error handling, logging or data is not accepted, as the note for the next
-/// attempt; `None` when Tamma checked its reason and it holds. `diff` is the run's change
-/// against its base: `None` at design, before any change exists. `repo` is `None` when there
-/// is no repository to check against. The note names only the item, a path and a closed name:
-/// never a file's text.
+/// attempt; `None` when Tamma checked its reason and it holds. `change` is the run's change
+/// against its base ([`NaRepo::change`]): `None` at design, before any change exists. `repo` is
+/// `None` when there is no repository to check against. The note names only the item, a path
+/// and a closed name: never a file's text.
 pub fn na_refusal(
     claim: &super::coding::NaClaim,
-    diff: Option<&str>,
+    change: Option<&RunChange>,
     repo: Option<&NaRepo>,
 ) -> Option<String> {
     use super::coding::NaReason;
@@ -1560,36 +1688,32 @@ pub fn na_refusal(
     let Some(repo) = repo else {
         return refuse("Tamma has no repository to check the reason against.".into());
     };
-    let changes = diff.map(diff_changes);
+    if change.is_some_and(|c| c.hidden) {
+        return refuse("git is told to hide changes to tracked files here (assume-unchanged or skip-worktree), so Tamma cannot read the whole change.".into());
+    }
     match reason {
         NaReason::NoWriteOrFailPath => {
-            let Some(changes) = changes else {
+            let Some(change) = change else {
                 return refuse("at design there is no change yet to check \"no code that writes or fails is touched\" against; at design, cite a repo_rule.".into());
             };
-            let hit = changes
-                .into_iter()
-                .filter(|(path, _)| is_code_path(path))
-                .find_map(|(path, lines)| {
-                    lines
-                        .iter()
-                        .find_map(|l| write_or_fail_shape(l))
-                        .map(|shape| (path, shape))
-                });
-            let (path, shape) = hit?;
+            let (path, shape) = touched_write_or_fail(change)?;
             refuse(format!(
                 "the change touches code that writes or fails: `{}` changes a line with {shape}.",
-                note_name(&path)
+                note_name(path)
             ))
         }
         NaReason::RepoRule { file, quote } => {
             let file = file.trim();
             let shown = note_name(file);
-            if changes.iter().flatten().any(|(p, _)| p == file) {
+            if change.is_some_and(|c| c.files.iter().any(|(p, _)| p == file)) {
                 return refuse(format!("`{shown}` is changed by this run, so it is not a rule the repository already had."));
             }
             let Some(text) = repo.base_file(file) else {
                 return refuse(format!("`{shown}` is not a regular file tracked at the run's base commit (under 1 MB, outside `.git`)."));
             };
+            if !is_rule_file(file) {
+                return refuse(format!("`{shown}` is code, not a rule file: cite a document, a config file or a linter's config."));
+            }
             let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
             let quote = words(quote);
             if !NA_QUOTE_CHARS.contains(&quote.chars().count()) {
@@ -1606,23 +1730,25 @@ pub fn na_refusal(
                     rule_words(id).join(", ")
                 ));
             }
+            if !is_prohibition(&quote) {
+                return refuse("the quote does not forbid anything: a rule says never, must not, do not or forbid, or names a linter's `no-…` rule.".into());
+            }
             if !whole_words_in(&words(&text), &quote) {
                 return refuse(format!(
                     "`{shown}` does not hold the quoted rule word for word."
                 ));
             }
             if matches!(id.as_str(), "logging" | "logs") {
-                let logged = match &changes {
-                    Some(changes) => {
-                        changes
-                            .iter()
-                            .filter(|(p, _)| is_code_path(p))
-                            .find_map(|(p, _)| {
-                                repo.work_file(p)
-                                    .and_then(|t| logging_marker(&t))
-                                    .map(|m| (p.clone(), m))
-                            })
-                    }
+                let logged = match change {
+                    Some(change) => change
+                        .files
+                        .iter()
+                        .filter(|(p, _)| is_code_path(p))
+                        .find_map(|(p, _)| {
+                            repo.work_file(p)
+                                .and_then(|t| logging_marker(&t))
+                                .map(|m| (p.clone(), m))
+                        }),
                     None => repo.base_code_that_logs(),
                 };
                 if let Some((path, marker)) = logged {
@@ -1631,8 +1757,15 @@ pub fn na_refusal(
                         note_name(&path)
                     ));
                 }
+                return None;
             }
-            None
+            // Error handling and data apply to code the change touches that writes or fails,
+            // whatever a rule forbids elsewhere.
+            let (path, shape) = change.and_then(touched_write_or_fail)?;
+            refuse(format!(
+                "the change touches code that writes or fails (`{}` changes a line with {shape}), so `{id}` applies to it.",
+                note_name(path)
+            ))
         }
     }
 }
@@ -2616,73 +2749,504 @@ mod tests {
         })
     }
 
-    /// A diff that changes one line of `path` to `added`.
-    fn diff_of(path: &str, added: &str) -> String {
-        format!("diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old line\n+{added}\n")
+    fn untouched(id: &str) -> NaClaim {
+        claim(id, Some(NaReason::NoWriteOrFailPath))
     }
 
-    /// A repository with `files` committed; its base is `HEAD`.
-    fn repo(files: &[(&str, &str)]) -> (tempfile::TempDir, tamma_git::Git) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let git = tamma_git::Git::system().unwrap();
-        git.cmd(root).args(["init", "-q"]).run().unwrap();
-        for (k, v) in [
-            ("user.email", "test@example.invalid"),
-            ("user.name", "Test"),
-        ] {
-            git.cmd(root).args(["config", k, v]).run().unwrap();
+    /// A real repository: `files` committed as the base (`HEAD`).
+    struct Repo {
+        dir: tempfile::TempDir,
+        git: tamma_git::Git,
+    }
+
+    impl Repo {
+        fn new(files: &[(&str, &str)]) -> Repo {
+            let dir = tempfile::tempdir().unwrap();
+            let git = tamma_git::Git::system().unwrap();
+            let r = Repo { dir, git };
+            r.git(&["init", "-q"]);
+            r.git(&["config", "user.email", "test@example.invalid"]);
+            r.git(&["config", "user.name", "Test"]);
+            for (path, text) in files {
+                r.write(path, text);
+            }
+            r.git(&["add", "-A"]);
+            r.git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+            r
         }
-        for (path, text) in files {
-            let full = root.join(path);
+
+        fn git(&self, args: &[&str]) {
+            self.git.cmd(self.dir.path()).args(args).run().unwrap();
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let full = self.dir.path().join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, text).unwrap();
         }
-        git.cmd(root).args(["add", "-A"]).run().unwrap();
-        git.cmd(root)
-            .args(["commit", "-q", "--allow-empty", "-m", "base"])
-            .run()
-            .unwrap();
-        (dir, git)
+
+        fn at(&self) -> NaRepo<'_> {
+            NaRepo {
+                git: &self.git,
+                root: self.dir.path(),
+                base: "HEAD",
+            }
+        }
+
+        /// The verdict on `claim` against the run's change as it is on disk now.
+        fn verdict(&self, claim: &NaClaim) -> Option<String> {
+            let r = self.at();
+            na_refusal(claim, Some(&r.change()), Some(&r))
+        }
+
+        /// The verdict at design: no change yet.
+        fn at_design(&self, claim: &NaClaim) -> Option<String> {
+            na_refusal(claim, None, Some(&self.at()))
+        }
     }
 
-    fn at<'a>(dir: &'a tempfile::TempDir, git: &'a tamma_git::Git) -> NaRepo<'a> {
-        NaRepo {
-            git,
-            root: dir.path(),
-            base: "HEAD",
-        }
+    fn refused(verdict: Option<String>, why: &str) {
+        let note = verdict.unwrap_or_default();
+        assert!(note.contains(why), "want {why:?} in {note:?}");
     }
 
     /// An n/a with no reason Tamma can check, with no repository, or "nothing that writes or
     /// fails is touched" at design (no change yet) is not accepted.
     #[test]
     fn an_na_needs_a_reason_tamma_can_check() {
-        let (dir, git) = repo(&[]);
-        let r = at(&dir, &git);
-        let note = na_refusal(&claim("logging", None), Some(""), Some(&r)).unwrap();
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        refused(
+            repo.verdict(&claim("logging", None)),
+            "`logging` n/a was not accepted: it has no reason Tamma can check.",
+        );
+        refused(
+            repo.at_design(&untouched("data")),
+            "at design there is no change yet",
+        );
+        let note = na_refusal(&untouched("data"), Some(&RunChange::default()), None).unwrap();
         assert!(
-            note.starts_with("`logging` n/a was not accepted: it has no reason Tamma can check."),
+            note.contains("no repository to check") && !note.contains("design"),
             "{note}"
         );
-        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
-        let note = na_refusal(&untouched, None, Some(&r)).unwrap();
-        assert!(note.contains("at design there is no change yet"), "{note}");
-        let note = na_refusal(&untouched, Some(""), None).unwrap();
-        assert!(note.contains("no repository to check"), "{note}");
-        assert!(!note.contains("design"), "{note}");
-        assert_eq!(na_refusal(&untouched, Some(""), Some(&r)), None);
+        assert_eq!(repo.verdict(&untouched("data")), None);
     }
 
-    /// Code that writes or fails is found by its shape, not by a bare word: everyday UI lines
-    /// pass, and writes, exits and failures in any common form are found.
+    /// A write git would print as binary, or hide, still counts: the diff is forced to text,
+    /// and a repository told to hide changes to tracked files cannot pass.
+    #[test]
+    fn a_write_git_would_not_print_is_still_found() {
+        let base = [("src/store.js", "module.exports = {};\n")];
+        // `.gitattributes` marks the code binary for diff.
+        let repo = Repo::new(&base);
+        repo.write(".gitattributes", "*.js -diff\n");
+        repo.write("src/store.js", "module.exports = {};\ndb.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        // A NUL makes git call the file binary.
+        let repo = Repo::new(&base);
+        repo.write("src/store.js", "// \0\ndb.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        // A textconv driver, or an external diff, that prints nothing.
+        for (key, value, attrs) in [
+            ("diff.blank.textconv", "true", "*.js diff=blank\n"),
+            ("diff.external", "true", ""),
+        ] {
+            let repo = Repo::new(&base);
+            repo.git(&["config", key, value]);
+            repo.write(".gitattributes", attrs);
+            repo.write("src/store.js", "db.save(sheet);\n");
+            refused(
+                repo.verdict(&untouched("data")),
+                "`src/store.js` changes a line with a write call.",
+            );
+        }
+        // assume-unchanged and skip-worktree hide the edit from `git diff`.
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let repo = Repo::new(&base);
+            repo.git(&["update-index", flag, "src/store.js"]);
+            repo.write("src/store.js", "db.save(sheet);\n");
+            refused(
+                repo.verdict(&untouched("data")),
+                "git is told to hide changes to tracked files",
+            );
+        }
+    }
+
+    /// A rule file the run renamed, with or without an edit, is changed by the run.
+    #[test]
+    fn a_renamed_rule_file_is_changed_by_the_run() {
+        const RULES: &str = "Never write to the database from a request handler.\n";
+        let cite = || claim("data", rule("docs/RULES.md", "Never write to the database"));
+        let repo = Repo::new(&[("docs/RULES.md", RULES)]);
+        assert_eq!(repo.verdict(&cite()), None);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        refused(
+            repo.verdict(&cite()),
+            "`docs/RULES.md` is changed by this run",
+        );
+        // Every path after a rename is still read.
+        let repo = Repo::new(&[
+            ("docs/RULES.md", RULES),
+            ("src/store.js", "module.exports = {};\n"),
+        ]);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        repo.write("src/store.js", "db.save(sheet);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/store.js` changes a line with a write call.",
+        );
+        let repo = Repo::new(&[("docs/RULES.md", RULES)]);
+        repo.git(&["mv", "docs/RULES.md", "docs/OLD.md"]);
+        repo.write(
+            "docs/OLD.md",
+            &format!("{RULES}And never write to the cache.\n"),
+        );
+        refused(
+            repo.verdict(&cite()),
+            "`docs/RULES.md` is changed by this run",
+        );
+    }
+
+    /// Paths come from git's own records: a space or a mnemonic prefix changes nothing.
+    #[test]
+    fn paths_with_spaces_and_any_diff_prefix_are_read_whole() {
+        let repo = Repo::new(&[
+            ("docs/my notes.md", "Notes.\n"),
+            (
+                "RULES FILE.md",
+                "Never write to the database from a handler.\n",
+            ),
+            ("my server.js", "module.exports = 1;\n"),
+            (
+                ".eslintrc.json",
+                "{\"rules\": {\"no-console\": \"error\"}}\n",
+            ),
+        ]);
+        repo.git(&["config", "diff.mnemonicPrefix", "true"]);
+        repo.git(&["config", "diff.noprefix", "true"]);
+        repo.git(&["config", "color.ui", "always"]);
+        repo.git(&["config", "color.diff", "always"]);
+        // A document is not code, whatever it says.
+        repo.write("docs/my notes.md", "INSERT a row when the user saves.\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // A rule file with a space in its name, edited by the run.
+        repo.write(
+            "RULES FILE.md",
+            "Never write to the database from a handler.\nOr anywhere.\n",
+        );
+        refused(
+            repo.verdict(&claim(
+                "data",
+                rule("RULES FILE.md", "Never write to the database"),
+            )),
+            "`RULES FILE.md` is changed by this run",
+        );
+        // A touched file with a space in its name that logs disproves the logging rule.
+        repo.write("my server.js", "console.log('listening');\n");
+        refused(
+            repo.verdict(&claim(
+                "logging",
+                rule(".eslintrc.json", "\"no-console\": \"error\""),
+            )),
+            "`my server.js` already logs or writes output (`console.`)",
+        );
+    }
+
+    /// A repository rule is a rule file tracked at the base and unchanged, whose quote holds
+    /// as whole words, names its item and forbids something.
+    #[test]
+    fn a_repo_rule_must_forbid_something_in_a_rule_file() {
+        let big = format!("{}\nNever write to the database.\n", "x".repeat(1_000_001));
+        let long_rule = format!(
+            "Never write to the database {}.",
+            "and the cache ".repeat(25)
+        );
+        let repo = Repo::new(&[
+            (".eslintrc.json", "{\n  \"rules\": {\n    \"no-console\":   \"error\"\n  }\n}\n"),
+            ("eslint.config.js", "export default [{ rules: { 'no-console': 'error' } }];\n"),
+            ("docs/RULES.md", "Never write to the database from a request handler.\nErrors must not be caught and dropped.\n"),
+            ("docs/LONG.md", &long_rule),
+            ("docs/big.txt", &big),
+            ("package.json", "{\"name\": \"app\", \"version\": \"1.0.0\"}\n"),
+            (".gitignore", "logs/\n*.log\n"),
+            ("README.md", "Always log errors to the console.\nWe always write to the database on save.\n"),
+            ("src/a.js", "// never log in this module\nmodule.exports = 1;\n"),
+            ("quiet.js", "module.exports = 1;\n"),
+        ]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("docs/RULES.md", repo.dir.path().join("LINKED.md")).unwrap();
+            repo.git(&["add", "LINKED.md"]);
+            repo.git(&["commit", "-q", "-m", "link"]);
+        }
+        repo.write("quiet.js", "module.exports = 2;\n");
+        let check = |id: &str, file: &str, quote: &str| repo.verdict(&claim(id, rule(file, quote)));
+        assert_eq!(
+            check("data", "docs/RULES.md", "Never write to the database"),
+            None
+        );
+        assert_eq!(
+            check(
+                "error_handling",
+                "docs/RULES.md",
+                "Errors must not be caught and dropped"
+            ),
+            None
+        );
+        assert_eq!(
+            check("logging", ".eslintrc.json", "\"no-console\": \"error\""),
+            None
+        );
+        assert_eq!(
+            check("logs", "eslint.config.js", "'no-console': 'error'"),
+            None
+        );
+        // Not about the item.
+        refused(
+            check("logging", ".eslintrc.json", "no-c"),
+            "is not about `logging`",
+        );
+        refused(
+            check("data", "package.json", "version"),
+            "is not about `data`",
+        );
+        refused(
+            check("error_handling", "package.json", "name"),
+            "is not about `error_handling`",
+        );
+        // About the item, but forbidding nothing.
+        refused(
+            check("logging", ".gitignore", "logs/"),
+            "does not forbid anything",
+        );
+        refused(
+            check("logging", ".gitignore", "*.log"),
+            "does not forbid anything",
+        );
+        refused(
+            check("logging", "README.md", "Always log errors to the console"),
+            "does not forbid anything",
+        );
+        refused(
+            check(
+                "data",
+                "README.md",
+                "We always write to the database on save",
+            ),
+            "does not forbid anything",
+        );
+        // A comment in code is not a rule file.
+        refused(
+            check("logging", "src/a.js", "never log in this module"),
+            "`src/a.js` is code, not a rule file",
+        );
+        // Whole words only.
+        refused(
+            check("logging", ".eslintrc.json", "\"no-console\": \"err"),
+            "does not hold the quoted rule",
+        );
+        refused(
+            check("data", "docs/RULES.md", "Never write to the data"),
+            "does not hold the quoted rule",
+        );
+        // Too short or too long.
+        refused(
+            check("logging", ".eslintrc.json", "log"),
+            "4 to 300 characters",
+        );
+        refused(
+            check("data", "docs/LONG.md", &long_rule),
+            "4 to 300 characters",
+        );
+        // Not a regular file tracked at the base, under the size cap.
+        for file in [
+            "../outside.json",
+            "/etc/hosts.txt",
+            "missing.md",
+            "docs/big.txt",
+            "docs/",
+            "docs",
+            ".git/config.json",
+        ] {
+            refused(
+                check("data", file, "Never write to the database"),
+                "is not a regular file tracked at the run's base commit",
+            );
+        }
+        #[cfg(unix)]
+        refused(
+            check("data", "LINKED.md", "Never write to the database"),
+            "is not a regular file tracked at the run's base commit",
+        );
+        // A rule file the agent wrote in this run.
+        repo.write("RULES2.md", "Never write to the database.\n");
+        refused(
+            check("data", "RULES2.md", "Never write to the database"),
+            "`RULES2.md` is changed by this run",
+        );
+        refused(
+            repo.at_design(&claim(
+                "data",
+                rule("RULES2.md", "Never write to the database"),
+            )),
+            "is not a regular file tracked",
+        );
+    }
+
+    /// Each prohibition word, or a linter's `no-…` rule, makes a quote a rule; a description
+    /// does not.
+    #[test]
+    fn a_rule_forbids_by_word_or_by_a_no_rule() {
+        for w in PROHIBITIONS {
+            assert!(is_prohibition(&format!("You {w} log here")), "{w}");
+        }
+        assert!(is_prohibition("'no-console': 'error'"));
+        for d in [
+            "Always log errors",
+            "We log to the console",
+            "no- console",
+            "notice the log",
+            "nevertheless log",
+        ] {
+            assert!(!is_prohibition(d), "{d}");
+        }
+    }
+
+    /// Error handling and data apply to code the change touches that writes or fails, whatever a
+    /// rule forbids elsewhere.
+    #[test]
+    fn a_data_or_error_rule_is_disproved_by_a_touched_write() {
+        let repo = Repo::new(&[
+            ("docs/RULES.md", "Never write to the database from a request handler.\nErrors must not be caught and dropped.\n"),
+            ("src/h.js", "module.exports = 1;\n"),
+        ]);
+        let data = claim("data", rule("docs/RULES.md", "Never write to the database"));
+        let errors = claim(
+            "error_handling",
+            rule("docs/RULES.md", "Errors must not be caught and dropped"),
+        );
+        assert_eq!(repo.at_design(&data), None);
+        repo.write("src/h.js", "db.run(query);\n");
+        refused(repo.verdict(&data), "the change touches code that writes or fails (`src/h.js` changes a line with a database call), so `data` applies");
+        repo.write("src/h.js", "throw new Error('no sheet');\n");
+        refused(
+            repo.verdict(&errors),
+            "(`src/h.js` changes a line with throw), so `error_handling` applies",
+        );
+    }
+
+    /// For logging and logs, code that already logs disproves the rule: the files the change
+    /// touches, or at design the repository's code at the base, in any common language.
+    #[test]
+    fn a_logging_rule_is_disproved_by_code_that_already_logs() {
+        const RULE: &str = "Do not print logs from handlers.\n";
+        let cite = |id: &str| claim(id, rule("docs/RULES.md", "Do not print logs from handlers"));
+        for (file, code, marker) in [
+            (
+                "server.js",
+                "process.stdout.write('listening\\n');\n",
+                "process.std",
+            ),
+            ("main.go", "func main() { log.Println(\"up\") }\n", "log."),
+            ("main.rs", "fn main() { print!(\"up\"); }\n", "print!"),
+            ("err.rs", "fn main() { eprint!(\"up\"); }\n", "print!"),
+            ("app.py", "import sys\nsys.stderr.write('up')\n", "sys.std"),
+            (
+                "App.java",
+                "class App { void run() { log.info(\"up\"); } }\n",
+                "log.",
+            ),
+            ("main.c", "int main() { printf(\"up\"); }\n", "printf("),
+            ("app.rb", "puts \"up\"\n", "puts"),
+            (
+                "Program.cs",
+                "class P { static void Main() { Console.WriteLine(\"up\"); } }\n",
+                "Console.Write",
+            ),
+        ] {
+            let repo = Repo::new(&[("docs/RULES.md", RULE), (file, code)]);
+            for id in ["logging", "logs"] {
+                refused(
+                    repo.at_design(&cite(id)),
+                    &format!("`{file}` already logs or writes output (`{marker}`)"),
+                );
+            }
+        }
+        // Base code git treats as binary (an attribute, or a NUL) is still read.
+        for (attrs, code) in [
+            ("*.js -diff\n", "console.log('up');\n"),
+            ("", "// \0\nconsole.log('up');\n"),
+        ] {
+            let repo = Repo::new(&[
+                ("docs/RULES.md", RULE),
+                (".gitattributes", attrs),
+                ("server.js", code),
+            ]);
+            refused(
+                repo.at_design(&cite("logging")),
+                "`server.js` already logs or writes output (`console.`)",
+            );
+        }
+        // Tests and documents that log are not the code.
+        let repo = Repo::new(&[
+            ("docs/RULES.md", RULE),
+            ("quiet.js", "module.exports = 1;\n"),
+            ("tests/log.test.js", "console.log('only a test');\n"),
+            ("README.md", "Run it with console.log on.\n"),
+        ]);
+        assert_eq!(repo.at_design(&cite("logging")), None);
+        // After design, the touched files are read: a quiet one holds the rule.
+        repo.write("quiet.js", "module.exports = 2;\n");
+        assert_eq!(repo.verdict(&cite("logging")), None);
+        // Only the first megabyte of a touched file is read.
+        repo.write(
+            "late.js",
+            &format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001)),
+        );
+        assert_eq!(repo.verdict(&cite("logging")), None);
+        // A touched link out of the repository, or to a pipe, is never opened.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("out.js"), "console.log('outside');\n").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("out.js"),
+                repo.dir.path().join("linked.js"),
+            )
+            .unwrap();
+            assert_eq!(repo.verdict(&cite("logging")), None);
+            let fifo = repo.dir.path().join("pipe");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            std::os::unix::fs::symlink(&fifo, repo.dir.path().join("piped.js")).unwrap();
+            let root = repo.dir.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let git = tamma_git::Git::system().unwrap();
+                let r = NaRepo {
+                    git: &git,
+                    root: &root,
+                    base: "HEAD",
+                };
+                let _ = tx.send(na_refusal(&cite("logging"), Some(&r.change()), Some(&r)));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(got, Ok(None), "a touched pipe was opened");
+        }
+    }
+
+    /// Code that writes or fails is found by its shape, in both directions: everyday in-memory
+    /// and UI lines pass; persistence, error values and failure paths are found.
     #[test]
     fn writes_and_failures_are_found_by_their_shape() {
-        let (dir, git) = repo(&[]);
-        let r = at(&dir, &git);
-        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
-        let check =
-            |path: &str, line: &str| na_refusal(&untouched, Some(&diff_of(path, line)), Some(&r));
         for ui in [
             "const [open, setOpen] = useState(false);",
             "setOpen(true);",
@@ -2698,36 +3262,89 @@ mod tests {
             "items.filter((x) => !x.failed)",
             "removeLabel(id)",
             "let fs = files.length;",
+            "const el = document.createElement('div');",
+            "el.classList.remove('open');",
+            "const m = /(\\d+)/.exec(text);",
+            "cache.set(k, v);",
+            "seen.delete(id);",
+            "hash.update(chunk);",
+            "items.insert(0, item);",
+            "const name = user?.profile?.name;",
+            "const n = getUser()?.name;",
         ] {
-            assert_eq!(check("src/ui.jsx", ui), None, "{ui}");
+            assert_eq!(write_or_fail_shape("src/ui.js", ui), None, "{ui}");
         }
-        for (line, shape) in [
-            ("localStorage.setItem('sheet', json);", "a write call"),
-            ("db.run(sql, params);", "a write call"),
-            ("await db.put(doc);", "a write call"),
-            ("await axios.post(url, body);", "a write call"),
-            ("cache.set(key, value);", "a write call"),
-            ("f, err := os.Create(path)", "a write call"),
-            ("cursor.execute(query)", "a write call"),
-            ("stmt.executeUpdate();", "a write call"),
-            ("store.save(sheet);", "a write call"),
-            ("fs::write(path, bytes)", "fs::"),
-            ("let text = read(path)?;", "?;"),
-            ("bail!(\"no sheet\");", "bail!"),
-            ("panic!(\"bad state\");", "panic!"),
-            ("throw new Error('unreadable');", "throw"),
-            ("} catch (e) {", "catch"),
-            ("process.exit(1);", "exit"),
-            ("\"UPDATE sheets SET body = ?\"", "SQL write"),
+        for (path, line, shape) in [
+            (
+                "src/a.js",
+                "localStorage.setItem('sheet', json);",
+                "a write call",
+            ),
+            ("src/a.js", "await db.put(doc);", "a write call"),
+            ("src/a.js", "await axios.post(url, body);", "a write call"),
+            ("src/a.js", "stmt.executeUpdate();", "a write call"),
+            ("src/a.py", "cursor.execute(query)", "a write call"),
+            ("src/a.js", "store.save(sheet);", "a write call"),
+            (
+                "src/a.js",
+                "await redis.setex(key, 60, value);",
+                "a write call",
+            ),
+            ("src/a.js", "await redis.sadd(key, member);", "a write call"),
+            ("src/a.js", "fs.appendFileSync(path, line);", "a write call"),
+            (
+                "src/a.js",
+                "fs.mkdirSync(dir, { recursive: true });",
+                "a write call",
+            ),
+            ("src/a.js", "db.run(sql, params);", "a database call"),
+            (
+                "src/a.js",
+                "await db.collection('sheets').add(sheet);",
+                "a database call",
+            ),
+            ("src/a.go", "f, err := os.Create(path)", "a file write"),
+            ("src/a.py", "with open(path, 'w') as f:", "a file write"),
+            ("src/a.rs", "fs::write(path, bytes)", "fs::"),
+            ("src/a.rs", "let text = read(path)?;", "?"),
+            ("src/a.rs", "let n = read(path)?.len();", "?"),
+            ("src/a.rs", "let text = read(path).unwrap();", "unwrap"),
+            (
+                "src/a.rs",
+                "let text = read(path).expect(\"read\");",
+                "unwrap",
+            ),
+            ("src/a.rs", "bail!(\"no sheet\");", "bail!"),
+            ("src/a.rs", "panic!(\"bad state\");", "panic!"),
+            ("src/a.js", "throw new Error('unreadable');", "throw"),
+            ("src/a.js", "} catch (e) {", "catch"),
+            (
+                "src/a.js",
+                "return Promise.reject(new Error('gone'));",
+                "an error value",
+            ),
+            ("src/a.js", "cb(new Error('gone'));", "an error value"),
+            (
+                "src/a.go",
+                "return fmt.Errorf(\"load: %w\", err)",
+                "an error value",
+            ),
+            ("src/a.go", "if err != nil {", "a Go error path"),
+            ("src/a.go", "return nil, err", "a Go error path"),
+            ("src/a.py", "assert sheet is not None", "assert"),
+            ("src/a.rb", "rescue StandardError => e", "rescue"),
+            ("src/a.js", "process.exit(1);", "exit"),
+            ("src/a.js", "\"UPDATE sheets SET body = ?\"", "SQL write"),
         ] {
-            let note = check("src/store.js", line).unwrap_or_default();
-            assert!(
-                note.contains(&format!("`src/store.js` changes a line with {shape}.")),
-                "{line}: {note}"
-            );
+            assert_eq!(write_or_fail_shape(path, line), Some(shape), "{line}");
         }
-        // Where a write is not code that can fail at run time, or is a test.
-        for path in [
+    }
+
+    /// Where a write is not code that can fail at run time, or is in a real test location, it
+    /// does not count; a name that starts with test_ under src/ or lib/ is code.
+    #[test]
+    fn only_code_files_count_as_touched_code() {
+        let skipped = [
             "package-lock.json",
             "Cargo.lock",
             "dist/app.js",
@@ -2740,319 +3357,47 @@ mod tests {
             "src/store.spec.ts",
             "pkg/store_test.go",
             "README.md",
-        ] {
-            assert_eq!(check(path, "store.save(sheet);"), None, "{path}");
+        ];
+        let repo = Repo::new(&[]);
+        for path in skipped {
+            repo.write(path, "store.save(sheet);\n");
         }
-        // A name that starts with test_ under src/ or lib/ is code.
+        assert_eq!(repo.verdict(&untouched("data")), None);
         for path in ["src/test_helpers.js", "lib/test_utils.py"] {
-            assert!(check(path, "store.save(sheet);").is_some(), "{path}");
-        }
-    }
-
-    /// The path comes from the `+++ b/` line, and an added line that starts with `++` is a
-    /// change, not a header.
-    #[test]
-    fn a_diff_is_read_by_its_hunks() {
-        let (dir, git) = repo(&[]);
-        let r = at(&dir, &git);
-        let untouched = claim("data", Some(NaReason::NoWriteOrFailPath));
-        let diff = "diff --git a/src/a b/x.js b/src/a b/x.js\n--- a/src/a b/x.js\n+++ b/src/a b/x.js\n@@ -1 +1,2 @@\n-let i = 0;\n+++i; db.run(q);\n";
-        let note = na_refusal(&untouched, Some(diff), Some(&r)).unwrap();
-        assert!(
-            note.contains("`src/a b/x.js` changes a line with a write call."),
-            "{note}"
-        );
-        // A deleted file is named by its old path.
-        let gone = "diff --git a/src/old.js b/src/old.js\ndeleted file mode 100644\n--- a/src/old.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-store.save(x);\n";
-        let note = na_refusal(&untouched, Some(gone), Some(&r)).unwrap();
-        assert!(note.contains("`src/old.js` changes a line"), "{note}");
-    }
-
-    const ESLINT: &str = "{\n  \"rules\": {\n    \"no-console\":   \"error\"\n  }\n}\n";
-    const RULES: &str = "# Rules\n\nNever write to the database from a request handler.\nErrors are thrown to the caller, never caught and dropped.\n";
-
-    /// A repository rule is a file tracked at the base commit, unchanged by the run, that holds
-    /// the quote as whole words, and the quote names what the rule is about.
-    #[test]
-    fn a_repo_rule_must_be_a_rule_the_repository_already_had() {
-        let big = format!("{}\nNever write to the database.\n", "x".repeat(1_000_001));
-        let long_rule = format!(
-            "Never write to the database {}.",
-            "and the cache ".repeat(25)
-        );
-        let (dir, git) = repo(&[
-            (".eslintrc.json", ESLINT),
-            ("docs/RULES.md", RULES),
-            ("docs/LONG.md", &long_rule),
-            ("docs/big.txt", &big),
-            (
-                "package.json",
-                "{\"name\": \"app\", \"version\": \"1.0.0\"}\n",
-            ),
-            (
-                "src/a.js",
-                "// TODO: no logging here\nmodule.exports = 1;\n",
-            ),
-            ("quiet.js", "module.exports = 1;\n"),
-        ]);
-        let root = dir.path();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("docs/RULES.md", root.join("LINKED.md")).unwrap();
-            git.cmd(root).args(["add", "LINKED.md"]).run().unwrap();
-            git.cmd(root)
-                .args(["commit", "-q", "-m", "link"])
-                .run()
-                .unwrap();
-        }
-        let r = at(&dir, &git);
-        let quiet = diff_of("quiet.js", "module.exports = 2;");
-        let ok = |id: &str, file: &str, quote: &str| {
-            na_refusal(&claim(id, rule(file, quote)), Some(&quiet), Some(&r))
-        };
-        assert_eq!(
-            ok("data", "docs/RULES.md", "Never write to the database"),
-            None
-        );
-        assert_eq!(
-            ok(
-                "error_handling",
-                "docs/RULES.md",
-                "Errors are thrown to the caller"
-            ),
-            None
-        );
-        assert_eq!(
-            ok("logging", ".eslintrc.json", "\"no-console\": \"error\""),
-            None
-        );
-        let refused = |id: &str, file: &str, quote: &str, why: &str| {
-            let note = ok(id, file, quote).unwrap_or_default();
-            assert!(note.contains(why), "{id} {file} {quote:?}: {note}");
-        };
-        // Not about the item.
-        refused(
-            "logging",
-            ".eslintrc.json",
-            "no-c",
-            "is not about `logging`",
-        );
-        refused("data", "package.json", "version", "is not about `data`");
-        refused(
-            "error_handling",
-            "package.json",
-            "name",
-            "is not about `error_handling`",
-        );
-        refused(
-            "logging",
-            "src/a.js",
-            "TODO: no logging here",
-            "is not about `logging`",
-        );
-        // Whole words only.
-        refused(
-            "logging",
-            ".eslintrc.json",
-            "\"no-console\": \"err",
-            "does not hold the quoted rule",
-        );
-        refused(
-            "data",
-            "docs/RULES.md",
-            "Never write to the data",
-            "does not hold the quoted rule",
-        );
-        // Too short or too long.
-        refused("logging", ".eslintrc.json", "log", "4 to 300 characters");
-        refused("data", "docs/LONG.md", &long_rule, "4 to 300 characters");
-        // Not a regular file tracked at the base, under the size cap.
-        for file in [
-            ".git/config",
-            "../outside.json",
-            "/etc/hosts",
-            "missing.md",
-            "docs/big.txt",
-            "docs/",
-            "docs",
-            "",
-        ] {
+            let repo = Repo::new(&[]);
+            repo.write(path, "store.save(sheet);\n");
             refused(
-                "data",
-                file,
-                "Never write to the database",
-                "is not a regular file tracked at the run's base commit",
+                repo.verdict(&untouched("data")),
+                &format!("`{path}` changes a line with a write call."),
             );
         }
-        #[cfg(unix)]
+        // An added line that starts with `++` is a change, not a header.
+        let repo = Repo::new(&[("src/a.js", "let i = 0;\n")]);
+        repo.write("src/a.js", "++i; db.run(q);\n");
         refused(
-            "data",
-            "LINKED.md",
-            "Never write to the database",
-            "is not a regular file tracked at the run's base commit",
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a database call.",
         );
-        // A rule the agent wrote in this run, new or edited.
-        std::fs::write(root.join("RULES2.md"), RULES).unwrap();
-        let new_file = trusted_diff(&git, root);
-        let note = na_refusal(
-            &claim("data", rule("RULES2.md", "Never write to the database")),
-            Some(&new_file),
-            Some(&r),
-        )
-        .unwrap();
-        assert!(
-            note.contains("`RULES2.md` is changed by this run"),
-            "{note}"
+        // A colourised diff still shows its lines.
+        let repo = Repo::new(&[("src/a.js", "let i = 0;\n")]);
+        repo.git(&["config", "color.ui", "always"]);
+        repo.git(&["config", "color.diff", "always"]);
+        repo.write("src/a.js", "db.run(q);\n");
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/a.js` changes a line with a database call.",
         );
-        let note = na_refusal(
-            &claim("data", rule("RULES2.md", "Never write to the database")),
-            None,
-            Some(&r),
-        )
-        .unwrap();
-        assert!(note.contains("is not a regular file tracked"), "{note}");
-        std::fs::write(
-            root.join("docs/RULES.md"),
-            format!("{RULES}Never write to the cache.\n"),
-        )
-        .unwrap();
-        let edited = trusted_diff(&git, root);
-        let note = na_refusal(
-            &claim("data", rule("docs/RULES.md", "Never write to the database")),
-            Some(&edited),
-            Some(&r),
-        )
-        .unwrap();
-        assert!(
-            note.contains("`docs/RULES.md` is changed by this run"),
-            "{note}"
+        // The header is not code, even when the path looks like a call.
+        let repo = Repo::new(&[("src/x.save(1).js", "let a = 1;\n")]);
+        repo.write("src/x.save(1).js", "let a = 2;\n");
+        assert_eq!(repo.verdict(&untouched("data")), None);
+        // A deleted file is named by its path.
+        let repo = Repo::new(&[("src/old.js", "store.save(x);\n")]);
+        std::fs::remove_file(repo.dir.path().join("src/old.js")).unwrap();
+        refused(
+            repo.verdict(&untouched("data")),
+            "`src/old.js` changes a line with a write call.",
         );
-    }
-
-    fn trusted_diff(git: &tamma_git::Git, root: &Path) -> String {
-        diff_against(git, root, "HEAD")
-    }
-
-    /// For logging and logs, code that already logs disproves the rule: the files the change
-    /// touches, or at design (no change yet) the repository's code at the base.
-    #[test]
-    fn a_logging_rule_is_disproved_by_code_that_already_logs() {
-        let (dir, git) = repo(&[
-            (".eslintrc.json", ESLINT),
-            (
-                "server.js",
-                "const http = require('http');\nprocess.stdout.write('listening\\n');\n",
-            ),
-            ("quiet.js", "module.exports = 1;\n"),
-            ("tests/log.test.js", "console.log('only a test');\n"),
-            ("README.md", "Run it with console.log on.\n"),
-        ]);
-        let r = at(&dir, &git);
-        let eslint = rule(".eslintrc.json", "\"no-console\": \"error\"");
-        for id in ["logging", "logs"] {
-            let note = na_refusal(
-                &claim(id, eslint.clone()),
-                Some(&diff_of("server.js", "const port = 3000;")),
-                Some(&r),
-            )
-            .unwrap();
-            assert!(
-                note.contains("`server.js` already logs or writes output (`process.stdout`)"),
-                "{id}: {note}"
-            );
-            // The benchmark case at design: nothing changed yet, and server.js logs.
-            let note = na_refusal(&claim(id, eslint.clone()), None, Some(&r)).unwrap();
-            assert!(
-                note.contains("`server.js` already logs or writes output"),
-                "{id}: {note}"
-            );
-        }
-        assert_eq!(
-            na_refusal(
-                &claim("logging", eslint.clone()),
-                Some(&diff_of("quiet.js", "module.exports = 2;")),
-                Some(&r)
-            ),
-            None
-        );
-        // A touched link that leads out of the repository is not read.
-        #[cfg(unix)]
-        {
-            let outside = tempfile::tempdir().unwrap();
-            std::fs::write(outside.path().join("out.js"), "console.log('outside');\n").unwrap();
-            std::os::unix::fs::symlink(outside.path().join("out.js"), dir.path().join("linked.js"))
-                .unwrap();
-            assert_eq!(
-                na_refusal(
-                    &claim("logging", eslint.clone()),
-                    Some(&diff_of("linked.js", "x")),
-                    Some(&r)
-                ),
-                None
-            );
-        }
-        // Only the first megabyte of a touched file is read.
-        let late = format!("{}\nconsole.log('late');\n", "x".repeat(1_000_001));
-        std::fs::write(dir.path().join("late.js"), late).unwrap();
-        assert_eq!(
-            na_refusal(
-                &claim("logging", eslint.clone()),
-                Some(&diff_of("late.js", "x")),
-                Some(&r)
-            ),
-            None
-        );
-        // A touched link to a pipe is never opened (a read would wait for a writer forever).
-        #[cfg(unix)]
-        {
-            let fifo = dir.path().join("pipe");
-            let made = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap();
-            assert!(made.success());
-            std::os::unix::fs::symlink(&fifo, dir.path().join("piped.js")).unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (root, eslint) = (dir.path().to_path_buf(), eslint.clone());
-            std::thread::spawn(move || {
-                let git = tamma_git::Git::system().unwrap();
-                let r = NaRepo {
-                    git: &git,
-                    root: &root,
-                    base: "HEAD",
-                };
-                let _ = tx.send(na_refusal(
-                    &claim("logging", eslint),
-                    Some(&diff_of("piped.js", "x")),
-                    Some(&r),
-                ));
-            });
-            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
-            assert_eq!(got, Ok(None), "a touched pipe was opened");
-        }
-        // Data rules are not about logging.
-        let (dir, git) = repo(&[
-            ("docs/RULES.md", RULES),
-            ("server.js", "console.log('x');\n"),
-        ]);
-        let r = at(&dir, &git);
-        assert_eq!(
-            na_refusal(
-                &claim("data", rule("docs/RULES.md", "Never write to the database")),
-                None,
-                Some(&r)
-            ),
-            None
-        );
-        // At design, a repository whose code does not log (tests and docs aside) holds the rule.
-        let (dir, git) = repo(&[
-            (".eslintrc.json", ESLINT),
-            ("quiet.js", "module.exports = 1;\n"),
-            ("tests/log.test.js", "console.log('only a test');\n"),
-            ("README.md", "Run it with console.log on.\n"),
-        ]);
-        let r = at(&dir, &git);
-        assert_eq!(na_refusal(&claim("logging", eslint), None, Some(&r)), None);
     }
 
     /// A test name in a note is redacted like the activity records, on one line, with no
