@@ -148,10 +148,24 @@ async fn install_runs_the_official_command_and_the_tool_is_found_afterwards() {
         .await;
     assert!(refused.is_err(), "ran without the person's confirmation");
 
+    // GitHub's Windows runners run as an administrator, so the installer would too: Tamma
+    // refuses until the person says yes to that as well, then runs it.
+    let elevated = plan["elevated"] == true;
+    if elevated {
+        let err = c
+            .call(
+                "provider.cli.install",
+                json!({"driver": driver, "confirmed": true}),
+            )
+            .await
+            .expect_err("ran elevated without asking");
+        assert!(format!("{err:?}").contains("elevation"), "{err:?}");
+    }
+
     let started = c
         .call(
             "provider.cli.install",
-            json!({"driver": driver, "confirmed": true}),
+            json!({"driver": driver, "confirmed": true, "allow_elevation": elevated}),
         )
         .await
         .unwrap();
