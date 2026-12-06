@@ -6,7 +6,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import { obj, s } from "../ipc/daemon-ops";
 import { startFailureMessage } from "../ipc/transport";
 import { daemon } from "./daemon.svelte";
-import { formatStartProposalDetails } from "./projection";
+import { formatStartProposalDetails, startProposalCommands } from "./projection";
 import { rolesPrompt } from "./rolesPrompt.svelte";
 
 export interface StartProposalView {
@@ -14,6 +14,9 @@ export interface StartProposalView {
   /** The daemon's state for it: `recorded` while it waits on the person. */
   state: string | null;
   details: string[] | null;
+  /** The test and lint commands it shows, as the person would type them. */
+  test: string | null;
+  lint: string | null;
   loadError: string;
   /** An approve or dismiss is being sent. */
   busy: boolean;
@@ -52,7 +55,7 @@ class StartProposals {
     this.#seq.set(key, seq);
     const prev = this.views[key];
     this.views[key] = {
-      status: "loading", state: null, details: null, loadError: "",
+      status: "loading", state: null, details: null, test: null, lint: null, loadError: "",
       busy: prev?.busy ?? false, actionError: prev?.actionError ?? "",
     };
     const current = () => this.#seq.get(key) === seq;
@@ -66,7 +69,7 @@ class StartProposals {
           return;
         }
         const details = formatStartProposalDetails(raw);
-        this.#patch(key, { status: "loaded", state, details: details.length ? details : null });
+        this.#patch(key, { status: "loaded", state, details: details.length ? details : null, ...startProposalCommands(raw) });
         const repoPath = s(p["repo_path"]);
         if (repoPath) {
           const project = daemon.state.projects.find((proj) => proj.id === projectId);
@@ -79,15 +82,22 @@ class StartProposals {
     );
   }
 
-  /** "Approve and start". On failure it reads the proposal again: it waits again, or was replaced. */
-  async approve(projectId: string, proposalId: string): Promise<void> {
+  /**
+   * "Approve and start". Approving confirms the test and lint commands it shows for the
+   * project; `edits` are the ones the person changed (an empty lint command declines it). On
+   * failure it reads the proposal again: it waits again, or was replaced.
+   */
+  async approve(projectId: string, proposalId: string, edits: { test?: string; lint?: string } = {}): Promise<void> {
     if (!this.waiting(projectId, proposalId)) return;
     const key = keyOf(projectId, proposalId);
     this.#patch(key, { busy: true, actionError: "" });
     try {
       // The first run asks who does each kind of work instead of silently using one account.
       if (!(await rolesPrompt.ensure(projectId))) return;
-      await daemon.call({ op: "orc_approve_start", project_id: projectId, proposal_id: proposalId });
+      const view = this.views[key];
+      const test = edits.test !== undefined && view?.test && edits.test.trim() !== view.test ? { test_command: edits.test } : {};
+      const lint = edits.lint !== undefined && view?.lint && edits.lint.trim() !== view.lint ? { lint_command: edits.lint } : {};
+      await daemon.call({ op: "orc_approve_start", project_id: projectId, proposal_id: proposalId, ...test, ...lint });
       this.#patch(key, { state: "approved" });
     } catch (cause) {
       if (!rolesPrompt.handle(cause, projectId)) {
