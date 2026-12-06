@@ -5,6 +5,7 @@
   is not answered in time closes on its own (the run stops), which the card states plainly.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import type { BrainWait } from "../../brain/tamma-ai";
   import { MAX_ANSWER_CHARS } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -60,7 +61,7 @@
     <p class="mt-1.5 whitespace-pre-wrap break-words text-fg select-text" data-testid="brain-wait-question">{wait.question}</p>
   {/if}
   <label class="mt-2 block text-2xs text-muted" for={noteId}>{i18n.t("tammaAi.wait.answerLabel")}</label>
-  <textarea
+  <textarea {...plainText}
     id={noteId}
     class="field mt-1 min-h-12 w-full text-xs"
     maxlength={MAX_ANSWER_CHARS}

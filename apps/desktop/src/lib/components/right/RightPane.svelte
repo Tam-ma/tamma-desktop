@@ -4,6 +4,7 @@
   "Open Externally ↗" through the native broker (validated host-side against the browser allowlist).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { openExternal } from "../../shell/open-external";
   import { Tabs } from "bits-ui";
   import type { DiffFile, DiffLine, ExternalTarget } from "../../ipc/types";
@@ -292,7 +293,7 @@
       <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
         <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control border border-border bg-bg px-2 transition-colors hover:border-border-strong focus-within:border-accent">
           <Icon name="globe" size={13} class="shrink-0 text-faint" />
-          <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
+          <input {...plainText} class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} autocomplete="off" />
         </div>
         <button type="submit" class="icon-btn" aria-label="Load URL" title="Load"><Icon name="arrowRight" size={16} /></button>
       </form>

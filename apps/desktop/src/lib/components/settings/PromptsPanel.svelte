@@ -6,6 +6,7 @@
   settings (never in the repository) and which outranks yours.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -196,10 +197,9 @@
             <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")}</p>
           {/if}
           {#if editing === id(p)}
-            <textarea
+            <textarea {...plainText}
               class="field min-h-[12rem] font-mono text-xs"
               dir="ltr"
-              spellcheck="false"
               aria-label={i18n.t("prompts.editorLabel", { name: `${roleName(p.role)} · ${p.action}` })}
               bind:value={draft}
               disabled={busy}

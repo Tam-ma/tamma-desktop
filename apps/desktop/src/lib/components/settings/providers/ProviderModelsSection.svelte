@@ -5,6 +5,7 @@
   and Add/Remove custom model.
 -->
 <script lang="ts">
+  import { plainText } from "../../../text-entry";
   import Icon from "../../primitives/Icon.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
@@ -128,12 +129,11 @@
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       {#if showFilter}
-        <input data-testid="provider-models-filter"
+        <input {...plainText} data-testid="provider-models-filter"
           type="search"
           class="field !h-7 w-44 text-xs"
           placeholder="Filter models…"
           aria-label="Filter models"
-          spellcheck="false"
           bind:value={filter}
         />
       {/if}
@@ -187,12 +187,11 @@
         handleAdd();
       }}
     >
-      <input
+      <input {...plainText}
         type="text"
         class="field !h-7 min-w-44 flex-1 font-mono text-xs"
         placeholder={meta?.customModelPlaceholder ?? "model-slug"}
         aria-label="Custom model slug"
-        spellcheck="false"
         bind:value={draftSlug}
         data-testid="custom-model-input"
       />

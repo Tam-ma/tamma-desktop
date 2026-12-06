@@ -691,6 +691,11 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
             "No passing test or recorded manual check for AC-2."
         );
         assert!(task["summary"].as_str().unwrap().contains("AC-2"));
+        // The card names the criterion with its wording; events never carry it.
+        assert_eq!(
+            task["subject"]["open"],
+            json!({"acceptance": ["AC-2: Admins receive the file by mail"]})
+        );
         nothing_leaks(&h, &["Admins receive the file by mail", "tests/export.rs"]);
 
         // A note that names no criterion records nothing, nor one that says it was not checked.

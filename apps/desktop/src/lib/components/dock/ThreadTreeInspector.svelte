@@ -5,6 +5,7 @@
   multi-provider review panel matrix (siblings sharing a panel_id).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { providerLabel } from "../../usage/model";
   import { obj } from "../../ipc/daemon-ops";
   import { untrack } from "svelte";
@@ -187,7 +188,7 @@
               <select data-testid="tree-fork-role" class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
                 <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="tester">tester</option><option value="researcher">researcher</option>
               </select>
-              <input data-testid="tree-fork-task" class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
+              <input {...plainText} data-testid="tree-fork-task" class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
               <button data-testid="tree-fork-submit" type="submit" class="btn btn-sm">Fork</button>
             </form>
           {/if}

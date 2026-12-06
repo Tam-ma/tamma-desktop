@@ -4,6 +4,7 @@
   changes them; tammad refuses agents and the CLI.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -104,7 +105,7 @@
         {/each}
       </ul>
       <form class="mt-2 flex gap-2" onsubmit={(e) => { e.preventDefault(); void add(); }}>
-        <input class="field flex-1 text-xs" dir="ltr" maxlength="253" placeholder={i18n.t("netHosts.addPlaceholder")} aria-label={i18n.t("netHosts.addLabel")} bind:value={newHost} data-testid="net-hosts-new" />
+        <input {...plainText} class="field flex-1 text-xs" dir="ltr" maxlength="253" placeholder={i18n.t("netHosts.addPlaceholder")} aria-label={i18n.t("netHosts.addLabel")} bind:value={newHost} data-testid="net-hosts-new" />
         <button type="submit" class="btn btn-sm" disabled={!newHost.trim() || busy} data-testid="net-hosts-add">{i18n.t("netHosts.add")}</button>
       </form>
     </section>
