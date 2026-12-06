@@ -6382,7 +6382,7 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/events.rs",
-      "function": "emit",
+      "function": "emit_keyed",
       "kind": "durable_state",
       "site": ".execute(params!["
     },
