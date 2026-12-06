@@ -93,6 +93,8 @@ pub fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecis
 /// Whether a shell request commits or pushes (or may, through an alias or text Tamma can't
 /// split).
 pub fn commits_or_pushes(req: &ApprovalRequest) -> bool {
+    // Judged as the gate judges it: an ACP `execute` tool is the command line it runs.
+    let req = &*crate::tool_actions::canonical(req);
     let Some(command) = crate::env_access::shell_command_text(req) else {
         return false;
     };
@@ -105,6 +107,7 @@ pub fn commits_or_pushes(req: &ApprovalRequest) -> bool {
 /// Whether a shell request a person allowed may run. `root` is the turn's folder; the request's
 /// own `cwd`, when it has one, must be inside it.
 pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), Blocked> {
+    let req = &*crate::tool_actions::canonical(req);
     let Some(command) = crate::env_access::shell_command_text(req) else {
         return Ok(());
     };

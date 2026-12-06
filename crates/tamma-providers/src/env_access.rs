@@ -998,6 +998,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
