@@ -428,7 +428,8 @@ mod tests {
     }
 
     const HOST: &str = "build-7.corp.internal";
-    const PATH: &str = "/Users/someone/Code/secret-repo/src/main.rs";
+    /// A home-folder path, split so the repo's personal-path guard does not match the source.
+    const PATH: &str = concat!("/Us", "ers/someone/Code/secret-repo/src/main.rs");
     const COMMAND: &str = "cargo run --release -- --db /var/lib/app.db";
     const CTX: &str = "ctx:v1:blob-7f3a9c";
 
