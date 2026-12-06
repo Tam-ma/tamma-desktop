@@ -127,3 +127,88 @@ it("shows a coding tool found by its own check as ready before any account exist
   expect(drivers).toContain("claudeAgent");
   expect(drivers).toContain("acpRegistry:kimi-code");
 });
+
+type DetectOp = { op?: string; driver?: string };
+const detectOp = (args: unknown): DetectOp | undefined => (args as { op?: DetectOp } | undefined)?.op;
+const detectCalls = (request: { mock: { calls: unknown[][] } }) =>
+  request.mock.calls.filter(([, args]) => detectOp(args)?.op === "provider_detect").length;
+const detection = (driver: string, installed: boolean) => ({
+  driver, binary_name: driver === "claudeAgent" ? "claude" : driver, installed, auth_state: "required", auth_detail: "",
+  ...(installed ? { binary_path: "D:\\Tools\\claude.exe", version: "2.1.337" } : {}),
+  checked_at_ms: 1,
+});
+
+it("shows a tool whose check failed or returned nothing as unavailable, never Not found", async () => {
+  daemon.state.accounts = [];
+  vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = detectOp(args);
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    if (op.driver === "claudeAgent") throw new Error("Tamma isn't reachable");
+    if (op.driver === "codex") return null;
+    return detection(op.driver ?? "", false);
+  });
+  render(WelcomeView);
+  await click("welcome-step-providers");
+  const claude = screen.getByTestId("discovery-cli:claude");
+  await vi.waitFor(() => expect(claude).toHaveAttribute("data-state", "unavailable"));
+  expect(claude).not.toHaveTextContent("Not found");
+  expect(screen.getByTestId("discovery-cli:codex")).toHaveAttribute("data-state", "unavailable");
+  // A check that ran and didn't find its tool is the only "Not found".
+  expect(screen.getByTestId("discovery-cli:gemini")).toHaveAttribute("data-state", "missing");
+  expect(screen.queryByTestId("welcome-choose-cli:claude")).toBeNull();
+});
+
+it("shows checking while the checks run, and runs them once however often the step shows", async () => {
+  daemon.state.accounts = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = detectOp(args);
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    await gate;
+    return detection(op.driver ?? "", op.driver === "claudeAgent");
+  });
+  render(WelcomeView);
+  await click("welcome-step-providers");
+  const claude = screen.getByTestId("discovery-cli:claude");
+  await vi.waitFor(() => expect(detectCalls(request)).toBe(8));
+  expect(claude).toHaveAttribute("data-state", "checking");
+  expect(screen.getByTestId("welcome-check-tools")).toBeDisabled();
+  release();
+  await vi.waitFor(() => expect(claude).toHaveAttribute("data-state", "ready"));
+  // Away and back: no second round.
+  await click("welcome-step-repos");
+  await click("welcome-step-providers");
+  expect(screen.getByTestId("discovery-cli:claude")).toHaveAttribute("data-state", "ready");
+  expect(detectCalls(request)).toBe(8);
+});
+
+it("checks again on request and offers Choose the file for a tool not found", async () => {
+  daemon.state.accounts = [];
+  let codexInstalled = false;
+  const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = detectOp(args);
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    return detection(op.driver ?? "", op.driver === "codex" ? codexInstalled : op.driver === "claudeAgent");
+  });
+  render(WelcomeView);
+  await click("welcome-step-providers");
+  const codex = screen.getByTestId("discovery-cli:codex");
+  await vi.waitFor(() => expect(codex).toHaveAttribute("data-state", "missing"));
+  expect(screen.queryByTestId("welcome-choose-cli:claude")).toBeNull();
+  expect(screen.getByTestId("welcome-choose-cli:codex")).toHaveTextContent(i18n.t("provider.tool.chooseFile"));
+
+  codexInstalled = true;
+  await click("welcome-check-tools");
+  await vi.waitFor(() => expect(screen.getByTestId("discovery-cli:codex")).toHaveAttribute("data-state", "ready"));
+  expect(detectCalls(request)).toBe(16);
+  expect(screen.queryByTestId("welcome-choose-cli:codex")).toBeNull();
+
+  codexInstalled = false;
+  await click("welcome-check-tools");
+  await vi.waitFor(() => expect(screen.getByTestId("welcome-choose-cli:codex")).toBeInTheDocument());
+  await click("welcome-choose-cli:codex");
+  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "providers", "accounts"]);
+  expect(ui.pendingProviderAdd).toBe("codex");
+  ui.pendingProviderAdd = null;
+});

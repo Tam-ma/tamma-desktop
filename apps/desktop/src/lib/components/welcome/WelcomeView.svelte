@@ -51,19 +51,34 @@
   const retrying = $derived(retry?.phase === "running");
   const repos = $derived(repoItems(daemon.state.projects, worktrees, repoError).filter((r) => !ignored.includes(r.id)));
   const loadingAccounts = $derived(daemon.connection.phase === "connecting" || daemon.connection.phase === "idle");
-  /** Each coding tool's own check, run once when the providers step shows (by driver). */
+  /**
+   * Each coding tool's own check (by driver): run once when the providers step shows while
+   * Tamma is connected, again after a reconnect, and on "Check again". Re-rendering or coming
+   * back to the step doesn't run it again. A check that fails leaves no result for that tool
+   * ("unavailable", never "Not found").
+   */
   let cliCheck = $state<"idle" | "running" | "done">("idle");
   let detections = $state<Record<string, ProviderDetection> | null>(null);
-  $effect(() => {
-    if (step !== "providers" || daemon.connection.phase !== "connected" || cliCheck !== "idle") return;
+  function checkTools(): void {
     cliCheck = "running";
     void probeAllDrivers(PROVIDER_CLI_DRIVERS, true)
       .then((rows) => {
         detections = rows.length ? Object.fromEntries(rows.map((d) => [d.driver, d])) : null;
       })
+      .catch(() => {
+        detections = null;
+      })
       .finally(() => {
         cliCheck = "done";
       });
+  }
+  $effect(() => {
+    if (step !== "providers" || daemon.connection.phase !== "connected" || cliCheck !== "idle") return;
+    checkTools();
+  });
+  // Disconnected: checked again once Tamma is back.
+  $effect(() => {
+    if (daemon.connection.phase !== "connected" && cliCheck === "done") cliCheck = "idle";
   });
   const clis = $derived(cliItems(daemon.state.accounts, detections, loadingAccounts || cliCheck === "running" || (cliCheck === "idle" && daemon.connection.phase === "connected")));
   const accounts = $derived(accountItems(daemon.state.accounts));
@@ -234,8 +249,16 @@
       <p class="text-xs text-muted">{i18n.t("welcome.providersBody")}</p>
       <ul class="grid gap-1.5 sm:grid-cols-2">
         {#each clis as c (c.id)}
-{@render itemRow(c)}{/each}
+          <div class="flex items-center gap-2">
+            <div class="min-w-0 flex-1">{@render itemRow(c)}</div>
+            {#if c.state === "missing" && c.driver}
+              {@const driver = c.driver}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.addProviderAccount(driver)} data-testid="welcome-choose-{c.id}">{i18n.t("provider.tool.chooseFile")}</button>
+            {/if}
+          </div>
+        {/each}
       </ul>
+      <button type="button" class="btn btn-sm self-start" disabled={cliCheck === "running" || daemon.connection.phase !== "connected"} onclick={checkTools} data-testid="welcome-check-tools">{i18n.t("provider.tool.checkAgain")}</button>
       {#if accounts.length}
         <h3 class="eyebrow">{i18n.t("welcome.accounts")}</h3>
         <ul class="flex flex-col gap-1.5">{#each accounts as a (a.id)}

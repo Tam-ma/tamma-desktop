@@ -8959,7 +8959,7 @@ impl ProviderHub {
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
                     HubError::not_found(format!(
-                        "`{name}` was not found in any of the folders Tamma looked in"
+                        "`{name}` wasn't found on this computer. If it's installed, choose the file."
                     ))
                 })?
         };

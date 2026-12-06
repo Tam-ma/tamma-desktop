@@ -376,17 +376,7 @@ pub fn resolve_executable_in_env(
     resolve_in(program, env, is_windows, &mut None)
 }
 
-/// One place a program was looked for during a detection, and what was there: written to the
-/// log ([`log_detection`]), never shown in the app.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LookupStep {
-    /// The program's name, or the path the person chose.
-    pub program: String,
-    /// The folder looked in, or the file found.
-    pub path: String,
-    /// `found`, `not found`, `folder missing`, or why it was skipped or not usable.
-    pub result: String,
-}
+pub use tamma_core::lookup_log::LookupStep;
 
 /// [`resolve_executable_in_env`], adding each place tried, in order, to `steps`.
 pub fn resolve_traced(
@@ -445,8 +435,8 @@ fn resolve_in(
             continue;
         }
         seen.push(dir.clone());
-        if !tamma_core::tool_path::usable_entry(&dir, &excluded) {
-            note(trace, trimmed, &dir, || skipped_folder(&dir));
+        if let Some(why) = tamma_core::tool_path::entry_skip_reason(&dir, &excluded) {
+            note(trace, trimmed, &dir, || why.into_owned());
             continue;
         }
         let mut unusable = None;
@@ -477,19 +467,6 @@ fn resolve_in(
     None
 }
 
-/// Why a folder from `PATH` or the install folders isn't searched (for the log).
-fn skipped_folder(dir: &Path) -> String {
-    if !tamma_core::tool_path::lexically_usable(dir) {
-        "skipped: relative, a project's node_modules, or another app's own folder".to_owned()
-    } else if !dir.is_dir() {
-        "folder missing".to_owned()
-    } else if tamma_core::tool_path::writable_by_others(dir) {
-        "skipped: other accounts on this computer can change this folder".to_owned()
-    } else {
-        "skipped: Tamma's own folder".to_owned()
-    }
-}
-
 /// `PATH`'s entries (quotes and spaces around each removed), then the install folders
 /// ([`extra_search_dirs`]); nothing checked or removed.
 fn path_and_install_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
@@ -504,16 +481,31 @@ fn path_and_install_dirs(env: &[(String, String)], is_windows: bool) -> Vec<Path
         .collect()
 }
 
-/// Logs one detection: the provider, each place tried with what was there ([`LookupStep`]),
-/// and the outcome (`found, version …`, `not found`, `spawn failed: …`, `--version exited …`).
-/// A warning unless the program was found and its version read.
-pub fn log_detection(driver: &str, steps: &[LookupStep], outcome: &str, ok: bool) {
-    let tried = serde_json::to_string(steps).unwrap_or_default();
+/// Logs one detection ([`tamma_core::lookup_log`]): the provider, the outcome (`found;
+/// version …`, `not found`, `spawn failed: …`, `found; \`--version\` exited …`) and each place
+/// tried with what was there, as the `tried` array (the daemon's log writer turns the field
+/// into JSON). A warning unless the program was found and its version read. Only the first
+/// check of `key` (a driver, or one account) and each change after it is logged; a repeat is a
+/// one-line debug entry. Returns whether the full entry was written.
+pub fn log_detection(
+    key: &str,
+    driver: &str,
+    steps: &[LookupStep],
+    outcome: &str,
+    ok: bool,
+) -> bool {
+    use tamma_core::lookup_log;
+    if !lookup_log::first_or_changed(key, outcome, steps) {
+        tracing::debug!(driver, outcome, "provider lookup unchanged");
+        return false;
+    }
+    let tried = lookup_log::tried(steps).to_string();
     if ok {
         tracing::info!(driver, outcome, tried = %tried, "provider lookup");
     } else {
         tracing::warn!(driver, outcome, tried = %tried, "provider lookup");
     }
+    true
 }
 
 /// Why a program chosen by path can't be used.
@@ -1324,8 +1316,17 @@ pub fn detect_account(
     let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
     let default_name = candidates.first().copied().unwrap_or("");
 
-    // Every place tried, logged once with the outcome ([`log_detection`]).
+    // Every place tried, logged with the outcome when it changed ([`log_detection`]). Each
+    // account and environment is its own check ([`tamma_core::lookup_log::check_key`]).
     let mut steps: Vec<LookupStep> = Vec::new();
+    let folder = own_folder
+        .map(|f| f.display().to_string())
+        .unwrap_or_default();
+    let log_key = tamma_core::lookup_log::check_key(
+        &driver.wire(),
+        &[&folder, override_clean.unwrap_or_default()],
+        env,
+    );
     let (binary_name, resolved_path) = if let Some(ov) = override_clean {
         (
             ov.to_owned(),
@@ -1383,7 +1384,7 @@ pub fn detect_account(
             }
             _ => looked_in(env, cfg!(windows)),
         };
-        log_detection(&driver_wire, &steps, "not found", false);
+        log_detection(&log_key, &driver_wire, &steps, "not found", false);
         // A `.ps1` set by hand, or one found by name: named, never run.
         let script = cfg!(windows)
             .then(|| {
@@ -1426,7 +1427,7 @@ pub fn detect_account(
                 "The desktop app is installed, but not its command-line tool `{binary_name}`, which Tamma runs. Install the command-line tool, then check again."
             )
         } else {
-            format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
+            format!("`{binary_name}` wasn't found on this computer. If it's installed, choose the file.")
         };
         return DriverDetection {
             driver: driver.wire(),
@@ -1470,6 +1471,7 @@ pub fn detect_account(
         Err(e) => format!("spawn failed: {e}"),
     };
     log_detection(
+        &log_key,
         &driver_wire,
         &steps,
         &outcome,

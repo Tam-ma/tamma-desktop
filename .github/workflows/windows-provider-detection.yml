@@ -8,6 +8,7 @@ on:
       - 'crates/tammad/**'
       - 'apps/desktop/src/lib/components/settings/providers/**'
       - 'apps/desktop/src-tauri/src/providers.rs'
+      - 'apps/desktop/src-tauri/src/provider_probe_tests.rs'
       - '.github/workflows/windows-provider-detection.yml'
 permissions:
   contents: read
@@ -84,27 +85,49 @@ jobs:
           SMOKE_DRIVER: ${{ matrix.driver }}
         run: cargo test -p tammad --test windows_provider_login -- --ignored --nocapture
   # The real Claude Code, installed each official way, found by the built tammad started with a
-  # Start-menu environment: a PATH of system folders only, never the folder Claude Code is in.
+  # Start-menu environment (a PATH of system folders only, never the folder Claude Code is in)
+  # and by the desktop app's own check, each writing where it looked to its log; then a real
+  # turn starts it. `native` and `npm` are in install folders Tamma knows, so they are found
+  # even with no PATH read; `npm-custom-prefix` and `native-registry-only` are in a folder only
+  # the user Path in the registry names, so they are found only if the registry is read.
   claude-start-menu:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        install: [native, npm, npm-custom-prefix]
+        install: [native, native-registry-only, npm, npm-custom-prefix]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        if: matrix.install != 'native'
+        if: matrix.install == 'npm' || matrix.install == 'npm-custom-prefix'
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri
       - name: Install Claude Code with the native installer
-        if: matrix.install == 'native'
+        if: matrix.install == 'native' || matrix.install == 'native-registry-only'
         shell: pwsh
         run: |
           irm https://claude.ai/install.ps1 | iex
           "CLAUDE_INSTALL_DIR=$(Join-Path $env:USERPROFILE '.local\bin')" >> $env:GITHUB_ENV
+      - name: Move it to a folder only the user Path in the registry names
+        if: matrix.install == 'native-registry-only'
+        shell: pwsh
+        run: |
+          # Not a folder Tamma knows: found only through the registry's user Path.
+          $from = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $dir = Join-Path $env:LOCALAPPDATA 'Claude Code Elsewhere'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Move-Item $from (Join-Path $dir 'claude.exe')
+          if (Test-Path $from) { throw "$from is still there" }
+          & (Join-Path $dir 'claude.exe') --version
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          [Environment]::SetEnvironmentVariable('Path', "$user;$dir", 'User')
+          "CLAUDE_INSTALL_DIR=$dir" >> $env:GITHUB_ENV
       - name: Install Claude Code with npm into its default folder
         if: matrix.install == 'npm'
         shell: pwsh
@@ -127,3 +150,11 @@ jobs:
           "CLAUDE_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
       - name: Detect and run from a Start-menu environment
         run: cargo test --locked -p tammad --test windows_claude_start_menu -- --ignored --nocapture
+      - name: The desktop app's own check finds and runs it
+        shell: pwsh
+        run: |
+          # generate_context! embeds ../dist; this check needs no built frontend.
+          New-Item -ItemType Directory -Path apps/desktop/dist -Force | Out-Null
+          Set-Content apps/desktop/dist/index.html '<!doctype html>'
+          Set-Location apps/desktop/src-tauri
+          cargo test --locked windows_claude_installed_by_ci_is_found_and_run -- --ignored --nocapture

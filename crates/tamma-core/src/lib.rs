@@ -17,6 +17,7 @@ pub mod command;
 pub mod error;
 pub mod event;
 pub mod homes;
+pub mod lookup_log;
 pub mod origin;
 pub mod os_keychain;
 pub mod paths;

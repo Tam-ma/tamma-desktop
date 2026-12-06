@@ -471,14 +471,6 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-      # The app's own provider check finds the real Claude Code where its native installer puts
-      # it (`%USERPROFILE%\.local\bin`, not on PATH) and runs `claude --version`.
-      - name: Install Claude Code with the native installer
-        shell: pwsh
-        run: irm https://claude.ai/install.ps1 | iex
-      - name: The app finds and runs the real Claude Code
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --locked windows_claude_from_the_native_installer -- --ignored --nocapture
       # The desktop host against a real tammad process, not one started inside the test.
       - name: Smoke test against a real tammad
         run: |

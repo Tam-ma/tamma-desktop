@@ -297,6 +297,15 @@ describe("ProvidersSettingsPanel", () => {
     expect(close).toHaveBeenCalled();
   });
 
+  it("opens Add provider for the tool Welcome asked to choose by its file", async () => {
+    const { ui } = await import("../../../stores/ui.svelte");
+    ui.pendingProviderAdd = "codex";
+    render(ProvidersSettingsPanel);
+    expect(await screen.findByTestId("add-provider-dialog")).toBeInTheDocument();
+    expect(await screen.findByTestId("wizard-driver-codex")).toHaveAttribute("aria-checked", "true");
+    expect(ui.pendingProviderAdd).toBeNull();
+  });
+
   it("lists registry agents by plain name in Add provider", async () => {
     render(ProvidersSettingsPanel);
     await userEvent.click(await screen.findByTestId("add-provider-btn"));

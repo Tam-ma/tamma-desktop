@@ -18,6 +18,8 @@ export interface DiscoveryItem {
   state: DiscoveryState;
   /** Daemon reason / detail, already redacted. */
   detail: string;
+  /** For a coding tool: the driver whose check found it (or didn't). */
+  driver?: string;
 }
 
 /** The eight subscription CLIs the wizard looks for (D6-1 AC3), with the driver whose check finds each. */
@@ -77,7 +79,7 @@ export function cliItems(
   checking: boolean,
 ): DiscoveryItem[] {
   return PROVIDER_CLIS.map((cli) => {
-    const item = (state: DiscoveryState, detail: string): DiscoveryItem => ({ id: `cli:${cli.id}`, label: cli.label, state, detail });
+    const item = (state: DiscoveryState, detail: string): DiscoveryItem => ({ id: `cli:${cli.id}`, label: cli.label, state, detail, driver: cli.driver });
     if (checking) return item("checking", "");
     const names = accounts.filter((a) => matches(cli, a)).map((a) => `${a.provider} ${a.account}`).join(", ");
     const detection = detections?.[cli.driver];

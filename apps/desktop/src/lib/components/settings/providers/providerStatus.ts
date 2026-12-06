@@ -218,7 +218,7 @@ export function getProviderSummary(
   if (!detection.installed) {
     return {
       headline: "Not found",
-      detail: detection.authDetail || `${detection.binaryName} wasn't found.`,
+      detail: detection.authDetail || `\`${detection.binaryName}\` wasn't found on this computer. If it's installed, choose the file.`,
     };
   }
   if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {

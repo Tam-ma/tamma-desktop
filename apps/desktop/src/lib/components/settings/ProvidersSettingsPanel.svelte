@@ -78,6 +78,13 @@
   $effect(() => {
     if (!addOpen) addingInherited = null;
   });
+  // Opened for one provider (Welcome's "Choose the file…" for a tool Tamma didn't find).
+  $effect(() => {
+    const driver = ui.pendingProviderAdd;
+    if (!driver) return;
+    ui.pendingProviderAdd = null;
+    openWizard(driver as ProviderDriverKind);
+  });
   let addOpen = $state(false);
   let selectedId = $state<string | null>(null);
   let refreshingModelsFor = $state<string | null>(null);

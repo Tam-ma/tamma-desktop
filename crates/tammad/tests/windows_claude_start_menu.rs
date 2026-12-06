@@ -5,9 +5,16 @@
 //! names the folder the installer used).
 //!
 //! It checks what the person sees: Settings' check by tool and by account finds `claude` and
-//! reads its version (each runs `claude --version` through [`launch_target`], as every
-//! program Tamma starts does), and the Claude driver's own start (resolve, then run with an
-//! empty environment plus the account's) runs `claude --version`.
+//! reads its version, and writes one `provider lookup` entry to the daemon's log naming each
+//! place tried. Then a real turn on the account: the daemon starts Claude Code exactly as for
+//! any run (the Claude driver's `spawn_peer`, with the account's environment built from the
+//! daemon's), and Claude Code answers. The runner isn't signed in, so its answer is that it
+//! needs a sign-in, which only a started Claude Code can give.
+//!
+//! What each install leg proves: `native` and `npm` are found through the install folders
+//! Tamma knows (`%USERPROFILE%\.local\bin`, `%APPDATA%\npm`) even with no `PATH` read at all;
+//! `npm-custom-prefix` and `native-registry-only` are in a folder only the user `Path` in the
+//! registry names, so they are found only if the registry is read.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -18,7 +25,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tamma_core::UserSessionAuth;
-use tamma_providers::detect::launch_target;
 use tammad::Client;
 
 /// What Explorer hands a program it starts, without the person's tool folders: Windows' own
@@ -85,6 +91,19 @@ fn start_menu_env() -> Vec<(String, String)> {
 struct Daemon {
     child: Child,
     home: tempfile::TempDir,
+}
+
+impl Daemon {
+    /// The `provider lookup` entries in the daemon's log so far.
+    fn lookups(&self) -> Vec<Value> {
+        let log = self.home.path().join("logs").join("tammad.jsonl");
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["fields"]["message"] == "provider lookup")
+            .collect()
+    }
 }
 
 impl Drop for Daemon {
@@ -169,7 +188,7 @@ fn assert_found(what: &str, detection: &Value) {
 #[ignore = "requires Claude Code installed by the Windows CI job"]
 async fn claude_is_found_and_runs_from_a_start_menu_environment() {
     let env = start_menu_env();
-    let (_daemon, mut c) = start(&env).await;
+    let (daemon, mut c) = start(&env).await;
 
     // Settings checks the tool before any account exists...
     let by_tool = c
@@ -181,7 +200,7 @@ async fn claude_is_found_and_runs_from_a_start_menu_environment() {
     // ...and each account (its own restricted environment).
     c.call(
         "provider.account.register",
-        json!({"instance_id": "win", "driver": "claudeAgent"}),
+        json!({"instance_id": "win", "driver": "claudeAgent", "models": ["sonnet"]}),
     )
     .await
     .unwrap();
@@ -191,39 +210,73 @@ async fn claude_is_found_and_runs_from_a_start_menu_environment() {
         .unwrap();
     assert_found("by account", &by_account);
 
-    // The Claude driver's start: the program resolved, an npm `.cmd` replaced by what it runs,
-    // then started from an empty environment plus the account's. The daemon's `PATH` is the
-    // registry's; the folder Claude Code is in comes from the registry or the install folders.
-    let mut launch_env = env.clone();
-    let registry_path =
-        tamma_core::tool_path::registry_path(&tamma_core::tool_path::SystemRegistry, &|k| {
-            env.iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(k))
-                .map(|(_, v)| v.clone())
-        });
-    if let Some(p) = registry_path {
-        launch_env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
-        launch_env.push(("PATH".into(), p));
-    }
-    let (program, args) =
-        launch_target("claude", &["--version".to_owned()], &launch_env, true).unwrap();
-    println!("driver start: {} {:?}", program.display(), args);
-    let out = Command::new(&program)
-        .args(&args)
-        .env_clear()
-        .envs(launch_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    println!("driver start: {} {stdout}", out.status);
+    // The log has where it looked: the places tried, as an array, the last one the program.
+    let entries = daemon.lookups();
+    let entry = entries
+        .iter()
+        .find(|e| e["fields"]["driver"] == "claudeAgent")
+        .unwrap_or_else(|| panic!("no provider lookup entry for claudeAgent: {entries:?}"));
+    println!("log entry: {entry}");
+    let outcome = entry["fields"]["outcome"].as_str().unwrap();
+    assert!(outcome.starts_with("found; version "), "{entry}");
+    let tried = entry["fields"]["tried"]
+        .as_array()
+        .expect("tried is an array");
+    let last = tried.last().expect("a place tried");
+    assert_eq!(last["result"], "found", "{entry}");
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        last["path"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("claude"),
+        "{entry}"
     );
+    assert!(tried
+        .iter()
+        .all(|t| t["program"].is_string() && t["result"].is_string()));
+
+    // A real turn on the account: the daemon starts Claude Code as for any run.
+    c.call(
+        "provider.routing.chain.set",
+        json!({"chain": {"id": "implementer", "scope": {"role": "implementer"},
+            "entries": [{"instance_id": "win", "model": "sonnet"}]}}),
+    )
+    .await
+    .unwrap();
+    let turn = tokio::time::timeout(
+        Duration::from_secs(180),
+        c.call(
+            "provider.turn.run",
+            json!({"workflow_id": "start-menu", "role": "implementer", "input": "Say hello."}),
+        ),
+    )
+    .await
+    .expect("the turn ended");
+    let answer = match &turn {
+        Ok(v) => v.to_string(),
+        Err(e) => e.to_string(),
+    };
+    println!("turn: {answer}");
+    let lower = answer.to_ascii_lowercase();
     assert!(
-        stdout.contains(by_tool["version"].as_str().unwrap()),
-        "{stdout}"
+        !lower.contains("not installed on the isolated path")
+            && !lower.contains("could not start the claude peer"),
+        "Claude Code wasn't started: {answer}"
+    );
+    // Claude Code's own answer: signed out, it asks for a sign-in (or, signed in, it replied).
+    assert!(
+        turn.is_ok()
+            || [
+                "log in",
+                "login",
+                "sign in",
+                "api key",
+                "auth",
+                "credential"
+            ]
+            .iter()
+            .any(|w| lower.contains(w)),
+        "not an answer from Claude Code: {answer}"
     );
 }
