@@ -791,9 +791,12 @@ fn a_long_prompt_is_shown_whole_on_the_card_with_how_many_designs() {
         .contains("asked for 1 design;"));
 }
 
+/// A way to make one stored amount negative.
+type Corrupt = (&'static str, fn(&Fx));
+
 #[test]
 fn a_negative_stored_amount_is_an_error_not_zero() {
-    let corrupt: [(&str, fn(&Fx)); 3] = [
+    let corrupt: [Corrupt; 3] = [
         ("limit", |f| {
             f.db()
                 .execute("UPDATE design_budgets SET limit_micros = -1", [])
