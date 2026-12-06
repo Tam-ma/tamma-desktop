@@ -774,7 +774,7 @@ pub(crate) fn project_context(cwd: Option<&Path>) -> String {
         notes.push_str("Name each existing component in designSystem.components after a component file you cite.\n");
     }
     if design_tokens(&files).is_empty() {
-        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is a selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back. A selector list (`select, input, button padding` for `select, input, button { padding: .4rem .6rem }`) counts only when every selector in it sets that property.\n");
+        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is a selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back. Each token is one property with its one value: `.sep width` = `1px` and `.sep height` = `22px` are two tokens, never `.sep width/height` = `1px / 22px`. A selector list (`select, input, button padding` for `select, input, button { padding: .4rem .6rem }`) counts only when every selector in it sets that property.\n");
     }
     notes.push_str("Copy each token's value exactly as the cited file declares it, with nothing added: `#6b7380`, not `#6b7380 (font-size 12px)`.\n");
     notes.push_str("In screens[].components, a string must be a name listed in designSystem.components; anything else is {\"name\": …, \"new\": true, \"reason\": …}.\n");
@@ -1887,6 +1887,7 @@ mod vanilla_markup_tests {
         for rule in [
             "never a selector of several parts",
             "a made-up property such as `size` is sent back",
+            "never `.sep width/height` = `1px / 22px`",
             "Copy each token's value exactly",
             "a string must be a name listed in designSystem.components",
         ] {
@@ -1905,6 +1906,15 @@ mod vanilla_markup_tests {
             {"name": ".card size", "value": "16px"},
             {"name": ".card padding", "value": "16px (inner)"}
         ]);
+        // v0.1.46 gridcalc-sort: several properties and values joined into one token.
+        let mut joined = body.clone();
+        joined["designSystem"]["tokens"] = json!([
+            {"name": "body background/color", "value": "#f7f7f2 / #222"}
+        ]);
+        assert_eq!(
+            codes(root.path(), &joined),
+            ["UX_DESIGN.TOKEN_NOT_GROUNDED"]
+        );
         broken["screens"] = json!([{"components": ["card", "rows .del"]}]);
         assert_eq!(
             codes(root.path(), &broken),

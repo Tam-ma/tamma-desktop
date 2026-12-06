@@ -103,6 +103,16 @@ fn repair_review_revise_and_human_accept() {
     ] {
         assert!(types.iter().any(|t| t == ty), "missing {ty}");
     }
+    // A pass names its run and round, as the repair request before it does: the first-try
+    // query (scripts/queries/document-first-try.sql) joins them.
+    let repair_run = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")[0]["run_id"].clone();
+    let passes = h.events_of("DOCUMENT.VALIDATE.PASSED");
+    assert!(
+        passes
+            .iter()
+            .any(|p| p["run_id"] == repair_run && p["round"] == 0 && p["repair_attempts"] == 1),
+        "{passes:?}"
+    );
     // The run ends completed only when verified; otherwise it says it is not done.
     let verdict = h.events_of("WORKFLOW.COMPLETION.CHECKED")[0]["verdict"].clone();
     let end = if verdict == "all_done" {

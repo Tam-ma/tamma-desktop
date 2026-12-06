@@ -130,7 +130,7 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
         (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility",
         (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
-        (RED, "edge_cases") => "tests for the edge cases named in the design notes",
+        (RED, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
         (RED, "invalid_input") => "tests for invalid input",
         (RED, "failure_paths") => "tests that the error handling works: each expected failure gives the designed result",
         (RED, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
@@ -1312,6 +1312,23 @@ mod tests {
         assert_eq!(s.stage, GREEN);
         assert_eq!(s.tests_written, 3);
         s
+    }
+
+    /// Roombook-move: a series move checked each moved booking against the others it left
+    /// alone, never against each other, and red had no test for it. Red's brief asks for one.
+    #[test]
+    fn the_red_brief_asks_for_tests_where_items_changed_together_conflict() {
+        let red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        assert_eq!(red.stage, RED);
+        let brief = red.brief();
+        assert!(
+            brief.contains("items changed by the same operation conflicting with each other"),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("a series move whose moved bookings overlap each other"),
+            "{brief}"
+        );
     }
 
     #[test]

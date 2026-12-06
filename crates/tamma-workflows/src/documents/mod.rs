@@ -208,8 +208,27 @@ pub fn envelope_with_prompt_budget(report: ValidationReport, envelope: &Value) -
     }
 }
 
-/// Shape → semantic → caller reference sets, each layer only on a clean previous layer.
+/// Shape → semantic → caller reference sets, each layer only on a clean previous layer; then a
+/// body that passes them all but is the prompt's own example, copied, goes back for repair.
 pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -> ValidationReport {
+    let mut out = body_violations(key, body, refs);
+    if out.is_empty() && body == examples::prompt_example(key) {
+        out.push(Violation::new(
+            "DOCUMENT.EXAMPLE_COPIED",
+            String::new(),
+            "This reply is the contract's example body, copied. The example shows the shape only: write this document's own content from the brief and the inputs.",
+            true,
+        ));
+    }
+    ValidationReport::from_violations(out)
+}
+
+/// The shape, semantic and reference violations of `body`.
+pub(crate) fn body_violations(
+    key: DocumentTypeKey,
+    body: &Value,
+    refs: &ReferenceSets,
+) -> Vec<Violation> {
     let mut out = Vec::new();
     check(
         schemas::body_shape(key),
@@ -223,7 +242,7 @@ pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -
     if out.is_empty() {
         out = semantic::check_external(key, body, refs);
     }
-    ValidationReport::from_violations(out)
+    out
 }
 
 /// Validates a full contract envelope (shape, body semantics, lineage and content digest).
@@ -542,9 +561,9 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
     }
     // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
     let example =
-        serde_json::to_string(&examples::valid_example(key)).expect("a JSON value serializes");
+        serde_json::to_string(examples::prompt_example(key)).expect("a JSON value serializes");
     out.push_str(&format!(
-        "Example body that passes every check (it shows the shape only; write your own content):\n{example}\n"
+        "Example body that passes every check (it shows the shape only; write your own content, since a reply that copies it is sent back as DOCUMENT.EXAMPLE_COPIED):\n{example}\n"
     ));
     out
 }
@@ -563,12 +582,16 @@ fn type_rules(key: DocumentTypeKey) -> &'static [&'static str] {
         ],
         K::Plan => &[
             "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).",
+            "Every acceptance criterion has an entry: a criterion with none is sent back (PLAN.ACCEPTANCE_TEST_MISSING). Every entry's criterion is an id the approved requirements list, written as they write it (AC-3): an entry for a criterion they do not have is sent back (PLAN.UNKNOWN_CRITERION).",
+        ],
+        K::TestSpec => &[
+            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
         ],
         K::Review => &[
             "`subject` is the review subject given below (`kind:id@revision`) as {\"kind\", \"id\", \"revision\"}.",
             "`verdict` is approve, request_changes or reject, and never approve while an issue is blocking (REVIEW.BLOCKING_ISSUE_APPROVED). `summary` is one string.",
             "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members.",
-            "When guidance above shows another reply shape (`summary.decision`, `issues[].file`, `issue`, `fix`), reply with this shape instead: decision APPROVE → verdict approve and REQUEST_CHANGES → request_changes; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file and line → location.",
+            "When guidance above shows another reply shape (`summary.decision`, `summary.text`, `filesReviewed`, `issuesBySeverity`, `issues[].file`, `line`, `issue`, `fix`), reply with this shape instead. Map it member by member: summary.text → summary, a string; summary.decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top), as this shape has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file → location {\"kind\": \"file\", \"ref\": file}; line is a string (\"12\") and becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location.",
         ],
         _ => &[],
     }
@@ -644,7 +667,7 @@ mod tests {
     /// first attempt, passes the shape and semantic checks.
     #[test]
     fn each_prompt_example_passes_as_a_first_attempt() {
-        const LEAD: &str = "Example body that passes every check (it shows the shape only; write your own content):\n";
+        const LEAD: &str = "Example body that passes every check (it shows the shape only; write your own content, since a reply that copies it is sent back as DOCUMENT.EXAMPLE_COPIED):\n";
         for k in DocumentTypeKey::ALL {
             let contract = prompt_contract(*k);
             let (_, rest) = contract
@@ -652,8 +675,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{k}: no example"));
             let example: Value =
                 serde_json::from_str(rest.trim()).unwrap_or_else(|e| panic!("{k}: {e}"));
-            let report = validate_body(*k, &example, &ReferenceSets::default());
-            assert!(report.violations.is_empty(), "{k}: {:?}", report.violations);
+            // It passes every check; copied as it is, it would be sent back as a copy.
+            let violations = body_violations(*k, &example, &ReferenceSets::default());
+            assert!(violations.is_empty(), "{k}: {violations:?}");
             // A ranked example shows more than one rank, with scores that fall.
             let ranked = match k {
                 DocumentTypeKey::Findings => Some(("findings", "score")),
@@ -688,10 +712,25 @@ mod tests {
             ),
             (DocumentTypeKey::Diagnosis, "DIAGNOSIS.RANKING_UNSTABLE"),
             (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_UNNAMED"),
+            (
+                DocumentTypeKey::TestSpec,
+                "items changed by the same operation conflicting with each other",
+            ),
+            (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_MISSING"),
+            (DocumentTypeKey::Plan, "PLAN.UNKNOWN_CRITERION"),
+            (DocumentTypeKey::Review, "summary.text → summary"),
+            (
+                DocumentTypeKey::Review,
+                "filesReviewed and issuesBySeverity are dropped wherever they are",
+            ),
+            (
+                DocumentTypeKey::Review,
+                "\"12\" → {\"start\": 12, \"end\": 12}",
+            ),
             (DocumentTypeKey::Review, "REVIEW.BLOCKING_ISSUE_APPROVED"),
             (
                 DocumentTypeKey::Review,
-                "decision APPROVE → verdict approve",
+                "decision APPROVE or approve → verdict approve",
             ),
             (DocumentTypeKey::Review, "`summary` is one string"),
         ] {
@@ -737,6 +776,38 @@ mod tests {
         }
     }
 
+    /// The v0.1.46 gridcalc-sort diff review (Sonnet): the counts at the top, a lowercase
+    /// decision, a summary object. Every violation is one the contract's mapping names.
+    #[test]
+    fn the_v0146_review_reply_breaks_only_rules_the_contract_states() {
+        let reply = serde_json::json!({
+            "issues": [],
+            "summary": {"decision": "approve", "text": "I reviewed the whole diff."},
+            "filesReviewed": 5,
+            "issuesBySeverity": {"critical": 0, "major": 0, "minor": 0, "style": 0}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"SHAPE.UNRECOGNIZED_KEYS"), "{codes:?}");
+        assert!(codes.contains(&"SHAPE.INVALID_TYPE"), "{codes:?}");
+        let contract = prompt_contract(DocumentTypeKey::Review);
+        for named in [
+            "filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top)",
+            "APPROVE or approve → verdict approve",
+            "summary.text → summary",
+        ] {
+            assert!(contract.contains(named), "{named}");
+        }
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "a2e1b4b"},
+            "verdict": "approve",
+            "summary": reply["summary"]["text"],
+            "issues": []
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+
     /// The diff reviewer's own guidance (`code-review.md`) asks for `summary.decision` and
     /// `issues[].file`; the gridcalc-sort review used that shape and was sent back for it. Read
     /// through the mapping the contract states, that reply is a valid review.
@@ -745,7 +816,8 @@ mod tests {
         let reply = serde_json::json!({
             "issues": [{"file": "src/ops.js", "line": "12", "severity": "major", "category": "test-coverage",
                 "issue": "No test covers an empty selection.", "fix": "Add one."}],
-            "summary": {"decision": "REQUEST_CHANGES", "text": "Checked the sort."}
+            "summary": {"decision": "REQUEST_CHANGES", "text": "Checked the sort.", "filesReviewed": 2,
+                "issuesBySeverity": {"critical": 0, "major": 1, "minor": 0, "style": 0}}
         });
         let mapped = serde_json::json!({
             "subject": {"kind": "diff", "id": "wt-1", "revision": "abc"},

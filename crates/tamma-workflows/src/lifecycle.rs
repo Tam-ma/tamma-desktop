@@ -448,6 +448,8 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "model": output.model,
         "reviewer_independence": output.reviewer_independence,
         "reviewer_model_listed": output.reviewer_model_listed,
+        // The raw reply is not kept: what was wrong with it is, for the repair turn.
+        "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -475,11 +477,13 @@ fn op_annotate(
     Ok(())
 }
 
-fn output_violation() -> Violation {
+/// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
+/// an op stored before that was kept says only that there was no JSON object.
+fn output_violation(problem: Option<&str>) -> Violation {
     Violation::new(
         "OUTPUT.NOT_JSON",
         String::new(),
-        "the producer reply did not contain a JSON object",
+        problem.unwrap_or("the producer reply did not contain a JSON object"),
         true,
     )
 }
@@ -1586,7 +1590,9 @@ impl Workflows {
             }
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
-                None => ValidationReport::from_violations(vec![output_violation()]),
+                None => ValidationReport::from_violations(vec![output_violation(
+                    output["not_json"].as_str(),
+                )]),
             };
             let mut report = match &body {
                 Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
@@ -1743,7 +1749,9 @@ impl Workflows {
                 "DOCUMENT.VALIDATE.PASSED",
                 &env,
                 DocumentState::Validated,
-                json!({"repair_attempts": run.repair_attempt}),
+                // The run and round tie this pass to the run's repair turns and to an
+                // earlier exhaustion the person retried (scripts/queries/document-first-try.sql).
+                json!({"repair_attempts": run.repair_attempt, "run_id": run.run_id, "round": run.round}),
             )?;
             op_annotate(tx, &op_id, &[], Some(&env.document_id))?;
             run.current_document_id = Some(env.document_id.clone());
