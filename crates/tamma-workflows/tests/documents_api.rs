@@ -85,3 +85,109 @@ fn every_type_registers_validates_and_survives_restart() {
     let missing = wf.document_get(json!({"document_id": "nope"})).unwrap_err();
     assert_eq!(missing.code, tamma_core::ErrorCode::NotFound);
 }
+
+/// A test spec over the prompt bound is refused when it is registered, saying what is too big.
+#[test]
+fn an_oversized_test_spec_is_refused_at_registration() {
+    let h = Harness::new();
+    let wf = h.open();
+    let cases: Vec<_> = (1..=60)
+        .map(|n| json!({"id": format!("TC-{n}"), "taskId": "T1", "behavior": "b".repeat(2000), "expected": "Passes."}))
+        .collect();
+    let body = json!({"cases": cases});
+    assert!(body.to_string().len() > tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES);
+    let err = wf
+        .document_register(json!({"document_type": "test-spec", "body": body}))
+        .unwrap_err();
+    let data = err.to_string() + &format!("{:?}", err);
+    assert!(data.contains("TEST_SPEC.TOO_LARGE"), "{data}");
+    assert!(
+        data.contains("test spec") && data.contains("at most 48 KiB"),
+        "{data}"
+    );
+}
+
+fn oversized_plan() -> serde_json::Value {
+    let tasks: Vec<_> = (1..=30)
+        .map(|n| {
+            json!({"id": format!("T{n}"), "title": format!("Step {n}"), "files": ["src/a.rs"],
+                        "testIntent": "t".repeat(2000), "dependsOn": []})
+        })
+        .collect();
+    let body = json!({"summary": "Too long.", "tasks": tasks});
+    assert!(body.to_string().len() > tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES);
+    body
+}
+
+fn too_large(report: &serde_json::Value) -> bool {
+    report["ok"] == false
+        && report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == "PLAN.TOO_LARGE")
+}
+
+/// An imported contract envelope is held to the same bound, and is never stored.
+#[test]
+fn an_oversized_plan_envelope_is_refused_at_registration() {
+    // A valid envelope minted by one store, its body grown past the bound and re-digested.
+    let small = Harness::new().open().document_register(json!({
+        "document_type": "plan", "body": valid_example(DocumentTypeKey::Plan), "issue_id": "ISSUE-1"
+    }))
+    .unwrap();
+    let mut envelope = small["document"]["envelope"].clone();
+    envelope["body"] = oversized_plan();
+    envelope["contentDigest"] = json!(tamma_workflows::canonical::content_digest(
+        &envelope["body"]
+    ));
+    let h = Harness::new();
+    let wf = h.open();
+    let report = wf.document_validate(json!({"envelope": envelope})).unwrap();
+    assert!(too_large(&report), "{report}");
+    let err = wf
+        .document_register(json!({"envelope": envelope}))
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("PLAN.TOO_LARGE"), "{err:?}");
+    assert!(wf
+        .document_get(json!({"document_id": envelope["documentId"]}))
+        .is_err());
+}
+
+/// `document.validate` says what `document.register` would: an oversized plan is not ok.
+#[test]
+fn validate_and_register_agree_on_an_oversized_plan() {
+    let h = Harness::new();
+    let wf = h.open();
+    let request = json!({"document_type": "plan", "body": oversized_plan()});
+    let report = wf.document_validate(request.clone()).unwrap();
+    assert!(too_large(&report), "{report}");
+    assert!(wf.document_register(request).is_err());
+}
+
+/// The bound is in bytes: a test spec of multibyte text under the bound in characters but over
+/// it in bytes is refused.
+#[test]
+fn the_bound_counts_bytes_not_characters() {
+    let h = Harness::new();
+    let wf = h.open();
+    let cases: Vec<_> = (1..=30)
+        .map(|n| json!({"id": format!("TC-{n}"), "taskId": "T1", "behavior": "é".repeat(1000), "expected": "Passes."}))
+        .collect();
+    let body = json!({"cases": cases});
+    let text = body.to_string();
+    let max = tamma_workflows::documents::MAX_PROMPT_DOCUMENT_BYTES;
+    assert!(
+        text.chars().count() <= max && text.len() > max,
+        "{} chars, {} bytes",
+        text.chars().count(),
+        text.len()
+    );
+    let err = wf
+        .document_register(json!({"document_type": "test-spec", "body": body}))
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("TEST_SPEC.TOO_LARGE"),
+        "{err:?}"
+    );
+}

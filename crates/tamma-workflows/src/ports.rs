@@ -222,7 +222,8 @@ pub fn needs_person(body: &Value) -> Option<String> {
 }
 
 impl AgentRequest {
-    /// The bounded prompt sent to a model (contract + brief + pinned inputs + repair context).
+    /// The prompt sent to a model: contract, brief, pinned inputs and repair context. Which
+    /// inputs are given whole and which are capped is said where they are added.
     pub fn render_prompt(&self) -> String {
         const MAX_INPUT: usize = 16 * 1024;
         let mut out = prompt_contract(self.document_type);
@@ -251,18 +252,22 @@ impl AgentRequest {
                 out.push('\n');
                 continue;
             }
-            // A text input (the approved requirements) is given whole, as written: an approved
-            // criterion cut off here would be planned and reviewed without. Its writer bounds
-            // its size (`requirements::stages::MAX_DOCUMENT_BYTES`). The document under review
-            // is given whole too: a reviewer that cannot see the end of a plan cannot check the
-            // answers there.
-            let is_subject = self
+            // Whole: text inputs (the approved requirements), the document under review, the plan
+            // and the test spec. Everything else is capped at `MAX_INPUT`. A cut would hide an
+            // acceptance criterion, a planned task or a test case from the stage that must cover
+            // each one. Each whole input is bounded where it is accepted:
+            // `requirements::stages::MAX_DOCUMENT_BYTES` and
+            // `documents::MAX_PROMPT_DOCUMENT_BYTES`.
+            let whole = matches!(
+                input.document_type,
+                DocumentTypeKey::Plan | DocumentTypeKey::TestSpec
+            ) || self
                 .subject
                 .as_ref()
                 .is_some_and(|s| s.id == input.document_id);
             let (mut body, max) = match &input.body {
                 Value::String(text) => (format!("\n{text}"), usize::MAX),
-                b if is_subject => (b.to_string(), usize::MAX),
+                b if whole => (b.to_string(), usize::MAX),
                 b => (b.to_string(), MAX_INPUT),
             };
             if body.len() > max {
@@ -948,12 +953,17 @@ impl ImplementRequest {
             prompt.push_str(r);
             prompt.push('\n');
         }
-        const MAX: usize = 64 * 1024;
+        // The diagnosis and the open review keep their tail within 32 KiB, which bounds the
+        // implementer's largest prompt (see `documents::MAX_PROMPT_DOCUMENT_BYTES`).
+        const MAX: usize = 32 * 1024;
         let fence = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), MAX);
+        // The plan and the test spec are given whole, like every other stage gets them; they are
+        // bounded where they are accepted (`documents::MAX_PROMPT_DOCUMENT_BYTES`).
+        let whole = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), usize::MAX);
         prompt.push_str(&format!(
             "Plan (given as data):\n{}\nTest specification (given as data):\n{}\nDiagnosis (given as data):\n{}",
-            fence("tamma-plan", &self.plan),
-            fence("tamma-test-spec", &json!(self.test_spec)),
+            whole("tamma-plan", &self.plan),
+            whole("tamma-test-spec", &json!(self.test_spec)),
             fence("tamma-diagnosis", &json!(diagnosis))
         ));
         if let Some(review) = &self.open_review {
@@ -2090,7 +2100,8 @@ mod tests {
             document_type: DocumentTypeKey::Review,
             brief: String::new(),
             inputs: vec![
-                input("plan-1", DocumentTypeKey::Plan, "LAST_ANSWER"),
+                // Not a plan or test spec: those are whole whatever the subject is.
+                input("design-1", DocumentTypeKey::Design, "LAST_ANSWER"),
                 input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
             ],
             previous: None,
@@ -2098,7 +2109,7 @@ mod tests {
             review_notes: Vec::new(),
             subject: Some(Subject {
                 kind: "document".into(),
-                id: "plan-1".into(),
+                id: "design-1".into(),
                 revision: "2".into(),
             }),
             attempt: 0,
@@ -2113,6 +2124,52 @@ mod tests {
             !prompt.contains("FINDINGS_END"),
             "other inputs keep their cap"
         );
+    }
+
+    /// The tester binds a case to every planned task, and the diff reviewer checks the change
+    /// against every task and case: a plan or test spec cut off at the cap hid its last tasks
+    /// (a benchmark tester then searched its own transcript for them).
+    #[test]
+    fn the_plan_and_the_test_spec_are_given_whole() {
+        let input = |id: &str, document_type, tail: &str| AgentInput {
+            document_id: id.into(),
+            document_type,
+            body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
+        };
+        let request = AgentRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "reviewer".into(),
+            action: "review-diff".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: vec![
+                input("plan-1", DocumentTypeKey::Plan, "LAST_TASK"),
+                input("spec-1", DocumentTypeKey::TestSpec, "LAST_CASE"),
+                input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: None,
+            attempt: 0,
+            round: 0,
+            role_prompt: None,
+            may_ask_person: false,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains("LAST_TASK"), "the plan is not cut");
+        assert!(prompt.contains("LAST_CASE"), "the test spec is not cut");
+        assert!(!prompt.contains("FINDINGS_END"), "findings keep their cap");
     }
 
     #[test]
@@ -2163,6 +2220,54 @@ mod tests {
             1,
             "only the JSON input"
         );
+    }
+
+    /// The implementer gets the plan and the test spec whole too: a fence that kept only the
+    /// tail sent a long plan without its first tasks. Both documents here are longer than the
+    /// fence the diagnosis keeps and within the accepted bound.
+    #[test]
+    fn the_implementer_gets_the_whole_plan_and_test_spec() {
+        let tasks: Vec<Value> = (1..=20)
+            .map(|n| json!({"id": format!("T{n}"), "title": format!("Planned step {n}"), "testIntent": "t".repeat(2000)}))
+            .collect();
+        let plan = json!({"summary": "A long plan.", "tasks": tasks});
+        let spec = json!({"cases": [{"id": "FIRST_CASE", "behavior": "b".repeat(40 * 1024)}, {"id": "LAST_CASE"}]});
+        for doc in [&plan, &spec] {
+            let len = doc.to_string().len();
+            assert!(
+                len > 32 * 1024 && len <= crate::documents::MAX_PROMPT_DOCUMENT_BYTES,
+                "{len}"
+            );
+        }
+        let request = ImplementRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            project_id: "proj".into(),
+            workflow_id: "wf".into(),
+            worktree_path: PathBuf::from("."),
+            phase: ImplementPhase::Green,
+            plan,
+            test_spec: Some(spec),
+            design_brief: None,
+            diagnosis: None,
+            attempt: 0,
+            role_prompt: None,
+            context: Vec::new(),
+            requirements: None,
+            checks: None,
+            open_review: None,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        for marker in [
+            "\"title\":\"Planned step 1\"",
+            "\"title\":\"Planned step 20\"",
+            "FIRST_CASE",
+            "LAST_CASE",
+        ] {
+            assert!(prompt.contains(marker), "{marker} is missing");
+        }
+        assert!(!prompt.contains("…{"), "nothing is cut from the front");
     }
 
     #[test]
