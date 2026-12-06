@@ -496,6 +496,61 @@ pub trait EnvRegistry: Send + Sync + std::fmt::Debug {
     fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue>;
 }
 
+/// The environment Windows keeps in the registry, read-only: `HKCU\Environment` and
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, raw (a
+/// `REG_EXPAND_SZ` value's `%VARS%` are expanded by [`registry_path`] and [`registry_var`]).
+/// Both the daemon and the app read it, so a program installed after the app started (its
+/// folder added to `Path`, which Explorer's copy may not have yet) is found by both.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemRegistry;
+
+#[cfg(windows)]
+impl EnvRegistry for SystemRegistry {
+    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue> {
+        use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+        if name.is_empty() || name.contains('\0') {
+            return None;
+        }
+        let (root, subkey) = match scope {
+            EnvScope::User => (HKEY_CURRENT_USER, "Environment"),
+            EnvScope::System => (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        };
+        let raw = winreg::RegKey::predef(root)
+            .open_subkey_with_flags(subkey, KEY_READ)
+            .ok()?
+            .get_raw_value(name)
+            .ok()?;
+        let expand = match raw.vtype {
+            RegType::REG_SZ => false,
+            RegType::REG_EXPAND_SZ => true,
+            _ => return None,
+        };
+        reg_string(&raw.bytes).map(|value| RegValue { value, expand })
+    }
+}
+
+/// A registry string's UTF-16 bytes as text, its terminating NULs dropped; `None` for one with
+/// a NUL inside (it would cut the value short, and can't go in an environment) or over 1 MiB.
+pub fn reg_string(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 2 << 20 {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    (!units.contains(&0)).then(|| String::from_utf16_lossy(&units))
+}
+
 /// An environment held in memory: for tests, which must never write the person's registry.
 #[derive(Debug, Default)]
 pub struct MemoryRegistry {
@@ -2479,6 +2534,41 @@ mod registry_tests {
             r"%NOPEC:\Users\dev"
         );
         assert_eq!(expand_env_strings("no vars", &lookup), "no vars");
+    }
+
+    #[test]
+    fn registry_strings_are_read_as_utf16_without_their_terminator() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert_eq!(
+            reg_string(&utf16("C:\\Tools;%USERPROFILE%\\bin\0\0")).as_deref(),
+            Some("C:\\Tools;%USERPROFILE%\\bin")
+        );
+        assert_eq!(
+            reg_string(&utf16("caf\u{e9}")).as_deref(),
+            Some("caf\u{e9}")
+        );
+        assert_eq!(reg_string(&[]).as_deref(), Some(""));
+        // A NUL inside would cut the value short.
+        assert_eq!(reg_string(&utf16("C:\\a\0C:\\b")), None);
+        assert_eq!(reg_string(&vec![b'a'; (2 << 20) + 2]), None);
+    }
+
+    /// Read-only: the machine's `Path` is always set, and the person's own variables are read.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_environment_reads() {
+        let system = SystemRegistry.get(EnvScope::System, "Path").unwrap();
+        assert!(
+            system.value.to_ascii_lowercase().contains("system32"),
+            "{system:?}"
+        );
+        assert_eq!(
+            SystemRegistry.get(EnvScope::User, "TAMMA_NO_SUCH_VARIABLE"),
+            None
+        );
+        assert_eq!(SystemRegistry.get(EnvScope::User, ""), None);
+        let path = registry_path(&SystemRegistry, &process_var).unwrap();
+        assert!(path.to_ascii_lowercase().contains("system32"), "{path}");
     }
 
     #[test]

@@ -49,7 +49,6 @@ export const ar: Record<MessageKey, string> = {
   "signIn.save": "استخدام تسجيل الدخول هذا",
   "provider.saveFolder": "حفظ المجلد",
   "provider.tool.notFound": "غير موجود",
-  "provider.tool.lookedIn": "بحث Tamma في:",
   "provider.tool.chooseFile": "اختر الملف…",
   "provider.tool.checkAgain": "تحقّق مرة أخرى",
   "provider.tool.notFoundNamed": "لم يُعثر على {tool}",

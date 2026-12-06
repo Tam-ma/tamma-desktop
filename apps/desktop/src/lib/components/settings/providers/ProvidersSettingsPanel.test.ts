@@ -732,12 +732,13 @@ describe("ProvidersSettingsPanel", () => {
     render(ProvidersSettingsPanel);
     await screen.findByTestId("provider-editor-gemini-main");
     expect(await screen.findByTestId("provider-binary-not-found")).toHaveTextContent("Not found: gemini");
-    const searched = screen.getByTestId("provider-binary-searched");
-    expect(searched).toHaveTextContent("Tamma looked in:");
+    // A short message and "Choose the file…"; the folders Tamma looked in go to the log only.
+    const notFound = screen.getByTestId("provider-tool-not-found");
+    expect(notFound).not.toHaveTextContent("Tamma looked in");
     for (const dir of ["/usr/bin", "/opt/homebrew/bin", "/home/dev/.local/bin"]) {
-      expect(within(searched).getByText(dir)).toBeInTheDocument();
+      expect(screen.queryByText(dir)).toBeNull();
     }
-    await userEvent.click(within(searched).getByRole("button", { name: "Choose the file…" }));
+    await userEvent.click(within(notFound).getByRole("button", { name: "Choose the file…" }));
     expect(tauri.invoke).toHaveBeenCalledWith("pick_tool_binary");
     await waitFor(() =>
       expect(daemonCalls).toContainEqual(
@@ -766,7 +767,7 @@ describe("ProvidersSettingsPanel", () => {
     ];
     render(ProvidersSettingsPanel);
     await screen.findByTestId("provider-editor-codex-main");
-    expect(screen.queryByTestId("provider-binary-searched")).toBeNull();
+    expect(screen.queryByTestId("provider-tool-not-found")).toBeNull();
     await waitFor(() => expect(screen.getByTestId("providers-refresh-btn")).toHaveTextContent("Check again"));
     daemonCalls.length = 0;
     await userEvent.click(screen.getByTestId("providers-refresh-btn"));

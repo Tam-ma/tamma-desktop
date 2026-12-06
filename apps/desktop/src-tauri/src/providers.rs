@@ -60,9 +60,6 @@ pub struct ProviderDetection {
     pub auth_detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_command: Option<Vec<String>>,
-    /// Where the program was looked for, when it wasn't found.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
     pub checked_at_ms: i64,
 }
 
@@ -144,17 +141,47 @@ fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> 
 
 /// Before any tool is looked up in this app: no tool comes from Tamma's own folder (with its
 /// worktrees). The daemon does the same in its own process.
+///
+/// On Windows the app also keeps the daemon's tool `PATH`: the live `Path` from the registry
+/// (the person's and the machine's), merged with the one the app was started with and the
+/// install folders ([`tamma_core::tool_path::Resolver`]). Started from the Start menu, the app
+/// has Explorer's copy, which misses a folder added since (an installer that didn't announce
+/// it); every lookup here ([`lookup_env`], and `apply_to_vars` for git and gh) reads the live
+/// one instead.
 pub fn init_tool_lookup() {
     let home = crate::daemon_link::user_home();
-    if let Some(root) =
+    let excluded: Vec<PathBuf> =
         crate::ipc::tamma_home(std::env::var("TAMMA_HOME").ok().as_deref(), home.as_deref())
-    {
-        tamma_core::tool_path::set_excluded_roots(vec![root]);
-    }
+            .into_iter()
+            .collect();
+    tamma_core::tool_path::set_excluded_roots(excluded.clone());
     // Short (8.3) names are expanded the way the daemon does, so both check `FNM_MU~1` as
     // `fnm_multishells`, through junctions too.
     #[cfg(windows)]
-    tamma_core::tool_path::install_long_path_expander(long_path);
+    {
+        tamma_core::tool_path::install_long_path_expander(long_path);
+        let registry: std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry> =
+            std::sync::Arc::new(tamma_core::tool_path::SystemRegistry);
+        if let Some(resolver) =
+            tamma_core::tool_path::Resolver::from_process(&excluded, Some(registry))
+        {
+            let cache =
+                tamma_core::tool_path::install(tamma_core::tool_path::ToolPathCache::new(resolver));
+            cache.refresh(Duration::ZERO);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = excluded;
+}
+
+/// The environment a provider's program is looked up and checked in: the app's own, with the
+/// tool `PATH` read again when it is older than a few seconds (on Windows, the registry's,
+/// [`init_tool_lookup`]).
+pub fn lookup_env() -> Vec<(String, String)> {
+    tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE);
+    let mut env = crate::account_env::launch_env();
+    tamma_core::tool_path::apply_to_vars(&mut env);
+    env
 }
 
 /// An existing `path` with each short (8.3) name expanded to its long name (`GetLongPathNameW`,
@@ -348,18 +375,6 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in path_entries(env, is_windows) {
         if tamma_core::tool_path::usable_entry(&dir, &excluded) && !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    dirs
-}
-
-/// The folders shown as "looked in" when a tool isn't found: those [`search_dirs`] would
-/// search, including ones that aren't there yet. Nothing is read from disk.
-fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in path_entries(env, is_windows) {
-        if tamma_core::tool_path::lexically_usable(&dir) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
@@ -679,22 +694,6 @@ pub fn detect_driver_in_env(
             auth_email: None,
             auth_detail: format!("`{binary_name}` was not found."),
             login_command,
-            searched: match override_clean {
-                // Only a local path is named at all.
-                Some(ov) if !tamma_core::tool_path::is_bare_program_name(ov) => {
-                    let home = home_from_env(env, cfg!(windows))
-                        .filter(|h| tamma_core::tool_path::is_local_absolute(h));
-                    let expanded = expand_home_path(ov, home.as_deref());
-                    tamma_core::tool_path::is_local_absolute(&expanded)
-                        .then(|| expanded.display().to_string())
-                        .into_iter()
-                        .collect()
-                }
-                _ => looked_in(env, cfg!(windows))
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect(),
-            },
             checked_at_ms,
         };
     };
@@ -728,7 +727,6 @@ pub fn detect_driver_in_env(
                     auth_email: None,
                     auth_detail,
                     login_command,
-                    searched: Vec::new(),
                     checked_at_ms,
                 };
             }
@@ -773,7 +771,6 @@ pub fn detect_driver_in_env(
         auth_email,
         auth_detail,
         login_command,
-        searched: Vec::new(),
         checked_at_ms,
     }
 }
@@ -792,7 +789,7 @@ pub async fn detect_provider(
             });
         }
     }
-    let env: Vec<(String, String)> = crate::account_env::launch_env();
+    let env = lookup_env();
     let ts = now_ms();
     crate::ipc::spawn_blocking(move || detect_driver_in_env(canonical, binary.as_deref(), &env, ts))
         .await
@@ -813,7 +810,7 @@ pub async fn detect_providers(
             .collect::<Result<Vec<_>, _>>()?,
         _ => KNOWN_CLI_DRIVERS.to_vec(),
     };
-    let env: Vec<(String, String)> = crate::account_env::launch_env();
+    let env = lookup_env();
     let ts = now_ms();
     let mut handles = Vec::with_capacity(list.len());
     for drv in list {

@@ -47,7 +47,8 @@ function wizard() {
 it("keeps the setup draft after canceling or failing to choose a binary, then probes the chosen file", async () => {
   wizard();
   const choose = await choosePi();
-  expect(screen.getByTestId("provider-binary-searched")).toHaveTextContent("/sample/tools");
+  // The short not-found message and "Choose the file…", never the folders Tamma looked in.
+  expect(screen.getByTestId("provider-tool-not-found")).not.toHaveTextContent("/sample/tools");
   vi.mocked(invoke).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Picker unavailable")).mockResolvedValueOnce("/alternate/pi");
   await fireEvent.click(choose);
   expect(screen.getByTestId("wizard-binary-input")).toHaveValue("");

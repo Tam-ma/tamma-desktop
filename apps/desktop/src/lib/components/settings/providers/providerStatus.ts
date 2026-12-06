@@ -30,8 +30,6 @@ export interface ProviderDetection {
   /** Not signed in, but the account's Environment has a saved API key its turns use. */
   readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
-  /** Where the tool was looked for, when it wasn't found. */
-  readonly searched?: readonly string[];
   /** Not found, but its desktop app is installed (Antigravity's app has no `agy`). */
   readonly appInstalled?: boolean;
   /** Another app's private copy, chosen by hand: it may disappear when that app updates. */
@@ -126,7 +124,6 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     usesApiKey: authState === "required" && o["uses_api_key"] === true,
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
-    searched: arr(o["searched"]).filter((x): x is string => typeof x === "string" && x.length > 0),
     appInstalled: o["app_installed"] === true,
     otherAppCopy: o["other_app_copy"] === true,
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
@@ -221,7 +218,7 @@ export function getProviderSummary(
   if (!detection.installed) {
     return {
       headline: "Not found",
-      detail: detection.authDetail || `${detection.binaryName} wasn't found in the folders Tamma looked in.`,
+      detail: detection.authDetail || `${detection.binaryName} wasn't found.`,
     };
   }
   if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {

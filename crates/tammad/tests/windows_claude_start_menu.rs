@@ -196,7 +196,7 @@ async fn claude_is_found_and_runs_from_a_start_menu_environment() {
     // registry's; the folder Claude Code is in comes from the registry or the install folders.
     let mut launch_env = env.clone();
     let registry_path =
-        tamma_core::tool_path::registry_path(&tammad::win_env::SystemRegistry, &|k| {
+        tamma_core::tool_path::registry_path(&tamma_core::tool_path::SystemRegistry, &|k| {
             env.iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.clone())

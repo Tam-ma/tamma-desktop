@@ -892,7 +892,6 @@ export interface GhCliStatus {
   loggedIn: boolean;
   login: string | null;
   host: string;
-  searched?: string[];
 }
 
 export interface SystemToolDetection {
@@ -900,7 +899,6 @@ export interface SystemToolDetection {
   binaryName: string;
   installed: boolean;
   binaryPath?: string | null;
-  searched?: string[];
   checkedAtMs: number;
 }
 

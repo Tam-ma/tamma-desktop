@@ -420,7 +420,7 @@
                   <Icon name="refresh" size={11} />{i18n.t("provider.tool.checkAgain")}
                 </button>
               </div>
-              <ToolInstallHelp tool="gh" searched={ghStatus.searched} compact />
+              <ToolInstallHelp tool="gh" compact />
             </div>
           {/if}
 

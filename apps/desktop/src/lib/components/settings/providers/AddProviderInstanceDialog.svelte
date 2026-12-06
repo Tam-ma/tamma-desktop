@@ -584,7 +584,7 @@
                   <p class="text-xs text-warn" data-testid="wizard-missing-prereq">
                     {i18n.t("tool.install.nodeNeededForHint", { tool: SYSTEM_TOOL_INSTALLS[prereqId].label })}
                   </p>
-                  <ToolInstallHelp tool={prereqId} searched={missingPrereq.searched} compact />
+                  <ToolInstallHelp tool={prereqId} compact />
                 {/if}
               {/if}
 

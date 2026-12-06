@@ -100,3 +100,30 @@ it("skip all closes the wizard and persists completion without claiming steps", 
   expect(loadProgress(localStorage)).toEqual({ done: [], skipped: [], finished: true });
   expect(ui.view).toBe("orc");
 });
+
+it("shows a coding tool found by its own check as ready before any account exists", async () => {
+  daemon.state.accounts = [];
+  const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = (args as { op?: { op?: string; driver?: string } } | undefined)?.op;
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    const installed = op.driver === "claudeAgent";
+    return {
+      driver: op.driver, binary_name: "claude", installed, auth_state: "required", auth_detail: "",
+      ...(installed ? { binary_path: "C:\\Users\\dev\\.local\\bin\\claude.exe", version: "2.1.337" } : {}),
+      checked_at_ms: 1,
+    };
+  });
+  render(WelcomeView);
+  await click("welcome-step-providers");
+  const claude = await screen.findByTestId("discovery-cli:claude");
+  await vi.waitFor(() => expect(claude).toHaveAttribute("data-state", "ready"));
+  expect(claude).toHaveTextContent("v2.1.337");
+  expect(claude).not.toHaveTextContent("Not found");
+  expect(screen.getByTestId("discovery-cli:codex")).toHaveAttribute("data-state", "missing");
+  const drivers = request.mock.calls
+    .map(([, args]) => (args as { op?: { op?: string; driver?: string } } | undefined)?.op)
+    .filter((op) => op?.op === "provider_detect")
+    .map((op) => op?.driver);
+  expect(drivers).toContain("claudeAgent");
+  expect(drivers).toContain("acpRegistry:kimi-code");
+});

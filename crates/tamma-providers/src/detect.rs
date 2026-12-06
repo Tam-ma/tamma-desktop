@@ -53,9 +53,6 @@ pub struct DriverDetection {
     /// account on `agy` 1.5.22+, which pastes the code from the Google page in Settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_flow: Option<String>,
-    /// Where the program was looked for, when it wasn't found.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
     /// The tool wasn't found, but its desktop app is installed (Antigravity's app ships no
     /// command-line tool): the person installs the tool itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -375,38 +372,147 @@ pub fn resolve_executable_in_env(
     env: &[(String, String)],
     is_windows: bool,
 ) -> Option<PathBuf> {
+    resolve_in(program, env, is_windows, &mut None)
+}
+
+/// One place a program was looked for during a detection, and what was there: written to the
+/// log ([`log_detection`]), never shown in the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LookupStep {
+    /// The program's name, or the path the person chose.
+    pub program: String,
+    /// The folder looked in, or the file found.
+    pub path: String,
+    /// `found`, `not found`, `folder missing`, or why it was skipped or not usable.
+    pub result: String,
+}
+
+/// [`resolve_executable_in_env`], adding each place tried, in order, to `steps`.
+pub fn resolve_traced(
+    program: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+    steps: &mut Vec<LookupStep>,
+) -> Option<PathBuf> {
+    resolve_in(program, env, is_windows, &mut Some(steps))
+}
+
+/// Adds a step when tracing; `result` is only worked out then (it may read the disk).
+fn note(
+    trace: &mut Option<&mut Vec<LookupStep>>,
+    program: &str,
+    path: &Path,
+    result: impl FnOnce() -> String,
+) {
+    if let Some(steps) = trace.as_deref_mut() {
+        steps.push(LookupStep {
+            program: program.to_owned(),
+            path: path.display().to_string(),
+            result: result(),
+        });
+    }
+}
+
+fn resolve_in(
+    program: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+    trace: &mut Option<&mut Vec<LookupStep>>,
+) -> Option<PathBuf> {
     let trimmed = program.trim();
     if trimmed.is_empty() {
         return None;
     }
+    let excluded = tamma_core::tool_path::excluded_roots();
     if !tamma_core::tool_path::is_bare_program_name(trimmed) {
-        return resolve_chosen_program(
-            trimmed,
-            env,
-            is_windows,
-            &tamma_core::tool_path::excluded_roots(),
-        )
-        .ok();
+        let chosen = resolve_chosen_program(trimmed, env, is_windows, &excluded);
+        note(trace, trimmed, Path::new(trimmed), || match &chosen {
+            Ok(_) => "found".to_owned(),
+            Err(e) => format!("not usable: {}", e.message(is_windows)),
+        });
+        return chosen.ok();
     }
     let pathext = if is_windows {
         windows_pathext(env)
     } else {
         Vec::new()
     };
-
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
-    for dir in search_dirs(env, is_windows) {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in path_and_install_dirs(env, is_windows) {
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        if !tamma_core::tool_path::usable_entry(&dir, &excluded) {
+            note(trace, trimmed, &dir, || skipped_folder(&dir));
+            continue;
+        }
+        let mut unusable = None;
         for name in &candidates {
             let candidate = dir.join(name);
             // A link into a worktree is the worktree's program.
-            if is_executable_file(&candidate, is_windows, &pathext)
-                && tamma_core::tool_path::usable_program(&candidate)
-            {
-                return Some(candidate);
+            if is_executable_file(&candidate, is_windows, &pathext) {
+                if tamma_core::tool_path::usable_program(&candidate) {
+                    note(trace, trimmed, &candidate, || "found".to_owned());
+                    return Some(candidate);
+                }
+                unusable.get_or_insert(candidate);
             }
         }
+        note(trace, trimmed, &dir, || {
+            match unusable {
+            Some(p) => format!(
+                "{} is there but not usable: it leads into Tamma's folder, a project or another app's copy, or somewhere other accounts can change",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None if is_windows && dir.join(format!("{trimmed}.ps1")).is_file() => {
+                format!("only {trimmed}.ps1, which Tamma can't start")
+            }
+            None => "not found".to_owned(),
+        }
+        });
     }
     None
+}
+
+/// Why a folder from `PATH` or the install folders isn't searched (for the log).
+fn skipped_folder(dir: &Path) -> String {
+    if !tamma_core::tool_path::lexically_usable(dir) {
+        "skipped: relative, a project's node_modules, or another app's own folder".to_owned()
+    } else if !dir.is_dir() {
+        "folder missing".to_owned()
+    } else if tamma_core::tool_path::writable_by_others(dir) {
+        "skipped: other accounts on this computer can change this folder".to_owned()
+    } else {
+        "skipped: Tamma's own folder".to_owned()
+    }
+}
+
+/// `PATH`'s entries (quotes and spaces around each removed), then the install folders
+/// ([`extra_search_dirs`]); nothing checked or removed.
+fn path_and_install_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let delim = if is_windows { ';' } else { ':' };
+    env_lookup(env, "PATH")
+        .into_iter()
+        .flat_map(|v| v.split(delim))
+        .map(|raw| raw.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(PathBuf::from)
+        .chain(extra_search_dirs(env, is_windows))
+        .collect()
+}
+
+/// Logs one detection: the provider, each place tried with what was there ([`LookupStep`]),
+/// and the outcome (`found, version …`, `not found`, `spawn failed: …`, `--version exited …`).
+/// A warning unless the program was found and its version read.
+pub fn log_detection(driver: &str, steps: &[LookupStep], outcome: &str, ok: bool) {
+    let tried = serde_json::to_string(steps).unwrap_or_default();
+    if ok {
+        tracing::info!(driver, outcome, tried = %tried, "provider lookup");
+    } else {
+        tracing::warn!(driver, outcome, tried = %tried, "provider lookup");
+    }
 }
 
 /// Why a program chosen by path can't be used.
@@ -488,15 +594,8 @@ pub fn resolve_chosen_program(
 /// The folders shown as "looked in" when a tool isn't found: those [`search_dirs`] would search,
 /// including ones that aren't there yet. Read from the variables alone, nothing from disk.
 pub fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let delim = if is_windows { ';' } else { ':' };
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let path_entries = env_lookup(env, "PATH")
-        .into_iter()
-        .flat_map(|v| v.split(delim))
-        .map(|raw| raw.trim().trim_matches('"'))
-        .filter(|e| !e.is_empty())
-        .map(PathBuf::from);
-    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
+    for dir in path_and_install_dirs(env, is_windows) {
         if tamma_core::tool_path::lexically_usable(&dir) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -509,16 +608,9 @@ pub fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
 /// (`node_modules`) or writable by anyone: a relative entry (`.`, `bin`) would resolve against
 /// whatever folder Tamma runs in, so a program planted in a project or worktree is never found.
 pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let delim = if is_windows { ';' } else { ':' };
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let path_entries = env_lookup(env, "PATH")
-        .into_iter()
-        .flat_map(|v| v.split(delim))
-        .map(|raw| raw.trim().trim_matches('"'))
-        .filter(|e| !e.is_empty())
-        .map(PathBuf::from);
     let excluded = tamma_core::tool_path::excluded_roots();
-    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
+    for dir in path_and_install_dirs(env, is_windows) {
         if tamma_core::tool_path::usable_entry(&dir, &excluded) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -543,14 +635,8 @@ pub fn found_in_open_folder(
         Vec::new()
     };
     let candidates = candidate_filenames(name, &pathext, is_windows);
-    let delim = if is_windows { ';' } else { ':' };
-    env_lookup(env, "PATH")
+    path_and_install_dirs(env, is_windows)
         .into_iter()
-        .flat_map(|v| v.split(delim))
-        .map(|raw| raw.trim().trim_matches('"'))
-        .filter(|e| !e.is_empty())
-        .map(PathBuf::from)
-        .chain(extra_search_dirs(env, is_windows))
         .filter(|d| {
             tamma_core::tool_path::is_local_absolute(d)
                 && tamma_core::tool_path::writable_by_others(d)
@@ -633,6 +719,7 @@ pub const LOGGED_TOOLS: &[&str] = &[
     "opencode",
     "kimi",
     "git",
+    "gh",
     "node",
     "npm",
 ];
@@ -1236,14 +1323,16 @@ pub fn detect_account(
     let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
     let default_name = candidates.first().copied().unwrap_or("");
 
+    // Every place tried, logged once with the outcome ([`log_detection`]).
+    let mut steps: Vec<LookupStep> = Vec::new();
     let (binary_name, resolved_path) = if let Some(ov) = override_clean {
         (
             ov.to_owned(),
-            resolve_executable_in_env(ov, env, cfg!(windows)),
+            resolve_traced(ov, env, cfg!(windows), &mut steps),
         )
     } else {
         let found = candidates.iter().find_map(|cand| {
-            resolve_executable_in_env(cand, env, cfg!(windows)).map(|p| ((*cand).to_owned(), p))
+            resolve_traced(cand, env, cfg!(windows), &mut steps).map(|p| ((*cand).to_owned(), p))
         });
         match found {
             Some((name, path)) => (name, Some(path)),
@@ -1293,7 +1382,7 @@ pub fn detect_account(
             }
             _ => looked_in(env, cfg!(windows)),
         };
-        log_lookup(&binary_name, &driver_wire, None, &searched);
+        log_detection(&driver_wire, &steps, "not found", false);
         // A `.ps1` set by hand, or one found by name: named, never run.
         let script = cfg!(windows)
             .then(|| {
@@ -1351,14 +1440,12 @@ pub fn detect_account(
             auth_reason: None,
             login_command,
             login_flow: None,
-            searched: searched.iter().map(|d| d.display().to_string()).collect(),
             app_installed,
             other_app_copy: false,
             checked_at_ms: now_ms,
         };
     };
 
-    log_lookup(&binary_name, &driver_wire, Some(&resolved), &[]);
     // Chosen by hand from another app's private folder: it may disappear when that app updates.
     let other_app_copy = tamma_core::tool_path::other_apps_copy(&resolved)
         || std::fs::canonicalize(&resolved)
@@ -1371,6 +1458,21 @@ pub fn detect_account(
         cwd,
         VERSION_PROBE_TIMEOUT,
         agent_pids,
+    );
+    let outcome = match &version_out {
+        Ok(out) if out.timed_out => "spawn failed: `--version` timed out".to_owned(),
+        Ok(out) if !out.success => format!("found; `--version` exited with {:?}", out.code),
+        Ok(out) => format!(
+            "found; version {}",
+            parse_cli_version(&out.stdout, &out.stderr, true).unwrap_or_default()
+        ),
+        Err(e) => format!("spawn failed: {e}"),
+    };
+    log_detection(
+        &driver_wire,
+        &steps,
+        &outcome,
+        version_out.as_ref().is_ok_and(|o| o.success),
     );
     let (installed, version, version_err) = match version_out {
         Ok(out) => {
@@ -1412,7 +1514,6 @@ pub fn detect_account(
             auth_reason: None,
             login_command,
             login_flow: None,
-            searched: Vec::new(),
             app_installed: false,
             other_app_copy,
             checked_at_ms: now_ms,
@@ -1448,7 +1549,6 @@ pub fn detect_account(
             auth_reason: None,
             login_command: None,
             login_flow: Some("code".to_owned()),
-            searched: Vec::new(),
             app_installed: false,
             other_app_copy,
             checked_at_ms: now_ms,
@@ -1511,7 +1611,6 @@ pub fn detect_account(
         auth_reason: auth.code,
         login_command,
         login_flow: None,
-        searched: Vec::new(),
         app_installed: false,
         other_app_copy,
         checked_at_ms: now_ms,
@@ -2002,7 +2101,6 @@ example   small-model  16K      4K       no        no";
                 Some(&*local_bin.join(name).to_string_lossy())
             );
             assert_eq!(found.version.as_deref(), Some("1.5.22"), "{name}");
-            assert!(found.searched.is_empty());
         }
         // Nothing was created in the fake home besides the programs.
         let mut entries: Vec<_> = std::fs::read_dir(&home)
@@ -2773,6 +2871,5 @@ example   small-model  16K      4K       no        no";
             "{}",
             after.auth_detail
         );
-        assert!(!after.searched.is_empty());
     }
 }

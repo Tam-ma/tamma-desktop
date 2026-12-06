@@ -224,7 +224,7 @@ fn probe_failures_survive_the_detection_wire_format() {
         || serde_json::to_value(detect_driver_in_env("codex", Some("~/fixture"), &env, 9)).unwrap();
     let missing = detect();
     assert_eq!(missing["installed"], false);
-    assert_eq!(missing["searched"], json!([bin]));
+    assert!(missing.get("searched").is_none(), "{missing}");
     assert_eq!(missing["login_command"], json!(["~/fixture", "login"]));
     program(&bin, "echo release; exit 19");
     let failed = detect();
@@ -293,7 +293,7 @@ fn long_path_expands_existing_folders_and_rejects_missing_paths() {
 }
 
 #[test]
-fn missing_providers_report_where_settings_can_find_them() {
+fn missing_providers_offer_their_login_command() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let env = vec![
@@ -303,7 +303,6 @@ fn missing_providers_report_where_settings_can_find_them() {
     let missing = "fixture-provider-that-is-not-installed";
     let info = detect_driver_in_env("cursor", Some(missing), &env, 54);
     assert!(!info.installed);
-    assert!(info.searched.contains(&home.display().to_string()));
     assert_eq!(
         info.login_command,
         Some(vec![missing.to_string(), "login".into()])
@@ -345,5 +344,67 @@ fn windows_extension_lookup_returns_the_actual_candidate_in_pathext_order() {
     assert_eq!(
         candidate_filenames("TOOL.EXE", &windows_pathext(&env), true),
         vec!["TOOL.EXE"]
+    );
+}
+
+/// The app's lookups read the live `Path` from the registry (the person's and the machine's),
+/// not only the copy the app was started with: each of its folders that may be searched is in
+/// the `PATH` a provider's program is looked up with.
+#[cfg(windows)]
+#[test]
+fn windows_lookups_read_the_registry_path() {
+    init_tool_lookup();
+    let env = lookup_env();
+    let path = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .expect("a PATH");
+    let registry =
+        tamma_core::tool_path::registry_path(&tamma_core::tool_path::SystemRegistry, &|k| {
+            std::env::var(k).ok()
+        })
+        .expect("the registry's Path");
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let usable: Vec<String> = tamma_core::tool_path::split(&registry)
+        .into_iter()
+        .filter(|d| tamma_core::tool_path::usable_entry(d, &excluded))
+        .map(|d| d.display().to_string().to_ascii_lowercase())
+        .collect();
+    assert!(!usable.is_empty(), "{registry}");
+    for dir in usable {
+        assert!(path.contains(&dir), "{dir} missing from {path}");
+    }
+}
+
+/// The real Claude Code, installed by the Windows CI job with its native installer (into
+/// `%USERPROFILE%\.local\bin`, which it doesn't add to `PATH`), found and run by the app's own
+/// check exactly as Settings calls it.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Claude Code installed by the Windows CI job"]
+fn windows_claude_from_the_native_installer_is_found_and_run() {
+    init_tool_lookup();
+    let env = lookup_env();
+    let dir = PathBuf::from(std::env::var("USERPROFILE").unwrap())
+        .join(".local")
+        .join("bin");
+    let in_path = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .is_some_and(|(_, v)| tamma_core::tool_path::split(v).contains(&dir));
+    println!("install folder on PATH: {in_path}");
+    let det = detect_driver_in_env("claudeAgent", None, &env, 1);
+    println!("{det:?}");
+    assert!(det.installed, "{det:?}");
+    assert_eq!(
+        det.binary_path,
+        Some(dir.join("claude.exe").display().to_string())
+    );
+    assert!(
+        det.version
+            .as_deref()
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())),
+        "{det:?}"
     );
 }

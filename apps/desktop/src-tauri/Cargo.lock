@@ -5170,6 +5170,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "windows-permissions",
+ "winreg 0.56.0",
 ]
 
 [[package]]

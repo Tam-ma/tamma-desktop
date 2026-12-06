@@ -1,6 +1,6 @@
 //! Finding tools started from the Dock: a Claude account with a folder of its own
 //! (`CLAUDE_CONFIG_DIR`, such as `~/.claude-work`) is found and checked without `~/.claude`
-//! existing, and nothing is written to either folder. A tool not found says where Tamma looked.
+//! existing, and nothing is written to either folder. A tool not found logs where Tamma looked.
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -95,29 +95,126 @@ fn claude_with_its_own_config_folder_works_without_dot_claude() {
     assert_eq!(files_under(&work), Vec::<PathBuf>::new());
 }
 
+/// Captures what this thread logs while `f` runs, as JSON lines. One subscriber for the whole
+/// process (call sites decide once whether anyone listens, so a per-test subscriber races with
+/// other tests), writing each thread's lines to that thread's own buffer.
+fn logged(f: impl FnOnce()) -> Vec<serde_json::Value> {
+    thread_local! {
+        static LINES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    #[derive(Debug)]
+    struct ThisThread;
+    impl std::io::Write for ThisThread {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            LINES.with(|l| l.borrow_mut().extend_from_slice(b));
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(|| ThisThread)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LINES.with(|l| l.borrow_mut().clear());
+    f();
+    let text = LINES.with(|l| String::from_utf8(std::mem::take(&mut *l.borrow_mut())).unwrap());
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The `provider lookup` entries in `lines`, as (driver, outcome, places tried).
+fn lookups(lines: &[serde_json::Value]) -> Vec<(String, String, Vec<serde_json::Value>)> {
+    lines
+        .iter()
+        .filter(|l| l["fields"]["message"] == "provider lookup")
+        .map(|l| {
+            let f = &l["fields"];
+            let tried = serde_json::from_str(f["tried"].as_str().unwrap()).unwrap();
+            (
+                f["driver"].as_str().unwrap().to_owned(),
+                f["outcome"].as_str().unwrap().to_owned(),
+                tried,
+            )
+        })
+        .collect()
+}
+
+/// A tool not found: the app gets a short message and no list of folders; the log gets one
+/// entry with every place tried and what was there.
 #[test]
-fn a_tool_not_found_says_where_tamma_looked() {
+fn a_tool_not_found_logs_where_tamma_looked() {
     let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let hub = hub_with_home(&home, "/usr/bin:/bin");
-    let missing = hub
-        .detect(serde_json::from_value(json!({"driver": "codex"})).unwrap())
-        .unwrap();
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let hub = hub_with_home(&home, "/usr/bin:/bin:relative/bin");
+    let mut missing = Value::Null;
+    let lines = logged(|| {
+        missing = hub
+            .detect(serde_json::from_value(json!({"driver": "codex"})).unwrap())
+            .unwrap();
+    });
     assert_eq!(missing["installed"], json!(false));
-    let searched: Vec<String> = serde_json::from_value(missing["searched"].clone()).unwrap();
-    for want in [
-        "/usr/bin".to_owned(),
-        "/bin".to_owned(),
-        "/opt/homebrew/bin".to_owned(),
-        home.join(".local/bin").display().to_string(),
-        home.join(".npm-global/bin").display().to_string(),
-    ] {
-        assert!(searched.contains(&want), "{want} not in {searched:?}");
-    }
+    assert!(missing.get("searched").is_none(), "{missing}");
     assert!(missing["auth_detail"]
         .as_str()
         .unwrap()
         .contains("not found"));
+    let entries = lookups(&lines);
+    assert_eq!(entries.len(), 1, "one entry per detection: {lines:?}");
+    let (driver, outcome, tried) = &entries[0];
+    assert_eq!(driver, "codex");
+    assert_eq!(outcome, "not found");
+    let result_for = |dir: &str| {
+        tried
+            .iter()
+            .find(|t| t["path"] == dir)
+            .unwrap_or_else(|| panic!("{dir} not in {tried:?}"))["result"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(result_for("/usr/bin"), "not found");
+    assert_eq!(
+        result_for(&home.join(".local/bin").display().to_string()),
+        "not found"
+    );
+    assert_eq!(
+        result_for(&home.join(".npm-global/bin").display().to_string()),
+        "folder missing"
+    );
+    assert!(result_for("relative/bin").starts_with("skipped"));
+    assert!(tried.iter().all(|t| t["program"] == "codex"));
+}
+
+/// A tool found: the log names where, and that `--version` ran.
+#[test]
+fn a_tool_found_logs_where_and_that_it_ran() {
+    let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let claude = fake_claude(&home.join(".local/bin"));
+    let hub = hub_with_home(&home, "/usr/bin:/bin");
+    let lines = logged(|| {
+        hub.detect(serde_json::from_value(json!({"driver": "claude"})).unwrap())
+            .unwrap();
+    });
+    let entries = lookups(&lines);
+    assert_eq!(entries.len(), 1, "{lines:?}");
+    let (driver, outcome, tried) = &entries[0];
+    assert_eq!(driver, "claudeAgent");
+    assert_eq!(outcome, "found; version 2.3.4");
+    let last = tried.last().unwrap();
+    assert_eq!(last["path"], json!(claude.display().to_string()));
+    assert_eq!(last["result"], "found");
+    assert!(tried[..tried.len() - 1]
+        .iter()
+        .all(|t| t["result"] != "found"));
 }
 
 /// "Choose the file…" saves only a program Tamma could also have found: absolute, and one it

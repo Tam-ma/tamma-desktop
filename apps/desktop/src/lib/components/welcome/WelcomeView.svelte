@@ -1,7 +1,8 @@
 <!--
   First-run Welcome & local discovery (D6-1). A projection consumer, not a
   state owner: everything shown comes from the daemon connection,
-  `worktree.list` and the provider accounts; wizard-local state is only the
+  `worktree.list`, each coding tool's own check (`provider.detect`) and the
+  provider accounts; wizard-local state is only the
   step position and draft choices (resumable, every step skippable). Each
   source renders an explicit state — checking / ready / unavailable / missing
   — and never fake progress. The initial dial goes through the SAME policy
@@ -18,7 +19,9 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { safeDetail, startErrorCode, startErrorCopy } from "../../welcome/start-error";
-  import { accountItems, cliItems, daemonItem, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import { accountItems, cliItems, daemonItem, loadProgress, PROVIDER_CLI_DRIVERS, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import { probeAllDrivers } from "../settings/providers/providerStore.svelte";
+  import type { ProviderDetection } from "../settings/providers/providerStatus";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
 
   const storage = (() => {
@@ -48,7 +51,21 @@
   const retrying = $derived(retry?.phase === "running");
   const repos = $derived(repoItems(daemon.state.projects, worktrees, repoError).filter((r) => !ignored.includes(r.id)));
   const loadingAccounts = $derived(daemon.connection.phase === "connecting" || daemon.connection.phase === "idle");
-  const clis = $derived(cliItems(daemon.state.accounts, loadingAccounts));
+  /** Each coding tool's own check, run once when the providers step shows (by driver). */
+  let cliCheck = $state<"idle" | "running" | "done">("idle");
+  let detections = $state<Record<string, ProviderDetection> | null>(null);
+  $effect(() => {
+    if (step !== "providers" || daemon.connection.phase !== "connected" || cliCheck !== "idle") return;
+    cliCheck = "running";
+    void probeAllDrivers(PROVIDER_CLI_DRIVERS, true)
+      .then((rows) => {
+        detections = rows.length ? Object.fromEntries(rows.map((d) => [d.driver, d])) : null;
+      })
+      .finally(() => {
+        cliCheck = "done";
+      });
+  });
+  const clis = $derived(cliItems(daemon.state.accounts, detections, loadingAccounts || cliCheck === "running" || (cliCheck === "idle" && daemon.connection.phase === "connected")));
   const accounts = $derived(accountItems(daemon.state.accounts));
   const summary = $derived(effectSummary(daemon.state.actionCatalog, dial));
 

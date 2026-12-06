@@ -1,10 +1,10 @@
 <!--
   @component
   What a person sees when Tamma can't find a provider's command-line tool: what is missing
-  (or that only its desktop app is installed), every folder Tamma looked in, a link to the
-  tool's official install steps (from the reviewed table in `providerDriverMeta`, never from
+  (or that only its desktop app is installed), a link to the tool's official install steps (from the reviewed table in `providerDriverMeta`, never from
   the network), and "Choose the file…" for a tool installed somewhere unusual. "Detect", beside
-  it, checks again after installing.
+  it, checks again after installing. Where Tamma looked goes to the log (`provider lookup`),
+  not here.
 -->
 <script lang="ts">
   import { i18n } from "../../../i18n/i18n.svelte";
@@ -36,19 +36,11 @@
   }
 </script>
 
-<div class="flex flex-col gap-1.5" data-testid="provider-binary-searched">
+<div class="flex flex-col gap-1.5" data-testid="provider-tool-not-found">
   {#if detection.appInstalled}
     <p class="text-xs text-fg" data-testid="provider-app-without-cli">
       {i18n.t("provider.tool.appWithoutCli", { app: toolLabel, tool: detection.binaryName })}
     </p>
-  {/if}
-  {#if detection.searched?.length}
-    <p class="text-xs text-muted">{i18n.t("provider.tool.lookedIn")}</p>
-    <ul class="max-h-32 overflow-auto rounded border border-line px-2 py-1 font-mono text-2xs text-muted">
-      {#each detection.searched as dir (dir)}
-        <li class="truncate" title={dir}>{dir}</li>
-      {/each}
-    </ul>
   {/if}
   <div class="flex flex-wrap items-center gap-2">
     {#if docs}

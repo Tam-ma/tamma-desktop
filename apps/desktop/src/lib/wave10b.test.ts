@@ -214,8 +214,18 @@ describe("first-run discovery (D6-1)", () => {
     expect(repoItems([], null, null)[0]?.state).toBe("checking");
     expect(repoItems([], [], null)[0]?.state).toBe("missing");
     expect(repoItems([], null, "denied")[0]?.state).toBe("unavailable");
-    expect(cliItems([], true).every((c) => c.state === "checking")).toBe(true);
-    expect(cliItems([], false).every((c) => c.state === "missing")).toBe(true);
+    expect(cliItems([], null, true).every((c) => c.state === "checking")).toBe(true);
+    // Tamma unreachable: nothing was checked, so nothing is "not found".
+    expect(cliItems([], null, false).every((c) => c.state === "unavailable")).toBe(true);
+    expect(cliItems([], {}, false).every((c) => c.state === "unavailable")).toBe(true);
+    // Checked: found with no account yet is ready; only a tool the check didn't find is missing.
+    const det = (driver: string, installed: boolean) => ({
+      driver, binaryName: driver, binaryPath: null, installed, version: installed ? "2.1.337" : null,
+      authState: "required" as const, authMethod: null, authEmail: null, authDetail: "", loginCommand: null, checkedAtMs: 1,
+    });
+    const items = cliItems([], { claudeAgent: det("claudeAgent", true), codex: det("codex", false) }, false);
+    expect(items.find((c) => c.id === "cli:claude")).toMatchObject({ state: "ready", detail: "v2.1.337" });
+    expect(items.find((c) => c.id === "cli:codex")).toMatchObject({ state: "missing", detail: "" });
   });
 
   it("resumes at the first unfinished step and remembers completion", () => {
