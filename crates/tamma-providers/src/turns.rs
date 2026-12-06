@@ -742,6 +742,7 @@ impl LiveTurn {
             input: input.clone(),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let hosts: Vec<_> = self
             .policy
@@ -2361,6 +2362,7 @@ mod tests {
             input: json!({"file_path": root.path().join("a.txt")}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(req.clone()));
@@ -2450,6 +2452,7 @@ mod tests {
                 input: json!({"file_path": root.path().join("a.txt")}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             assert_eq!(ro_exec.decide(&r), ApprovalDecision::AllowOnce);
         }
@@ -2553,6 +2556,7 @@ mod tests {
                 input: json!({"file_path": root.path().join("a.txt")}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             assert_eq!(jev_ro_exec.decide(&r), ApprovalDecision::AllowOnce);
         }
@@ -2607,6 +2611,7 @@ mod tests {
             input: json!({"file_path": "x.txt"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         ni_exec.sink.on_event(TurnEvent::ApprovalRequested(ni_req));
         let ni_audits: Vec<_> = ni_stored
@@ -2654,6 +2659,7 @@ mod tests {
             input: json!({"file_path": root.join("a.txt"), "old_string": "hello", "new_string": "bye"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let out_of_scope = ApprovalRequest {
             request_id: "edit-out".into(),
@@ -2661,6 +2667,7 @@ mod tests {
             input: json!({"file_path": outside.path().join("b.txt"), "content": "x"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
 
         let run = |channel: Option<Arc<Recorder>>| {
@@ -2804,6 +2811,7 @@ mod tests {
             input: json!({"command": "npm test 2>&1 | tail -5"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let asked = |id: &str| {
             let req = npm_test(id);
@@ -2869,6 +2877,7 @@ mod tests {
             input: json!({"command": "python3 -c 'print(1)'"}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         assert!(
             !exec.decide(&req).is_allow(),
@@ -2978,6 +2987,7 @@ mod tests {
             input: json!({ "command": command }),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 

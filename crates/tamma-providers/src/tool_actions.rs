@@ -8,21 +8,46 @@
 //! those shapes, or into the one action a tool always is. Both the gate and anything that
 //! reports the action a request is (its events) go through [`resolve`], so they agree.
 //!
+//! - A request names its harness's tool set ([`ToolSet`]), and a name is read only against
+//!   that set: a name another harness uses means nothing here, so it asks. A request with no
+//!   tool set is one of the gate's own shapes or nothing.
 //! - A tool that reads, edits, searches, deletes, moves or runs a command keeps its own
 //!   arguments: its path or command line is judged exactly as a native request's would be.
 //!   A delete or move becomes the `rm`/`mv` command line it equals, so the command map's
 //!   per-path rules decide it.
-//! - A request whose target it does not show (no path, no command) is [`ToolAction::Unseen`]:
-//!   it names the strictest action the tool could be and always asks.
+//! - A request whose target it does not show (no path, no command) is [`Own::Unseen`]: it
+//!   names the strictest action the tool could be and always asks.
 //! - An ACP agent's tool is mapped by the protocol's tool kind, never by its title.
-//! - Anything else is [`ToolAction::Unknown`]: the gate asks, and the driver logs the tool's
-//!   name (never its arguments) so the map can be extended.
+//! - Anything else is [`Own::Unknown`]: the gate asks, and the driver logs the tool's name
+//!   (never its arguments) so the map can be extended.
 
 use std::borrow::Cow;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tamma_decide::matrix::SHELL_OPAQUE;
 
 use crate::driver::ApprovalRequest;
+
+/// The harness whose tool names a request's `tool_name` is one of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSet {
+    /// Claude Code.
+    Claude,
+    /// Codex: app-server approvals and items, and `codex exec` items.
+    Codex,
+    OpenCode,
+    /// Pi: the tool a confirm dialog names (`Allow <tool>?`).
+    Pi,
+    /// Cursor CLI's `tool_call` keys. Cursor raises no approvals; its tool calls are mapped
+    /// for whatever reports the action of one.
+    Cursor,
+    /// Gemini CLI's tools. Like Cursor, it raises no approvals.
+    Gemini,
+    /// Any Agent Client Protocol agent: `"<kind>: <title>"` ([`acp_tool_name`]).
+    Acp,
+}
 
 /// What a request is, for the gate.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,12 +55,19 @@ pub enum ToolAction<'a> {
     /// One of the gate's own request shapes: as the driver sent it, or rewritten from the
     /// tool's arguments.
     Request(Cow<'a, ApprovalRequest>),
+    /// An action of the tool's own, which no path or command rule reads.
+    Own(Own),
+}
+
+/// The action a tool is whatever request shape it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Own {
     /// A tool whose action never depends on its arguments.
     Fixed(&'static str),
     /// A tool whose target the request does not show: the strictest action it could be.
     /// Always asks.
     Unseen(&'static str),
-    /// Not a tool Tamma knows. Always asks.
+    /// Not a tool of the request's harness. Always asks.
     Unknown,
 }
 
@@ -88,6 +120,8 @@ fn native(name: &str) -> bool {
 /// What a tool does, before its arguments are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
+    /// Already one of the gate's own request shapes.
+    Native,
     Read,
     /// A content search (`Grep`): `path` plus an optional file filter.
     Grep,
@@ -104,6 +138,10 @@ enum Shape {
     WebSearch,
     /// An MCP call reported under the harness's own name.
     External,
+    /// Claude Code's MCP resource tools: a call on the server they name.
+    McpResource,
+    /// Claude Code's `EnterWorktree`: a worktree under the project, by name.
+    Worktree,
     /// A tool defined by the client at run time (Codex dynamic tools).
     Dynamic,
     /// OpenCode's loop guard: it asks again about a call it already made.
@@ -112,14 +150,27 @@ enum Shape {
     Unseen(&'static str),
 }
 
-/// Every tool name a driver reports, by harness. Names that two harnesses share do the same
-/// thing in both, and their arguments are read across every spelling the harnesses use.
-fn shape_of(name: &str) -> Option<Shape> {
-    if let Some((kind, _title)) = name.split_once(": ") {
-        return ACP_KINDS.contains(&kind).then(|| acp_shape(kind)).flatten();
+/// The tool names `set` reports. A name outside them is no tool of that harness.
+fn shape_in(set: Option<ToolSet>, name: &str) -> Option<Shape> {
+    match set {
+        None => native(name).then_some(Shape::Native),
+        Some(ToolSet::Claude) => claude_shape(name),
+        Some(ToolSet::Codex) => codex_shape(name),
+        Some(ToolSet::OpenCode) => opencode_shape(name),
+        Some(ToolSet::Pi) => pi_shape(name),
+        Some(ToolSet::Cursor) => cursor_shape(name),
+        Some(ToolSet::Gemini) => gemini_shape(name),
+        Some(ToolSet::Acp) => acp_shape(name),
+    }
+}
+
+fn claude_shape(name: &str) -> Option<Shape> {
+    if name.starts_with("mcp__") {
+        return Some(Shape::Native);
     }
     Some(match name {
-        // Claude Code.
+        "Read" | "Grep" | "Glob" | "Edit" | "Write" | "MultiEdit" | "Bash" | "WebFetch"
+        | "WebSearch" => Shape::Native,
         "LS" => Shape::List,
         "NotebookRead" | "LSP" => Shape::Read,
         "NotebookEdit" => Shape::Edit,
@@ -128,20 +179,38 @@ fn shape_of(name: &str) -> Option<Shape> {
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "ToolSearch" => {
             Shape::Fixed("agent.analyze")
         }
-        "ExitPlanMode" | "EnterPlanMode" => Shape::Fixed("agent.plan"),
-        "AskUserQuestion" => Shape::Fixed("orc.ask"),
-        "Skill" | "SlashCommand" => Shape::Fixed("fs.read.toolchain"),
+        // Leaving plan mode is the person's approval of the plan.
+        "ExitPlanMode" | "EnterPlanMode" => Shape::Fixed("agent.mode.switch"),
+        // Only the person can answer: the approval reply carries no answers.
+        "AskUserQuestion" => Shape::Fixed("agent.ask.person"),
+        "Skill" => Shape::Fixed("fs.read.toolchain"),
+        // A custom command can run shell lines from its file as it expands, and Tamma never
+        // sees the file.
+        "SlashCommand" => Shape::Unseen(SHELL_OPAQUE),
         "BashOutput" | "TaskOutput" => Shape::Fixed("fs.read"),
         "KillShell" | "KillBash" | "TaskStop" => Shape::Fixed("process.stop.own"),
-        "ListMcpResourcesTool" | "ReadMcpResourceTool" => Shape::Fixed("mcp.read.unverified"),
+        "ListMcpResourcesTool" | "ReadMcpResourceTool" => Shape::McpResource,
         "CronCreate" | "ScheduleWakeup" => Shape::Fixed("schedule.create"),
         "CronDelete" => Shape::Fixed("schedule.delete"),
         "CronList" => Shape::Fixed("data.read"),
-        "RemoteTrigger" => Shape::Fixed("agent.dispatch.remote"),
-        "EnterWorktree" => Shape::Fixed("worktree.create"),
+        // What a remote agent goes on to do is never seen here, and is hard to undo.
+        "RemoteTrigger" => Shape::Unseen("agent.dispatch.remote"),
+        "EnterWorktree" => Shape::Worktree,
         "ExitWorktree" => Shape::Fixed("worktree.remove.dirty"),
         "SendMessage" => Shape::Fixed("thread.message"),
-        // Codex: app-server items and approvals, then `codex exec` items.
+        _ => return None,
+    })
+}
+
+fn codex_shape(name: &str) -> Option<Shape> {
+    if name.starts_with("mcp:") {
+        return Some(Shape::Native);
+    }
+    if name.starts_with("dynamic:") {
+        return Some(Shape::Dynamic);
+    }
+    Some(match name {
+        "shell" | "apply_patch" | "web_search" => Shape::Native,
         "imageView" => Shape::Read,
         "webSearch" => Shape::WebSearch,
         "collabAgentToolCall" => Shape::Fixed("agent.delegate"),
@@ -150,54 +219,95 @@ fn shape_of(name: &str) -> Option<Shape> {
         "file_change" => Shape::Edit,
         "mcp_tool_call" => Shape::External,
         "todo_list" => Shape::Fixed("agent.analyze"),
-        // OpenCode, Pi, Cursor CLI and ACP kinds (lower case).
-        "read" | "readLints" => Shape::Read,
-        "edit" | "write" | "patch" | "multiedit" => Shape::Edit,
-        "delete" => Shape::Delete,
-        "move" => Shape::Move,
-        "grep" | "search" | "semSearch" => Shape::Grep,
-        "glob" | "find" => Shape::Glob,
-        "list" | "ls" => Shape::List,
-        "bash" => Shape::Shell(false),
-        "execute" => Shape::Shell(false),
-        "webfetch" | "fetch" => Shape::Fetch,
-        "websearch" | "codesearch" => Shape::WebSearch,
-        "lsp" => Shape::Read,
-        "mcp" => Shape::External,
-        "task" => Shape::Fixed("agent.delegate"),
-        "todowrite" | "todoread" | "updateTodos" | "think" => Shape::Fixed("agent.analyze"),
-        "skill" => Shape::Fixed("fs.read.toolchain"),
-        "switch_mode" => Shape::Fixed("agent.plan"),
-        "external_directory" => Shape::Unseen("fs.write.outside"),
-        "doom_loop" => Shape::Repeat,
-        // Gemini CLI.
-        "run_shell_command" => Shape::Shell(false),
-        "read_file" | "read_many_files" => Shape::Read,
-        "write_file" | "replace" => Shape::Edit,
-        "search_file_content" | "grep_search" => Shape::Grep,
-        "list_directory" => Shape::List,
-        "google_web_search" => Shape::WebSearch,
-        "save_memory" => Shape::Unseen("fs.write.agent_instructions"),
-        "write_todos" => Shape::Fixed("agent.analyze"),
-        _ if name.starts_with("dynamic:") => Shape::Dynamic,
         _ => return None,
     })
 }
 
-/// An ACP tool kind: each is also a plain name in [`shape_of`]. `other` says nothing about
-/// what the tool does.
-fn acp_shape(kind: &str) -> Option<Shape> {
-    (kind != "other").then(|| shape_of(kind)).flatten()
+fn opencode_shape(name: &str) -> Option<Shape> {
+    Some(match name {
+        "bash" => Shape::Shell(false),
+        "read" | "lsp" => Shape::Read,
+        "edit" | "write" | "patch" | "multiedit" => Shape::Edit,
+        "glob" => Shape::Glob,
+        "grep" => Shape::Grep,
+        "list" => Shape::List,
+        "task" => Shape::Fixed("agent.delegate"),
+        "todowrite" | "todoread" => Shape::Fixed("agent.analyze"),
+        "webfetch" => Shape::Fetch,
+        "websearch" | "codesearch" => Shape::WebSearch,
+        "skill" => Shape::Fixed("fs.read.toolchain"),
+        "external_directory" => Shape::Unseen("fs.write.outside"),
+        "doom_loop" => Shape::Repeat,
+        _ => return None,
+    })
+}
+
+fn pi_shape(name: &str) -> Option<Shape> {
+    Some(match name {
+        "read" => Shape::Read,
+        "bash" => Shape::Shell(false),
+        "edit" | "write" => Shape::Edit,
+        "grep" => Shape::Grep,
+        "find" => Shape::Glob,
+        "ls" => Shape::List,
+        _ => return None,
+    })
+}
+
+fn cursor_shape(name: &str) -> Option<Shape> {
+    Some(match name {
+        "shell" => Shape::Native,
+        "read" | "readLints" => Shape::Read,
+        "write" | "edit" => Shape::Edit,
+        "delete" => Shape::Delete,
+        "grep" | "semSearch" => Shape::Grep,
+        "glob" => Shape::Glob,
+        "ls" => Shape::List,
+        "updateTodos" => Shape::Fixed("agent.analyze"),
+        "mcp" => Shape::External,
+        _ => return None,
+    })
+}
+
+fn gemini_shape(name: &str) -> Option<Shape> {
+    Some(match name {
+        "web_fetch" => Shape::Native,
+        "run_shell_command" => Shape::Shell(false),
+        "read_file" | "read_many_files" => Shape::Read,
+        "write_file" | "replace" => Shape::Edit,
+        "search_file_content" | "grep_search" => Shape::Grep,
+        "glob" => Shape::Glob,
+        "list_directory" => Shape::List,
+        "google_web_search" => Shape::WebSearch,
+        "save_memory" => Shape::Unseen("fs.write.agent_instructions"),
+        "write_todos" => Shape::Fixed("agent.analyze"),
+        _ => return None,
+    })
+}
+
+/// An ACP tool, by its kind. `other` says nothing about what the tool does.
+fn acp_shape(name: &str) -> Option<Shape> {
+    let kind = name.split_once(": ").map_or(name, |(kind, _title)| kind);
+    Some(match kind {
+        "read" => Shape::Read,
+        "edit" => Shape::Edit,
+        "delete" => Shape::Delete,
+        "move" => Shape::Move,
+        "search" => Shape::Grep,
+        "execute" => Shape::Shell(false),
+        "think" => Shape::Fixed("agent.analyze"),
+        "fetch" => Shape::Fetch,
+        // A mode can widen what the agent does without asking.
+        "switch_mode" => Shape::Fixed("agent.mode.switch"),
+        _ => return None,
+    })
 }
 
 /// What `req` is, for the gate and for anything that reports its action.
 pub fn resolve(req: &ApprovalRequest) -> ToolAction<'_> {
-    if native(&req.tool_name) {
-        return ToolAction::Request(Cow::Borrowed(req));
-    }
-    match shape_of(&req.tool_name) {
+    match shape_in(req.tool_set, &req.tool_name) {
         Some(shape) => rewrite(req, shape),
-        None => ToolAction::Unknown,
+        None => ToolAction::Own(Own::Unknown),
     }
 }
 
@@ -206,14 +316,14 @@ pub fn resolve(req: &ApprovalRequest) -> ToolAction<'_> {
 pub fn canonical(req: &ApprovalRequest) -> Cow<'_, ApprovalRequest> {
     match resolve(req) {
         ToolAction::Request(r) => r,
-        ToolAction::Fixed(_) | ToolAction::Unseen(_) | ToolAction::Unknown => Cow::Borrowed(req),
+        ToolAction::Own(_) => Cow::Borrowed(req),
     }
 }
 
 /// Logs a request no action mapping covers: the driver and the tool's name, never its
 /// arguments (an ACP title can hold them, so only the kind is logged for ACP).
 pub fn log_if_unknown(driver: &str, req: &ApprovalRequest) {
-    if resolve(req) != ToolAction::Unknown {
+    if resolve(req) != ToolAction::Own(Own::Unknown) {
         return;
     }
     let tool = loggable_name(&req.tool_name);
@@ -239,6 +349,7 @@ fn loggable_name(name: &str) -> &str {
     }
 }
 
+/// A request in one of the gate's own shapes: it belongs to no harness's tool set.
 fn request(req: &ApprovalRequest, tool_name: &str, input: Value) -> ToolAction<'static> {
     ToolAction::Request(Cow::Owned(ApprovalRequest {
         request_id: req.request_id.clone(),
@@ -246,16 +357,26 @@ fn request(req: &ApprovalRequest, tool_name: &str, input: Value) -> ToolAction<'
         input,
         tool_use_id: req.tool_use_id.clone(),
         suggestions: req.suggestions.clone(),
+        tool_set: None,
     }))
 }
 
-fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
+fn fixed(id: &'static str) -> ToolAction<'static> {
+    ToolAction::Own(Own::Fixed(id))
+}
+
+fn unseen(id: &'static str) -> ToolAction<'static> {
+    ToolAction::Own(Own::Unseen(id))
+}
+
+fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
     let input = &req.input;
     match shape {
-        Shape::Fixed(id) => ToolAction::Fixed(id),
-        Shape::Unseen(id) => ToolAction::Unseen(id),
+        Shape::Native => ToolAction::Request(Cow::Borrowed(req)),
+        Shape::Fixed(id) => fixed(id),
+        Shape::Unseen(id) => unseen(id),
         Shape::Read => match paths(input, true).as_slice() {
-            [] => ToolAction::Unseen("fs.read.outside"),
+            [] => unseen("fs.read.outside"),
             [one] => request(req, "Read", with_cwd(input, json!({ "file_path": one }))),
             many => shell_line(req, "cat", many),
         },
@@ -272,7 +393,7 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                 }
             }
             match changes.as_slice() {
-                [] => ToolAction::Unseen("fs.write.outside"),
+                [] => unseen("fs.write.outside"),
                 [one] if !listed => {
                     let path = one["path"].as_str().unwrap_or_default();
                     request(req, "Edit", with_cwd(input, json!({ "file_path": path })))
@@ -285,15 +406,15 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             }
         }
         Shape::Delete => match paths(input, true).as_slice() {
-            [] => ToolAction::Unseen("fs.delete.outside"),
+            [] => unseen("fs.delete.outside"),
             many => shell_line(req, "rm", many),
         },
         Shape::Move => match move_paths(input) {
             Some(pair) => shell_line(req, "mv", &pair),
-            None => ToolAction::Unseen("fs.write.outside"),
+            None => unseen("fs.write.outside"),
         },
         Shape::List => match paths(input, true).as_slice() {
-            [] => ToolAction::Unseen("fs.read.outside"),
+            [] => unseen("fs.read.outside"),
             [dir] => request(req, "Glob", with_cwd(input, json!({ "path": dir }))),
             many => shell_line(req, "ls", many),
         },
@@ -311,7 +432,7 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                     Value::Object(out),
                 )
             }
-            None => ToolAction::Unseen(tamma_decide::matrix::SHELL_OPAQUE),
+            None => unseen(SHELL_OPAQUE),
         },
         Shape::Fetch => match first_str(input, &["url", "uri"]).or_else(|| first_pattern(input)) {
             Some(url) => request(
@@ -320,25 +441,47 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                 json!({ "url": url, "body": input.get("body") }),
             ),
             None if first_str(input, &["query"]).is_some() => request(req, "WebSearch", json!({})),
-            None => ToolAction::Unseen("net.request.send"),
+            None => unseen("net.request.send"),
         },
         Shape::WebSearch => request(req, "WebSearch", json!({})),
         Shape::External => {
             let server = first_str(input, &["server", "providerIdentifier", "provider"]);
             let tool = first_str(input, &["tool", "toolName", "name"]);
-            request(
+            let args = input
+                .get("arguments")
+                .or(input.get("args"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            mcp_call(req, server, tool, args)
+        }
+        Shape::McpResource => match first_str(input, &["server"]) {
+            Some(server) => mcp_call(
                 req,
-                &format!(
-                    "mcp__{}__{}",
-                    server.as_deref().unwrap_or("unknown"),
-                    tool.as_deref().unwrap_or("unknown")
-                ),
-                input
-                    .get("arguments")
-                    .or(input.get("args"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            )
+                Some(server),
+                Some(req.tool_name.clone()),
+                input.clone(),
+            ),
+            // Listing every server's resources reads only their names.
+            None if req.tool_name == "ListMcpResourcesTool" => fixed("mcp.read.unverified"),
+            None => unseen(MCP_UNCLASSIFIED),
+        },
+        Shape::Worktree => {
+            // `EnterWorktree` takes only a name; Claude Code places the worktree under the
+            // project. A path, or a name that climbs out, puts it somewhere else.
+            let only_name = input
+                .as_object()
+                .is_none_or(|m| m.keys().all(|k| k == "name"));
+            let name = input["name"].as_str().unwrap_or_default();
+            let plain = name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            if only_name && plain && (input["name"].is_null() || input["name"].is_string()) {
+                fixed("worktree.create")
+            } else {
+                unseen("fs.write.outside")
+            }
         }
         // A client-defined tool Tamma did not register: an external tool nothing classifies.
         Shape::Dynamic => request(req, "mcp__dynamic__unclassified", Value::Null),
@@ -347,7 +490,7 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             // A loop guard that does not say which call it repeats (or names another loop
             // guard) could be about any tool, a command among them.
             if tool.is_empty() || tool == "doom_loop" {
-                return ToolAction::Unseen(tamma_decide::matrix::SHELL_OPAQUE);
+                return unseen(SHELL_OPAQUE);
             }
             let repeated = ApprovalRequest {
                 request_id: req.request_id.clone(),
@@ -355,14 +498,39 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                 input: input["metadata"]["input"].clone(),
                 tool_use_id: req.tool_use_id.clone(),
                 suggestions: req.suggestions.clone(),
+                tool_set: req.tool_set,
             };
             match resolve(&repeated) {
                 ToolAction::Request(r) => ToolAction::Request(Cow::Owned(r.into_owned())),
-                ToolAction::Fixed(id) => ToolAction::Fixed(id),
-                ToolAction::Unseen(id) => ToolAction::Unseen(id),
-                ToolAction::Unknown => ToolAction::Unknown,
+                ToolAction::Own(own) => ToolAction::Own(own),
             }
         }
+    }
+}
+
+const MCP_UNCLASSIFIED: &str = "mcp.unclassified";
+
+/// A call on an MCP server, named the way the matrix's per-server rules read it
+/// (`mcp__<server>__<tool>`). A server name that could splice in another server's tool
+/// (`a__b`, or anything but a plain name) is no server Tamma can place.
+fn mcp_call(
+    req: &ApprovalRequest,
+    server: Option<String>,
+    tool: Option<String>,
+    args: Value,
+) -> ToolAction<'static> {
+    let plain_server = server.as_deref().filter(|s| {
+        s.len() <= 64
+            && !s.contains("__")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    });
+    match (
+        plain_server,
+        tool.as_deref().map(str::trim).filter(|t| !t.is_empty()),
+    ) {
+        (Some(server), Some(tool)) => request(req, &format!("mcp__{server}__{tool}"), args),
+        _ => unseen(MCP_UNCLASSIFIED),
     }
 }
 
@@ -411,7 +579,7 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
         &filters
     };
     if (dirs.is_empty() && patterns.is_empty()) || dirs.len() > 1 || targets.len() > 1 {
-        return ToolAction::Unseen("fs.read.outside");
+        return unseen("fs.read.outside");
     }
     let mut out = Map::new();
     if let Some(dir) = dirs.into_iter().next() {
@@ -457,7 +625,7 @@ fn shell_line(req: &ApprovalRequest, program: &str, args: &[String]) -> ToolActi
             request(req, "Bash", Value::Object(out))
         }
         // A path with a NUL byte: no command line says what it touches.
-        None => ToolAction::Unseen(tamma_decide::matrix::SHELL_OPAQUE),
+        None => unseen(SHELL_OPAQUE),
     }
 }
 

@@ -400,20 +400,49 @@ struct AcpTurn {
     streamed_reported: crate::driver::UsageReported,
 }
 
-/// What a permission request's tool call is given: its raw input, plus the tool call's
-/// `locations` (the files it touches), so a read or edit is judged by its path.
+/// What a permission request's tool call is given: its raw input, plus every file the call
+/// says it touches (its `locations` and its diffs' paths), so a read or edit is judged by
+/// all of its paths.
 fn acp_tool_input(tool: &Value) -> Value {
-    match tool.get("rawInput") {
-        Some(Value::Object(raw)) => {
-            let mut raw = raw.clone();
-            if let Some(locations) = tool.get("locations").filter(|l| l.is_array()) {
-                raw.entry("locations").or_insert_with(|| locations.clone());
-            }
-            Value::Object(raw)
+    let mut input = match tool.get("rawInput") {
+        Some(Value::Object(raw)) => raw.clone(),
+        Some(other) => return other.clone(),
+        None => tool.as_object().cloned().unwrap_or_default(),
+    };
+    // Every file the call says it touches is judged, and the strictest wins: its locations,
+    // the files its diffs write, and any locations its raw input names.
+    let mut locations: Vec<Value> = input
+        .get("locations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    locations.extend(
+        tool.get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    let diffs = tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for diff in diffs.filter(|c| c.get("type").and_then(Value::as_str) == Some("diff")) {
+        if let Some(path) = diff.get("path").filter(|p| p.is_string()) {
+            locations.push(json!({ "path": path }));
         }
-        Some(other) => other.clone(),
-        None => tool.clone(),
     }
+    let mut seen = Vec::new();
+    locations.retain(|l| {
+        let new = !seen.contains(l);
+        seen.push(l.clone());
+        new
+    });
+    if !locations.is_empty() {
+        input.insert("locations".into(), Value::Array(locations));
+    }
+    Value::Object(input)
 }
 
 impl AcpTurn {
@@ -935,6 +964,7 @@ impl AcpDriver {
                     tool_use_id: str_at(tool, "toolCallId").map(str::to_owned),
                     // Native option ids survive normalization: they are the only valid replies.
                     suggestions: Some(options.clone()),
+                    tool_set: Some(crate::tool_actions::ToolSet::Acp),
                 };
                 crate::tool_actions::log_if_unknown(&self.kind.to_string(), &req);
                 exec.sink

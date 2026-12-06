@@ -12,6 +12,30 @@ fn req(name: &str, input: Value) -> ApprovalRequest {
         input,
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
+    }
+}
+
+/// The tool set of a driver, by the label the cases below use (`native`: none).
+fn set_of(driver: &str) -> Option<ToolSet> {
+    match driver {
+        "claudeAgent" | "claude" => Some(ToolSet::Claude),
+        "codex" | "codex exec" => Some(ToolSet::Codex),
+        "opencode" => Some(ToolSet::OpenCode),
+        "pi" => Some(ToolSet::Pi),
+        "cursor" => Some(ToolSet::Cursor),
+        "gemini" => Some(ToolSet::Gemini),
+        "acp" => Some(ToolSet::Acp),
+        "native" => None,
+        other => panic!("no driver `{other}`"),
+    }
+}
+
+/// A request as `driver` reports it.
+fn tool(driver: &str, name: &str, input: Value) -> ApprovalRequest {
+    ApprovalRequest {
+        tool_set: set_of(driver),
+        ..req(name, input)
     }
 }
 
@@ -66,10 +90,10 @@ fn driver_tools() -> Vec<(&'static str, String, Value)> {
 fn no_known_tool_of_any_driver_maps_to_tool_unknown() {
     let matrix = shipped_matrix();
     for (driver, name, input) in driver_tools() {
-        let q = req(&name, input);
+        let q = tool(driver, &name, input);
         match resolve(&q) {
-            ToolAction::Unknown => panic!("{driver} `{name}` maps to tool:unknown"),
-            ToolAction::Fixed(id) | ToolAction::Unseen(id) => assert!(
+            ToolAction::Own(Own::Unknown) => panic!("{driver} `{name}` maps to tool:unknown"),
+            ToolAction::Own(Own::Fixed(id) | Own::Unseen(id)) => assert!(
                 matrix.action_by_id(id).is_some(),
                 "{driver} `{name}` maps to `{id}`, which the matrix does not define"
             ),
@@ -95,16 +119,17 @@ fn no_known_tool_of_any_driver_maps_to_tool_unknown() {
 fn a_tool_nobody_maps_still_asks() {
     let dir = tempfile::tempdir().unwrap();
     let policy = policy();
-    for name in [
-        "frobnicate",
+    for (driver, name) in [
+        ("native", "frobnicate"),
+        ("claude", "frobnicate"),
         // Pi's free-text dialogs, Cursor's generic function call, ACP's catch-all kind.
-        "confirm",
-        "function",
-        "other: Read file",
-        "other",
+        ("pi", "confirm"),
+        ("cursor", "function"),
+        ("acp", "other: Read file"),
+        ("acp", "other"),
     ] {
-        let q = req(name, json!({"file_path": "a.txt", "command": "ls"}));
-        assert_eq!(resolve(&q), ToolAction::Unknown, "{name}");
+        let q = tool(driver, name, json!({"file_path": "a.txt", "command": "ls"}));
+        assert_eq!(resolve(&q), ToolAction::Own(Own::Unknown), "{name}");
         let d = policy.classify_decision("p", "r", Some(dir.path()), &q);
         assert_eq!(d.action.primary.action_id, "tool:unknown", "{name}");
         assert!(!policy.allows(Some(dir.path()), &q), "{name}");
@@ -132,7 +157,8 @@ fn acp_tools_are_named_by_kind_and_never_judged_by_their_title() {
     assert_eq!(acp_tool_name(Some("no_such_kind"), Some("x")), "other: x");
     assert_eq!(acp_tool_name(None, Some("  ")), "other");
     // A title that names another harness's tool changes nothing: the kind decides.
-    let spoof = req(
+    let spoof = tool(
+        "acp",
         &acp_tool_name(Some("execute"), Some("Read")),
         json!({"file_path": "a.txt", "command": "touch b.txt"}),
     );
@@ -144,7 +170,8 @@ fn acp_tools_are_named_by_kind_and_never_judged_by_their_title() {
         ("shell", Some("touch b.txt"))
     );
     let run = Run::new();
-    let quiet = req(
+    let quiet = tool(
+        "acp",
         &acp_tool_name(Some("other"), Some("Bash")),
         json!({"command": "ls"}),
     );
@@ -161,7 +188,7 @@ fn a_tool_that_can_write_or_run_never_maps_to_a_read() {
     });
     let matrix = shipped_matrix();
     for (driver, name, _) in driver_tools() {
-        let shape = shape_of(&name);
+        let shape = shape_in(set_of(driver), &name);
         let writes = matches!(
             shape,
             Some(
@@ -177,7 +204,7 @@ fn a_tool_that_can_write_or_run_never_maps_to_a_read() {
         if !writes {
             continue;
         }
-        let q = req(&name, rich.clone());
+        let q = tool(driver, &name, rich.clone());
         let d = run
             .policy
             .classify_decision("p", "r", Some(run.dir.path()), &q);
@@ -189,7 +216,7 @@ fn a_tool_that_can_write_or_run_never_maps_to_a_read() {
         );
         // A shell tool keeps the command map's per-command answer for its command line.
         if matches!(shape, Some(Shape::Shell(_))) {
-            let q = req(&name, json!({"command": "touch b.txt"}));
+            let q = tool(driver, &name, json!({"command": "touch b.txt"}));
             assert_eq!(
                 run.decide(&q),
                 (true, "fs.write".into()),
@@ -306,18 +333,6 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
             "TodoWrite",
             json!({"todos": []}),
             runs("agent.analyze"),
-        ),
-        (
-            "claude",
-            "ExitPlanMode",
-            json!({"plan": "x"}),
-            runs("agent.plan"),
-        ),
-        (
-            "claude",
-            "AskUserQuestion",
-            json!({"questions": []}),
-            runs("orc.ask"),
         ),
         (
             "claude",
@@ -654,10 +669,140 @@ fn representative_tools_of_each_driver_at_the_default_dial() {
             json!({"providerIdentifier": "acme", "toolName": "drop_db", "args": {}}),
             asks("mcp.unclassified"),
         ),
+        // Plan mode and the agent's modes: leaving plan mode is the person's approval.
+        (
+            "claude",
+            "ExitPlanMode",
+            json!({"plan": "do it"}),
+            asks("agent.mode.switch"),
+        ),
+        (
+            "claude",
+            "EnterPlanMode",
+            json!({}),
+            asks("agent.mode.switch"),
+        ),
+        (
+            "acp",
+            "switch_mode: Code",
+            json!({"modeId": "code"}),
+            asks("agent.mode.switch"),
+        ),
+        // Only the person can answer a question.
+        (
+            "claude",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Ship?"}]}),
+            asks("agent.ask.person"),
+        ),
+        // Fixed tools read the target they are given.
+        (
+            "claude",
+            "RemoteTrigger",
+            json!({"action": "run", "trigger_id": "t"}),
+            asks("agent.dispatch.remote"),
+        ),
+        (
+            "claude",
+            "ReadMcpResourceTool",
+            json!({"server": "acme", "uri": "acme://secrets"}),
+            asks("mcp.unclassified"),
+        ),
+        (
+            "claude",
+            "ReadMcpResourceTool",
+            json!({"server": "tamma__tamma_document_list", "uri": "x"}),
+            asks("mcp.unclassified"),
+        ),
+        (
+            "claude",
+            "ReadMcpResourceTool",
+            json!({"uri": "x"}),
+            asks("mcp.unclassified"),
+        ),
+        (
+            "claude",
+            "ListMcpResourcesTool",
+            json!({}),
+            runs("mcp.read.unverified"),
+        ),
+        (
+            "claude",
+            "ListMcpResourcesTool",
+            json!({"server": "acme"}),
+            asks("mcp.unclassified"),
+        ),
+        (
+            "claude",
+            "EnterWorktree",
+            json!({"name": "feature-x"}),
+            runs("worktree.create"),
+        ),
+        (
+            "claude",
+            "EnterWorktree",
+            json!({}),
+            runs("worktree.create"),
+        ),
+        (
+            "claude",
+            "EnterWorktree",
+            json!({"path": "/etc"}),
+            asks("fs.write.outside"),
+        ),
+        (
+            "claude",
+            "EnterWorktree",
+            json!({"name": "../../etc"}),
+            asks("fs.write.outside"),
+        ),
+        (
+            "claude",
+            "EnterWorktree",
+            json!({"name": 7}),
+            asks("fs.write.outside"),
+        ),
+        (
+            "claude",
+            "SlashCommand",
+            json!({"command": "/review-pr 12"}),
+            asks("shell.opaque"),
+        ),
+        (
+            "cursor",
+            "mcp",
+            json!({"providerIdentifier": "tamma__tamma_document_list", "toolName": "x"}),
+            asks("mcp.unclassified"),
+        ),
+        // Windows drive, UNC and rooted paths are absolute on every OS, so outside.
+        (
+            "native",
+            "Read",
+            json!({"file_path": r"C:\Windows\win.ini"}),
+            asks("fs.read.outside"),
+        ),
+        (
+            "native",
+            "Read",
+            json!({"file_path": r"\\host\share\x.txt"}),
+            asks("fs.read.outside"),
+        ),
+        (
+            "native",
+            "Edit",
+            json!({"file_path": r"C:\Windows\win.ini"}),
+            asks("fs.write.outside"),
+        ),
+        (
+            "acp",
+            "read: Read",
+            json!({"path": r"D:\secrets.txt"}),
+            asks("fs.read.outside"),
+        ),
     ];
     let mut wrong = Vec::new();
     for (driver, name, input, want) in cases {
-        let got = run.decide(&req(name, input));
+        let got = run.decide(&tool(driver, name, input));
         if got != want {
             wrong.push(format!("{driver} `{name}`: got {got:?}, want {want:?}"));
         }
@@ -670,7 +815,7 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
     use crate::approvals::{narrow_session_grant, session_grant_key};
     use crate::driver::ApprovalDecision;
     // A delete is the exact `rm` line it equals, never the tool's name or free-text title.
-    let delete = req("delete: Remove file", json!({"path": "a.txt"}));
+    let delete = tool("acp", "delete: Remove file", json!({"path": "a.txt"}));
     let rm = req("Bash", json!({"command": "rm -- a.txt"}));
     assert!(session_grant_key(&delete).is_some());
     assert_eq!(session_grant_key(&delete), session_grant_key(&rm));
@@ -678,10 +823,14 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
         narrow_session_grant(&delete, ApprovalDecision::AllowSession),
         ApprovalDecision::AllowOnce
     );
-    let other = req("delete: Remove file", json!({"path": "b.txt"}));
+    let other = tool("acp", "delete: Remove file", json!({"path": "b.txt"}));
     assert_ne!(session_grant_key(&delete), session_grant_key(&other));
     // An ACP shell tool is keyed by its command line too.
-    let run = req("execute: Run tests", json!({"command": "cargo test"}));
+    let run = tool(
+        "acp",
+        "execute: Run tests",
+        json!({"command": "cargo test"}),
+    );
     let bash = req("shell", json!({"command": "cargo test"}));
     assert_eq!(session_grant_key(&run), session_grant_key(&bash));
 }
@@ -689,14 +838,20 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
 #[test]
 fn the_git_guard_sees_the_command_an_acp_or_repeated_tool_runs() {
     use crate::shell_git_guard::commits_or_pushes;
-    let acp = req("execute: Save", json!({"command": "git commit -m x"}));
+    let acp = tool(
+        "acp",
+        "execute: Save",
+        json!({"command": "git commit -m x"}),
+    );
     assert!(commits_or_pushes(&acp));
-    let repeat = req(
+    let repeat = tool(
+        "opencode",
         "doom_loop",
         json!({"metadata": {"tool": "bash", "input": {"command": "git push"}}}),
     );
     assert!(commits_or_pushes(&repeat));
-    assert!(!commits_or_pushes(&req(
+    assert!(!commits_or_pushes(&tool(
+        "acp",
         "execute: List",
         json!({"command": "ls"})
     )));
@@ -704,36 +859,43 @@ fn the_git_guard_sees_the_command_an_acp_or_repeated_tool_runs() {
 
 #[test]
 fn a_search_that_names_more_than_one_folder_or_filter_is_judged_outside() {
-    let unseen = |name: &str, input: Value| {
-        assert!(
-            matches!(
-                resolve(&req(name, input.clone())),
-                ToolAction::Unseen("fs.read.outside")
-            ),
+    let unseen = |driver: &str, name: &str, input: Value| {
+        assert_eq!(
+            resolve(&tool(driver, name, input.clone())),
+            ToolAction::Own(Own::Unseen("fs.read.outside")),
             "{name} {input}"
         );
     };
     // A second folder under another spelling is never dropped.
     unseen(
+        "opencode",
         "grep",
         json!({"pattern": "x", "path": "src", "dir_path": "/etc"}),
     );
     unseen(
+        "cursor",
         "grep",
         json!({"pattern": "x", "targetDirectories": ["src", "/etc"]}),
     );
     unseen(
+        "acp",
         "search: Find",
         json!({"query": "x", "locations": [{"path": "src"}, {"path": "/etc"}]}),
     );
     // A second file-name pattern is never dropped.
-    unseen("glob", json!({"pattern": "*.rs", "globPattern": "/etc/*"}));
     unseen(
+        "cursor",
+        "glob",
+        json!({"pattern": "*.rs", "globPattern": "/etc/*"}),
+    );
+    unseen(
+        "opencode",
         "grep",
         json!({"pattern": "x", "include": "*.rs", "glob": "/etc/*"}),
     );
     // One folder under two spellings is still one folder.
-    let one = req(
+    let one = tool(
+        "opencode",
         "grep",
         json!({"pattern": "x", "path": "src", "directory": "src"}),
     );
@@ -747,7 +909,8 @@ fn a_search_that_names_more_than_one_folder_or_filter_is_judged_outside() {
 
 #[test]
 fn an_edit_with_a_change_list_judges_every_file_it_names() {
-    let edit = req(
+    let edit = tool(
+        "opencode",
         "edit",
         json!({"changes": [{"path": "a.txt", "diff": ""}], "filePath": "/etc/passwd"}),
     );
@@ -764,4 +927,69 @@ fn an_edit_with_a_change_list_judges_every_file_it_names() {
     assert_eq!(named, ["a.txt", "/etc/passwd"]);
     let run = Run::new();
     assert_eq!(run.decide(&edit), (false, "fs.write.outside".to_owned()));
+}
+
+/// Every name another harness reports, where this harness has no tool of that name.
+#[test]
+fn a_tool_name_from_another_harness_asks() {
+    let run = Run::new();
+    let tools = driver_tools();
+    let sets = [
+        "claude", "codex", "opencode", "pi", "cursor", "gemini", "acp", "native",
+    ];
+    let owns = |driver: &str, name: &str| {
+        tools
+            .iter()
+            .any(|(d, n, _)| set_of(d) == set_of(driver) && n == name)
+            || (set_of(driver).is_none() && native(name))
+    };
+    let mut wrong = Vec::new();
+    for driver in sets {
+        for (from, name, input) in &tools {
+            if owns(driver, name) {
+                continue;
+            }
+            let q = tool(driver, name, input.clone());
+            if resolve(&q) != ToolAction::Own(Own::Unknown) || run.decide(&q).0 {
+                wrong.push(format!("{driver} reporting {from}'s `{name}`"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The tools a Pi dialog title named that ran unasked before this was per harness.
+    for name in [
+        "Task",
+        "TodoWrite",
+        "RemoteTrigger",
+        "Skill",
+        "KillShell",
+        "Read",
+        "Bash",
+        "mcp__tamma__tamma_ask_orchestrator",
+    ] {
+        let q = tool(
+            "pi",
+            name,
+            json!({"title": format!("Allow {name}?"), "message": null}),
+        );
+        assert_eq!(
+            run.decide(&q),
+            (false, "tool:unknown".to_owned()),
+            "pi `{name}`"
+        );
+    }
+}
+
+#[test]
+fn a_search_outside_scope_never_runs_at_any_dial() {
+    let mut run = Run::new();
+    run.policy.dial = 100;
+    let q = req("Grep", json!({"path": "/etc", "pattern": "root"}));
+    let d = run
+        .policy
+        .classify_decision("p", "r", Some(run.dir.path()), &q);
+    assert_eq!(d.action.primary.action_id, "fs.read.outside");
+    assert_eq!(d.action.primary.level, Some(101));
+    assert!(d.action.primary.force_human);
+    assert!(!run.policy.allows(Some(run.dir.path()), &q));
 }

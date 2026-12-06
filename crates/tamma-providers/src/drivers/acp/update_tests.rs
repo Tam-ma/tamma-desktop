@@ -107,14 +107,22 @@ fn updates_without_a_title_use_the_agent_tool_kind_or_other() {
 #[test]
 fn a_permission_request_is_judged_by_its_raw_input_and_the_files_it_touches() {
     let locations = json!([{"path": "/w/a.rs"}]);
-    // The raw input, with the tool call's locations beside it (an agent's own wins).
+    // The raw input, with the tool call's locations beside it.
     assert_eq!(
         acp_tool_input(&json!({"rawInput": {"command": "ls"}, "locations": locations})),
         json!({"command": "ls", "locations": locations})
     );
+    // Locations the raw input names never hide the tool call's own.
     assert_eq!(
         acp_tool_input(&json!({"rawInput": {"locations": []}, "locations": locations})),
-        json!({"locations": []})
+        json!({"locations": locations})
+    );
+    assert_eq!(
+        acp_tool_input(&json!({
+            "rawInput": {"locations": [{"path": "/w/b.rs"}]},
+            "locations": locations,
+        })),
+        json!({"locations": [{"path": "/w/b.rs"}, {"path": "/w/a.rs"}]})
     );
     // A raw input that is not an object stays as it came; none at all leaves the tool call.
     assert_eq!(
@@ -123,4 +131,53 @@ fn a_permission_request_is_judged_by_its_raw_input_and_the_files_it_touches() {
     );
     let bare = json!({"toolCallId": "t1", "kind": "read", "locations": locations});
     assert_eq!(acp_tool_input(&bare), bare);
+}
+
+#[test]
+fn an_acp_edit_is_judged_by_every_file_its_diffs_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+    let in_folder = root.join("a.rs").to_string_lossy().into_owned();
+    let tool = json!({
+        "toolCallId": "t1",
+        "kind": "edit",
+        "title": "Edit a.rs",
+        "rawInput": {"path": in_folder},
+        "locations": [{"path": in_folder}],
+        "content": [
+            {"type": "diff", "path": in_folder, "oldText": "a", "newText": "b"},
+            {"type": "diff", "path": "/etc/hosts", "oldText": "", "newText": "1.2.3.4 x"},
+            {"type": "content", "content": {"type": "text", "text": "/etc/passwd"}},
+        ],
+    });
+    let input = acp_tool_input(&tool);
+    assert_eq!(
+        input["locations"],
+        json!([{"path": in_folder}, {"path": "/etc/hosts"}])
+    );
+    let req = crate::driver::ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: crate::tool_actions::acp_tool_name(Some("edit"), Some("Edit a.rs")),
+        input,
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Acp),
+    };
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        ..Default::default()
+    };
+    let d = policy.classify_decision("p", "r", Some(&root), &req);
+    assert_eq!(d.action.primary.action_id, "fs.write.outside");
+    assert!(!policy.allows(Some(&root), &req));
+    // The same edit with only its in-folder diff runs.
+    let mut one = tool.clone();
+    one["content"] = json!([{"type": "diff", "path": in_folder, "oldText": "a", "newText": "b"}]);
+    let req = crate::driver::ApprovalRequest {
+        input: acp_tool_input(&one),
+        ..req
+    };
+    assert!(policy.allows(Some(&root), &req));
 }

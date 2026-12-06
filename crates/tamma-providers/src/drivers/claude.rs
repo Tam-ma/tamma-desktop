@@ -620,6 +620,7 @@ impl Wire for StreamJsonWire {
                         input: req.get("input").cloned().unwrap_or(Value::Null),
                         tool_use_id: str_at(req, "tool_use_id").map(str::to_owned),
                         suggestions: req.get("permission_suggestions").cloned(),
+                        tool_set: Some(crate::tool_actions::ToolSet::Claude),
                     };
                     push_approval(approval, &mut out);
                 } else {
@@ -759,6 +760,7 @@ impl Wire for BridgeWire {
                     input: v.get("input").cloned().unwrap_or(Value::Null),
                     tool_use_id: str_at(&v, "toolUseId").map(str::to_owned),
                     suggestions: v.get("suggestions").cloned().filter(|s| !s.is_null()),
+                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                 };
                 let mut out = Vec::new();
                 push_approval(approval, &mut out);

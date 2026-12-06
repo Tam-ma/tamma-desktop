@@ -235,6 +235,18 @@
       "locked": false
     },
     {
+      "about": "The agent enters or leaves plan mode, or switches to another of its modes.",
+      "id": "agent.mode.switch",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "The agent asks the person a question and waits for the answer.",
+      "id": "agent.ask.person",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Stash or pop local changes.",
       "id": "git.stash",
       "level": 25,

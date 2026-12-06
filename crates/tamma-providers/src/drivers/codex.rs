@@ -1742,6 +1742,7 @@ impl CodexDriver {
                     input,
                     tool_use_id: str_at(params, "itemId").map(str::to_owned),
                     suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                 };
                 crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink

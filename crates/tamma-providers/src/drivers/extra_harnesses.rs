@@ -562,6 +562,7 @@ impl Codec for OpenCodeCodec {
                     }),
                     tool_use_id: s_at(p, "/tool/callID").map(str::to_owned),
                     suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
                 };
                 crate::tool_actions::log_if_unknown("opencode", &req);
                 out.push(Inbound::Approval(req));
@@ -765,6 +766,7 @@ impl Codec for PiCodec {
                         input: json!({"title": title, "message": v.get("message")}),
                         tool_use_id: None,
                         suggestions: None,
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
                     };
                     crate::tool_actions::log_if_unknown("pi", &req);
                     out.push(Inbound::Approval(req));
@@ -1830,6 +1832,7 @@ mod tests {
             input: Value::Null,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         for d in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
             assert_eq!(c.approval_frame(&req, &d).unwrap()["reply"], "once");
