@@ -116,7 +116,7 @@ operators (`|`, `&&`, `;`, redirections such as `2>`); option names (`--force`, 
 variable names. Every other word, an option's value, an env value, a quoted string, and a
 heredoc's body become `<arg>`. An option that takes a value in the same word (`--password=x`,
 `-px`, `-uroot`) keeps only its name (`--password=<arg>`, `-p<arg>`). So
-`curl -u user:pw https://h/x?token=1` is `curl -u <arg> <arg>`, `python -c "…"` is
+curl with a user and password after `-u` and a URL with a query is `curl -u <arg> <arg>`, `python -c "…"` is
 `python -c <arg>`, and `git commit -m "…"` is `git commit -m <arg>`.
 
 `COMPLETED` carries `status` (`ok`, `error`, `denied`, or `cut_off` when the turn ended first),
