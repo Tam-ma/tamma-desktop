@@ -1200,11 +1200,15 @@ fn the_asked_items_carry_the_exact_strings_the_person_gave() {
     assert_eq!(item.source, "clarify");
     assert!(item.quote.contains("show it like '€50.00 → $54.25'"));
     // The rate the person gave in the API, and nothing from "the group's currency": an
-    // apostrophe is not a quote. Quoted words, and a quoted sentence, are not exact strings.
+    // apostrophe is not a quote. Quoted words are not exact strings; a quoted sentence with
+    // numbers in it is, as written (the user's report of the tip).
     let all: Vec<&String> = l.items.iter().flat_map(|i| &i.exact).collect();
     assert!(all.iter().any(|e| *e == "\"1.085\""), "{all:?}");
     assert!(all.iter().all(|e| !e.starts_with("s currency")), "{all:?}");
-    assert!(all.iter().all(|e| !e.starts_with("We split")), "{all:?}");
+    assert!(
+        all.iter().any(|e| e.starts_with("We split a $0.05 tip")),
+        "{all:?}"
+    );
     assert!(asked::exact_strings("ask: \"this one\" or \"this and following\"").is_empty());
 }
 

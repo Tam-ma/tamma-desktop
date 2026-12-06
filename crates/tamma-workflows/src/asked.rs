@@ -163,8 +163,8 @@ impl Item {
     }
 
     /// For the completion check: the item's exact strings, to compare character for
-    /// character, and any quoted text Tamma does not check that way (see [`is_quote`]).
-    /// Empty when it has neither.
+    /// character, and any quoted text too long for Tamma to check that way (see
+    /// [`is_quote`]). Empty when it has neither.
     pub fn exact_note(&self) -> String {
         let mut note = String::new();
         if !self.exact.is_empty() {
@@ -181,7 +181,7 @@ impl Item {
                 .map(|e| format!("\"{}\"", clip(e, 80)))
                 .collect();
             note.push_str(&format!(
-                " Quoted text Tamma does not check character for character (a quoted sentence, or over {EXACT_MAX} characters): {}.",
+                " Quoted text over {EXACT_MAX} characters, which Tamma does not check character for character: {}.",
                 list.join(", ")
             ));
         }
@@ -261,7 +261,7 @@ impl Ledger {
             String::new()
         } else {
             format!(
-                "\nQuoted text not checked character for character (a quoted sentence, or over {EXACT_MAX} characters; write it as quoted all the same):\n{}",
+                "\nQuoted text over {EXACT_MAX} characters, not checked character for character (write it as quoted all the same):\n{}",
                 long.join("\n")
             )
         };
@@ -285,9 +285,11 @@ impl Ledger {
 
 /// Builds the asked items from the person's messages and answers. A message's items are its
 /// list items and the sentences of its prose, in the order written; an answer's are its
-/// sentences, less the clauses that leave the decision open. Headings, lead-ins
-/// ("Constraints:"), fenced blocks and real questions are not items; a request in the form of
-/// a question ("Can you …?") is. The same words always give the same items with the same ids.
+/// sentences. A clause that leaves the decision open ("no preference on the rest") is left
+/// out, not the sentence it is in. Headings, lead-ins ("Constraints:"), fenced blocks and real
+/// questions are not items; a request in the form of a question ("Can you …?") is. A quote
+/// is never split, across a sentence end or a line break. The same words always give the
+/// same items with the same ids.
 pub fn build(sources: &[Source]) -> Ledger {
     let mut ledger = Ledger::default();
     for s in sources {
@@ -320,7 +322,7 @@ fn push_item(
     role: Role,
 ) -> Option<String> {
     let key = normal(&quote);
-    if key.is_empty() || ledger.items.iter().any(|i| normal(&i.quote) == key) {
+    if ledger.items.iter().any(|i| normal(&i.quote) == key) {
         return None;
     }
     let id = next_id(ledger);
@@ -385,50 +387,133 @@ fn is_question(unit: &str) -> bool {
     unit.trim_end_matches(['*', '_', ' ']).ends_with('?') && !request
 }
 
-/// A message's items: each list item whole, and each sentence of its prose, in the order
-/// written. Headings, a lead-in line that ends in a colon ("Constraints:"), fenced blocks
-/// (a pasted log) and questions are not items.
-fn message_units(text: &str) -> Vec<String> {
+/// Scans `chars` for quotes ('…', "…", `…`, “…”, ‘…’; an apostrophe inside a word is not
+/// one), leaving out the openers at `skip`: whether each character is inside a quote (the
+/// marks count as inside), and the opener of a quote still open at the end.
+fn scan_quotes(chars: &[char], skip: &BTreeSet<usize>) -> (Vec<bool>, Option<usize>) {
+    let mut inside = Vec::with_capacity(chars.len());
+    let mut open: Option<(usize, char)> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+        let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        match open {
+            Some((_, close)) => {
+                if c == close && (close != '\'' || !next_word) {
+                    open = None;
+                }
+                inside.push(true);
+            }
+            None => {
+                let opens = match c {
+                    '"' | '`' => Some(c),
+                    '“' => Some('”'),
+                    '‘' => Some('’'),
+                    '\'' if !prev_word => Some('\''),
+                    _ => None,
+                };
+                match opens.filter(|_| !skip.contains(&i)) {
+                    Some(close) => {
+                        open = Some((i, close));
+                        inside.push(true);
+                    }
+                    None => inside.push(false),
+                }
+            }
+        }
+    }
+    (inside, open.map(|(at, _)| at))
+}
+
+/// Whether each character of `chars` is inside a quote. A mark that opens no closed quote
+/// (an apostrophe that starts a word) is not a quote.
+fn in_quotes(chars: &[char]) -> Vec<bool> {
+    let mut skip = BTreeSet::new();
+    loop {
+        match scan_quotes(chars, &skip) {
+            (inside, None) => return inside,
+            (_, Some(at)) => {
+                skip.insert(at);
+            }
+        }
+    }
+}
+
+/// The lines of `text` that can hold an ask, each with whether it is a list item. Headings,
+/// lead-ins (a line that ends in a colon, "Constraints:") and fenced blocks are left out. A
+/// line that ends inside a quote goes on with the next line, joined by the line break
+/// ("…'€50.00 →" then "$54.25' …").
+fn ask_lines(text: &str) -> Vec<(bool, String)> {
+    let fence = |t: &str| t.starts_with("```") || t.starts_with("~~~");
     let mut out = Vec::new();
     let mut fenced = false;
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         let t = line.trim();
-        if t.starts_with("```") || t.starts_with("~~~") {
+        if fence(t) {
             fenced = !fenced;
             continue;
         }
         if fenced || t.is_empty() || t.starts_with('#') {
             continue;
         }
-        match list_item(t) {
-            Some(item) if !item.is_empty() && !is_question(item) => out.push(item.to_owned()),
-            Some(_) => {}
-            None if t.ends_with(':') => {}
-            None => line_sentences(t, &mut out),
+        let (listed, mut body) = match list_item(t) {
+            Some(item) => (true, item.to_owned()),
+            None => (false, t.to_owned()),
+        };
+        let chars: Vec<char> = body.chars().collect();
+        if scan_quotes(&chars, &BTreeSet::new()).1.is_some() {
+            let next = lines.peek().map(|n| n.trim()).filter(|n| {
+                !n.is_empty() && !fence(n) && !n.starts_with('#') && list_item(n).is_none()
+            });
+            if let Some(next) = next {
+                body.push('\n');
+                body.push_str(next);
+                lines.next();
+            }
+        }
+        if !body.is_empty() && (listed || !body.ends_with(':')) {
+            out.push((listed, body));
         }
     }
     out
 }
 
-/// The sentences of `text` (headings and questions left out; a list item's sentences too).
+/// A message's items: each list item whole, and each sentence of its prose, in the order
+/// written (see [`ask_lines`]); questions, and clauses that leave things open, left out.
+fn message_units(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (listed, body) in ask_lines(text) {
+        if listed {
+            if !is_question(&body) {
+                out.extend(undeferred(&body));
+            }
+        } else {
+            let mut found = Vec::new();
+            line_sentences(&body, &mut found);
+            out.extend(found.iter().filter_map(|u| undeferred(u)));
+        }
+    }
+    out
+}
+
+/// The sentences of `text` (see [`ask_lines`]; a list item's sentences too), questions left
+/// out.
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        line_sentences(list_item(line).unwrap_or(line), &mut out);
+    for (_, body) in ask_lines(text) {
+        line_sentences(&body, &mut out);
     }
     out
 }
 
-/// The sentences of one line, added to `out`.
+/// The sentences of one line, added to `out`. A sentence never ends inside a quote.
 fn line_sentences(line: &str, out: &mut Vec<String>) {
     let chars: Vec<char> = line.chars().collect();
+    let inside = in_quotes(&chars);
     let mut start = 0;
     for i in 0..chars.len() {
-        let ends = matches!(chars[i], '.' | '!' | '?')
+        let ends = !inside[i]
+            && matches!(chars[i], '.' | '!' | '?')
             && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
             && chars[i + 1..]
                 .iter()
@@ -456,33 +541,35 @@ fn push_sentence(out: &mut Vec<String>, chars: &[char]) {
 /// the separator before it (`None` for the first).
 fn clauses(sentence: &str) -> Vec<(Option<char>, String)> {
     let chars: Vec<char> = sentence.chars().collect();
+    let inside = in_quotes(&chars);
     let mut out = Vec::new();
     let mut sep = None;
     let mut current = String::new();
-    let mut quote: Option<char> = None;
     for (i, &c) in chars.iter().enumerate() {
-        let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
-        let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
-        match quote {
-            Some(close) if c == close && (close != '\'' || !next_word) => quote = None,
-            Some(_) => {}
-            None => match c {
-                '"' | '`' => quote = Some(c),
-                '“' => quote = Some('”'),
-                '‘' => quote = Some('’'),
-                '\'' if !prev_word => quote = Some('\''),
-                ',' | ';' => {
-                    out.push((sep, std::mem::take(&mut current)));
-                    sep = Some(c);
-                    continue;
-                }
-                _ => {}
-            },
+        if !inside[i] && matches!(c, ',' | ';') {
+            out.push((sep, std::mem::take(&mut current)));
+            sep = Some(c);
+            continue;
         }
         current.push(c);
     }
     out.push((sep, current));
     out
+}
+
+/// Clauses joined again as written, each but the first after its separator.
+fn join_clauses(parts: &[&(Option<char>, String)]) -> String {
+    let mut out = String::new();
+    for (sep, clause) in parts {
+        match sep.filter(|_| !out.is_empty()) {
+            Some(sep) => {
+                out.push(sep);
+                out.push_str(clause);
+            }
+            None => out.push_str(clause.trim_start()),
+        }
+    }
+    out.trim_end_matches([',', ';', ' ']).trim().to_owned()
 }
 
 /// The sentence less its clauses that leave the decision open ("no preference on the rest");
@@ -493,16 +580,7 @@ fn undeferred(sentence: &str) -> Option<String> {
     if kept.len() == parts.len() {
         return Some(sentence.to_owned());
     }
-    let mut out = String::new();
-    for (sep, clause) in kept {
-        if let Some(sep) = sep.filter(|_| !out.is_empty()) {
-            out.push(sep);
-            out.push_str(clause);
-        } else {
-            out.push_str(clause.trim_start());
-        }
-    }
-    let out = out.trim_end_matches([',', ';', ' ']).trim().to_owned();
+    let out = join_clauses(&kept);
     out.chars().any(char::is_alphanumeric).then_some(out)
 }
 
@@ -528,44 +606,93 @@ fn defers(sentence: &str) -> bool {
     DEFERS.iter().any(|d| s.contains(d))
 }
 
-/// The items of a reply on a card: every sentence (less the clauses that leave things open,
-/// and a bare "OK" or "Thanks"), each with what it does: asks for something, says something
-/// is not wanted, or remarks on the document ("split task 3").
-fn reply_units(text: &str) -> Vec<(String, Role)> {
+/// A clause that only acknowledges ("OK", "thanks a lot", "looks good").
+fn is_ack(clause: &str) -> bool {
     const ACKS: &[&str] = &[
         "ok",
         "okay",
+        "ok thanks",
         "thanks",
+        "thanks a lot",
+        "many thanks",
         "thank you",
+        "thank you very much",
+        "thanks again",
+        "cheers",
         "yes",
         "yes please",
         "no",
         "sure",
         "great",
+        "good",
+        "fine",
+        "nice",
+        "cool",
         "perfect",
+        "all good",
         "looks good",
         "sounds good",
         "lgtm",
         "approved",
         "go ahead",
     ];
-    sentences(text)
-        .iter()
-        .filter_map(|u| undeferred(u))
-        .filter(|u| {
-            let words = u
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-                .join(" ");
-            !ACKS.contains(&words.as_str())
-        })
-        .map(|u| {
-            let role = role(&u);
-            (u, role)
-        })
-        .collect()
+    let words = clause
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    words.is_empty() || ACKS.contains(&words.as_str())
+}
+
+/// The items of a reply on a card: every sentence (less the clauses that leave things open,
+/// and a sentence that only says "OK" or "Thanks"), each with what it does: asks for
+/// something, says something is not wanted, or remarks on the document ("split task 3"). The
+/// role is decided clause by clause: "We don't need the PDF export, but please add CSV
+/// export." is a "not wanted" and an ask, each its own item. A clause too short to say
+/// anything on its own ("as discussed", "thanks") goes with the one before it.
+fn reply_units(text: &str) -> Vec<(String, Role)> {
+    let mut out = Vec::new();
+    for sentence in sentences(text) {
+        let Some(sentence) = undeferred(&sentence) else {
+            continue;
+        };
+        let parts = clauses(&sentence);
+        if parts.iter().all(|(_, c)| is_ack(c)) {
+            continue;
+        }
+        let own: Vec<Option<Role>> = parts
+            .iter()
+            .map(|(_, c)| (!is_ack(c) && terms(c).len() >= 2).then(|| role(c)))
+            .collect();
+        let mut last = own
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or_else(|| role(&sentence));
+        let roles: Vec<Role> = own
+            .into_iter()
+            .map(|r| {
+                last = r.unwrap_or(last);
+                last
+            })
+            .collect();
+        if roles.iter().all(|r| *r == roles[0]) {
+            out.push((sentence, roles[0]));
+            continue;
+        }
+        let mut i = 0;
+        while i < parts.len() {
+            let j = (i..parts.len())
+                .find(|&j| roles[j] != roles[i])
+                .unwrap_or(parts.len());
+            let run: Vec<&(Option<char>, String)> = parts[i..j].iter().collect();
+            out.push((join_clauses(&run), roles[i]));
+            i = j;
+        }
+    }
+    out
 }
 
 /// Words that say the person does not want something, after a negation ("we don't need").
@@ -607,7 +734,7 @@ const NOT_WANTED: &[&str] = &[
     "leave out",
 ];
 
-/// What a sentence of a reply does: remarks on a document when it names a part of one
+/// What a clause of a reply does: remarks on a document when it names a part of one
 /// ("task 3", "TC-2") or edits one (split, rename, reorder); says something is not wanted
 /// ("not in scope", "we don't need …", "don't support …"); otherwise asks for it.
 fn role(sentence: &str) -> Role {
@@ -635,12 +762,24 @@ fn role(sentence: &str) -> Role {
         return Role::Remark;
     }
     let spaced = format!(" {} ", words.join(" "));
-    let negated = NEGATIONS.iter().any(|n| {
-        NOT_WANTED_VERBS
+    // "Don't leave out the undo button" keeps it: a negation right before the words that
+    // say "not wanted" turns them round.
+    let turned = |at: usize| {
+        let before = spaced[..at].trim_end();
+        NEGATIONS
             .iter()
-            .any(|v| spaced.contains(&format!(" {n} {v} ")))
-    });
-    if negated || NOT_WANTED.iter().any(|p| lower.contains(p)) {
+            .chain(&["not", "no", "isn't", "aren't", "wasn't"])
+            .any(|n| before.ends_with(&format!(" {n}")))
+    };
+    let found = |phrase: &str| {
+        spaced
+            .match_indices(&format!(" {phrase} "))
+            .any(|(at, _)| !turned(at))
+    };
+    let negated = NEGATIONS
+        .iter()
+        .any(|n| NOT_WANTED_VERBS.iter().any(|v| found(&format!("{n} {v}"))));
+    if negated || NOT_WANTED.iter().any(|p| found(p)) {
         Role::Exclusion
     } else {
         Role::Ask
@@ -1207,7 +1346,12 @@ fn quoted(text: &str) -> Vec<String> {
                     && !c.is_whitespace()
                     && !matches!(c, '-' | '\'' | ',' | '.'))
         });
-        if shaped && inner.chars().count() >= 2 && !inner.contains('\n') && !out.contains(&inner) {
+        // A quote wrapped onto the next line is one quote; one that runs on longer is not.
+        if shaped
+            && inner.chars().count() >= 2
+            && inner.matches('\n').count() <= 1
+            && !out.contains(&inner)
+        {
             out.push(inner);
         }
         i = end + 1;
@@ -1215,18 +1359,13 @@ fn quoted(text: &str) -> Vec<String> {
     out
 }
 
-/// Quoted text that is a quote, not a string to show: over [`EXACT_MAX`] characters, or a
-/// sentence (a capital first, six words or more, a full stop, "!" or "?" last), such as what
-/// a user wrote in a bug report.
+/// Quoted text too long to be a string to show: over [`EXACT_MAX`] characters.
 fn is_quote(q: &str) -> bool {
-    let sentence = q.chars().next().is_some_and(char::is_uppercase)
-        && q.trim_end().ends_with(['.', '!', '?'])
-        && q.split_whitespace().count() >= 6;
-    sentence || q.chars().count() > EXACT_MAX
+    q.chars().count() > EXACT_MAX
 }
 
-/// The exact strings `text` gives (see [`quoted`]), up to [`EXACT_MAX`] characters each and
-/// not a quoted sentence.
+/// The exact strings `text` gives (see [`quoted`]), up to [`EXACT_MAX`] characters each. A
+/// quoted sentence counts ("No rooms free on 25 October. Try another day.").
 pub fn exact_strings(text: &str) -> Vec<String> {
     quoted(text).into_iter().filter(|q| !is_quote(q)).collect()
 }
@@ -1347,7 +1486,11 @@ const RULES_OUT: &[&str] = &[
     "rather than",
 ];
 
-/// Whether `lower` says one of `words` without ruling it out in the same clause.
+/// Whether `lower` says one of `words` without ruling it out. A word that rules out governs
+/// only what comes right after it ("no normalising", "does not normalise", "never
+/// non-breaking", "without any whitespace normalisation"): at most three words before the
+/// mention, in the same clause, after any "but", "if", "and" or "or". "Does not check the
+/// title but normalises …" normalises.
 fn says(lower: &str, words: &[&str]) -> bool {
     words.iter().any(|w| {
         lower.match_indices(w).any(|(at, _)| {
@@ -1357,15 +1500,23 @@ fn says(lower: &str, words: &[&str]) -> bool {
                 .filter_map(|s| before.rfind(s).map(|i| i + s.len()))
                 .max()
                 .unwrap_or(0);
-            let clause = format!(
-                " {} ",
-                before[start..]
-                    .split(|c: char| !c.is_alphanumeric() && c != '\'')
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            !RULES_OUT.iter().any(|r| clause.contains(&format!(" {r} ")))
+            let clause: Vec<&str> = before[start..]
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|t| !t.is_empty())
+                .collect();
+            // What rules out governs only what comes right after it.
+            let from = clause
+                .iter()
+                .rposition(|t| {
+                    matches!(
+                        *t,
+                        "but" | "if" | "and" | "or" | "though" | "although" | "when" | "then"
+                    )
+                })
+                .map_or(0, |i| i + 1)
+                .max(clause.len().saturating_sub(3));
+            let near = format!(" {} ", clause[from..].join(" "));
+            !RULES_OUT.iter().any(|r| near.contains(&format!(" {r} ")))
         })
     })
 }
@@ -1375,9 +1526,10 @@ fn says(lower: &str, words: &[&str]) -> bool {
 pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for item in ledger.live() {
-        for e in &item.exact {
-            if !out.iter().any(|(s, _)| s == e) {
-                out.push((e.clone(), item.id.clone()));
+        // A quote the person wrapped onto the next line reads as one line.
+        for e in item.exact.iter().map(|e| e.replace('\n', " ")) {
+            if !out.iter().any(|(s, _)| *s == e) {
+                out.push((e, item.id.clone()));
             }
         }
     }
@@ -1412,15 +1564,21 @@ pub fn exact_changes(
         .collect();
     for (exact, origin) in given {
         let spaced = exact.contains(' ');
+        // A line about "the arrow" is about a string made of symbols and numbers, not about a
+        // sentence that happens to hold a "$".
+        let letters = exact.chars().filter(|c| c.is_alphabetic()).count();
+        let shown = exact.chars().filter(|c| !c.is_whitespace()).count();
+        let by_name = letters * 2 < shown;
         let about = |line: &str| {
             let lower = line.to_lowercase();
             exact
                 .split_whitespace()
                 .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && line.contains(t))
-                || exact
-                    .chars()
-                    .flat_map(|c| symbol_names(c).iter())
-                    .any(|n| lower.contains(n))
+                || (by_name
+                    && exact
+                        .chars()
+                        .flat_map(|c| symbol_names(c).iter())
+                        .any(|n| lower.contains(n)))
         };
         for line in &lines {
             let lower = line.to_lowercase();
@@ -1493,9 +1651,10 @@ pub fn loose_tests(given: &[(String, String)], diff: &str) -> Vec<(String, Strin
             lines.push(&l[1..]);
         }
     }
+    let helpers = changing_helpers(&lines);
     let changes = |l: &str| {
         let lower = l.to_lowercase();
-        NORMALISERS.iter().any(|n| lower.contains(n))
+        NORMALISERS.iter().any(|n| lower.contains(n)) || helpers.iter().any(|h| calls(l, h))
     };
     let compares = |l: &str| {
         let lower = l.to_lowercase();
@@ -1503,15 +1662,141 @@ pub fn loose_tests(given: &[(String, String)], diff: &str) -> Vec<(String, Strin
     };
     let mut out = Vec::new();
     for (exact, origin) in given {
-        let loose = lines
+        // The names the tests give the string (`const EXPECTED = '€50.00 → $54.25';`).
+        let names: Vec<&str> = lines
             .iter()
-            .find(|l| (l.contains(exact.as_str()) || changed_form(exact, l)) && changes(l));
-        let compared = lines
-            .iter()
-            .any(|l| l.contains(exact.as_str()) && compares(l) && !changes(l));
+            .filter(|l| l.contains(exact.as_str()))
+            .filter_map(|l| bound_name(l))
+            .collect();
+        let holds = |l: &str| l.contains(exact.as_str()) || names.iter().any(|n| mentions(l, n));
+        // The string as a pattern (`/€50\.00\s*→\s*\$54\.25/`) or in another form.
+        let shapes = |l: &str| {
+            let pattern = unescaped(l);
+            pattern.contains(exact.as_str())
+                || changed_form(exact, &pattern)
+                || changed_form(exact, l)
+        };
+        let loose = lines.iter().find(|l| (holds(l) || shapes(l)) && changes(l));
+        let compared = lines.iter().any(|l| holds(l) && compares(l) && !changes(l));
         if let (Some(l), false) = (loose, compared) {
             out.push((exact.clone(), origin.clone(), l.trim().to_owned()));
         }
+    }
+    out
+}
+
+/// Whether `c` can be part of a name in code.
+fn ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Whether `line` names `name` as a whole word.
+fn mentions(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        line[..at].chars().next_back().is_none_or(|c| !ident(c))
+            && line[at + name.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !ident(c))
+    })
+}
+
+/// Whether `line` calls `name` (`clean(…)`, `.clean(…)`).
+fn calls(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        line[..at].chars().next_back().is_none_or(|c| !ident(c))
+            && line[at + name.len()..].trim_start().starts_with('(')
+    })
+}
+
+/// The name a line binds a value to: `const EXPECTED = …`, `let row: &str = …`,
+/// `static ROW: &str = …`, `ROW = …`.
+fn bound_name(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let t = ["export ", "pub "]
+        .iter()
+        .fold(t, |t, p| t.strip_prefix(p).unwrap_or(t));
+    let rest = ["const ", "let ", "var ", "static "]
+        .iter()
+        .find_map(|k| t.strip_prefix(k))
+        .unwrap_or(t);
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    let after = after.trim_start();
+    let after = match after.strip_prefix(':') {
+        Some(typed) => typed.split_once('=').map_or("", |(_, v)| v),
+        None => after
+            .strip_prefix('=')
+            .filter(|v| !v.starts_with(['=', '>']))?,
+    };
+    (!name.is_empty() && !after.is_empty()).then_some(name)
+}
+
+/// The helpers the added test lines define that change a string: a function whose
+/// definition (its line, and its body up to the line that closes it, ten lines at most)
+/// normalises, trims, replaces or folds case (`const clean = (s) => s.replace(/\s+/g, ' ')`,
+/// `function plain(s) { … }`, `fn norm(s: &str)`, `def clean(s):`).
+fn changing_helpers(lines: &[&str]) -> Vec<String> {
+    let defines = |l: &str| -> Option<String> {
+        let t = l.trim_start();
+        let t = ["export ", "pub ", "async "]
+            .iter()
+            .fold(t, |t, p| t.strip_prefix(p).unwrap_or(t));
+        let named = |rest: &str| {
+            let end = rest.find(|c: char| !ident(c)).unwrap_or(rest.len());
+            (end > 0).then(|| rest[..end].to_owned())
+        };
+        if let Some(rest) = ["function ", "fn ", "def "]
+            .iter()
+            .find_map(|k| t.strip_prefix(k))
+        {
+            return named(rest);
+        }
+        let name = bound_name(l)?;
+        let value = l.split_once('=').map(|(_, v)| v.trim_start())?;
+        (value.contains("=>") || value.starts_with("function") || value.starts_with('|'))
+            .then(|| name.to_owned())
+    };
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(name) = defines(l) else {
+            continue;
+        };
+        let mut body = vec![*l];
+        for next in lines.iter().skip(i + 1).take(10) {
+            if defines(next).is_some() {
+                break;
+            }
+            body.push(next);
+            if matches!(next.trim(), "}" | "};" | "});") {
+                break;
+            }
+        }
+        let changes = body.iter().any(|b| {
+            let lower = b.to_lowercase();
+            NORMALISERS.iter().any(|n| lower.contains(n))
+        });
+        if changes {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// A regular expression's text read as the string it matches: its escapes undone, and its
+/// whitespace classes (`\s*`, `\s+`, `\s?`, `\s`) left out.
+fn unescaped(line: &str) -> String {
+    let line = ["\\s*", "\\s+", "\\s?", "\\s"]
+        .iter()
+        .fold(line.to_owned(), |l, w| l.replace(w, ""));
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|n| !n.is_alphanumeric()) {
+            continue;
+        }
+        out.push(c);
     }
     out
 }
@@ -2036,6 +2321,14 @@ mod tests {
         ] {
             assert_eq!(roles(no), one(no, Role::Exclusion));
         }
+        // A clause too short to say anything on its own goes with the one before it.
+        assert_eq!(
+            roles("The PATCH endpoint is not in scope, as discussed."),
+            one(
+                "The PATCH endpoint is not in scope, as discussed.",
+                Role::Exclusion
+            )
+        );
         // A constraint is an ask, though it says "don't".
         assert_eq!(
             roles("Don't change the data file format."),
@@ -2187,6 +2480,12 @@ mod tests {
             "Use the euro sign, your call on the colour; keep the arrow.",
         )]);
         assert_eq!(quotes(&l), ["Use the euro sign; keep the arrow."]);
+        // In a message's list item too.
+        let l = build(&[message(
+            "m1",
+            "- Show it like '€50.00 → $54.25', no preference on the rest.",
+        )]);
+        assert_eq!(quotes(&l), ["Show it like '€50.00 → $54.25'"]);
         // A sentence that only leaves things open is no item.
         assert!(
             build(&[answer("a1", "I don't know; the ticket doesn't say.")])
@@ -2276,6 +2575,10 @@ mod tests {
             assert!(changed(said, true).is_empty(), "{said}");
         }
         for said in [
+            // What rules out governs the words right after it, not what follows "but", or
+            // what comes several words later.
+            "TC-6: not ideal but normalises €50.00 → $54.25 first",
+            "The test is not slow because it normalises €50.00 → $54.25",
             "TC-5: compare €50.00 → $54.25 after normalising whitespace",
             "The row €50.00 → $54.25 uses a non-breaking space each side of the arrow",
         ] {
@@ -2303,15 +2606,34 @@ mod tests {
         assert!(l.items[0]
             .exact_note()
             .contains("does not check character for character"));
-        // A quoted sentence (what a user wrote) is a quote, named the same way.
+        // A quoted sentence is still a string the person gave, as written.
         let l = build(&[message(
             "m1",
             "A user wrote: \"We split a $0.05 tip and each of us paid 2 cents.\"",
         )]);
-        assert!(l.items[0].exact.is_empty());
         assert_eq!(
-            unchecked_quotes(&l.items[0].quote),
+            l.items[0].exact,
             ["We split a $0.05 tip and each of us paid 2 cents."]
+        );
+        assert!(unchecked_quotes(&l.items[0].quote).is_empty());
+    }
+
+    /// A quote the person wrapped onto the next line is one string, read as one line: a
+    /// document that writes it on one line writes it as given.
+    #[test]
+    fn a_wrapped_quote_is_one_string_on_one_line() {
+        let l = build(&[message(
+            "m1",
+            "Show the total like '€50.00 →\n$54.25' on the page.",
+        )]);
+        assert_eq!(l.items.len(), 1);
+        assert_eq!(l.items[0].exact, ["€50.00 →\n$54.25"]);
+        let given = exact_given(&l, None);
+        assert_eq!(given, [("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())]);
+        assert!(exact_changes(&given, "The total reads €50.00 → $54.25.", false).is_empty());
+        assert_eq!(
+            exact_changes(&given, "The total reads €50.00 -> $54.25.", false).len(),
+            1
         );
     }
 
@@ -2333,6 +2655,68 @@ mod tests {
     fn diff(path: &str, lines: &[&str]) -> String {
         let added: String = lines.iter().map(|l| format!("+{l}\n")).collect();
         format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{added}")
+    }
+
+    /// The names a test gives a value, and the helpers it defines, in the languages tests
+    /// are written in.
+    #[test]
+    fn names_and_helpers_are_read_in_each_language() {
+        for (line, name) in [
+            ("const ROW: &str = \"x\";", Some("ROW")),
+            ("export const EXPECTED = 'x';", Some("EXPECTED")),
+            ("let mut row = x;", Some("row")),
+            ("pub static ROW: &str = \"x\";", Some("ROW")),
+            ("ROW = 'x'", Some("ROW")),
+            ("const ROW: &str;", None),
+            ("x == y", None),
+            ("assert.equal(a, b);", None),
+        ] {
+            assert_eq!(bound_name(line), name, "{line}");
+        }
+        let helpers = changing_helpers(&[
+            "fn norm(s: &str) -> String {",
+            "    s.trim().to_owned()",
+            "}",
+            "def clean(s):",
+            "    return s.strip()",
+            "export async function plain(s) { return s.normalize('NFC') }",
+            "const f = function (s) { return s.toLowerCase() };",
+            "let g = |s: &str| s.to_lowercase();",
+            "const h = (s) => s;",
+            "const value = compute();",
+        ]);
+        assert_eq!(helpers, ["norm", "clean", "plain", "f", "g"]);
+    }
+
+    /// A helper the tests define is followed to its end: one that normalises in its body
+    /// hides the string; one that does not is not blamed for what comes after it.
+    #[test]
+    fn a_helper_is_read_to_its_end_and_no_further() {
+        let body = |lines: &[&str]| loose_tests(&row(), &diff("test/row.test.js", lines));
+        assert_eq!(
+            body(&[
+                "function plain(s) {",
+                "  return s.replace(/\\u00a0/g, ' ');",
+                "}",
+                "expect(plain(el.textContent)).toBe('€50.00 → $54.25');",
+            ])
+            .len(),
+            1
+        );
+        assert!(body(&[
+            "function wrap(s) {",
+            "  return s;",
+            "}",
+            "const shown = el.textContent.trim();",
+            "expect(wrap(el.textContent)).toBe('€50.00 → $54.25');",
+        ])
+        .is_empty());
+        assert!(body(&[
+            "const same = (s) => s;",
+            "const clean = (s) => s.trim();",
+            "expect(same(el.textContent)).toBe('€50.00 → $54.25');",
+        ])
+        .is_empty());
     }
 
     /// A test that compares an exact string only after normalising it, with no test that
