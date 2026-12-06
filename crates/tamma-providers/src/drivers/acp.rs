@@ -445,6 +445,7 @@ impl AcpTurn {
                             TOOL_OUTPUT_BUDGET,
                         ),
                         is_error: status == Some("failed"),
+                        exit_code: None,
                     });
                 }
             }

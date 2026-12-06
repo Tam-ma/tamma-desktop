@@ -3703,6 +3703,7 @@ name = "tamma-store"
 version = "0.1.44"
 dependencies = [
  "hex",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -674,6 +674,7 @@ impl ScriptedDriver {
                 call_id,
                 output: out,
                 is_error,
+                exit_code: None,
             });
         }
         if exec.cancel.is_cancelled() {

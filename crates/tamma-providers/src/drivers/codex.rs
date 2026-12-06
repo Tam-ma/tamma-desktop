@@ -1019,6 +1019,13 @@ fn content_text(v: &Value) -> String {
     }
 }
 
+/// A completed Codex command's exit status (`exitCode`), when it has one.
+fn tool_exit_code(item: &Value) -> Option<i32> {
+    item.get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok())
+}
+
 /// Output text and error flag for a completed Codex tool item.
 fn tool_result(item: &Value) -> (String, bool) {
     let status = str_at(item, "status").unwrap_or("completed");
@@ -1200,6 +1207,7 @@ impl CodexTurn {
                                         TOOL_OUTPUT_BUDGET,
                                     ),
                                     is_error,
+                                    exit_code: tool_exit_code(item),
                                 });
                             }
                         }
@@ -1933,6 +1941,10 @@ impl CodexDriver {
                             call_id: item_id,
                             output: tamma_core::redact::sanitize(&output, TOOL_OUTPUT_BUDGET),
                             is_error,
+                            exit_code: item
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok()),
                         });
                     }
                 },

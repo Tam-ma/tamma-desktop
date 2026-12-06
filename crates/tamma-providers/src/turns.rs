@@ -283,6 +283,28 @@ struct DecisionMeta {
     level: u8,
 }
 
+/// The entry that decides a classified request (a refusal, else the highest level), so a person
+/// answering an environment-floor approval is recorded against the floor's action. Act events
+/// take their action id from here too, so they name the same action the gate does.
+fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
+    let winning = decision_req
+        .action
+        .all_entries()
+        .find(|e| e.refused)
+        .or_else(|| {
+            decision_req
+                .action
+                .all_entries()
+                .max_by_key(|e| e.level.unwrap_or(ALWAYS_HUMAN))
+        })
+        .unwrap_or(&decision_req.action.primary);
+    DecisionMeta {
+        action_id: winning.action_id.clone(),
+        action_label: winning.label.clone(),
+        level: winning.level.unwrap_or(ALWAYS_HUMAN),
+    }
+}
+
 #[derive(Debug)]
 struct FastDecisionsTighten;
 
@@ -331,6 +353,8 @@ struct TurnState {
     /// The turn's shell commands and the failures at its end, returned with the result (never
     /// in an event) so the caller can tell a broken shell from a failing step.
     shell: crate::shell_tally::ShellTally,
+    /// Act-event state: open tool calls, the gate's answers, the checkout's last read.
+    act: act_log::ActState,
 }
 
 struct LiveTurn {
@@ -438,6 +462,20 @@ fn inject_turn_mcp(hub: &ProviderHub, spec: &mut TurnSpec, turn: &LiveTurn) {
     }
 }
 
+/// The MCP servers a turn runs with: the turn's own, then the hub's defaults it did not replace.
+fn turn_servers<'a>(
+    hub: &'a ProviderHub,
+    spec: &'a TurnSpec,
+) -> Vec<&'a crate::driver::McpServerSpec> {
+    let mut out: Vec<&crate::driver::McpServerSpec> = spec.mcp_servers.iter().collect();
+    for s in hub.default_mcp_servers() {
+        if !out.iter().any(|o| o.name == s.name) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 fn kind_of(event: &Value) -> &str {
     event.get("type").and_then(Value::as_str).unwrap_or("")
 }
@@ -542,7 +580,7 @@ impl LiveTurn {
         } else {
             Disposition::Ask
         };
-        let (review, _) = entry.get_or_init(|| {
+        let (review, meta) = entry.get_or_init(|| {
             // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
             let mut review =
@@ -560,24 +598,7 @@ impl LiveTurn {
             self.net_flagged_to_warned(&policy, req);
             let mut decision_req =
                 policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
-            // The entry that decides (a refusal, else the highest level), so a person answering
-            // an environment-floor approval is recorded against the floor's action.
-            let winning = decision_req
-                .action
-                .all_entries()
-                .find(|e| e.refused)
-                .or_else(|| {
-                    decision_req
-                        .action
-                        .all_entries()
-                        .max_by_key(|e| e.level.unwrap_or(ALWAYS_HUMAN))
-                })
-                .unwrap_or(&decision_req.action.primary);
-            let meta = DecisionMeta {
-                action_id: winning.action_id.clone(),
-                action_label: winning.label.clone(),
-                level: winning.level.unwrap_or(ALWAYS_HUMAN),
-            };
+            let meta = decision_meta(&decision_req);
 
             let mut jev_decision_audit: Option<AuditEvent> = None;
             if final_disposition == Disposition::Run && self.decisions.decision_module_act_enabled()
@@ -654,6 +675,16 @@ impl LiveTurn {
         } else {
             review.disposition
         };
+        self.act_gate(
+            req,
+            &meta.action_id,
+            meta.level,
+            match disposition {
+                Disposition::Run => tamma_core::act_events::Decision::Auto,
+                Disposition::Ask => tamma_core::act_events::Decision::Asked,
+                Disposition::Refuse => tamma_core::act_events::Decision::Denied,
+            },
+        );
         // A project check that changed since it was pinned: the card shows what changed.
         let checks = (disposition == Disposition::Ask)
             .then(|| policy.check_review(self.cwd.as_deref(), req))
@@ -922,14 +953,24 @@ impl TurnEventSink for RegistrySink {
             } => {
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
+                self.turn.act_tool_started(call_id, name, input);
             }
             TurnEvent::ToolCallCompleted {
                 call_id,
                 output,
                 is_error,
+                exit_code,
             } => {
                 self.turn.lock().shell.completed(call_id, output, *is_error);
                 self.turn.net_watch_end(call_id, output);
+                self.turn
+                    .act_tool_completed(call_id, output.len(), *is_error, *exit_code);
+            }
+            TurnEvent::SessionStarted { native_thread_id } => {
+                self.turn.act_session_started(native_thread_id);
+            }
+            TurnEvent::SessionInventory(inventory) => {
+                self.turn.act_inventory(inventory);
             }
             _ => {}
         }
@@ -937,6 +978,51 @@ impl TurnEventSink for RegistrySink {
             self.turn.push(v);
         }
     }
+}
+
+/// Runs `drive` against a fresh live turn: each event it emits goes through the turn exactly as
+/// a driver's stream would (the caller may change files between events, as a tool would). Then
+/// ends the turn (`cut_off`: cancelled before its end, else completed) and returns every event
+/// it stored, in order. The act-event contract tests run each driver's tools and Tamma's own
+/// through it.
+pub fn replay_turn(
+    cwd: Option<std::path::PathBuf>,
+    cut_off: bool,
+    drive: impl FnOnce(&dyn Fn(TurnEvent)),
+) -> Vec<ProviderEvent> {
+    let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+    let sink = stored.clone();
+    let registry = ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
+        sink.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+    }));
+    let mut spec: TurnSpec = serde_json::from_value(json!({
+        "workflow_id": "wf-replay", "project_id": "project-replay", "role": "developer",
+        "input": "replay",
+    }))
+    .expect("a fixed turn spec deserializes");
+    spec.cwd = cwd;
+    let registered = registry.register_with_ask(
+        Arc::new(tamma_decide::RulesEngine),
+        &spec,
+        Some("thread-replay"),
+        false,
+        Duration::from_secs(1),
+        None,
+        None,
+        false,
+    );
+    let Ok((turn, exec)) = registered else {
+        return Vec::new();
+    };
+    drive(&|event| exec.sink.on_event(event));
+    if cut_off {
+        turn.control.cancel();
+        ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "cancelled"})));
+    } else {
+        ActiveTurnRegistry::finish(&turn, &Ok(json!({"status": "completed"})));
+    }
+    let out = stored.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    out
 }
 
 /// The `data.reason` of a turn refused because the daemon is stopping.
@@ -1000,7 +1086,11 @@ impl ApprovalHandler for RegistryApprovals {
         match self.turn.approval(req, Some(self.timeout), true) {
             // Even with a lowered level, a shell commit or push runs only after the check.
             Disposition::Run => {
-                return self.check_shell_git(req, ApprovalDecision::AllowOnce);
+                let decision = self.check_shell_git(req, ApprovalDecision::AllowOnce);
+                if !decision.is_allow() {
+                    self.turn.act_answer(req, false);
+                }
+                return decision;
             }
             Disposition::Refuse => {
                 let cwd = self.turn.cwd.as_deref();
@@ -1063,6 +1153,7 @@ impl ApprovalHandler for RegistryApprovals {
         } else {
             crate::shell_git_guard::steer(decision, req)
         };
+        self.turn.act_answer(req, decision.is_allow());
         let (removed, meta) = {
             let mut st = self.turn.lock();
             let removed = st.pending.remove(&req.request_id).is_some();
@@ -1285,6 +1376,7 @@ impl ActiveTurnRegistry {
             notify,
             false,
         )?;
+        turn.act_mcp_configured(&turn_servers(&hub, &spec));
         let worker = turn.clone();
         let spawned = std::thread::Builder::new()
             .name("tamma-provider-turn".into())
@@ -1330,6 +1422,7 @@ impl ActiveTurnRegistry {
             ask_eligible,
         )?;
         inject_turn_mcp(hub, &mut spec, &turn);
+        turn.act_mcp_configured(&turn_servers(hub, &spec));
         let mut result = hub.run_turn_streaming(spec, &exec);
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
         // abort to a failure; this keeps the guarantee for every result shape).
@@ -1486,6 +1579,7 @@ impl ActiveTurnRegistry {
                 finished_at_ms: None,
                 net_watch: HashMap::new(),
                 shell: crate::shell_tally::ShellTally::default(),
+                act: act_log::ActState::default(),
             }),
             answering: Mutex::new(()),
             changed: Condvar::new(),
@@ -1532,6 +1626,7 @@ impl ActiveTurnRegistry {
         }
         map.insert(turn_id.clone(), turn.clone());
         drop(map);
+        turn.act_begin();
         turn.push(json!({
             "type": "turn_started", "turn_id": turn_id, "workflow_id": spec.workflow_id,
             "interactive": interactive,
@@ -1589,6 +1684,7 @@ impl ActiveTurnRegistry {
                 turn.emit_decision_audit(&audit, None);
             }
         }
+        turn.act_finish(status);
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -3148,6 +3244,7 @@ mod tests {
                 call_id: id.into(),
                 output: output.into(),
                 is_error: false,
+                exit_code: None,
             });
         };
         // No headers asked for: the output is not read.
@@ -3209,16 +3306,30 @@ mod tests {
             (Some("block"), Some("auth_challenge"))
         );
         drop(turn);
+        // Act events name the host a command reaches (the act, `docs/spec/ACT-EVENTS.md`);
+        // the cards and every other stored event never do. No event carries the token.
+        let (acts, rest): (Vec<_>, Vec<_>) =
+            stored.lock().unwrap().iter().cloned().partition(|e| {
+                e["event_type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("ACT."))
+            });
         let all = format!(
             "{}{}",
             serde_json::to_string(&shown).unwrap(),
-            serde_json::to_string(&*stored.lock().unwrap()).unwrap()
+            serde_json::to_string(&rest).unwrap()
         );
         for needle in [NET_HOST, "vendor-two", "example", token.as_str()] {
             assert!(!all.contains(needle), "{needle} leaked");
         }
+        assert!(!acts.is_empty());
+        assert!(!serde_json::to_string(&acts)
+            .unwrap()
+            .contains(token.as_str()));
     }
 }
+
+mod act_log;
 
 #[cfg(test)]
 mod registry_contract_tests;

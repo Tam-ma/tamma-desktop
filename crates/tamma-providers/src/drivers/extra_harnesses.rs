@@ -446,6 +446,7 @@ impl OpenCodeCodec {
                 call_id: id,
                 output: tool_output(output),
                 is_error,
+                exit_code: None,
             }));
         }
     }
@@ -716,6 +717,7 @@ impl Codec for PiCodec {
                 call_id: s_at(&v, "/toolCallId").unwrap_or_default().into(),
                 output: tool_output(v.pointer("/result/content").or_else(|| v.get("result"))),
                 is_error: v.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                exit_code: None,
             })),
             "extension_ui_request" => {
                 let id = s_at(&v, "/id").unwrap_or_default().to_owned();
@@ -873,6 +875,7 @@ impl Codec for CursorCodec {
                         call_id: id,
                         output: tool_output(payload),
                         is_error,
+                        exit_code: None,
                     }));
                 }
             }
@@ -958,6 +961,7 @@ impl Codec for GeminiCodec {
                     call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                     output: tool_output(payload),
                     is_error,
+                    exit_code: None,
                 }));
             }
             "error" => {

@@ -1,0 +1,751 @@
+//! Act events for one live turn (`ACT.*`, contract in [`tamma_core::act_events`]).
+//!
+//! Every tool call any provider's agent makes gets `ACT.TOOL.STARTED` and `ACT.TOOL.COMPLETED`
+//! from the shared turn registry, so no driver and no tool name can be missed. After each tool
+//! call that may change something, the checkout is read once ([`RepoSnapshot`]) and compared with
+//! the previous read: files and git acts become `ACT.FILES.CHANGED` and `ACT.GIT.*`, attributed to
+//! that tool call. The turn's end reads it once more, so a turn that is cut off still records
+//! what it changed. Session, MCP, plugin and sandbox facts the turn exposes are recorded too.
+//!
+//! The action id is the one Tamma's gate uses ([`crate::approvals::ReadPolicy::classify_decision`]
+//! through [`decision_meta`]); the decision is the gate's answer for that call, or `auto` with
+//! `decidedBy: harness` when the provider ran it without asking Tamma.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+use serde_json::{json, Map, Value};
+use tamma_core::act_events::{self as act, Decision};
+use tamma_git::observe::{RepoChange, RepoSnapshot};
+
+use super::{decision_meta, now_ms, LiveTurn, LiveTurnStatus};
+use crate::driver::{ApprovalRequest, McpServerSpec};
+use crate::events::ProviderEvent;
+
+/// Tool calls remembered while open (a misbehaving harness never grows the map past this).
+const MAX_OPEN: usize = 256;
+/// Decisions remembered per turn.
+const MAX_DECISIONS: usize = 1024;
+
+/// Tools that only read: no checkout read follows them (compared lower case).
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read",
+    "read_file",
+    "view",
+    "glob",
+    "grep",
+    "ls",
+    "list",
+    "list_directory",
+    "search",
+    "search_file_content",
+    "webfetch",
+    "web_fetch",
+    "websearch",
+    "web_search",
+    "google_web_search",
+    "todowrite",
+    "todoread",
+];
+
+/// What a tool call is about, before it runs.
+struct OpenCall {
+    tool_name: String,
+    started: Instant,
+    action_id: String,
+    level: u8,
+    sandbox_off: bool,
+    read_only: bool,
+}
+
+/// The gate's answer for one request.
+#[derive(Clone)]
+struct Gate {
+    action_id: String,
+    level: u8,
+    decision: Decision,
+}
+
+/// A turn's act-event state (inside [`super::TurnState`]).
+#[derive(Default)]
+pub(super) struct ActState {
+    open: HashMap<String, OpenCall>,
+    gates: HashMap<String, Gate>,
+    snapshot: Option<RepoSnapshot>,
+    calls: u32,
+    sandbox_created: bool,
+}
+
+/// Which act a tool call is: its kind and target, never its content.
+fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> {
+    let lower = name.to_ascii_lowercase();
+    let mut m = Map::new();
+    let req = ApprovalRequest {
+        request_id: String::new(),
+        tool_name: name.to_owned(),
+        input: input.clone(),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let mcp = name
+        .strip_prefix("mcp__")
+        .and_then(|r| r.split_once("__"))
+        .or_else(|| name.strip_prefix("mcp:").and_then(|r| r.split_once('/')));
+    if let Some((server, tool)) = mcp {
+        m.insert(
+            "kind".into(),
+            json!(if server == "tamma" { "tamma" } else { "mcp" }),
+        );
+        m.insert(
+            "server".into(),
+            json!(act::clip(server, act::MAX_NAME_CHARS)),
+        );
+        m.insert("tool".into(), json!(act::clip(tool, act::MAX_NAME_CHARS)));
+        // Another thread a Tamma tool reads or writes: an id, never its history.
+        for key in ["thread_id", "threadId", "target_thread_id", "to_thread_id"] {
+            if let Some(id) = input.get(key).and_then(Value::as_str) {
+                m.insert(
+                    "targetThreadId".into(),
+                    json!(act::clip(id, act::MAX_NAME_CHARS)),
+                );
+                break;
+            }
+        }
+    } else if let Some(command) = crate::env_access::command_of(&req) {
+        m.insert("kind".into(), json!("shell"));
+        if let Some(program) = act::program_of(&command) {
+            m.insert("program".into(), json!(program));
+        }
+        m.insert("command".into(), json!(act::shown_command(&command, root)));
+        let cwd = input
+            .get("cwd")
+            .or_else(|| input.get("workdir"))
+            .and_then(Value::as_str);
+        match (cwd, root) {
+            (Some(c), _) => m.insert("cwd".into(), json!(act::shown_path(c, root))),
+            (None, Some(_)) => m.insert("cwd".into(), json!(".")),
+            (None, None) => None,
+        };
+    } else if let Some(url) = input.get("url").and_then(Value::as_str) {
+        m.insert("kind".into(), json!("web_fetch"));
+        if let Some((host, path)) = act::url_target(url) {
+            m.insert("host".into(), json!(host));
+            m.insert("path".into(), json!(path));
+        }
+    } else if lower.contains("search") && lower.contains("web") {
+        m.insert("kind".into(), json!("web_search"));
+    } else if matches!(lower.as_str(), "task" | "agent" | "collabagenttoolcall") {
+        m.insert("kind".into(), json!("agent"));
+        if let Some(t) = input
+            .get("subagent_type")
+            .or_else(|| input.get("agent"))
+            .and_then(Value::as_str)
+        {
+            m.insert("agentType".into(), json!(act::clip(t, act::MAX_NAME_CHARS)));
+        }
+    } else if lower.starts_with("todo") {
+        m.insert("kind".into(), json!("todo"));
+        if let Some(items) = input.get("todos").and_then(Value::as_array) {
+            m.insert("items".into(), json!(items.len()));
+        }
+    } else {
+        let mut paths = crate::env_access::paths_of(&req);
+        if let Some(changes) = input.get("changes").and_then(Value::as_array) {
+            paths.extend(
+                changes
+                    .iter()
+                    .filter_map(|c| c.get("path").and_then(Value::as_str).map(str::to_owned)),
+            );
+        }
+        let read = READ_ONLY_TOOLS.contains(&lower.as_str());
+        let kind = match (paths.is_empty(), read) {
+            (true, true) => "search",
+            (true, false) => "other",
+            (false, true) => "file_read",
+            (false, false) => "file_write",
+        };
+        m.insert("kind".into(), json!(kind));
+        if !paths.is_empty() {
+            paths.dedup();
+            let (shown, more) = act::capped(
+                paths.iter().map(|p| act::shown_path(p, root)).collect(),
+                act::MAX_PATHS,
+            );
+            m.insert("paths".into(), json!(shown));
+            if more > 0 {
+                m.insert("more".into(), json!(more));
+            }
+        }
+    }
+    m
+}
+
+fn bytes_of(v: &Value) -> usize {
+    match v {
+        Value::Null => 0,
+        Value::String(s) => s.len(),
+        other => other.to_string().len(),
+    }
+}
+
+impl LiveTurn {
+    /// The thread an act belongs to: the delegated thread, else the workflow run's own.
+    fn act_thread(&self) -> &str {
+        self.sub_thread_id.as_deref().unwrap_or(&self.workflow_id)
+    }
+
+    /// Appends one act event with the ids and tags every act event carries.
+    fn act_emit(
+        &self,
+        event_type: &'static str,
+        tool_call_id: Option<&str>,
+        gate: (&str, u8, Decision, &str),
+        mut body: Map<String, Value>,
+    ) {
+        let (action_id, level, decision, decided_by) = gate;
+        body.insert("actionId".into(), json!(action_id));
+        body.insert("level".into(), json!(level));
+        body.insert("decision".into(), json!(decision.as_str()));
+        body.insert("decidedBy".into(), json!(decided_by));
+        body.insert("workflowId".into(), json!(self.workflow_id));
+        body.insert("threadId".into(), json!(self.act_thread()));
+        body.insert("turnId".into(), json!(self.turn_id));
+        body.insert("toolCallId".into(), json!(tool_call_id));
+        if let Some(role) = &self.role {
+            body.insert("role".into(), json!(role));
+        }
+        let mut event = ProviderEvent::new(event_type, Value::Object(body))
+            .tag(act::TAG_WORKFLOW, &self.workflow_id)
+            .tag(act::TAG_THREAD, self.act_thread())
+            .tag(act::TAG_TURN, &self.turn_id);
+        if let Some(pid) = self.project_id.as_deref() {
+            event = event.tag(act::TAG_PROJECT, pid);
+        }
+        (self.store)(event);
+    }
+
+    /// Facts about the turn itself (session, MCP, sandbox): Tamma's own, no gate.
+    fn act_fact(&self, event_type: &'static str, body: Map<String, Value>) {
+        self.act_emit(
+            event_type,
+            None,
+            ("model.turn", 1, Decision::Auto, "tamma"),
+            body,
+        );
+    }
+
+    fn act_classify(&self, req: &ApprovalRequest) -> (String, u8) {
+        let confirmed = self.lock().confirmed_checks.clone();
+        let policy = self.effective_policy(confirmed.as_ref());
+        let decision = policy.classify_decision(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            self.cwd.as_deref(),
+            req,
+        );
+        let meta = decision_meta(&decision);
+        (meta.action_id, meta.level)
+    }
+
+    /// The turn started: the checkout's first read, before any tool runs.
+    pub(super) fn act_begin(&self) {
+        let snapshot = self.act_capture(None);
+        self.lock().act.snapshot = snapshot;
+    }
+
+    /// The MCP servers Tamma configured for the turn: names and program only.
+    pub(super) fn act_mcp_configured(&self, servers: &[&McpServerSpec]) {
+        if servers.is_empty() {
+            return;
+        }
+        let (list, more) = act::capped(
+            servers
+                .iter()
+                .map(|s| {
+                    json!({
+                        "name": act::clip(&s.name, act::MAX_NAME_CHARS),
+                        "program": act::program_of(&s.command),
+                    })
+                })
+                .collect(),
+            act::MAX_ITEMS,
+        );
+        let mut body = Map::new();
+        body.insert("servers".into(), json!(list));
+        body.insert("more".into(), json!(more));
+        self.act_fact(act::MCP_CONFIGURED, body);
+    }
+
+    /// The provider's session for this turn started.
+    pub(super) fn act_session_started(&self, native_session_id: &str) {
+        self.act_sandbox_created();
+        let mut body = Map::new();
+        body.insert(
+            "harnessSessionId".into(),
+            json!(act::clip(native_session_id, act::MAX_NAME_CHARS)),
+        );
+        self.act_fact(act::SESSION_STARTED, body);
+    }
+
+    /// What the provider reported loaded for the session: MCP servers with their status, and
+    /// plugins, skills, slash commands and sub-agents by name.
+    pub(super) fn act_inventory(&self, inventory: &crate::driver::SessionInventory) {
+        if !inventory.mcp_servers.is_empty() {
+            let (servers, more) = act::capped(
+                inventory
+                    .mcp_servers
+                    .iter()
+                    .map(|(name, status)| {
+                        json!({
+                            "name": act::clip(name, act::MAX_NAME_CHARS),
+                            "status": act::clip(status, act::MAX_NAME_CHARS),
+                        })
+                    })
+                    .collect(),
+                act::MAX_ITEMS,
+            );
+            let mut body = Map::new();
+            body.insert("servers".into(), json!(servers));
+            body.insert("more".into(), json!(more));
+            self.act_fact(act::MCP_STATUS, body);
+        }
+        let named = |items: &[String]| {
+            let (list, more) = act::capped(
+                items
+                    .iter()
+                    .map(|s| act::clip(s, act::MAX_NAME_CHARS))
+                    .collect::<Vec<_>>(),
+                act::MAX_ITEMS,
+            );
+            json!({"names": list, "more": more})
+        };
+        if inventory.has_extensions() {
+            let mut body = Map::new();
+            body.insert("plugins".into(), named(&inventory.plugins));
+            body.insert("skills".into(), named(&inventory.skills));
+            body.insert("slashCommands".into(), named(&inventory.slash_commands));
+            body.insert("agents".into(), named(&inventory.agents));
+            body.insert("tools".into(), json!(inventory.tools));
+            self.act_fact(act::PLUGINS_LOADED, body);
+        }
+    }
+
+    /// The turn's sandbox, once, when one is set up for it.
+    fn act_sandbox_created(&self) {
+        let Some(profile) = self.sandbox.profile() else {
+            return;
+        };
+        {
+            let mut st = self.lock();
+            if st.act.sandbox_created {
+                return;
+            }
+            st.act.sandbox_created = true;
+        }
+        let mut body = Map::new();
+        body.insert("sandbox".into(), profile);
+        body.insert("verified".into(), json!(self.sandbox.is_verified()));
+        self.act_fact(act::SANDBOX_CREATED, body);
+    }
+
+    /// The gate's answer for a request (from [`LiveTurn::approval`] and the operator's answer).
+    pub(super) fn act_gate(
+        &self,
+        req: &ApprovalRequest,
+        action_id: &str,
+        level: u8,
+        decision: Decision,
+    ) {
+        let gate = Gate {
+            action_id: action_id.to_owned(),
+            level,
+            decision,
+        };
+        let mut st = self.lock();
+        if st.act.gates.len() >= MAX_DECISIONS {
+            return;
+        }
+        st.act.gates.insert(req.request_id.clone(), gate.clone());
+        if let Some(id) = &req.tool_use_id {
+            st.act.gates.insert(id.clone(), gate);
+        }
+    }
+
+    /// A person's (or a timeout's) final answer to an asked request.
+    pub(super) fn act_answer(&self, req: &ApprovalRequest, allowed: bool) {
+        let mut st = self.lock();
+        for key in std::iter::once(&req.request_id).chain(req.tool_use_id.as_ref()) {
+            if let Some(g) = st.act.gates.get_mut(key) {
+                g.decision = if allowed {
+                    Decision::Asked
+                } else {
+                    Decision::Denied
+                };
+            }
+        }
+    }
+
+    /// `ACT.TOOL.STARTED`.
+    pub(super) fn act_tool_started(&self, call_id: &str, name: &str, input: &Value) {
+        self.act_sandbox_created();
+        let req = ApprovalRequest {
+            request_id: call_id.to_owned(),
+            tool_name: name.to_owned(),
+            input: input.clone(),
+            tool_use_id: Some(call_id.to_owned()),
+            suggestions: None,
+        };
+        let (action_id, level) = self.act_classify(&req);
+        let tool_name = act::clip(&tamma_core::redact::redact(name), 120);
+        let mut body = act_of(name, input, self.cwd.as_deref());
+        body.insert("toolName".into(), json!(tool_name));
+        body.insert("inputBytes".into(), json!(bytes_of(input)));
+        let gate = self.lock().act.gates.get(call_id).cloned();
+        let (decision, by) = match &gate {
+            Some(g) => (g.decision, "tamma"),
+            None => (Decision::Pending, "harness"),
+        };
+        let (aid, lvl) = gate.as_ref().map_or((action_id.clone(), level), |g| {
+            (g.action_id.clone(), g.level)
+        });
+        {
+            let mut st = self.lock();
+            st.act.calls = st.act.calls.saturating_add(1);
+            if st.act.open.len() < MAX_OPEN {
+                st.act.open.insert(
+                    call_id.to_owned(),
+                    OpenCall {
+                        tool_name,
+                        started: Instant::now(),
+                        action_id: aid.clone(),
+                        level: lvl,
+                        sandbox_off: crate::approvals::disables_sandbox(&req),
+                        read_only: READ_ONLY_TOOLS.contains(&name.to_ascii_lowercase().as_str()),
+                    },
+                );
+            }
+        }
+        self.act_emit(
+            act::TOOL_STARTED,
+            Some(call_id),
+            (&aid, lvl, decision, by),
+            body,
+        );
+    }
+
+    /// `ACT.TOOL.COMPLETED`, then what the call changed in the checkout.
+    pub(super) fn act_tool_completed(
+        &self,
+        call_id: &str,
+        output_bytes: usize,
+        is_error: bool,
+        exit_code: Option<i32>,
+    ) {
+        let (open, gate) = {
+            let mut st = self.lock();
+            (
+                st.act.open.remove(call_id),
+                st.act.gates.get(call_id).cloned(),
+            )
+        };
+        let Some(open) = open else {
+            // A completion with no start (dropped by the bound): its changes are still read.
+            self.act_observe(
+                Some(call_id),
+                ("tool:unknown", 101, Decision::Auto, "harness"),
+            );
+            return;
+        };
+        let (action_id, level, decision, by) = match &gate {
+            Some(g) => (g.action_id.clone(), g.level, g.decision, "tamma"),
+            None => (
+                open.action_id.clone(),
+                open.level,
+                Decision::Auto,
+                "harness",
+            ),
+        };
+        let mut body = Map::new();
+        body.insert("toolName".into(), json!(open.tool_name));
+        body.insert(
+            "status".into(),
+            json!(match (decision, is_error) {
+                (Decision::Denied, _) => "denied",
+                (_, true) => "error",
+                _ => "ok",
+            }),
+        );
+        body.insert(
+            "durationMs".into(),
+            json!(u64::try_from(open.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
+        body.insert("outputBytes".into(), json!(output_bytes));
+        body.insert("exitCode".into(), json!(exit_code));
+        body.insert(
+            "sandboxed".into(),
+            json!(self.sandbox.is_verified() && !open.sandbox_off),
+        );
+        self.act_emit(
+            act::TOOL_COMPLETED,
+            Some(call_id),
+            (&action_id, level, decision, by),
+            body,
+        );
+        if open.sandbox_off {
+            let mut body = Map::new();
+            // Tamma never turns its sandbox off for one command: an allowed request runs with
+            // the turn's limits ([`crate::approvals::disables_sandbox`]).
+            body.insert("honored".into(), json!(false));
+            self.act_emit(
+                act::SANDBOX_BYPASSED,
+                Some(call_id),
+                ("shell.run.unsandboxed", level, decision, by),
+                body,
+            );
+        }
+        if !open.read_only {
+            self.act_observe(Some(call_id), (&action_id, level, decision, by));
+        }
+    }
+
+    /// The turn ended (completed, failed or cut off): open calls are closed as `cut_off`, the
+    /// checkout is read a last time, and the session's end is recorded.
+    pub(super) fn act_finish(&self, status: LiveTurnStatus) {
+        let open: Vec<(String, OpenCall)> = self.lock().act.open.drain().collect();
+        for (call_id, call) in open {
+            let mut body = Map::new();
+            body.insert("toolName".into(), json!(call.tool_name));
+            body.insert("status".into(), json!("cut_off"));
+            body.insert(
+                "durationMs".into(),
+                json!(u64::try_from(call.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            );
+            body.insert("outputBytes".into(), json!(0));
+            body.insert("exitCode".into(), Value::Null);
+            body.insert("sandboxed".into(), json!(self.sandbox.is_verified()));
+            self.act_emit(
+                act::TOOL_COMPLETED,
+                Some(&call_id),
+                (&call.action_id, call.level, Decision::Auto, "harness"),
+                body,
+            );
+        }
+        self.act_observe(None, ("model.turn", 1, Decision::Auto, "tamma"));
+        let (calls, sandbox) = {
+            let st = self.lock();
+            (st.act.calls, st.act.sandbox_created)
+        };
+        let mut body = Map::new();
+        body.insert("status".into(), json!(status));
+        body.insert(
+            "durationMs".into(),
+            json!(now_ms().saturating_sub(self.started_at_ms).max(0)),
+        );
+        body.insert("toolCalls".into(), json!(calls));
+        self.act_fact(act::SESSION_ENDED, body);
+        if sandbox {
+            self.act_fact(act::SANDBOX_REMOVED, Map::new());
+        }
+    }
+
+    fn act_capture(&self, before: Option<&RepoSnapshot>) -> Option<RepoSnapshot> {
+        let git = tamma_git::Git::system().ok()?;
+        match before {
+            Some(b) => b.recapture(&git),
+            None => RepoSnapshot::capture(&git, self.cwd.as_deref()?),
+        }
+    }
+
+    /// Reads the checkout and records what changed since the last read.
+    fn act_observe(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
+        let Some(before) = self.lock().act.snapshot.take() else {
+            return;
+        };
+        let Some(after) = self.act_capture(Some(&before)) else {
+            self.lock().act.snapshot = Some(before);
+            return;
+        };
+        let changes = tamma_git::Git::system()
+            .map(|git| after.changes_since(&before, &git))
+            .unwrap_or_default();
+        let root = after.root().to_path_buf();
+        let truncated = after.truncated;
+        self.lock().act.snapshot = Some(after);
+        let (_, level, decision, by) = gate;
+        for change in changes {
+            let (event_type, action_id, body) = change_event(change, &root, truncated);
+            // The act's own action id; the tool call's stays in `toolActionId`.
+            let mut body = body;
+            body.insert("toolActionId".into(), json!(gate.0));
+            let action_id = action_id.unwrap_or(gate.0);
+            self.act_emit(
+                event_type,
+                tool_call_id,
+                (action_id, level, decision, by),
+                body,
+            );
+        }
+    }
+}
+
+/// One observed change as an act event: type, action id and body.
+fn change_event(
+    change: RepoChange,
+    root: &Path,
+    truncated: bool,
+) -> (&'static str, Option<&'static str>, Map<String, Value>) {
+    let mut m = Map::new();
+    let name = |s: &str| json!(act::clip(s, act::MAX_NAME_CHARS));
+    let (event_type, action_id) = match change {
+        RepoChange::Files(files) => {
+            let deleted = files
+                .iter()
+                .all(|f| f.kind == tamma_git::observe::FileKind::Deleted);
+            let total = files.len();
+            let (list, more) = act::capped(
+                files
+                    .into_iter()
+                    .map(|f| {
+                        let mut o = json!({"path": name(&f.path), "kind": f.kind.as_str()});
+                        if let Some(from) = f.from {
+                            o["from"] = name(&from);
+                        }
+                        o
+                    })
+                    .collect(),
+                act::MAX_PATHS,
+            );
+            m.insert("files".into(), json!(list));
+            m.insert("count".into(), json!(total));
+            m.insert("more".into(), json!(more));
+            m.insert("truncated".into(), json!(truncated));
+            (
+                act::FILES_CHANGED,
+                Some(if deleted { "fs.delete" } else { "fs.write" }),
+            )
+        }
+        RepoChange::Committed {
+            sha,
+            parents,
+            branch,
+            subject,
+            via,
+        } => {
+            m.insert("sha".into(), json!(sha));
+            m.insert("parents".into(), json!(parents));
+            m.insert("branch".into(), json!(branch));
+            m.insert("subject".into(), json!(subject));
+            m.insert("via".into(), json!(via));
+            let id = match via {
+                "amend" => "git.commit.amend",
+                "merge" => "git.merge.local",
+                "cherry-pick" => "git.cherry_pick",
+                "rebase" => "git.rebase",
+                "pull" => "git.pull",
+                _ => "git.commit",
+            };
+            (act::GIT_COMMITTED, Some(id))
+        }
+        RepoChange::BranchCreated { branch, sha } => {
+            m.insert("branch".into(), name(&branch));
+            m.insert("sha".into(), json!(sha));
+            (act::GIT_BRANCH_CREATED, Some("git.branch.create"))
+        }
+        RepoChange::BranchDeleted { branch, sha } => {
+            m.insert("branch".into(), name(&branch));
+            m.insert("sha".into(), json!(sha));
+            (act::GIT_BRANCH_DELETED, Some("git.branch.delete.local"))
+        }
+        RepoChange::BranchSwitched { from, to, sha } => {
+            m.insert("from".into(), json!(from));
+            m.insert("to".into(), json!(to));
+            m.insert("sha".into(), json!(sha));
+            // No action id names a switch to an existing branch: the tool call's own stands.
+            (act::GIT_BRANCH_SWITCHED, None)
+        }
+        RepoChange::Merged {
+            branch,
+            from,
+            to,
+            fast_forward,
+        } => {
+            m.insert("branch".into(), json!(branch));
+            m.insert("from".into(), json!(from));
+            m.insert("sha".into(), json!(to));
+            m.insert("fastForward".into(), json!(fast_forward));
+            (act::GIT_MERGED, Some("git.merge.local"))
+        }
+        RepoChange::Rebased { branch, from, to } => {
+            m.insert("branch".into(), json!(branch));
+            m.insert("from".into(), json!(from));
+            m.insert("sha".into(), json!(to));
+            (act::GIT_REBASED, Some("git.rebase"))
+        }
+        RepoChange::Reset { branch, from, to } => {
+            m.insert("branch".into(), json!(branch));
+            m.insert("from".into(), json!(from));
+            m.insert("sha".into(), json!(to));
+            // A reset's kind (soft, mixed, hard) is the tool call's own action id.
+            (act::GIT_RESET, None)
+        }
+        RepoChange::Tagged { tag, sha, deleted } => {
+            m.insert("tag".into(), name(&tag));
+            m.insert("sha".into(), json!(sha));
+            m.insert("deleted".into(), json!(deleted));
+            (act::GIT_TAGGED, Some("git.tag.local"))
+        }
+        RepoChange::Stashed { op, count } => {
+            m.insert("op".into(), json!(op));
+            m.insert("count".into(), json!(count));
+            (act::GIT_STASHED, Some("git.stash"))
+        }
+        RepoChange::Fetched { refs } => {
+            let (list, more) = act::capped(
+                refs.into_iter()
+                    .map(|r| {
+                        json!({"remote": name(&r.remote), "branch": name(&r.branch), "from": r.from, "sha": r.to})
+                    })
+                    .collect(),
+                act::MAX_ITEMS,
+            );
+            m.insert("refs".into(), json!(list));
+            m.insert("more".into(), json!(more));
+            (act::GIT_FETCHED, Some("git.fetch"))
+        }
+        RepoChange::Pulled { branch, from, to } => {
+            m.insert("branch".into(), json!(branch));
+            m.insert("from".into(), json!(from));
+            m.insert("sha".into(), json!(to));
+            (act::GIT_PULLED, Some("git.pull"))
+        }
+        RepoChange::Pushed {
+            remote,
+            branch,
+            sha,
+            deleted,
+        } => {
+            m.insert("remote".into(), name(&remote));
+            m.insert("branch".into(), name(&branch));
+            m.insert("sha".into(), json!(sha));
+            m.insert("deleted".into(), json!(deleted));
+            (
+                act::GIT_PUSHED,
+                Some(if deleted {
+                    "git.branch.delete.remote"
+                } else {
+                    "git.push"
+                }),
+            )
+        }
+        RepoChange::WorktreeAdded { path } => {
+            m.insert("path".into(), json!(act::shown_path(&path, Some(root))));
+            (act::GIT_WORKTREE_ADDED, Some("worktree.create"))
+        }
+        RepoChange::WorktreeRemoved { path } => {
+            m.insert("path".into(), json!(act::shown_path(&path, Some(root))));
+            (act::GIT_WORKTREE_REMOVED, Some("worktree.remove.clean"))
+        }
+    };
+    (event_type, action_id, m)
+}

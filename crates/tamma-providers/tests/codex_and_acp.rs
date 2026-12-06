@@ -483,7 +483,8 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "c1".into(),
         output: "a.rs\n".into(),
-        is_error: false
+        is_error: false,
+        exit_code: Some(0),
     }));
     assert!(matches!(events.last(), Some(TurnEvent::TurnCompleted(_))));
 
@@ -1157,7 +1158,8 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "fn main() {}".into(),
-        is_error: false
+        is_error: false,
+        exit_code: None,
     }));
     assert!(events.contains(&TurnEvent::RateLimitObserved {
         status: "allowed_warning".into(),
