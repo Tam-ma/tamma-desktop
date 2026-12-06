@@ -2006,17 +2006,31 @@ fn suspension(
         })
     };
     let too_small: Vec<(u64, u64)> = decisions.iter().filter_map(size).collect();
-    // The candidates the prompt fits: their reset times are the retry, and one kept out only by
-    // its limits (never a too-small one) is waited on even with no reset time known (the engine
-    // checks it again and resumes). With none of them coming back, the prompt is too big for
-    // every model.
+    // A candidate kept out only by what passes on its own (a used up window, a tripped circuit,
+    // a model set aside for a while) gives the retry time, and one that a person can also clear
+    // (a sign-in, a budget raise) still holds the prompt. A too-small one is neither. With none
+    // of them, the prompt is too big for every model that could run it.
+    let passes = |x: &Exclusion| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. }
+                | Exclusion::CircuitOpen { .. }
+                | Exclusion::OverThreshold { .. }
+                | Exclusion::ModelUnavailable { .. }
+        )
+    };
+    let person_clears =
+        |x: &Exclusion| matches!(x, Exclusion::AuthRequired | Exclusion::BudgetDenied { .. });
     let next = decisions
         .iter()
-        .filter(|d| size(d).is_none())
+        .filter(|d| d.exclusions.iter().all(passes))
         .filter_map(|d| d.next_eligible_at_ms)
         .min();
-    let comes_back = next.is_some() || decisions.iter().any(waits_on_reset);
-    let reason = if reason == "all_candidates_unavailable" && !comes_back && !too_small.is_empty() {
+    let recoverable = decisions
+        .iter()
+        .any(|d| d.exclusions.iter().all(|x| passes(x) || person_clears(x)));
+    let reason = if reason == "all_candidates_unavailable" && !recoverable && !too_small.is_empty()
+    {
         CONTEXT_TOO_SMALL
     } else {
         reason
@@ -11429,5 +11443,146 @@ mod r15_findings {
             s.waiting_on,
             s.next_eligible_at_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod r16_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // r16: `next` is the min reset time over every candidate the prompt fits, whether or not
+    // it can ever run. An account that is out of quota with a known reset AND denied the role
+    // fits the prompt, has a reset time, and is never waited on (`waits_on_reset` needs only
+    // limits). `r14_out_of_quota_and_role_denied_is_not_a_wait` pins the no-reset-time case
+    // to `context_too_small`; add a reset time to the same denied account and the reason
+    // flips to `all_candidates_unavailable`, `waiting_on` is empty (the run fails on it, it
+    // is not a limits wait) and the detail promises "Next eligible retry" for an account that
+    // is denied the role and a prompt the other account cannot hold.
+    #[test]
+    fn r16_a_role_denied_account_with_a_reset_time_is_no_retry() {
+        let denied = Exclusion::RoleDenied { role: "dev".into() };
+        let decisions = vec![
+            decision(
+                0,
+                vec![
+                    Exclusion::QuotaExhausted {
+                        window: None,
+                        resets_at_ms: Some(5_000),
+                    },
+                    denied,
+                ],
+                Some(5_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}, next {:?}: nobody is waited on and the step is not \
+             called too small; detail: {}",
+            s.reason,
+            s.waiting_on,
+            s.next_eligible_at_ms,
+            s.detail
+        );
+    }
+
+    // A tripped circuit with its usage over the threshold passes on its own: its end time is
+    // the retry, and the prompt is not too big.
+    #[test]
+    fn a_tripped_account_over_its_threshold_is_the_retry() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![
+                    Exclusion::CircuitOpen { until_ms: 5_000 },
+                    Exclusion::OverThreshold {
+                        used_pct: 95.0,
+                        threshold_pct: 90.0,
+                    },
+                ],
+                Some(5_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(s.next_eligible_at_ms, Some(5_000));
+    }
+
+    // A prompt too big for every model that could run it promises no retry: neither a denied
+    // account's reset time nor a too-small account's is one.
+    #[test]
+    fn a_too_small_turn_promises_no_retry() {
+        let out = |at| Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms: Some(at),
+        };
+        for decisions in [
+            vec![
+                decision(
+                    0,
+                    vec![out(5_000), Exclusion::RoleDenied { role: "dev".into() }],
+                    Some(5_000),
+                ),
+                decision(1, vec![small()], None),
+            ],
+            vec![decision(0, vec![out(6_000), small()], Some(6_000))],
+        ] {
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_eq!(s.reason, CONTEXT_TOO_SMALL, "{}", s.detail);
+            assert_eq!(s.next_eligible_at_ms, None, "{}", s.detail);
+            assert!(!s.detail.contains("Next eligible retry"), "{}", s.detail);
+        }
+    }
+
+    // r16: a candidate the prompt fits that needs a person (sign in, a budget raise) is no
+    // "prompt too big for every model": the turn becomes `context_too_small`, a fatal stop
+    // that says "the largest available model holds 16000 tokens: shorten the prompt" while a
+    // model that holds the prompt is one sign-in or budget raise away, and drops the
+    // "re-authenticate an account / raise the budget" action the other reason carries.
+    #[test]
+    fn r16_a_fitting_account_that_needs_a_person_is_not_too_small() {
+        for needs_person in [
+            Exclusion::AuthRequired,
+            Exclusion::BudgetDenied {
+                detail: "over the daily budget".into(),
+            },
+        ] {
+            let decisions = vec![
+                decision(0, vec![needs_person.clone()], None),
+                decision(1, vec![small()], None),
+            ];
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_ne!(
+                s.reason, CONTEXT_TOO_SMALL,
+                "{needs_person:?}: a model that fits is one fix away; detail: {}",
+                s.detail
+            );
+        }
     }
 }

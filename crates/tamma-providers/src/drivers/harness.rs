@@ -181,9 +181,9 @@ pub(crate) fn run_bounded(
 ///    hour or more. A per-day window stays used up even with a retry in minutes; the error
 ///    carries that time as its reset.
 /// 2. Otherwise a retry wait under an hour ("try again in 20s", "retry in 36.5s", "7m12s",
-///    `"retryDelay": "36s"`), a per-minute or per-second window (as words: "per min", "/ min",
-///    not "per minimum" or `/mingw64`), a concurrency cap, or an exhausted resource (Gemini's
-///    per-minute `RESOURCE_EXHAUSTED`) means rate limited.
+///    `"retryDelay": "36s"`), a per-minute or per-second window refused ([`refused_window`]),
+///    a concurrency cap, or an exhausted resource (Gemini's per-minute `RESOURCE_EXHAUSTED`)
+///    means rate limited.
 /// 3. Otherwise "quota", "billing" or "credit" (as words) means used up.
 /// 4. Otherwise a rate limit, or too many requests, means rate limited.
 /// 5. Otherwise any other "… limit reached" means used up.
@@ -194,25 +194,11 @@ pub(crate) fn run_bounded(
 /// [`classify_http`]: crate::drivers::http_api::classify_http
 pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static PER_WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     // A wait of an hour or more is as long as the per-day windows: used up.
     const SHORT_WAIT_MS: f64 = 3_600_000.0;
     let wait = crate::limits::retry_wait_ms(t);
     let add_credits = ADD_CREDITS.get_or_init(|| {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
-    });
-    // A window is a refusal stated as a count per minute or second: a refusal word (a limit,
-    // exceeded, above, throttled, a quota), then the count ("Limit: 3 / min", "Exceeded 1
-    // request per second", "limited to 20 API calls / minute", "Throttled: only 1 call per
-    // second"). A speed ("eval rate: 16.2 tokens per second", "a rate of …", "16.2 tokens per
-    // second (limit 4096 tokens)"), "one value per sec" and a path (`/opt/min/`) are none.
-    let per_window = PER_WINDOW.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"\b(?:limit|limited|exceeded|above|throttled|quota)\b[:\s]+(?:(?:to|at|only)\s+)*",
-            r"\d[\d,.]*\s*(?:(?:api\s+)?(?:requests?|tokens|calls?)\s*)?",
-            r"(?:per (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b)",
-        ))
-        .expect("valid pattern")
     });
     let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
     if any(&[
@@ -237,10 +223,8 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     {
         Some(ErrorKind::QuotaExhausted)
     } else if wait.is_some()
-        || per_window.is_match(t)
+        || refused_window(t)
         || any(&[
-            // Gemini's quota ids: `GenerateRequestsPerMinutePerProjectPerModel`.
-            "perminute",
             "max concurrent",
             "concurrent requests",
             "resource has been exhausted",
@@ -257,6 +241,48 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     } else {
         None
     }
+}
+
+/// How far before a per-minute or per-second window its refusal word may be, in bytes.
+const REFUSAL_REACH: usize = 60;
+
+/// Whether lowercase `t` refuses a per-minute or per-second window: a refusal word (a limit,
+/// exceeded, throttled, a quota, maximum, hit, reached, or "rate above") and then, in the same
+/// clause and at most [`REFUSAL_REACH`] bytes on, a window: a count or requests, tokens or calls
+/// per minute or second ("3 / min", "1 request per second", "requests/second", "Requests per
+/// minute"), or a quota id (`requests_per_minute`, `RequestsPerMinute`). A speed line has no
+/// refusal before its window ("eval rate: 16.2 tokens per second", "16.2 tokens per second
+/// (limit 4096 tokens)"), and "one value per sec" has no count.
+fn refused_window(t: &str) -> bool {
+    static WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static REFUSAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let window = WINDOW.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?:\d[\d,.]*\s*|(?:requests?|tokens|calls?)\s*)",
+            r"(?:\bper (?:minute|min|second|sec)\b|/ ?(?:minute|min|second|sec)\b)",
+            r"|requests_per_minute|requestsperminute",
+        ))
+        .expect("valid pattern")
+    });
+    let refusal = REFUSAL.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:limit\w*|exceeded|throttl\w*|quota\w*|maximum|hit|reached|rate above)\b",
+        )
+        .expect("valid pattern")
+    });
+    window.find_iter(t).any(|m| {
+        let head = &t[..m.start()];
+        // The clause: after the last sentence end or line break.
+        let clause = head
+            .rfind(['\n', ';'])
+            .map_or(0, |i| i + 1)
+            .max(head.rfind(". ").map_or(0, |i| i + 2));
+        let mut from = clause.max(m.start().saturating_sub(REFUSAL_REACH));
+        while !t.is_char_boundary(from) {
+            from += 1;
+        }
+        refusal.is_match(&t[from..m.start()])
+    })
 }
 
 /// Vendor limit messages and how [`limit_kind`] reads them, shared by the text and HTTP tests.
@@ -278,6 +304,10 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ("Limited to 5 calls per second", ErrorKind::RateLimited),
     ("Exceeded 60 requests per second", ErrorKind::RateLimited),
     ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
+    ("Maximum 60 requests per minute", ErrorKind::RateLimited),
+    ("You hit 60 requests per minute", ErrorKind::RateLimited),
+    ("Reached 60 requests per minute", ErrorKind::RateLimited),
+    ("Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel", ErrorKind::RateLimited),
     ("Exceeded 40000 tokens per min", ErrorKind::RateLimited),
     ("Throttled at 100 calls per minute", ErrorKind::RateLimited),
     ("Quota exceeded: 10 requests per second", ErrorKind::RateLimited),
@@ -357,6 +387,12 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "GET /items?kind=billing -> 404",
     "failed to load https://app.example/settings?tab=billing",
     "GET /items?section=credit&x=1 -> 404",
+    // A refusal word in another sentence, or far before the window, refuses nothing.
+    "Limit raised. Now generating 12 tokens per second",
+    "Limit raised; now generating 12 tokens per second",
+    "Limit raised\nnow generating 12 tokens per second",
+    "Batch limit 8 was set when this local server started, and it now generates 12 tokens per second",
+    "Throughput above 30 tokens per second",
     // "unlimited" is no refusal.
     "Plan: unlimited 60 requests per minute",
     // A `/min` inside a path is no window, even in text that names a limit.
@@ -1929,6 +1965,94 @@ mod r15_findings {
                 bad.push(format!("{t}: {k:?}"));
             }
         }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r16_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: ErrorKind) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = classify_text(t).kind;
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r16: the refusal word must sit directly before the count, with only to|at|only between.
+    // Real refusals put other words there: "Limit exceeded (100 requests per minute)", "the
+    // limit of 5 requests per second", "exceeded the maximum number of requests per minute".
+    // r14's gate (a limit word anywhere plus "requests per minute") read all of them as rate
+    // limits; they are Unknown now (no "rate limit", no retry time), so the account is not
+    // put on cooldown and the turn fails on the next attempt.
+    #[test]
+    fn r16_a_refusal_with_words_between_the_limit_word_and_the_count_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "Limit exceeded (100 requests per minute)",
+                "You have hit the limit of 5 requests per second",
+                "You have exceeded the limit of 10 requests per minute.",
+                "Exceeded limit of 3 requests per minute for this key",
+                "Limit exceeded: maximum 60 requests per minute",
+                "You have exceeded the maximum number of requests per minute",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: a per-minute quota is a rate limit (the author's own row "Quota exceeded: 10
+    // requests per second" says so), but with "of" between the quota word and the count it is
+    // a QuotaExhausted by `names_quota`, a long cooldown for a one-minute window. Gemini's own
+    // text names its per-minute quota with no count ("... 'Generate Content API requests per
+    // minute' and limit 'GenerateContent request limit per minute for a region'"), and with no
+    // retry time in it (the CLI keeps only the first line) it is QuotaExhausted too: the row in
+    // LIMIT_CASES passes only because its text ends "Please retry in 36.588s".
+    #[test]
+    fn r16_a_per_minute_quota_without_a_retry_time_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "You exceeded your current quota of 60 requests per minute",
+                "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region' of service 'generativelanguage.googleapis.com' for consumer 'project_number:123'.",
+                "Quota exceeded for quota metric 'Gemini 2.5 Pro Requests' and limit 'Gemini 2.5 Pro Requests per minute per user per project'",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: a Vertex quota id names the window in snake_case. The "perminute" test is for
+    // Gemini's CamelCase id (`GenerateRequestsPerMinutePerProject...`) and the per-window
+    // regex needs spaces, so `..._requests_per_minute_per_project_per_base_model` is read by
+    // `names_quota` alone: used up, for a minute's window.
+    #[test]
+    fn r16_a_snake_case_per_minute_quota_id_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "Quota exceeded for aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model with base model: gemini-1.5-pro. Please submit a quota increase request.",
+            ],
+            ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r16: the window is "per minute or second", but only `per second` is read for seconds;
+    // a slash is read for minutes alone, so "10 requests/second" is Unknown while "10
+    // requests per second" and "10 requests/minute" are rate limits.
+    #[test]
+    fn r16_a_slash_second_window_is_read_like_a_slash_minute() {
+        let bad = kinds(
+            &[
+                "Exceeded 10 requests/second",
+                "Limit: 10 requests / second",
+                "Limited to 5 calls/sec",
+            ],
+            ErrorKind::RateLimited,
+        );
         assert!(bad.is_empty(), "{bad:#?}");
     }
 }
