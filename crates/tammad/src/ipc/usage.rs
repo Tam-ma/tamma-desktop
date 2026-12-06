@@ -57,7 +57,7 @@ fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
 pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, RpcError> {
     let internal = |e: String| RpcError::new(ErrorCode::Internal, e);
     let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED)
-        .map_err(|e| internal(e.to_string()))?;
+        .expect("TURN_USAGE_RECORDED is a valid event type");
     let key = format!("{}|{}", store.store_id(), store.db_path().display());
     let head = store.head().map_err(|e| internal(e.to_string()))?;
     let (mut after, mut records) = match record_cache().get(&key) {

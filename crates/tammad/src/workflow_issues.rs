@@ -403,10 +403,7 @@ impl IssueTracker for ConnectorIssues {
             .search_raw(params)?
             .iter()
             .filter_map(|a| {
-                let number = a["number"]
-                    .as_u64()
-                    .or_else(|| a["key"].as_str()?.strip_prefix("alert:")?.parse().ok())
-                    .filter(|n| *n > 0)?;
+                let number = a["number"].as_u64().filter(|n| *n > 0)?;
                 Some(AlertSummary {
                     alert: AlertRef {
                         source: AlertKind::Dependabot,

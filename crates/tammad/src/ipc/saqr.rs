@@ -91,7 +91,8 @@ pub(crate) fn store_request(e: &SaqrEvent) -> Result<tamma_store::AppendRequest,
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL)
+            .expect("STORE_PRINCIPAL is a valid principal ID"),
         command_id: CommandId::parse(&e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -221,7 +222,9 @@ impl StoreExecutor {
                 let page = state
                     .store
                     .read_page(&tamma_store::EventQuery::after(
-                        tamma_core::Seq::new(after).map_err(|e| failed(e.to_string()))?,
+                        // `after <= head`, and the head is itself a sequence number.
+                        tamma_core::Seq::new(after)
+                            .expect("a cursor at or below the head is a valid sequence"),
                     ))
                     .map_err(|e| failed(e.to_string()))?;
                 let events: Vec<_> = page
@@ -239,7 +242,7 @@ impl StoreExecutor {
                 let mut quota = hub
                     .quota_snapshot(p["account_id"].as_str())
                     .map_err(|e| failed(e.to_string()))?;
-                quota["cost"] = hub.budget_status(None).map_err(|e| failed(e.to_string()))?;
+                quota["cost"] = hub.budget_report(None);
                 Ok(quota)
             }
             "diff.read" => tokio::runtime::Handle::current()
@@ -404,7 +407,7 @@ impl CommandExecutor for StoreExecutor {
             return Ok(result);
         }
         let ty = EventType::parse("REMOTE.COMMAND.ACCEPTED")
-            .map_err(|_| invalid("invalid event type"))?;
+            .expect("REMOTE.COMMAND.ACCEPTED is a valid event type");
         // Content-free: the method name and its parameter keys, never parameter values.
         let param_keys: Vec<&str> = c
             .params
