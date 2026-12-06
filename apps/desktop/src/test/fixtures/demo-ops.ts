@@ -640,6 +640,17 @@ export class DemoOps {
       case "connector_juice_sign_out":
         this.juiceConnected = false;
         return this.juiceStatus();
+      case "storage_report":
+        return { report: demoStorageReport(), measuring: false };
+      case "storage_refresh":
+        return { measuring: true };
+      case "storage_clear_preview":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        return { token: "demo-preview", section: op.section, row: op.row, kind: op.row, action: "storage.clear.logs", paths: ["~/.tamma/logs/tammad.jsonl.1"], bytes: 16 * MIB, files: 1 };
+      case "storage_clear":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
+        return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }
@@ -998,6 +1009,49 @@ const PROVENANCE: Record<string, { layer: string; value: unknown }[]> = {
     { layer: "global", value: "frontier" },
   ],
 };
+
+const MIB = 1024 * 1024;
+
+/** Settings → Storage in demo mode: one of each kind of section. */
+function demoStorageReport(): unknown {
+  const row = (id: string, kind: string, bytes: number, extra: Record<string, unknown> = {}) => ({ id, kind, bytes, files: 1, durable: false, ...extra });
+  const kept = { durable: true };
+  return {
+    measured_at: "2026-11-28T09:00:00.000Z",
+    took_ms: 840,
+    total_bytes: 1262 * MIB,
+    sections: [
+      {
+        id: "event_store", status: "measured", kept_forever: true, bytes: 412 * MIB,
+        rows: [row("database", "event_database", 412 * MIB, { ...kept, path: "~/.tamma/tamma.db" })],
+        detail: {
+          events: 184_220,
+          growth: { days_7: { cutoff: "2026-11-21T09:00:00Z", events: 9_310, payload_bytes: 21 * MIB }, days_30: { cutoff: "2026-10-29T09:00:00Z", events: 41_877, payload_bytes: 96 * MIB } },
+          families: [
+            { family: "PROVIDER_RUN", events: 92_004, payload_bytes: 201 * MIB },
+            { family: "WORKFLOW", events: 40_118, payload_bytes: 88 * MIB },
+            { family: "GIT", events: 22_870, payload_bytes: 31 * MIB },
+          ],
+        },
+      },
+      {
+        id: "worktrees", status: "measured", kept_forever: false, bytes: 610 * MIB,
+        rows: [
+          row("worktree:wt-1", "worktree", 402 * MIB, { ...kept, label: "tamma/run-41", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-41", note: "run_active" }),
+          row("worktree:wt-2", "worktree", 208 * MIB, { label: "tamma/run-38", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-38", note: "run_finished", clear_action: "storage.clear.worktree" }),
+        ],
+      },
+      {
+        id: "logs", status: "measured", kept_forever: false, bytes: 240 * MIB,
+        rows: [
+          row("daemon_log", "daemon_log", 9 * MIB, { path: "~/.tamma/logs/tammad.jsonl", clear_action: "storage.clear.logs" }),
+          row("old_logs", "old_logs", 231 * MIB, { path: "~/.tamma/logs", clear_action: "storage.clear.logs" }),
+        ],
+      },
+      { id: "context_store", status: "planned", kept_forever: false, bytes: 0, rows: [], detail: { fields: ["live", "archived", "total", "size_cap"] } },
+    ],
+  };
+}
 
 export function demoProvenance(path: string): unknown {
   const chain = PROVENANCE[path] ?? [];
