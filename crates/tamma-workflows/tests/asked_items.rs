@@ -264,13 +264,28 @@ fn open(h: Harness) -> Run {
 impl Run {
     /// Starts the person's request (both messages) as `definition`; returns (work, run).
     fn start(&self, definition: &str, repo: Option<&std::path::Path>) -> (String, String) {
+        self.start_messages(
+            definition,
+            repo,
+            &[(TICKET_ID, REQUEST), (ANSWER_ID, FOLLOW_UP)],
+        )
+    }
+
+    /// Starts a request made of the person's `messages` (id, text) as `definition`.
+    fn start_messages(
+        &self,
+        definition: &str,
+        repo: Option<&std::path::Path>,
+        messages: &[(&str, &str)],
+    ) -> (String, String) {
+        let texts: Vec<&str> = messages.iter().map(|(_, t)| *t).collect();
         let mut params = json!({
-            "definition_id": definition, "project_id": "proj", "title": "Move a booking",
+            "definition_id": definition, "project_id": "proj", "title": "The request",
             "input": {
-                "original_request": format!("{REQUEST}\n\n{FOLLOW_UP}"),
-                "request_messages": [{"id": TICKET_ID, "text": REQUEST}, {"id": ANSWER_ID, "text": FOLLOW_UP}],
+                "original_request": texts.join("\n\n"),
+                "request_messages": messages.iter().map(|(id, text)| json!({"id": id, "text": text})).collect::<Vec<_>>(),
             },
-            "requirements": {"origin": "chat", "request_id": ANSWER_ID},
+            "requirements": {"origin": "chat", "request_id": messages.last().map(|(id, _)| *id)},
         });
         if let Some(repo) = repo {
             params["repo_path"] = json!(repo.to_string_lossy());
@@ -1073,5 +1088,132 @@ fn a_reply_on_the_plans_card_adds_to_the_request_and_the_requirements_and_all_th
             .iter()
             .any(|s| s.contains("your reply on card") && s.contains("PATCH endpoint is in scope")),
         "{sources:#?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Exact strings (tabby-currency, v0.1.46): the person asked for rows shown "like
+// '€50.00 → $54.25'"; the design brief asked for U+00A0 around the arrow, the code used
+// it, and a test helper normalised it away, so the tests passed on the wrong string.
+
+const TABBY_ROW: &str = "€50.00 → $54.25";
+
+/// The tabby request's asked items, as the run builds them.
+fn tabby_ledger() -> asked::Ledger {
+    asked::build(&[
+        Source {
+            id: "brief".into(),
+            kind: SourceKind::Message,
+            text: TABBY_BRIEF.into(),
+        },
+        Source {
+            id: "clarify".into(),
+            kind: SourceKind::Message,
+            text: TABBY_CLARIFY.into(),
+        },
+    ])
+}
+
+/// The traced list carries the exact strings the person gave, character for character.
+#[test]
+fn the_asked_items_carry_the_exact_strings_the_person_gave() {
+    let l = tabby_ledger();
+    let item = l
+        .items
+        .iter()
+        .find(|i| i.exact.iter().any(|e| e == TABBY_ROW))
+        .expect("the row string is carried");
+    assert_eq!(item.source, "clarify");
+    assert!(item.quote.contains("show it like '€50.00 → $54.25'"));
+    // The rate the person gave in the API, and nothing from "the group's currency": an
+    // apostrophe is not a quote. Quoted words, and a quoted sentence, are not exact strings.
+    let all: Vec<&String> = l.items.iter().flat_map(|i| &i.exact).collect();
+    assert!(all.iter().any(|e| *e == "\"1.085\""), "{all:?}");
+    assert!(all.iter().all(|e| !e.starts_with("s currency")), "{all:?}");
+    assert!(all.iter().all(|e| !e.starts_with("We split")), "{all:?}");
+    assert!(asked::exact_strings("ask: \"this one\" or \"this and following\"").is_empty());
+}
+
+/// A design brief that asks for no-break spaces around the arrow, or writes the row with
+/// them, contradicts the string the person gave; one that writes it as given passes. A
+/// criterion's exact string counts as much as the person's.
+#[test]
+fn a_design_brief_that_changes_an_exact_string_is_refused() {
+    let l = tabby_ledger();
+    let brief = |screen_copy: &str| json!({"screens": [{"id": "list", "copy": screen_copy}]});
+    let codes = |body: Value, requirements: Option<&str>| -> Vec<String> {
+        asked::document_violations(&l, K::UxSpec, &body, requirements)
+            .into_iter()
+            .map(|v| v.code)
+            .collect()
+    };
+    // As the tabby design brief did.
+    let said = "Each EUR or GBP row reads the original amount, a U+00A0 non-breaking space each side of the arrow, then the dollar amount.";
+    assert_eq!(codes(brief(said), None), [asked::EXACT_CHANGED]);
+    assert_eq!(
+        codes(brief("The row reads €50.00\u{a0}→\u{a0}$54.25."), None),
+        [asked::EXACT_CHANGED]
+    );
+    assert!(codes(brief("The row reads €50.00 → $54.25."), None).is_empty());
+    // A string only an accepted criterion gives.
+    let requirements =
+        "## Acceptance criteria\n- AC-1: A GBP row reads '£10.00 → $12.70'. [asks ASK-1]";
+    assert_eq!(
+        codes(
+            brief("The row reads £10.00\u{a0}→\u{a0}$12.70."),
+            Some(requirements)
+        ),
+        [asked::EXACT_CHANGED]
+    );
+    let v = asked::document_violations(&l, K::UxSpec, &brief(said), None);
+    assert!(
+        v[0].message.contains(TABBY_ROW) && v[0].message.contains("U+00A0"),
+        "{}",
+        v[0].message
+    );
+}
+
+/// A test specification that compares the row loosely (as tabby's `plain()` helper did) is
+/// sent back by its repair path; and the diff review is told the strings and that such a
+/// test is a finding.
+#[test]
+fn a_test_spec_that_compares_an_exact_string_loosely_is_repaired_and_the_review_is_told() {
+    let (h, repo) = Harness::new().with_git();
+    let run = open(h);
+    let ids: Vec<String> = tabby_ledger().items.iter().map(|i| i.id.clone()).collect();
+    run.model.push("write", write_reply(&ids, &[]));
+    let mut spec = tamma_workflows::documents::examples::valid_example(K::TestSpec);
+    spec["cases"][0]["behavior"] = json!(
+        "AC-1: the expense row reads '€50.00 → $54.25'; the test compares plain(row), which normalises the spaces."
+    );
+    run.h.agent.push_body(K::TestSpec, spec);
+    run.h.implementer.on(
+        ImplementPhase::Green,
+        &[("tests/row.rs", "#[test]\nfn ac1_row() { assert!(true); }\n")],
+    );
+    run.h.runner.outcomes(&[false, true, true, true, true]);
+    let (_work, req) = run.start_messages(
+        "adl.issue-to-pr",
+        Some(&repo),
+        &[("brief", TABBY_BRIEF), ("clarify", TABBY_CLARIFY)],
+    );
+    run.approve(&req);
+    assert!(
+        run.repair_codes("test-spec")
+            .contains(&asked::EXACT_CHANGED.to_owned()),
+        "{:?}",
+        run.h.event_types()
+    );
+    let review = run
+        .h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::Review)
+        .expect("the diff was reviewed");
+    let told = serde_json::to_string(&review).unwrap();
+    assert!(
+        told.contains("report such a test as a finding") && told.contains(TABBY_ROW),
+        "the review reads the exact strings and the rule"
     );
 }

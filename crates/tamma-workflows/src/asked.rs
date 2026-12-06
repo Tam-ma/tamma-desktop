@@ -50,6 +50,8 @@ pub const TASK_KIND: &str = "asked_drop";
 pub const MISSING: &str = "ASKED.ITEM_MISSING";
 /// A document says an asked item is out of scope or not supported.
 pub const CONTRADICTED: &str = "ASKED.ITEM_CONTRADICTED";
+/// A document writes an exact string the person or a criterion gave in another form.
+pub const EXACT_CHANGED: &str = "ASKED.EXACT_STRING_CHANGED";
 /// The stable code of a drop decision from anyone but the person.
 pub const PERSON_ONLY: &str = "REQUIREMENTS.ASKED.PERSON_ONLY";
 /// The start of the retry note that sends the requirements back for leaving items out.
@@ -109,6 +111,9 @@ pub struct Item {
     pub proposed_drop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
+    /// The exact strings the quote gives (`'€50.00 → $54.25'`), character for character.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact: Vec<String>,
 }
 
 impl Item {
@@ -178,8 +183,20 @@ impl Ledger {
                 None => format!("- {}", i.line()),
             })
             .collect();
+        let exact: Vec<String> = exact_given(self, None)
+            .into_iter()
+            .map(|(e, origin)| format!("- {origin}: \"{e}\""))
+            .collect();
+        let exact = if exact.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding.\n{}",
+                crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
+            )
+        };
         Some(format!(
-            "What the person asked for, item by item in their own words (given as data). Build every item that is not dropped. Name its id (ASK-n), or the acceptance criterion that delivers it, in the task or test that delivers it. Never write that an asked item is out of scope, not supported or left out: only the person drops an item.\n{}",
+            "What the person asked for, item by item in their own words (given as data). Build every item that is not dropped. Name its id (ASK-n), or the acceptance criterion that delivers it, in the task or test that delivers it. Never write that an asked item is out of scope, not supported or left out: only the person drops an item.\n{}{exact}",
             crate::inputs::fenced("tamma-asked-items", &lines.join("\n"), 32 * 1024)
         ))
     }
@@ -213,6 +230,7 @@ pub fn build(sources: &[Source]) -> Ledger {
                 id: format!("ASK-{}", items.len() + 1),
                 source: s.id.clone(),
                 kind: s.kind,
+                exact: exact_strings(&quote),
                 quote,
                 proposed_drop: None,
                 decision: None,
@@ -720,7 +738,8 @@ fn clip(s: &str, max: usize) -> String {
 
 /// The violations of a lifecycle document: the plan must deliver every live item (by its id or
 /// a criterion that lists it); the plan, the test specification and the design brief must not
-/// say one is out of scope or not supported.
+/// say one is out of scope or not supported; the test specification and the design brief
+/// write each exact string the person or a criterion gave as given (see [`exact_changes`]).
 pub fn document_violations(
     ledger: &Ledger,
     document_type: DocumentTypeKey,
@@ -755,6 +774,22 @@ pub fn document_violations(
             )
         })
         .collect();
+    // The design brief and the test specification write each exact string as given.
+    if document_type != DocumentTypeKey::Plan {
+        let given = exact_given(ledger, requirements);
+        let tests = document_type == DocumentTypeKey::TestSpec;
+        out.extend(exact_changes(&given, &text, tests).into_iter().map(|(exact, origin, said)| {
+            Violation::new(
+                EXACT_CHANGED,
+                String::new(),
+                format!(
+                    "{origin} gives the exact string \"{exact}\", character for character, but the document says \"{}\". Write it exactly as given (the same spaces, quotes and symbols), and compare it exactly in tests: no normalising, trimming or loose matching.",
+                    clip(&said, 300)
+                ),
+                true,
+            )
+        }));
+    }
     if covers {
         let criteria = requirements.map(criteria_asks).unwrap_or_default();
         out.extend(uncovered(ledger, &text, &criteria).into_iter().map(|item| {
@@ -825,6 +860,193 @@ pub fn delivered_contradictions<'a>(
         delivered.to_owned()
     };
     contradictions(ledger, &added, &[])
+}
+
+// ---------------------------------------------------------------------------------------
+// Exact strings.
+
+/// The exact strings `text` gives: what it quotes in '…', "…", `…`, “…” or ‘…’ (an
+/// apostrophe inside a word is not a quote), when it holds a symbol or a digit, the shape of
+/// something shown or sent ("€50.00 → $54.25", "1.085"), not a word in quotes, and is short
+/// (a quoted sentence is a quote, not a string to show).
+pub fn exact_strings(text: &str) -> Vec<String> {
+    const PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let opens = PAIRS.iter().find(|(o, _)| *o == chars[i]).map(|(_, c)| *c);
+        let after_word = i > 0 && chars[i - 1].is_alphanumeric();
+        let Some(close) = opens.filter(|_| !after_word) else {
+            i += 1;
+            continue;
+        };
+        let end = (i + 1..chars.len())
+            .find(|&j| chars[j] == close && chars.get(j + 1).is_none_or(|n| !n.is_alphanumeric()));
+        let Some(end) = end else {
+            i += 1;
+            continue;
+        };
+        let inner: String = chars[i + 1..end].iter().collect();
+        let shaped = inner.chars().any(|c| {
+            c.is_ascii_digit()
+                || (!c.is_alphanumeric()
+                    && !c.is_whitespace()
+                    && !matches!(c, '-' | '\'' | ',' | '.'))
+        });
+        if shaped
+            && (2..=80).contains(&inner.chars().count())
+            && !inner.contains('\n')
+            && !out.contains(&inner)
+        {
+            out.push(inner);
+        }
+        i = end + 1;
+    }
+    out
+}
+
+/// Any space character (a no-break, thin or narrow space among them) as a plain space, curly
+/// quotes as straight ones, and runs of spaces as one.
+fn loose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = match c {
+            '\u{00A0}'
+            | '\u{2007}'
+            | '\u{202F}'
+            | '\u{2009}'
+            | '\u{200A}'
+            | '\u{2002}'..='\u{2006}'
+            | '\u{2008}'
+            | '\u{3000}'
+            | '\t' => ' ',
+            '“' | '”' => '"',
+            '‘' | '’' => '\'',
+            c => c,
+        };
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Words that name a symbol: a sentence about "the arrow" is about "→".
+fn symbol_names(c: char) -> &'static [&'static str] {
+    match c {
+        '→' | '➔' | '⇒' => &["arrow"],
+        '€' => &["euro"],
+        '£' => &["pound"],
+        '$' => &["dollar"],
+        '×' => &["times", "multiplication"],
+        _ => &[],
+    }
+}
+
+/// Words that ask for a different space than the one an exact string has.
+const OTHER_SPACE: &[&str] = &[
+    "u+00a0",
+    "\\u00a0",
+    "\\xa0",
+    "&nbsp;",
+    "nbsp",
+    "non-breaking",
+    "no-break",
+    "narrow space",
+    "thin space",
+    "u+202f",
+    "u+2009",
+];
+
+/// Words that say a test compares a string loosely.
+const LOOSENS: &[&str] = &[
+    "normalis",
+    "normaliz",
+    "ignoring whitespace",
+    "ignore whitespace",
+    "ignores whitespace",
+    "collapse",
+    "case-insensitive",
+    "case insensitive",
+    "plain(",
+    "trim(",
+];
+
+/// The exact strings the person gave (on live items) and those the accepted criteria give,
+/// each with where it comes from.
+pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in ledger.live() {
+        for e in &item.exact {
+            if !out.iter().any(|(s, _)| s == e) {
+                out.push((e.clone(), item.id.clone()));
+            }
+        }
+    }
+    for c in requirements
+        .map(crate::done_gates::acceptance_criteria)
+        .unwrap_or_default()
+    {
+        for e in exact_strings(&c.text) {
+            if !out.iter().any(|(s, _)| *s == e) {
+                out.push((e, c.id.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Where `text` writes an exact string in another form: the same characters but its spaces or
+/// quotes; a line about it that asks for another kind of space; or, in a test specification
+/// (`tests`), a line about it that compares it loosely. `(string, origin, what the document
+/// says)`.
+pub fn exact_changes(
+    given: &[(String, String)],
+    text: &str,
+    tests: bool,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    // A line at a time: a test case or a screen's copy is one line of the document's text.
+    let sentences: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for (exact, origin) in given {
+        if !text.contains(exact.as_str()) && loose(text).contains(&loose(exact)) {
+            let at = sentences
+                .iter()
+                .find(|s| loose(s).contains(&loose(exact)))
+                .cloned()
+                .unwrap_or_default();
+            out.push((exact.clone(), origin.clone(), at));
+            continue;
+        }
+        let about = |sentence: &str| {
+            let lower = sentence.to_lowercase();
+            exact
+                .split_whitespace()
+                .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && sentence.contains(t))
+                || exact
+                    .chars()
+                    .flat_map(|c| symbol_names(c).iter())
+                    .any(|n| lower.contains(n))
+        };
+        let spaced = exact.contains(' ');
+        let found = sentences.iter().find(|s| {
+            let lower = s.to_lowercase();
+            about(s)
+                && ((spaced && OTHER_SPACE.iter().any(|w| lower.contains(w)))
+                    || (tests && LOOSENS.iter().any(|w| lower.contains(w))))
+        });
+        if let Some(at) = found {
+            out.push((exact.clone(), origin.clone(), at.clone()));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------
@@ -920,6 +1142,7 @@ pub(crate) fn add_reply(
             id: id.clone(),
             source: card.to_owned(),
             kind: SourceKind::Reply,
+            exact: exact_strings(&quote),
             quote,
             proposed_drop: None,
             decision: None,
@@ -1242,6 +1465,7 @@ mod tests {
                 id,
                 source: "task-1".into(),
                 kind: SourceKind::Reply,
+                exact: exact_strings(&quote),
                 quote,
                 proposed_drop: None,
                 decision: None,
