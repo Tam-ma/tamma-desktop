@@ -195,6 +195,7 @@ pub(crate) fn run_bounded(
 pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static PER_WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RATE_TEXT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     // A wait of an hour or more is as long as the per-day windows: used up.
     const SHORT_WAIT_MS: f64 = 3_600_000.0;
     let wait = crate::limits::retry_wait_ms(t);
@@ -202,9 +203,19 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
     });
     let per_window = PER_WINDOW.get_or_init(|| {
-        regex::Regex::new(r"\bper (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b")
+        regex::Regex::new(r"\bper (?:minute|min|second|sec)\b|(?:^|[\s\d])/ ?min(?:ute)?\b")
             .expect("valid pattern")
     });
+    // A per-window phrase counts only in text about a rate or a limit (a word: "rate",
+    // "limit", "requests", "tokens", "quota", "throttled"): "3 values per sec: unexpected
+    // token" is prose. A `/ min` needs a space, a digit or the start before its slash, so
+    // `/opt/min/` is a path.
+    let rate_text = RATE_TEXT
+        .get_or_init(|| {
+            regex::Regex::new(r"\b(?:rate|limits?|requests|tokens|quotas?|throttl\w*)\b")
+                .expect("valid pattern")
+        })
+        .is_match(t);
     let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
     if any(&[
         "usage limit",
@@ -228,7 +239,7 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     {
         Some(ErrorKind::QuotaExhausted)
     } else if wait.is_some()
-        || per_window.is_match(t)
+        || (rate_text && per_window.is_match(t))
         || any(&[
             // Gemini's quota ids: `GenerateRequestsPerMinutePerProjectPerModel`.
             "perminute",
@@ -262,7 +273,13 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ),
     ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
     ("Max concurrent requests limit reached", ErrorKind::RateLimited),
-    ("Quota exceeded: 60 requests / min", ErrorKind::RateLimited),
+    // A per-window phrase in text about a rate or a limit, each such word on its own.
+    ("Quota exceeded: 60 calls / min", ErrorKind::RateLimited),
+    ("Request rate above 5 per second", ErrorKind::RateLimited),
+    ("Exceeded the limit of 5 calls per second", ErrorKind::RateLimited),
+    ("Exceeded 60 requests / min", ErrorKind::RateLimited),
+    ("Exceeded 40000 tokens per min", ErrorKind::RateLimited),
+    ("Throttled: 100 calls per minute exceeded", ErrorKind::RateLimited),
     ("Quota exceeded: 10 requests per second", ErrorKind::RateLimited),
     (
         "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
@@ -340,6 +357,8 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "GET /items?kind=billing -> 404",
     "failed to load https://app.example/settings?tab=billing",
     "GET /items?section=credit&x=1 -> 404",
+    // A `/min` inside a path is no window, even in text that names a limit.
+    "error: failed to open /opt/min/limits.toml",
     "credit://host/path",
     "billing.rs",
     ".billing",
@@ -1753,5 +1772,43 @@ mod r11_findings {
                 "{t}: {k:?}"
             );
         }
+    }
+
+    // r13 (the open r12 finding): `/ ?min` has nothing before the slash, so a path or a file
+    // name (`/min.js`, `/min/`, `/min'`) reads as a per-minute window: a RateLimited that the
+    // hub retries and fails over on, from an error that has nothing to do with limits.
+    #[test]
+    fn r13_a_path_ending_in_min_is_not_a_per_minute_window() {
+        let mut bad = Vec::new();
+        for t in [
+            "Error: Cannot find module '/app/node_modules/jquery/dist/min.js'",
+            "error: failed to open /opt/min/config.json: permission denied",
+            "ENOENT: no such file or directory, open '/var/lib/min'",
+            "error: cannot read /usr/share/doc/minute/README",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r13: "per sec" and "per min" count as a window with no number, rate word or limit word
+    // anywhere in the text, so prose about a count per second or a minimum is a RateLimited.
+    #[test]
+    fn r13_per_sec_prose_with_no_limit_word_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "error: expected one value per sec, found two",
+            "failed to parse 3 values per sec: unexpected token",
+            "error: no entry in the table per min was found",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

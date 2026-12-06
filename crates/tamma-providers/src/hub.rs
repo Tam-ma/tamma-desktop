@@ -1271,10 +1271,10 @@ impl Oracle for StateOracle<'_> {
                 && model.as_ref().is_none_or(|m| *m == entry.model)
         });
         (self.input_tokens > 0 && !chosen).then(|| {
-            self.input_tokens
-                + self
-                    .max_output_tokens
-                    .unwrap_or(crate::suggestions::REPLY_RESERVE_TOKENS)
+            self.input_tokens.saturating_add(
+                self.max_output_tokens
+                    .unwrap_or(crate::suggestions::REPLY_RESERVE_TOKENS),
+            )
         })
     }
 }
@@ -1989,12 +1989,23 @@ fn suspension(
             })
         })
         .collect();
-    let reason =
-        if reason == "all_candidates_unavailable" && next.is_none() && !too_small.is_empty() {
-            CONTEXT_TOO_SMALL
-        } else {
-            reason
-        };
+    // An account that ran out is waited on even with no reset time known (the engine checks
+    // it again and resumes), so the prompt is not too big for every model. (A tripped circuit
+    // always has its end time, so `next` already covers it.)
+    let waited_on = decisions.iter().any(|d| {
+        d.exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::QuotaExhausted { .. }))
+    });
+    let reason = if reason == "all_candidates_unavailable"
+        && next.is_none()
+        && !waited_on
+        && !too_small.is_empty()
+    {
+        CONTEXT_TOO_SMALL
+    } else {
+        reason
+    };
     let parts: Vec<String> = decisions
         .iter()
         .map(|d| {

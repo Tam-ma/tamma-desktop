@@ -631,3 +631,56 @@ fn sized(rig: &Rig, wf: &str, tokens: u64, pin: Option<Value>) -> Value {
     }
     rig.hub.run_turn(spec(turn)).unwrap()
 }
+
+/// r13: an account that ran out with no reset time known is still waited on (the engine checks
+/// it every five minutes and resumes), so a prompt that fits it is not "too big for every
+/// model" just because the other ranked model's window is small. The step must wait for the
+/// account, not stop with `context_too_small`, which nothing ever resumes.
+#[test]
+fn r13_an_account_out_with_no_reset_time_is_waited_on_not_called_too_small() {
+    use tamma_providers::driver::{ErrorKind, ProviderError};
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "codex", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "codex", "model": ""},
+        ]}]})))
+        .unwrap();
+    rig.factory
+        .account("claude-msd")
+        .fail_next_turn(ProviderError::new(
+            ErrorKind::QuotaExhausted,
+            "You've hit your usage limit.",
+        ));
+    let r = sized(&rig, "wf-r13", 50_000, None);
+    assert_eq!(r["status"], "suspended", "{r}");
+    assert_ne!(r["suspension"]["reason"], "context_too_small", "{r}");
+    assert_eq!(r["suspension"]["waiting_on"], json!(["claude-msd"]), "{r}");
+}
+
+/// r13: a caller's estimate near `u64::MAX` must not wrap the context check (prompt plus reply
+/// reserve) back to a small number that fits.
+#[test]
+fn r13_an_estimate_at_u64_max_does_not_overflow_the_context_check() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "codex", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "codex", "model": ""},
+        ]}]})))
+        .unwrap();
+    let r = sized(&rig, "wf-max", u64::MAX, None);
+    assert_eq!(r["suspension"]["reason"], "context_too_small", "{r}");
+    assert_eq!(rig.turns_on("codex"), 0);
+}
