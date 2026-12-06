@@ -864,3 +864,56 @@ async fn the_project_thread_works_in_the_orch_worktree() {
 
 #[path = "threads/review_feedback.rs"]
 mod review_feedback;
+
+/// The event store is never deleted (`docs/architecture/EVENT-SOURCING-AND-WORKFLOWS.md`):
+/// removing a project leaves every event, including every event tagged with that project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_project_keeps_every_event_of_it() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
+    let id = project["project_id"].as_str().unwrap().to_owned();
+    call(
+        &mut c,
+        "project.rename",
+        json!({"project_id":id,"name":"Kept"}),
+    )
+    .await;
+    let db = fx.home.root.db_path();
+    let read = |db: &Path| -> (Vec<(i64, String)>, i64) {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT seq, event_id FROM dcb_events ORDER BY seq")
+            .unwrap();
+        let events = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let tagged = conn
+            .query_row(
+                "SELECT count(*) FROM dcb_event_tags WHERE tag_key = 'projectId' AND tag_value = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (events, tagged)
+    };
+    let (before, tagged_before) = read(&db);
+    assert!(tagged_before > 0, "the project has events of its own");
+    call(&mut c, "project.remove", json!({"project_id":id})).await;
+    daemon.shutdown().await;
+    let (after, tagged_after) = read(&db);
+    let missing: Vec<_> = before.iter().filter(|e| !after.contains(e)).collect();
+    assert!(
+        missing.is_empty(),
+        "removing a project deleted events: {missing:?}"
+    );
+    assert!(
+        tagged_after >= tagged_before,
+        "{tagged_after} < {tagged_before}"
+    );
+}
