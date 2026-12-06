@@ -837,8 +837,110 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
     assert_eq!(result["status"], "failed", "{r}");
     let reason = result["reason"].as_str().unwrap();
     assert!(
-        reason.contains("`context`") && reason.contains("top level"),
+        reason.contains("`context.work_state` has the wrong type") && reason.contains("top level"),
         "{reason}"
     );
     assert!(!reason.contains("invalid type"), "{reason}");
+    assert_eq!(result["code"], "ORC.START.BAD_ARGUMENTS", "{r}");
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert_eq!(failed.last().unwrap()["code"], "ORC.START.BAD_ARGUMENTS");
+}
+
+/// A refused `context` names the field that is wrong, never its value, and blames the checks
+/// only when a check is inside it.
+#[test]
+fn a_refused_context_names_the_bad_field() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |context: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-10", "context": context}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"issue": "SECRET-ONE"})),
+            start(json!({"summary": "ok", "findings": "SECRET-TWO"})),
+            start(
+                json!({"documents": [{"title": "A", "content": "a"}, {"content": "SECRET-THREE"}]}),
+            ),
+            start(json!({"documents": "SECRET-FOUR"})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-10 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let reasons: Vec<&str> = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            assert_eq!(t["status"], "failed", "{t}");
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.issue` is not a context field"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context.findings` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`context.documents[1]` is missing `title`"),
+        "{}",
+        reasons[2]
+    );
+    assert!(
+        reasons[3].contains("`context.documents` has the wrong type"),
+        "{}",
+        reasons[3]
+    );
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+        assert!(
+            !reason.contains("top level"),
+            "no check was inside: {reason}"
+        );
+    }
+}
+
+/// A start with no project folder is not a refused argument shape: it carries its own code.
+#[test]
+fn a_start_without_a_folder_has_its_own_code() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "brief": "Fix it."}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Fix it please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    assert_eq!(result["code"], "ORC.START.NO_FOLDER", "{r}");
+    assert_eq!(
+        h.events_of("ORC.TOOL.FAILED").last().unwrap()["code"],
+        "ORC.START.NO_FOLDER"
+    );
 }
