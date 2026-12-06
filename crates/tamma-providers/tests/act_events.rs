@@ -338,6 +338,30 @@ fn a_cut_off_turn_still_records_what_it_changed() {
     );
 }
 
+/// A harness that names no call (an empty id, as some extra harnesses report) gets
+/// `toolCallId: null`: its calls can't be paired, and none takes another's place.
+#[test]
+fn calls_without_an_id_are_recorded_unpaired() {
+    let (_dir, root) = repo();
+    let events = replay_turn(Some(root), true, |emit| {
+        emit(started("", "Bash", json!({"command": "ls"})));
+        emit(started("", "Edit", json!({"file_path": "a.txt"})));
+        emit(completed(""));
+        // The second call is still open when the turn is cut off: no `cut_off` end is
+        // invented for a call with no id.
+    });
+    assert_contract(&events);
+    let starts = of_type(&events, act::TOOL_STARTED);
+    let ends = of_type(&events, act::TOOL_COMPLETED);
+    assert_eq!((starts.len(), ends.len()), (2, 1));
+    for e in starts.iter().chain(&ends) {
+        assert_eq!(e["toolCallId"], Value::Null, "{e}");
+    }
+    // The end is recorded as one with no start: it names nothing it can't know.
+    assert_eq!(ends[0]["toolName"], Value::Null);
+    assert_eq!(ends[0]["durationMs"], Value::Null);
+}
+
 /// Tool names every driver streams (each harness's own names) and Tamma's own MCP tools. A
 /// tool's event never depends on its name being known: the list proves it for the names that
 /// exist today, and the system-tool registry is enumerated, not copied.
