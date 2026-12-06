@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use tamma_git::observe::{FileKind, RepoChange, RepoSnapshot};
+use tamma_git::observe::{in_checkout, FileKind, RepoChange, RepoSnapshot};
 use tamma_git::Git;
 
 fn sh(dir: &Path, args: &[&str]) -> String {
@@ -43,7 +43,7 @@ fn repo() -> (tempfile::TempDir, std::path::PathBuf) {
 
 fn step(git: &Git, before: &mut RepoSnapshot) -> Vec<RepoChange> {
     let now = before.recapture(git).expect("snapshot");
-    let changes = now.changes_since(before, git);
+    let changes = now.changes_since(before, git).expect("compared");
     *before = now;
     changes
 }
@@ -303,6 +303,7 @@ fn fetch_pull_push_and_worktrees_are_seen() {
         .any(|c| matches!(c, RepoChange::WorktreeRemoved { .. })));
 
     // Not a checkout: nothing to read.
+    assert!(in_checkout(&clone) && !in_checkout(dir.path()));
     assert!(RepoSnapshot::capture(&git, dir.path()).is_none());
 }
 
@@ -394,9 +395,11 @@ fn a_git_entry_pointing_elsewhere_is_refused() {
             "a linked .git"
         );
     }
-    // Swapped after the first read: the next read refuses instead of reading the other repo.
+    // Swapped after the first read: the next read refuses instead of reading the other repo,
+    // and a read taken before the swap can't be compared with it either.
     let (_dir2, root2) = repo();
     let snap = RepoSnapshot::capture(&git, &root2).expect("snapshot");
+    let again = snap.recapture(&git).expect("snapshot");
     std::fs::rename(root2.join(".git"), root2.join("git-moved")).unwrap();
     std::fs::write(
         root2.join(".git"),
@@ -404,6 +407,7 @@ fn a_git_entry_pointing_elsewhere_is_refused() {
     )
     .unwrap();
     assert!(snap.recapture(&git).is_none());
+    assert!(again.changes_since(&snap, &git).is_none());
 }
 
 /// A worktree registration whose `gitdir` is a link to some other file never puts that file's
