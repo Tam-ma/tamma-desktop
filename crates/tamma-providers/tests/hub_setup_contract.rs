@@ -175,16 +175,32 @@ fn saved_turn_lineage_is_visible_only_in_its_project() {
 
 #[test]
 fn removal_checks_share_the_same_generation_as_the_account_folder() {
-    let (_dir, hub) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (refreshed, ready) = std::sync::mpsc::channel();
+    let hub = setup_for_home(
+        dir.path(),
+        dir.path(),
+        Arc::new(move |event| {
+            if event.event_type == tamma_providers::events::ACCOUNT_MODELS_REFRESHED {
+                let _ = refreshed.send(());
+            }
+        }),
+    );
     assert_eq!(hub.detect_sign_ins(&[]).unwrap()["sign_ins"], json!([]));
     assert!(hub.account_dir("../outside").is_none());
-    let row = hub
-        .register(
-            serde_json::from_value(json!({"instance_id":"work","driver":"codex","models":["m"]}))
-                .unwrap(),
-        )
+    hub.register(
+        serde_json::from_value(json!({"instance_id":"work","driver":"codex","models":["m"]}))
+            .unwrap(),
+    )
+    .unwrap();
+    // Adding the account starts its model refresh, which can move the generation on; the
+    // removal waits for it, so the generation to check is the one it leaves.
+    ready
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
-    let generation = row["config_generation"].as_u64().unwrap();
+    let generation = hub.list(false)["accounts"][0]["config_generation"]
+        .as_u64()
+        .unwrap();
     let folder = hub.account_dir("work").unwrap();
     assert!(folder.is_dir());
     assert_eq!(

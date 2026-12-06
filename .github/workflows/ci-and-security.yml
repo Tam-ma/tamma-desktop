@@ -318,6 +318,10 @@ jobs:
       - run: cargo test --locked -p tamma-providers --test codex_and_acp acp_models
       - run: cargo test --locked -p tamma-providers --lib -- model_metadata_tests probers::tests::an_acp_session
       - run: cargo test --locked -p tamma-providers --test account_limits an_agents_error_text
+      # Removing an account waits for the model refresh working in its folder: a file still
+      # open there can't be deleted on Windows.
+      - run: cargo test --locked -p tamma-providers --lib -- --exact hub::account_reuse_tests::removal_waits_for_the_model_refresh_running_in_the_account_folder
+      - run: cargo test --locked -p tamma-providers --test hub_setup_contract -- --exact removal_checks_share_the_same_generation_as_the_account_folder
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
       # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
