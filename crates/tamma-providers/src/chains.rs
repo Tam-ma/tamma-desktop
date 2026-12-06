@@ -571,9 +571,10 @@ pub trait Oracle {
     fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
         true
     }
-    /// Tokens the turn needs from a model's context window: its prompt and room for the reply.
-    /// `None` when the selection is not for a turn (nothing to fit).
-    fn context_needed(&self) -> Option<u64> {
+    /// Tokens the turn needs from `entry`'s context window: its prompt and room for the reply.
+    /// `None` when the selection is not for a turn (nothing to fit), or when the person chose
+    /// this entry themselves (by name in the ranking, a pick or a pin): their choice stands.
+    fn context_needed(&self, _entry: &ChainEntry) -> Option<u64> {
         None
     }
 }
@@ -642,7 +643,7 @@ pub fn evaluate(
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
                     }
-                    if let Some(needed) = oracle.context_needed() {
+                    if let Some(needed) = oracle.context_needed(e) {
                         let window = crate::suggestions::context_tokens(inst, &e.model);
                         if needed > window {
                             ex.push(Exclusion::ContextTooSmall {

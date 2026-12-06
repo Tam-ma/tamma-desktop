@@ -322,29 +322,63 @@ pub const UNKNOWN_CONTEXT_TOKENS: u64 = 8_192;
 /// Room left in a context window for the reply when a turn names no output cap.
 pub const REPLY_RESERVE_TOKENS: u64 = 2_048;
 
+/// The window assumed for a hosted model Tamma knows nothing more about.
+const HOSTED_CONTEXT_TOKENS: u64 = 128_000;
+
 /// The smallest context window a hosted vendor's current models have, for a model of that
-/// vendor the shipped table does not list (an older or newer Claude, a Codex model by alias).
-/// `None` for a tool that may run any model, local ones included.
-fn vendor_context_tokens(account: &ProviderInstance) -> Option<u64> {
+/// vendor the shipped table does not list (an older or newer Claude, a Codex model by alias,
+/// `anthropic/…` in OpenCode or OpenRouter). `None` for a model that may run locally.
+fn vendor_context_tokens(account: &ProviderInstance, model: &str) -> Option<u64> {
     use crate::ids::DriverKind as D;
     if local_endpoint(account) {
         return None;
     }
+    let lower = model.trim().to_ascii_lowercase();
+    let by_prefix = [
+        ("anthropic/", 200_000),
+        ("google/", 1_000_000),
+        ("vertex/", 1_000_000),
+        ("moonshotai/", 131_072),
+        ("kimi/", 131_072),
+    ]
+    .iter()
+    .find(|(p, _)| lower.starts_with(p))
+    .map(|(_, w)| *w)
+    .or_else(|| {
+        HOSTED_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+            .then_some(HOSTED_CONTEXT_TOKENS)
+    });
     match &account.driver {
         D::ClaudeAgent | D::AnthropicApi => Some(200_000),
         D::Codex | D::OpenAiApi => Some(128_000),
         D::Antigravity | D::Gemini => Some(1_000_000),
         D::AcpRegistry(_) => Some(131_072),
-        _ => None,
+        D::Cursor | D::OpenRouter => by_prefix.or(Some(HOSTED_CONTEXT_TOKENS)),
+        _ => by_prefix,
     }
 }
 
-/// The context window of `account` on `model` (empty: the account's default), from the
-/// shipped table. A model the table does not list gets its hosted vendor's smallest window
-/// ([`vendor_context_tokens`]), and [`UNKNOWN_CONTEXT_TOKENS`] when it may run locally. An
-/// empty model with no default that counts as listed ([`listed_model`]) has the smallest window
-/// among the listed models the account offers.
+/// The person's own window for `model` on `account`: `config.context_tokens`, a number for
+/// every model of the account or an object of model ids to numbers.
+fn configured_context_tokens(account: &ProviderInstance, model: &str) -> Option<u64> {
+    let set = account.config.get("context_tokens")?;
+    set.as_u64()
+        .or_else(|| set.get(model.trim()).and_then(serde_json::Value::as_u64))
+        .filter(|w| *w > 0)
+}
+
+/// The context window of `account` on `model` (empty: the account's default): the person's
+/// own setting ([`configured_context_tokens`]), else the shipped table. A model the table does
+/// not list gets its hosted vendor's smallest window ([`vendor_context_tokens`]), and
+/// [`UNKNOWN_CONTEXT_TOKENS`] when it may run locally. An empty model with no default that
+/// counts as listed ([`listed_model`]) has the smallest window among the listed models the
+/// account offers.
 pub fn context_tokens(account: &ProviderInstance, model: &str) -> u64 {
+    if let Some(window) = configured_context_tokens(account, model) {
+        return window;
+    }
     let known = |m: &str| {
         let resolved = canonical(shipped_pricing(), account, m);
         SuggestionTable::shipped()
@@ -361,7 +395,7 @@ pub fn context_tokens(account: &ProviderInstance, model: &str) -> u64 {
         known(model)
     };
     window
-        .or_else(|| vendor_context_tokens(account))
+        .or_else(|| vendor_context_tokens(account, model))
         .unwrap_or(UNKNOWN_CONTEXT_TOKENS)
 }
 
@@ -955,6 +989,36 @@ mod tests {
         let mut local_api = account("a", "anthropicApi", &[], None);
         local_api.config = serde_json::json!({"base_url": "http://localhost:8080"});
         assert_eq!(context_tokens(&local_api, "m"), UNKNOWN_CONTEXT_TOKENS);
+        // A hosted model in a tool that runs any model: its vendor's window.
+        assert_eq!(
+            context_tokens(&opencode, "anthropic/claude-sonnet-4-5"),
+            200_000
+        );
+        assert_eq!(context_tokens(&opencode, "google/gemini-x"), 1_000_000);
+        assert_eq!(context_tokens(&opencode, "moonshotai/kimi-x"), 131_072);
+        assert_eq!(context_tokens(&opencode, "openai/gpt-x"), 128_000);
+        // Hosted-only tools: by prefix, else a hosted default.
+        let openrouter = account("r", "openrouter", &[], None);
+        assert_eq!(context_tokens(&openrouter, "anthropic/claude-x"), 200_000);
+        assert_eq!(context_tokens(&openrouter, "mystery/x"), 128_000);
+        let cursor = account("u", "cursor", &[], None);
+        assert_eq!(context_tokens(&cursor, "m"), 128_000);
+    }
+
+    #[test]
+    fn the_persons_context_setting_wins() {
+        let mut opencode = account("o", "opencode", &[], None);
+        opencode.config = serde_json::json!({"context_tokens": 32_768});
+        assert_eq!(context_tokens(&opencode, "ollama/qwen2.5:7b"), 32_768);
+        opencode.config =
+            serde_json::json!({"context_tokens": {"ollama/qwen2.5:7b": 65_536, "other": 0}});
+        assert_eq!(context_tokens(&opencode, "ollama/qwen2.5:7b"), 65_536);
+        // Unset for this model, or zero: the usual lookup.
+        assert_eq!(
+            context_tokens(&opencode, "ollama/llama3.2:3b"),
+            UNKNOWN_CONTEXT_TOKENS
+        );
+        assert_eq!(context_tokens(&opencode, "other"), UNKNOWN_CONTEXT_TOKENS);
     }
 
     fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {

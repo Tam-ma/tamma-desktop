@@ -273,6 +273,10 @@ struct HubState {
     /// not be deleted yet; retried on start and on every account change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// By ranking (chain id): the entry its latest turn went to, so a fallback record names
+    /// the account the work left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_ran: BTreeMap<String, Selection>,
 }
 
 #[derive(Debug)]
@@ -1060,6 +1064,8 @@ struct Episode {
     chain_revision: u64,
     decisions: Vec<CandidateDecision>,
     outcome: Outcome,
+    /// The entry this ranking's previous turn went to, before this one.
+    ran_before: Option<Selection>,
 }
 
 impl Episode {
@@ -1160,6 +1166,9 @@ struct StateOracle<'a> {
     max_output_tokens: Option<u64>,
     excluded: &'a BTreeSet<String>,
     unenforcing: Option<&'a BTreeSet<String>>,
+    /// Entries the person chose themselves (account fold key, model; `None`: any model of the
+    /// account): never skipped for their context size.
+    chosen: Vec<(String, Option<String>)>,
 }
 
 impl Oracle for StateOracle<'_> {
@@ -1202,8 +1211,12 @@ impl Oracle for StateOracle<'_> {
     fn now_ms(&self) -> i64 {
         self.now
     }
-    fn context_needed(&self) -> Option<u64> {
-        (self.input_tokens > 0).then(|| {
+    fn context_needed(&self, entry: &ChainEntry) -> Option<u64> {
+        let chosen = self.chosen.iter().any(|(id, model)| {
+            entry.instance_id.eq_ignore_ascii_case(id)
+                && model.as_ref().is_none_or(|m| *m == entry.model)
+        });
+        (self.input_tokens > 0 && !chosen).then(|| {
             self.input_tokens
                 + self
                     .max_output_tokens
@@ -1246,6 +1259,7 @@ fn switch_candidates(
             }),
             excluded: &BTreeSet::new(),
             unenforcing: None,
+            chosen: Vec::new(),
         },
         None,
     )
@@ -2492,6 +2506,17 @@ impl HubState {
         // Where the work stood before this turn: a question about a weaker model keeps it there.
         let stood = current.clone();
 
+        // The person's own choices: models the saved ranking names, and this turn's pick or pin.
+        let mut chosen: Vec<(String, Option<String>)> = self
+            .saved_turn_chain(inp.request, inp.fallback, inp.strict)
+            .map(named_entries)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (id, Some(model)))
+            .collect();
+        if let Some((target, model)) = manual {
+            chosen.push((target.to_ascii_lowercase(), model.map(str::to_owned)));
+        }
         let oracle = StateOracle {
             st: &*self,
             now,
@@ -2501,6 +2526,7 @@ impl HubState {
             max_output_tokens: inp.max_output_tokens,
             excluded: inp.budget_excluded,
             unenforcing: inp.unenforcing,
+            chosen,
         };
         // A strict pin is not filtered by any role's policy: the pinned entry is the turn.
         let unscoped;
@@ -2816,6 +2842,14 @@ impl HubState {
         // A turn pinned from the message box is a one-off: it never becomes the conversation's
         // route, so the next unpinned turn re-resolves the configured order (and the pick
         // cannot leak to another sender on the same route).
+        let ran_before = self.last_ran.get(&chain.id).cloned();
+        if let Some(sel) = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection),
+            Outcome::Switched(s) => s.to.as_ref(),
+            Outcome::Suspended { .. } => None,
+        } {
+            self.last_ran.insert(chain.id.clone(), sel.clone());
+        }
         if inp.pin.is_some() {
             return Ok(Episode {
                 workflow_id: inp.workflow_id.to_owned(),
@@ -2825,6 +2859,7 @@ impl HubState {
                 chain_revision: revision,
                 decisions,
                 outcome,
+                ran_before,
             });
         }
         let route = self
@@ -2901,6 +2936,7 @@ impl HubState {
             chain_revision: revision,
             decisions,
             outcome,
+            ran_before,
         })
     }
 
@@ -2985,23 +3021,18 @@ impl HubState {
     /// Events for an episode (`announce_recovery` turns a switch-back into the projected
     /// `PROVIDER.QUOTA.RECOVERED` with `switchedFrom`).
     /// The account a first selection that landed on `to` moved work away from: of the
-    /// accounts ranked ahead that were passed over for their limits, the one that ran this
-    /// ranking's work last (another route on the same ranking stands on it), else one only
-    /// nearly used up (the threshold moved the work; a used-up account was not taking it),
-    /// else the first.
-    fn work_left<'e>(&self, e: &'e Episode, to: &Selection) -> Option<&'e CandidateDecision> {
+    /// accounts ranked ahead that were passed over for their limits, the one this ranking's
+    /// previous turn went to ([`Episode::ran_before`]), else one only nearly used up (the
+    /// threshold moved the work; a used-up account was not taking it), else the first.
+    fn work_left<'e>(e: &'e Episode, to: &Selection) -> Option<&'e CandidateDecision> {
         let passed: Vec<&CandidateDecision> = e
             .decisions
             .iter()
             .filter(|d| d.position < to.position && !d.eligible && limits_exclusion(d))
             .collect();
         let ran_last = |d: &&CandidateDecision| {
-            self.routes.iter().any(|(id, r)| {
-                *id != e.workflow_id
-                    && r.chain_id == e.chain_id
-                    && r.current.as_ref().is_some_and(|c| {
-                        c.instance_id.eq_ignore_ascii_case(&d.instance_id) && c.model == d.model
-                    })
+            e.ran_before.as_ref().is_some_and(|c| {
+                c.instance_id.eq_ignore_ascii_case(&d.instance_id) && c.model == d.model
             })
         };
         passed
@@ -3062,7 +3093,7 @@ impl HubState {
                         // Routing passed over an account ranked ahead for its limits (used
                         // up, or nearly): a fallback, from the account the work left.
                         if s.reason.is_none() {
-                            if let Some(passed_over) = self.work_left(e, to) {
+                            if let Some(passed_over) = Self::work_left(e, to) {
                                 out.push(fell_back_event(e, passed_over, to, "automatic"));
                             }
                         }
@@ -7432,9 +7463,15 @@ impl ProviderHub {
             let empty_reply = matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay && !tool_activity;
             let result = if empty_reply {
+                // A turn that ran tools and then said nothing is told apart from one that did
+                // nothing: its work may be in the files.
                 let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
-                    "provider completed with an empty reply",
+                    if tool_activity {
+                        "the agent ran tools but said nothing"
+                    } else {
+                        "provider completed with an empty reply"
+                    },
                 );
                 err.outcome_uncertain = !empty_no_work;
                 Err(err)

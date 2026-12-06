@@ -353,13 +353,16 @@ fn fell_back(rig: &Rig, wf: &str) -> Value {
         .unwrap()
 }
 
-/// P0 #3 (v0.1.44: the fallback record named claude-Hamza when the work left claude-msd). The
-/// main account ran the last step and then ran out; another Claude account, ranked first, was
-/// already used up; a comparable model at another company takes the next step. The record
-/// says the work left the account that ran the last step, for the account that ran this one.
+/// P0 #3 (v0.1.44: the fallback record named claude-Hamza when the work left claude-msd). An
+/// old step ran on claude-hamza while it was healthy; the main account ran the last step and
+/// then ran out; a comparable model at another company takes the next step. The record says
+/// the work left the account that ran the last step (not one an older step stands on), for the
+/// account that ran this one.
 #[test]
 fn the_fallback_record_names_the_accounts_that_ran_the_turns() {
     let rig = ranked_hamza_msd_codex();
+    let old = rig.turn("wf-old", "implementer");
+    assert_eq!(selected(&old), "claude-hamza", "{old}");
     rig.reads("claude-hamza", 100.0);
     let before = rig.turn("wf-plan", "implementer");
     assert_eq!(selected(&before), "claude-msd", "{before}");
@@ -372,7 +375,7 @@ fn the_fallback_record_names_the_accounts_that_ran_the_turns() {
     assert_eq!(fell["fromAccountId"], selected(&before), "{fell}");
     assert_eq!(fell["toAccountId"], selected(&after), "{fell}");
     assert_eq!(fell["fromReason"], "out_of_usage", "{fell}");
-    assert_eq!(rig.turns_on("claude-hamza"), 0);
+    assert_eq!(rig.turns_on("claude-hamza"), 1);
 }
 
 /// With no earlier step to go by, the record names the account only nearly used up (the
@@ -449,10 +452,52 @@ fn a_fallback_accounts_limits_are_read_before_its_first_use() {
 }
 
 /// P0 #4 (v0.1.44: the 7B model got prompts of 12,776 to 816,923 tokens). A model is eligible
-/// only when the prompt fits its context window with room for the reply: a big prompt skips
-/// the small model, even one the person ranked first, and a small prompt runs on it.
+/// only when the prompt fits its context window with room for the reply: a big prompt skips a
+/// small model nobody chose, and a small prompt runs on it. The window can be the person's own
+/// (`config.context_tokens`).
 #[test]
 fn a_model_whose_context_is_too_small_for_the_prompt_is_skipped() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "codex", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "codex", "model": ""},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+        ]}]})))
+        .unwrap();
+    let big = sized(&rig, "wf-big", 50_000, None);
+    assert_eq!(selected(&big), "claude-msd", "{big}");
+    let select = rig
+        .of("PROVIDER_FAILOVER.SELECT.SUCCEEDED")
+        .into_iter()
+        .rfind(|p| p["workflowId"] == "wf-big")
+        .unwrap();
+    let skipped = &select["decisions"][0];
+    assert_eq!(skipped["instance_id"], "codex", "{select}");
+    assert_eq!(
+        skipped["exclusions"][0]["reason"], "context_too_small",
+        "{select}"
+    );
+    assert_eq!(
+        skipped["exclusions"][0]["window_tokens"], 16_000,
+        "{select}"
+    );
+    assert_eq!(rig.turns_on("codex"), 0);
+
+    let fits = sized(&rig, "wf-small", 1_000, None);
+    assert_eq!(fits["status"], "completed", "{fits}");
+    assert_eq!(selected(&fits), "codex", "{fits}");
+}
+
+/// The person's own choice stands whatever the prompt: a model they ranked by name, or one
+/// they pinned for the turn, is never skipped for its context size.
+#[test]
+fn a_model_the_person_chose_is_never_skipped_for_its_context() {
     let rig = Rig::new();
     rig.hub
         .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
@@ -460,28 +505,33 @@ fn a_model_whose_context_is_too_small_for_the_prompt_is_skipped() {
             {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
         ]}]})))
         .unwrap();
-    let sized = |wf: &str, tokens: u64| {
-        rig.hub
-            .run_turn(spec(json!({
-                "workflow_id": wf, "role": "implementer", "task": "work", "input": "do it",
-                "estimated_input_tokens": tokens,
-            })))
-            .unwrap()
-    };
-    let big = sized("wf-big", 50_000);
-    assert_eq!(selected(&big), "claude-msd", "{big}");
-    let select = rig
-        .of("PROVIDER_FAILOVER.SELECT.SUCCEEDED")
-        .into_iter()
-        .rfind(|p| p["workflowId"] == "wf-big")
-        .unwrap();
-    assert_eq!(
-        select["decisions"][0]["exclusions"][0]["reason"], "context_too_small",
-        "{select}"
-    );
-    assert_eq!(rig.turns_on("opencode"), 0);
+    let named = sized(&rig, "wf-named", 50_000, None);
+    assert_eq!(named["status"], "completed", "{named}");
+    assert_eq!(selected(&named), "opencode", "{named}");
 
-    let small = sized("wf-small", 1_000);
-    assert_eq!(small["status"], "completed", "{small}");
-    assert_eq!(selected(&small), "opencode", "{small}");
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+        ]}]})))
+        .unwrap();
+    let pinned = sized(
+        &rig,
+        "wf-pinned",
+        50_000,
+        Some(json!({"instance_id": "opencode", "model": "ollama/llama3.2:3b"})),
+    );
+    assert_eq!(pinned["status"], "completed", "{pinned}");
+    assert_eq!(selected(&pinned), "opencode", "{pinned}");
+    assert_eq!(rig.turns_on("opencode"), 2);
+}
+
+fn sized(rig: &Rig, wf: &str, tokens: u64, pin: Option<Value>) -> Value {
+    let mut turn = json!({
+        "workflow_id": wf, "role": "implementer", "task": "work", "input": "do it",
+        "estimated_input_tokens": tokens,
+    });
+    if let Some(pin) = pin {
+        turn["model"] = pin;
+    }
+    rig.hub.run_turn(spec(turn)).unwrap()
 }

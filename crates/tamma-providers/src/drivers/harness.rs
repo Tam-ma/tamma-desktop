@@ -187,7 +187,8 @@ pub fn classify_text(text: &str) -> ProviderError {
     {
         ErrorKind::ContextOverflow
     } else if t.contains("usage limit")
-        || t.contains("limit reached")
+        // "Rate limit reached for …" is a rate limit, not a plan limit.
+        || (t.contains("limit reached") && !t.contains("rate limit"))
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
         || t.contains("out of extra usage")
@@ -812,6 +813,16 @@ mod tests {
         assert_eq!(
             classify_text("You've hit your rate limit").kind,
             ErrorKind::RateLimited
+        );
+        // OpenAI's wording: a rate limit, so the account is not marked out of usage.
+        assert_eq!(
+            classify_text("Rate limit reached for gpt-x in organization org-1 on tokens per min")
+                .kind,
+            ErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_text("5-hour limit reached ∙ resets 3pm").kind,
+            ErrorKind::QuotaExhausted
         );
     }
 
