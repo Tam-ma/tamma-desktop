@@ -160,7 +160,8 @@ pub struct TurnUsageRecord {
     /// The run (workflow) this turn belongs to, when any.
     #[serde(default)]
     pub run_id: Option<String>,
-    /// `orchestrator`, `implementer`, `reviewer`, `decisions`, …
+    /// The role that did the turn: a step's own role (`product_owner`, `developer`, `tester`,
+    /// `senior_developer`, ...), or the caller's (`orchestrator`, `reviewer`, `decisions`, ...).
     pub role: String,
     /// The agent (thread, Tamma AI role or service) that took the turn.
     pub agent_id: String,
@@ -196,6 +197,55 @@ pub struct TurnUsageRecord {
     /// The context tier the unit prices come from (its prompt threshold), when one applied.
     #[serde(default)]
     pub price_tier_above_tokens: Option<u64>,
+    /// Where the turn sat in its run and how it was routed (see [`TurnTrace`]).
+    #[serde(default, flatten)]
+    pub trace: TurnTrace,
+}
+
+/// Where one turn sat in its run, who took it and how it was routed: ids and values only,
+/// never content. Every field is left out when it is empty or holds its usual value, so a
+/// plain turn adds nothing to its record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTrace {
+    /// The live turn's id in the turn registry, which its streamed events, tool approvals and
+    /// act events carry as `turnId`. One live turn may take several attempts (`turn_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_id: Option<String>,
+    /// The agent's sub-thread (`{workflow}:{stage}`, or a coding run's `{workflow}:coding`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_id: Option<String>,
+    /// The workflow stage the turn worked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    /// The step inside the stage: a requirements or coding step with its sequence number
+    /// (`assess-1`, `design-1`), or a lifecycle producer attempt or review
+    /// (`produce:r0:a1`, `review:r0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// The ranking role that chose the account, when it is not `role` (a requirements step
+    /// is done by the `product_owner` but routed by the `planner` ranking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_role: Option<String>,
+    /// The kind of work whose ranking chose the account (`architect`, `developer`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_role: Option<String>,
+    /// The model routing asked for, when the turn ran another (`model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    /// The turn resumed the provider's earlier session instead of starting a new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed: bool,
+    /// The account's place in the ranking, when it was not the first (a fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_position: Option<usize>,
+    /// Why the accounts ranked ahead were passed over (`quota_exhausted`, `circuit_open`, ...;
+    /// the first reason of the nearest one ahead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// Time inside `duration_ms` the turn waited for a person to answer (approvals and
+    /// questions), when it waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_wait_ms: Option<u64>,
 }
 
 /// Facts about one finished turn, before pricing.
@@ -431,6 +481,7 @@ pub fn price_turn(pricing: &Pricing, f: TurnFacts) -> TurnUsageRecord {
         price_tier_above_tokens: tier,
         unit_prices_per_mtok: prices,
         provider_reported_cost_usd: f.provider_reported_cost_micros.map(format_usd),
+        trace: TurnTrace::default(),
     }
 }
 
