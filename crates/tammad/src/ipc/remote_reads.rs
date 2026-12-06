@@ -41,9 +41,11 @@ pub(crate) enum Shape {
     Keyed(&'static Shape),
     /// The first shape that matches the value's JSON kind.
     Either(&'static Shape, &'static Shape),
+    /// The inner shape, left out when nothing of the value is left after it (an empty object).
+    NonEmpty(&'static Shape),
 }
 
-use Shape::{Either, Fields, Keyed, List, Prose, Scalar};
+use Shape::{Either, Fields, Keyed, List, NonEmpty, Prose, Scalar};
 
 /// What a context-store reference (`ctx:v1:…`) in kept text becomes.
 pub(crate) const CONTEXT_REFERENCE: &str = "[context]";
@@ -292,6 +294,9 @@ pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Optio
                 .collect(),
         )),
         (Either(first, second), _) => project(value, first).or_else(|| project(value, second)),
+        (NonEmpty(inner), _) => {
+            project(value, inner).filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
+        }
         _ => None,
     }
 }
@@ -479,17 +484,17 @@ const THREAD_READ: Shape = Fields(&[
             ("project_id", Scalar),
             ("kind", Scalar),
             ("role_id", Scalar),
-            ("title", Scalar),
-            ("task", Scalar),
-            ("summary", Scalar),
+            ("title", Prose),
+            ("task", Prose),
+            ("summary", Prose),
             ("provider_instance_id", Scalar),
             ("model_id", Scalar),
             ("target_instance_id", Scalar),
             ("workspace_mode", Scalar),
             ("workspace_state", Scalar),
-            ("base_ref", Scalar),
+            ("base_ref", Prose),
             ("worktree_id", Scalar),
-            ("branch", Scalar),
+            ("branch", Prose),
             ("work_state", Scalar),
             ("status", Scalar),
             ("autonomy_level", Scalar),
@@ -521,9 +526,9 @@ const THREAD_READ: Shape = Fields(&[
             ("sender_kind", Scalar),
             ("sender_thread_id", Scalar),
             ("sender_attempt_id", Scalar),
-            ("sender_thread_title", Scalar),
-            ("body", Scalar),
-            ("text", Scalar),
+            ("sender_thread_title", Prose),
+            ("body", Prose),
+            ("text", Prose),
             ("created_at", Scalar),
         ])),
     ),
@@ -543,7 +548,7 @@ const THREAD_READ: Shape = Fields(&[
             ("attempt_id", Scalar),
             ("ordinal", Scalar),
             ("generation", Scalar),
-            ("state", Scalar),
+            ("state", Prose),
             ("model_id", Scalar),
             ("provider_instance_id", Scalar),
             ("switched_from", Scalar),
@@ -563,30 +568,31 @@ const THREAD_READ: Shape = Fields(&[
 ]);
 
 /// An output's payload: a summary's text, or a review's verdict and findings. A finding is
-/// whatever the agent wrote, so only these named fields of it leave, its prose path-rewritten.
+/// whatever the agent wrote, so only these named fields of it leave, every string among them
+/// path-rewritten, and a finding with none of them is left out.
 const OUTPUT_PAYLOAD: Shape = Fields(&[
     ("text", Prose),
     ("summary", Prose),
     ("message", Prose),
-    ("verdict", Scalar),
+    ("verdict", Prose),
     (
         "findings",
-        List(&Fields(&[
-            ("id", Scalar),
-            ("severity", Scalar),
+        List(&NonEmpty(&Fields(&[
+            ("id", Either(&Prose, &Scalar)),
+            ("severity", Either(&Prose, &Scalar)),
             ("title", Prose),
             ("description", Prose),
             ("message", Prose),
             ("file", Prose),
-            ("line", Scalar),
-        ])),
+            ("line", Either(&Prose, &Scalar)),
+        ]))),
     ),
 ]);
 
 /// `inbox.list`: each decision card's title, summary, reason and closed codes, the revision a
 /// `task.respond` compares against, the subject's kind and revision that tie a diff approval to
-/// its run, and a not-done question's failed check ids and whether it asks to confirm. The rest of a card's subject (commands, paths, open work, evidence)
-/// stays on this computer.
+/// its run, and a not-done question's failed check ids and whether it asks to confirm. The rest
+/// of a card's subject (commands, paths, open work, evidence) stays on this computer.
 const INBOX_LIST: Shape = Fields(&[
     ("pending_count", Scalar),
     (
@@ -1392,5 +1398,114 @@ mod tests {
         assert_eq!(out, json!({"thread": {"thread_id": "t-1"}}));
         let out = reply("thread.read", json!({"thread": {"last_error": null}}));
         assert_eq!(out, json!({"thread": {"last_error": null}}));
+    }
+
+    /// Free text holding this computer's home folder, another user's Windows home, a path inside
+    /// the thread's project and a token: what an agent or a person may write in any field.
+    fn probe() -> String {
+        let windows = ["C:", "Users", "probeuser", "secret", "a.txt"].join("\\");
+        format!(
+            "see {}/Documents/notes.txt, {}/src/a.rs, {windows} and {}",
+            home(),
+            repo(),
+            token()
+        )
+    }
+
+    /// The field at `pointer` of the projected `local` reply holds the probe with its paths
+    /// rewritten and its token redacted, never as written.
+    fn assert_prose(local: Value, pointer: &str) {
+        let out = reply("thread.read", local);
+        let text = out
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{pointer} missing: {out}"));
+        for raw in [home().as_str(), USER, "probeuser", "C:\\", &token()] {
+            assert!(!text.contains(raw), "{pointer} kept {raw:?}: {text}");
+        }
+        for rewritten in ["~/Documents/notes.txt", " src/a.rs,", "[REDACTED]"] {
+            assert!(
+                text.contains(rewritten),
+                "{pointer} lacks {rewritten:?}: {text}"
+            );
+        }
+    }
+
+    macro_rules! prose_tests {
+        ($($name:ident: $pointer:literal => $local:expr),* $(,)?) => {
+            $(#[test]
+            fn $name() {
+                assert_prose($local, $pointer);
+            })*
+        };
+    }
+
+    prose_tests! {
+        thread_title_is_prose: "/thread/title" =>
+            json!({"thread": {"repo_path": repo(), "title": probe()}}),
+        thread_task_is_prose: "/thread/task" =>
+            json!({"thread": {"repo_path": repo(), "task": probe()}}),
+        thread_summary_is_prose: "/thread/summary" =>
+            json!({"thread": {"repo_path": repo(), "summary": probe()}}),
+        thread_base_ref_is_prose: "/thread/base_ref" =>
+            json!({"thread": {"repo_path": repo(), "base_ref": probe()}}),
+        thread_branch_is_prose: "/thread/branch" =>
+            json!({"thread": {"repo_path": repo(), "branch": probe()}}),
+        thread_last_error_is_prose: "/thread/last_error" =>
+            json!({"thread": {"repo_path": repo(), "last_error": probe()}}),
+        message_body_is_prose: "/messages/0/body" =>
+            json!({"thread": {"repo_path": repo()}, "messages": [{"body": probe()}]}),
+        message_text_is_prose: "/messages/0/text" =>
+            json!({"thread": {"repo_path": repo()}, "messages": [{"text": probe()}]}),
+        message_sender_title_is_prose: "/messages/0/sender_thread_title" =>
+            json!({"thread": {"repo_path": repo()}, "messages": [{"sender_thread_title": probe()}]}),
+        attempt_state_is_prose: "/attempts/0/state" =>
+            json!({"thread": {"repo_path": repo()}, "attempts": [{"state": probe()}]}),
+        output_text_is_prose: "/outputs/0/payload/text" =>
+            json!({"thread": {"repo_path": repo()}, "outputs": [{"payload": {"text": probe()}}]}),
+        output_summary_is_prose: "/outputs/0/payload/summary" =>
+            json!({"thread": {"repo_path": repo()}, "outputs": [{"payload": {"summary": probe()}}]}),
+        output_message_is_prose: "/outputs/0/payload/message" =>
+            json!({"thread": {"repo_path": repo()}, "outputs": [{"payload": {"message": probe()}}]}),
+        output_string_payload_is_prose: "/outputs/0/payload" =>
+            json!({"thread": {"repo_path": repo()}, "outputs": [{"payload": probe()}]}),
+        review_verdict_is_prose: "/outputs/0/payload/verdict" =>
+            json!({"thread": {"repo_path": repo()}, "outputs": [{"payload": {"verdict": probe()}}]}),
+        finding_file_is_prose: "/outputs/0/payload/findings/0/file" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"file": probe()}]}}]}),
+        finding_message_is_prose: "/outputs/0/payload/findings/0/message" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"message": probe()}]}}]}),
+        finding_title_is_prose: "/outputs/0/payload/findings/0/title" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"title": probe()}]}}]}),
+        finding_description_is_prose: "/outputs/0/payload/findings/0/description" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"description": probe()}]}}]}),
+        finding_id_is_prose: "/outputs/0/payload/findings/0/id" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"id": probe()}]}}]}),
+        finding_severity_is_prose: "/outputs/0/payload/findings/0/severity" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"severity": probe()}]}}]}),
+        finding_line_is_prose: "/outputs/0/payload/findings/0/line" =>
+            json!({"thread": {"repo_path": repo()},
+                   "outputs": [{"payload": {"findings": [{"line": probe()}]}}]}),
+    }
+
+    #[test]
+    fn a_finding_keeps_a_numeric_line_and_one_with_no_named_field_is_left_out() {
+        let out = reply(
+            "thread.read",
+            json!({"outputs": [{"payload": {"findings": [
+                {"line": 12, "severity": "minor"},
+                {"patch": path(), "context": CTX},
+            ]}}]}),
+        );
+        assert_eq!(
+            out["outputs"][0]["payload"]["findings"],
+            json!([{"line": 12, "severity": "minor"}])
+        );
     }
 }
