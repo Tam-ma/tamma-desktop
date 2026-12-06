@@ -206,7 +206,7 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
         };
     } else if let Some(url) = input.get("url").and_then(Value::as_str) {
         m.insert("kind".into(), json!("web_fetch"));
-        // Where it went (scheme, host, path), never its credentials, query or fragment.
+        // Where it went (scheme, host, `/` or `/<arg>`), never its credentials, path, query or fragment.
         if let Some((scheme, host, path)) = act::url_target(url) {
             let (class, ..) = tamma_decide::matrix::local_hosts::classify_host(&host);
             m.insert("scheme".into(), json!(scheme));
