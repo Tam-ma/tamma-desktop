@@ -635,7 +635,8 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
     }
 }
 
-/// The log lines written while `f` runs on this thread.
+/// The log lines written while `f` runs on this thread. A line logged from another thread (a
+/// spawned thread, a tokio worker) is not captured.
 ///
 /// One process-wide subscriber writes the lines of a thread that is capturing into that
 /// thread's buffer, and skips every other thread's. A scoped subscriber (`with_default`) is
@@ -644,20 +645,16 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
 /// with no subscriber of its own, marks the line "never", and it is then skipped on this
 /// thread too.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::cell::{Cell, RefCell};
     thread_local! {
-        static CAPTURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static CAPTURED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
-    /// Appends to this thread's capture buffer: the filter below writes only a capturing
-    /// thread's lines.
+    /// Appends to this thread's capture buffer.
     struct ThreadBuffer;
     impl std::io::Write for ThreadBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            CAPTURE.with_borrow_mut(|capture| {
-                capture
-                    .as_mut()
-                    .expect("only a capturing thread's lines are written")
-                    .extend_from_slice(bytes);
-            });
+            CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(bytes));
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -670,10 +667,14 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         use tracing_subscriber::util::SubscriberInitExt as _;
         use tracing_subscriber::Layer as _;
         // Decided per event, never cached per line (as `filter_fn` would, again from whichever
-        // thread reaches the line first): only a capturing thread formats anything.
+        // thread reaches the line first): only a capturing thread formats anything. A line
+        // logged while this thread's locals are torn down is skipped, not a panic.
         let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| {
-            CAPTURE.with_borrow(Option::is_some)
+            CAPTURING.try_with(Cell::get).unwrap_or(false)
         });
+        // `init` registers this subscriber a moment before it becomes the global default; a
+        // line first reached in that window (microseconds, once per process) is cached as
+        // "never". The first capture happens long after, once a rig is open.
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
@@ -683,9 +684,10 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
             )
             .init();
     });
-    CAPTURE.set(Some(Vec::new()));
+    CAPTURING.set(true);
     let out = f();
-    let text = String::from_utf8(CAPTURE.take().unwrap()).unwrap();
+    CAPTURING.set(false);
+    let text = String::from_utf8(CAPTURED.take()).unwrap();
     (out, text)
 }
 
