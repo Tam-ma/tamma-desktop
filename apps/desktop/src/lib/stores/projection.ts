@@ -1112,8 +1112,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
-      // A start that ran without a card replaces any card still waiting in that project.
-      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId;
+      // A start that ran without a card replaces any card still waiting in that project. A dry
+      // run plans and lands nothing, so it leaves the card alone.
+      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId
+        && p["dryRun"] !== true;
       if (((pending && proposalId) || startRan) && state.threads[projectId]) {
         for (const existing of state.threads[projectId]) {
           if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {

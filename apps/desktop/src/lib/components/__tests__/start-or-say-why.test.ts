@@ -229,6 +229,17 @@ describe("a start waiting on the person", () => {
     expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toEqual([]);
   });
 
+  it("keeps waiting after a dry run, which lands nothing", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(state, [
+      ...benchmark(),
+      ev("ORC.TOOL.COMPLETED", { orcId: ORC, projectId: "default", tool: "workflow.start", workflowId: "wf-dry", dryRun: true }, "2026-12-06T03:22:00Z"),
+    ], false, []);
+    const thread = state.threads["default"]!;
+    expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ proposalId: LAST_PROPOSAL, label: "Ready to start" });
+    expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toHaveLength(1);
+  });
+
   it("reads its labels in Arabic too", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");

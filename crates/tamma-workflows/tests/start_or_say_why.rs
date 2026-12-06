@@ -639,3 +639,36 @@ fn a_start_that_fails_without_a_card_leaves_the_waiting_card_in_place() {
     );
     wf.orc_approve_start(key, "local:test").unwrap();
 }
+
+#[test]
+fn a_dry_run_leaves_the_waiting_card_alone_and_is_not_work_started() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let key = json!({"project_id": "proj", "proposal_id": out["tool_results"][0]["proposal_id"]});
+    h.chat.push(reply(
+        "Here is the plan, nothing landed.",
+        vec![start(
+            json!({"definition_id": "adl.triage", "dry_run": true}),
+        )],
+    ));
+    let out = chat(&wf, &repo, "Show me the plan first");
+    let result = &out["tool_results"][0];
+    assert_eq!(result["status"], "completed", "{out}");
+    assert_eq!(result["dry_run"], true, "{out}");
+    // The card still waits, and can still start the work.
+    assert_eq!(
+        wf.orc_start_proposal(key.clone()).unwrap()["state"],
+        "recorded"
+    );
+    // The event says it was a dry run, so the app leaves the card alone too.
+    let completed = h.events_of("ORC.TOOL.COMPLETED");
+    assert_eq!(completed.last().unwrap()["dryRun"], true, "{completed:?}");
+    assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty());
+    wf.orc_approve_start(key, "local:test").unwrap();
+    // A real start's event carries no dry-run flag.
+    let approved = h.events_of("ORC.TOOL.COMPLETED");
+    assert!(approved.last().unwrap().get("dryRun").is_none());
+}

@@ -1949,7 +1949,15 @@ impl Workflows {
                         args["requirements"] =
                             json!({"origin": "chat", "request_id": chat.message_id});
                     }
-                    if decision == Decision::Automated && can_start {
+                    if decision == Decision::Automated && can_start && args["dry_run"] == true {
+                        // A dry run plans and lands nothing: it is not work started, and it
+                        // leaves any card waiting on the person alone.
+                        self.start_with_approved_lint(args, &principal)
+                            .map(|mut planned| {
+                                planned["dry_run"] = json!(true);
+                                planned
+                            })
+                    } else if decision == Decision::Automated && can_start {
                         self.start_replacing_cards(project, args, &principal)
                     } else {
                         let Some(definition) = args["definition_id"]
@@ -2017,7 +2025,11 @@ impl Workflows {
                 let playbook = v["definition_id"]
                     .as_str()
                     .and_then(|id| id.strip_prefix("tamma-ai."));
-                json!({"tool": name, "status": "completed", "flow_title":playbook, "result": v})
+                let mut done = json!({"tool": name, "status": "completed", "flow_title":playbook, "result": v});
+                if v["dry_run"] == true {
+                    done["dry_run"] = json!(true);
+                }
+                done
             }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
         }
@@ -2983,7 +2995,7 @@ impl Workflows {
                     } else {
                         r["flow_title"].clone()
                     };
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"]}))
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"], "dryRun":r["dry_run"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
@@ -3246,8 +3258,8 @@ const START_DISMISSED: &str = "The person dismissed the start proposal: that wor
 ///
 /// "Meant to start work" is read from the turn's structure, never from the reply's wording
 /// (which can be in any language): the turn sent a start that did not run, or Jev read the
-/// person's message as a request for work and the turn sent none. A reply that asks the
-/// person something waits on their answer, so it is never flagged.
+/// person's message as a request for work and the turn sent none. For that guess only, a
+/// reply with a question mark anywhere in it waits on the person's answer and is not flagged.
 #[derive(Debug, PartialEq, Eq)]
 struct NotStarted {
     /// `refused`: the last start the turn sent was refused for what it asked (`refusal` names
@@ -3262,8 +3274,13 @@ struct NotStarted {
 
 impl NotStarted {
     /// `work_request`: Jev, acting, read the person's message as a request for work with a
-    /// confidence over its threshold.
+    /// confidence over its threshold. A dry run plans and lands nothing: it is neither work
+    /// started nor a start that failed, so it is left out.
     fn of(tool_results: &[Value], work_request: bool, reply: &str) -> Option<Self> {
+        let tool_results: Vec<&Value> = tool_results
+            .iter()
+            .filter(|r| r["dry_run"] != true)
+            .collect();
         let began = tool_results.iter().any(|r| {
             let tool = r["tool"].as_str().unwrap_or_default();
             (r["status"] == "completed" && STARTS_WORK.contains(&tool))
@@ -3277,8 +3294,9 @@ impl NotStarted {
             .rev()
             .find(|r| r["tool"] == "workflow.start")
         else {
-            // Only a guess that work was meant: a reply that asks the person something (the
-            // Latin or the Arabic question mark) waits on their answer instead.
+            // Only a guess that work was meant: a reply with a question mark anywhere in it (the
+            // Latin or the Arabic one, as in "Which room? I'll start once you answer.") waits
+            // on the person's answer instead.
             let asks = reply.contains(['?', '\u{061F}']);
             return (work_request && !asks).then_some(Self {
                 code: "not_called",
@@ -3672,6 +3690,21 @@ mod not_started_tests {
         ] {
             assert_eq!(code(&[], true, reply), None, "{reply}");
         }
+    }
+
+    #[test]
+    fn a_dry_run_is_neither_work_started_nor_a_failed_start() {
+        let dry = json!({"tool": "workflow.start", "status": "completed", "dry_run": true});
+        assert_eq!(code(std::slice::from_ref(&dry), false, "Planned."), None);
+        assert_eq!(
+            code(std::slice::from_ref(&dry), true, "Planned."),
+            Some("not_called")
+        );
+        // A start that failed before it is still said: the dry run did not start the work.
+        assert_eq!(
+            code(&[start("failed", None), dry], false, "Planned."),
+            Some("failed")
+        );
     }
 
     #[test]
