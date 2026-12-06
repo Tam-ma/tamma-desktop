@@ -2169,6 +2169,10 @@ impl Workflows {
         self.orc_project_chat(raw, principal, None)
     }
 
+    /// `orc.approve_start {project_id, proposal_id, test_command?, lint_command?}`: the person
+    /// approves a start card. The commands it shows, as shown or as typed in `test_command` /
+    /// `lint_command` (a cleared lint is declined), are confirmed for the project before the
+    /// run starts (see [`crate::test_command::start_card_checks`]).
     pub fn orc_approve_start(&self, raw: Value, principal: &str) -> Result<Value> {
         let id = raw["proposal_id"]
             .as_str()
@@ -2178,7 +2182,10 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
         // Atomically claim the proposal (`recorded` -> `approving`) before starting the workflow
         // so a concurrent newer proposal cannot supersede it mid-approval and start a stale run.
-        let (args, claimed): (Value, bool) = self.tx(|tx| {
+        // The person may have edited the commands the card shows; approving it confirms them
+        // (as edited) for the project, like an answer on the checks card. A repeat approval of
+        // one already approved only replays its start.
+        let (args, checks, claimed) = self.tx(|tx| {
             if crate::policy::decide(tx, "platform-task:workflow.control")?.decision
                 == Decision::Denied
             {
@@ -2220,9 +2227,23 @@ impl Workflows {
                     )));
                 }
             };
-            Ok((serde_json::from_str(&body)?, claimed))
+            let mut args: Value = serde_json::from_str(&body)?;
+            let checks = if claimed {
+                Some(crate::test_command::start_card_checks(&mut args, &raw)?)
+            } else {
+                None
+            };
+            Ok((args, checks, claimed))
         })?;
-        let result = match self.start_with_approved_lint(args, principal) {
+        // Recorded before the start, so the run's checks stage never races it.
+        let confirmed = checks.as_ref().map_or(Ok(()), |checks| {
+            let repo = match args["repo_path"].as_str() {
+                Some(path) => Some(std::path::PathBuf::from(path)),
+                None => self.known_project_folder(project)?,
+            };
+            self.confirm_start_checks(project, id, repo.as_deref(), checks, principal)
+        });
+        let result = match confirmed.and_then(|()| self.start_with_approved_lint(args, principal)) {
             Ok(res) => res,
             Err(e) => {
                 if claimed {

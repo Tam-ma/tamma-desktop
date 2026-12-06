@@ -129,7 +129,7 @@ macro_rules! cases {
 }
 
 cases! {
-    OrcApproveStart "orc_approve_start" => "orc.approve_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
+    OrcApproveStart "orc_approve_start" => "orc.approve_start", r#"{"project_id":"p1","proposal_id":"proposal-2","test_command":"npm test","lint_command":""}"#;
     OrcDismissStart "orc_dismiss_start" => "orc.dismiss_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;

@@ -1139,90 +1139,304 @@ fn a_proposed_test_command_starts_on_its_own_only_when_it_is_the_persons_current
     assert_eq!(r["status"], "approval_required");
 }
 
+/// Approving a start card confirms the commands it shows, even over an earlier answer: the
+/// person saw them and said yes, so the run and every stage turn check with them.
 #[test]
-fn a_proposed_test_command_never_replaces_the_persons_answer_before_the_card() {
+fn approving_a_start_card_with_another_test_command_confirms_that_one() {
     let (h, repo) = Harness::new().with_git();
-    let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], true), &repo);
+    let project = confirmed_project(&["node", "--test"], true);
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
     let r = propose(&chat, &wf, json!({"test_command": ["make", "test"]}));
     assert_eq!(r["status"], "approval_required");
-    let started = wf
-        .orc_approve_start(
-            json!({"proposal_id": r["proposal_id"], "project_id": "shop"}),
-            PERSON,
-        )
-        .unwrap();
-    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let id = approve(&wf, &r, json!({}));
     let (a, b) = (json!(["node", "--test"]), json!(["make", "test"]));
+    assert_eq!(
+        project.stored(),
+        [Some(vec!["make".to_owned(), "test".into()])]
+    );
     let commands = confirmed_commands(&h, &id);
-    assert!(commands.contains(&a) && !commands.contains(&b));
+    assert!(
+        commands.contains(&b) && !commands.contains(&a),
+        "{commands:?}"
+    );
     wf.drive(&id).unwrap();
     let calls = h.agent.calls();
     assert!(!calls.is_empty());
     for call in calls {
         let policy = json!(call.approval_policy.commands);
         let policy = policy.as_array().unwrap();
-        assert!(policy.contains(&a) && !policy.contains(&b));
+        assert!(policy.contains(&b) && !policy.contains(&a), "{policy:?}");
     }
+    assert_eq!(asked(&h), 0);
 }
 
+/// The person approves the start card for `proposed`, with `edits` (the commands as typed on
+/// it); the run's id.
+fn approve(wf: &Workflows, proposed: &Value, edits: Value) -> String {
+    approve_as(wf, proposed, edits, PERSON).unwrap()
+}
+
+fn approve_as(
+    wf: &Workflows,
+    proposed: &Value,
+    edits: Value,
+    principal: &str,
+) -> tamma_workflows::Result<String> {
+    let mut raw = json!({"proposal_id": proposed["proposal_id"], "project_id": "shop"});
+    if let (Some(o), Value::Object(e)) = (raw.as_object_mut(), edits) {
+        o.extend(e);
+    }
+    let started = wf.orc_approve_start(raw, principal)?;
+    Ok(started["workflow_id"].as_str().unwrap().to_owned())
+}
+
+/// The stages a run completed, in order.
+fn stages_completed(h: &Harness, id: &str) -> Vec<String> {
+    h.events_of("WORKFLOW.STAGE.COMPLETED")
+        .into_iter()
+        .filter(|e| e["workflow_id"] == id)
+        .filter_map(|e| e["stage_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether the run ever waited on the checks card.
+fn waited_on_checks(h: &Harness, id: &str) -> bool {
+    h.events_of("WORKFLOW.RUN.WAITING")
+        .iter()
+        .any(|e| e["workflow_id"] == id && e["gate"] == "test_command")
+}
+
+const GRIDCALC_TEST: [&str; 3] = ["npm", "run", "test"];
+const GRIDCALC_LINT: [&str; 3] = ["npm", "run", "lint"];
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// What the run's checks ran.
+fn ran(h: &Harness) -> Vec<Vec<String>> {
+    h.runner.calls().into_iter().map(|(_, a)| a).collect()
+}
+
+/// v0.1.46 gridcalc-sort: the person approved the start card showing `npm run test` and
+/// `npm run lint` at 4.9 min, then was asked again on "Which command checks work in this
+/// project?" from 19.1 to 25.7 min, after the test spec, and coding started 6.6 min late.
+/// Approving the start card confirms both: no checks card follows, and coding starts right
+/// after the test spec.
 #[test]
-fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
+fn approving_the_start_card_confirms_its_checks_and_coding_follows_the_test_spec() {
     let (h, repo) = Harness::new().with_git();
-    let project = Project::new();
+    let project = Project::new().lint_found(json!(GRIDCALC_LINT));
     let (wf, chat) = open_with_folder(&h, &project, &repo);
-    // Tamma proposes both checks inside `input`, as a model copying an earlier proposal does.
+    implemented(&h);
     let r = propose(
         &chat,
         &wf,
-        json!({"test_command": ["node", "--test"], "lint_command": ["npm", "run", "lint"]}),
+        json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT}),
     );
-    let proposed = &r;
-    assert_eq!(proposed["status"], "approval_required");
-    let started = wf
-        .orc_approve_start(
-            json!({"proposal_id": proposed["proposal_id"], "project_id": "shop"}),
-            PERSON,
-        )
-        .unwrap();
-    let id = started["workflow_id"].as_str().unwrap().to_owned();
-    // Approving the start confirmed no test command: the run's commands and every stage turn's
-    // approval policy before the card leave it out.
-    let node = json!(["node", "--test"]);
-    assert!(!confirmed_commands(&h, &id).contains(&node));
-    wf.drive(&id).unwrap();
-    assert!(!h.agent.calls().is_empty());
-    for call in h.agent.calls() {
-        assert!(
-            !json!(call.approval_policy.commands)
-                .as_array()
-                .unwrap()
-                .contains(&node),
-            "a stage ran with the proposed command confirmed"
-        );
-    }
-    // The run waits on the card, which offers the proposed command first, for the person to
-    // confirm or change.
-    let s = status(&wf, &id);
-    assert_eq!(s["status"], "waiting");
-    assert_eq!(s["waiting_on"], "person");
-    let task = card(&wf);
-    assert_eq!(task["subject"]["candidates"][0], json!(["node", "--test"]));
-    assert!(project.stored().is_empty(), "nothing answered the card");
-    // Only the person's answer goes on.
-    let r = answer(&wf, "accept", json!({"feedback": "node --test"}));
-    assert_eq!(r["test_command"]["answer"], "confirmed");
+    assert_eq!(r["status"], "approval_required", "{r}");
+    let id = approve(&wf, &r, json!({}));
+    let (test, lint) = (argv(&GRIDCALC_TEST), argv(&GRIDCALC_LINT));
+    assert_eq!(project.stored(), [Some(test.clone())]);
+    assert_eq!(project.stored_lint(), [Lint::Confirmed(lint.clone())]);
+    let confirmed = h.events_of("TEST_COMMAND.START.CONFIRMED");
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0]["source"], "start_card");
+    assert_eq!(confirmed[0]["test"], "confirmed");
+    assert_eq!(confirmed[0]["lint"], "lint_confirmed");
+    assert_eq!(confirmed[0]["proposal_id"], r["proposal_id"]);
+
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 0, "no checks card after the start card");
+    assert!(cards(&wf).is_empty());
+    assert!(!waited_on_checks(&h, &id));
+    let stages = stages_completed(&h, &id);
+    let spec = stages.iter().position(|s| s == "test_spec").unwrap();
+    assert_eq!(stages[spec + 1], "implement", "{stages:?}");
+    let ran = ran(&h);
+    assert!(ran.contains(&test) && ran.contains(&lint), "{ran:?}");
+    nothing_leaks(&h, &repo);
+}
+
+/// The checks card still asks when no command was confirmed at the start.
+#[test]
+fn the_checks_card_asks_when_the_start_card_showed_no_command() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().lint_found(json!(GRIDCALC_LINT));
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"lint_command": GRIDCALC_LINT}));
+    assert_eq!(r["status"], "approval_required", "{r}");
+    // A command the card does not show cannot be edited on it.
+    let e = approve_as(&wf, &r, json!({"test_command": "npm test"}), PERSON).unwrap_err();
+    assert!(e.message.contains("no such command"), "{e:?}");
+    let id = approve(&wf, &r, json!({}));
+    assert!(project.stored().is_empty());
     assert_eq!(
-        project.stored(),
-        vec![Some(vec!["node".to_owned(), "--test".to_owned()])]
+        h.events_of("TEST_COMMAND.START.CONFIRMED")[0]["test"],
+        Value::Null
     );
-    // The card's events carry ids and counts only (the start proposal itself is shown to the
-    // person whole, as before).
-    for e in h.events.lock().unwrap().iter() {
-        if e.event_type.starts_with("TEST_COMMAND.") || e.event_type.starts_with("WORKFLOW.") {
-            let raw = serde_json::to_string(&e.payload).unwrap();
-            assert!(!raw.contains("--test"), "an event carried the test command");
-        }
+    wf.drive(&id).unwrap();
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    assert!(waited_on_checks(&h, &id));
+    assert_eq!(card(&wf)["subject"]["candidates"][0], json!(GRIDCALC_TEST));
+}
+
+/// The checks card asks again when a command confirmed on the start card is gone, or what it
+/// runs changed (its package.json script was removed or edited).
+#[test]
+fn the_checks_card_asks_when_a_command_confirmed_at_the_start_is_gone() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    let id = approve(&wf, &r, json!({}));
+    project.definition_changed();
+    wf.drive(&id).unwrap();
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    assert!(waited_on_checks(&h, &id));
+    assert_eq!(card(&wf)["subject"]["candidates"][0], json!(GRIDCALC_TEST));
+}
+
+/// The checks card asks when a run carries a different test command than the confirmed one,
+/// offering the one found first. The person's pick is the run's command, and it asks once.
+#[test]
+fn the_checks_card_asks_when_a_run_carries_a_different_command() {
+    let (h, repo) = Harness::new().with_git();
+    let project = confirmed_project(&GRIDCALC_TEST, true);
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start_with(
+        &wf,
+        &repo,
+        "ISSUE-2",
+        json!({"test_command": ["make", "test"]}),
+    );
+    // Driven again while the card waits (a restart's recovery), it still waits.
+    for _ in 0..2 {
+        wf.drive(&id).unwrap();
+        assert_eq!(status(&wf, &id)["status"], "waiting");
     }
+    let task = card(&wf);
+    assert_eq!(task["subject"]["lint_only"], false);
+    assert_eq!(
+        task["subject"]["candidates"],
+        json!([["make", "test"], GRIDCALC_TEST]),
+        "the one found first, then the confirmed one"
+    );
+    // The person keeps the confirmed command: the run checks with it and asks no more.
+    answer(&wf, "accept", json!({"feedback": "npm run test"}));
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 1);
+    let ran = ran(&h);
+    assert!(ran.contains(&argv(&GRIDCALC_TEST)), "{ran:?}");
+    assert!(!ran.contains(&argv(&["make", "test"])), "{ran:?}");
+}
+
+/// The commands as the person edited them on the start card are the ones confirmed, and the
+/// run checks with them.
+#[test]
+fn an_edited_command_on_the_start_card_is_the_one_confirmed_and_used() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().lint_found(json!(GRIDCALC_LINT));
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    implemented(&h);
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT}),
+    );
+    // A bad edit is refused, names its field, and leaves the card waiting.
+    let e = approve_as(&wf, &r, json!({"lint_command": "npm 'unclosed"}), PERSON).unwrap_err();
+    assert_eq!(e.data.unwrap()["code"], "TEST_COMMAND.LINT_INVALID");
+    let e = approve_as(&wf, &r, json!({"test_command": "  "}), PERSON).unwrap_err();
+    assert!(e.message.contains("Type the command"), "{e:?}");
+    let e = approve_as(&wf, &r, json!({"test_command": ["npm"]}), PERSON).unwrap_err();
+    assert!(e.message.contains("as text"), "{e:?}");
+    assert!(project.stored().is_empty());
+
+    let id = approve(
+        &wf,
+        &r,
+        json!({"test_command": " npm test ", "lint_command": "npm run lint -- --max-warnings 0"}),
+    );
+    let test = argv(&["npm", "test"]);
+    let lint = argv(&["npm", "run", "lint", "--", "--max-warnings", "0"]);
+    assert_eq!(project.stored(), [Some(test.clone())]);
+    assert_eq!(project.stored_lint(), [Lint::Confirmed(lint.clone())]);
+    let confirmed = h.events_of("TEST_COMMAND.START.CONFIRMED");
+    assert_eq!(confirmed[0]["test"], "edited");
+    assert_eq!(confirmed[0]["lint"], "lint_edited");
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 0);
+    let ran = ran(&h);
+    assert!(ran.contains(&test) && ran.contains(&lint), "{ran:?}");
+    for shown in [GRIDCALC_TEST, GRIDCALC_LINT] {
+        assert!(!ran.contains(&argv(&shown)), "{ran:?}");
+    }
+    nothing_leaks(&h, &repo);
+}
+
+/// Cleared on the start card, the lint command is declined and the run starts without it.
+#[test]
+fn a_lint_command_cleared_on_the_start_card_is_declined() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().lint_found(json!(GRIDCALC_LINT));
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    implemented(&h);
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT}),
+    );
+    let id = approve(&wf, &r, json!({"lint_command": ""}));
+    assert_eq!(project.stored_lint(), [Lint::Declined]);
+    assert_eq!(
+        h.events_of("TEST_COMMAND.START.CONFIRMED")[0]["lint"],
+        "lint_declined"
+    );
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 0);
+    let ran = ran(&h);
+    assert!(!ran.contains(&argv(&GRIDCALC_LINT)), "{ran:?}");
+}
+
+/// A project whose commands were confirmed on an earlier run's start card gets no start
+/// card for them again: Tamma starts the next run on its own.
+#[test]
+fn a_second_run_on_a_confirmed_project_needs_no_start_card_for_its_checks() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().lint_found(json!(GRIDCALC_LINT));
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let checks = json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT});
+    let r = propose(&chat, &wf, checks.clone());
+    assert_eq!(r["status"], "approval_required", "{r}");
+    approve(&wf, &r, json!({}));
+    let again = propose(&chat, &wf, checks);
+    assert_eq!(again["status"], "completed", "{again}");
+    assert!(again.get("proposal_id").is_none(), "{again}");
+    let id = again["result"]["workflow_id"].as_str().unwrap().to_owned();
+    wf.drive(&id).unwrap();
+    assert_eq!(asked(&h), 0);
+    assert_eq!(h.events_of("ORC.TOOL.APPROVAL_REQUIRED").len(), 1);
+}
+
+/// Only the local person confirms a project's commands: a start card approved by anyone else
+/// starts the run, and its checks card asks the person.
+#[test]
+fn a_start_card_approved_by_anyone_else_confirms_nothing() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    let id = approve_as(&wf, &r, json!({}), "device:phone").unwrap();
+    assert!(project.stored().is_empty());
+    assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
+    wf.drive(&id).unwrap();
+    assert!(waited_on_checks(&h, &id));
 }
 
 #[test]

@@ -1,15 +1,18 @@
 import { expect, it } from "vitest";
 import {
   codingStatusLines, codingWaitText, formatStartProposalDetails, limitsWaitNow, limitsWaitText,
-  parseQuotaOffer, plainDecisionTitle, runApprovalCount,
+  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands,
 } from "./projection";
 
 it("presents the executable arguments in a start proposal without losing argument boundaries", () => {
-  expect(formatStartProposalDetails({
+  const raw = {
     flow_kind: "unknown", flow_title: "Issue to merged PR", title: "Ship",
     test_command: ["test", "two words", 7], lint_command: [null, ""],
-  })).toEqual(["Fix and merge", "Ship", 'Test: test "two words"']);
+  };
+  expect(formatStartProposalDetails(raw)).toEqual(["Fix and merge", "Ship"]);
+  expect(startProposalCommands(raw)).toEqual({ test: 'test "two words"', lint: null });
   expect(formatStartProposalDetails(null)).toEqual([]);
+  expect(startProposalCommands(null)).toEqual({ test: null, lint: null });
 });
 
 it.each([["bugfix-fast", "Quick bug fix"], ["parallel-feature", "Parallel feature"]])("names the %s playbook in a start proposal", (kind, name) => {

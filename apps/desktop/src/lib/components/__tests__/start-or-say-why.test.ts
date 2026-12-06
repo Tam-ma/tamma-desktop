@@ -162,6 +162,42 @@ describe("a start waiting on the person", () => {
     expect(orderForPerson(daemon.state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
   });
 
+  it("approves with the commands as the person edited them, and only those it changed", async () => {
+    applyStoredEvents(daemon.state, benchmark(), false, []);
+    daemon.state.activeProjectId = "default";
+    const call = daemonAnswers({}, { orc_approve_start: () => ({ workflow_id: "wf-1" }) });
+    render(OrcRow, { item: lastStartRow() });
+    await waitFor(() => expect(screen.getByTestId("orc-row-action")).toBeEnabled());
+    const test = screen.getByTestId("orc-start-test-input");
+    const lint = screen.getByTestId("orc-start-lint-input");
+    expect(test).toHaveValue("npm run test");
+    expect(lint).toHaveValue("npm run lint");
+    // A test command cannot be cleared: Approve waits for one.
+    await fireEvent.input(test, { target: { value: "  " } });
+    expect(screen.getByTestId("orc-row-action")).toBeDisabled();
+    await fireEvent.input(test, { target: { value: "npm test" } });
+    // Cleared, the lint command is declined.
+    await fireEvent.input(lint, { target: { value: "" } });
+    await fireEvent.click(screen.getByTestId("orc-row-action"));
+    expect(call).toHaveBeenCalledWith({
+      op: "orc_approve_start", project_id: "default", proposal_id: LAST_PROPOSAL,
+      test_command: "npm test", lint_command: "",
+    });
+  });
+
+  it("says in Arabic that approving confirms the commands", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    applyStoredEvents(daemon.state, benchmark(), false, []);
+    daemon.state.activeProjectId = "default";
+    daemonAnswers({});
+    render(OrcRow, { item: lastStartRow() });
+    await waitFor(() => expect(screen.getByTestId("orc-start-checks")).toBeInTheDocument());
+    expect(screen.getByTestId("orc-start-checks")).toHaveTextContent(i18n.t("chat.start.checksConfirm"));
+    expect(i18n.t("chat.start.checksConfirm")).not.toBe("chat.start.checksConfirm");
+    expect(i18n.t("chat.start.checksConfirm")).toMatch(/[\u0600-\u06FF]/);
+  });
+
   it("keeps waiting, and says so, when the start fails after Approve", async () => {
     applyStoredEvents(daemon.state, benchmark(), false, []);
     daemon.state.activeProjectId = "default";

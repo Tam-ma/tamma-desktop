@@ -311,12 +311,14 @@ export function formatStartProposalDetails(raw: unknown): string[] {
   if (typeof raw !== "object" || raw === null) return [];
   const p = raw as Payload;
   const flowLabel = plainFlowKind(str(p, "flow_kind")) ?? plainFlowTitle(str(p, "flow_title"));
-  const details = [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
-  const testCmd = formatCommandArgv(p["test_command"]);
-  if (testCmd) details.push(`Test: ${testCmd}`);
-  const lintCmd = formatCommandArgv(p["lint_command"]);
-  if (lintCmd) details.push(`Lint: ${lintCmd}`);
-  return details;
+  return [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
+}
+
+/** The test and lint commands a start proposal shows, as the person would type them. */
+export function startProposalCommands(raw: unknown): { test: string | null; lint: string | null } {
+  if (typeof raw !== "object" || raw === null) return { test: null, lint: null };
+  const p = raw as Payload;
+  return { test: formatCommandArgv(p["test_command"]), lint: formatCommandArgv(p["lint_command"]) };
 }
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
