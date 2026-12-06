@@ -16,6 +16,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -827,7 +828,7 @@ impl SystemRuntimeProbe {
                     .env_clear()
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
-                    .output()
+                    .output_retrying()
                     .ok()?;
                 if out.status.success() {
                     let text = format!(

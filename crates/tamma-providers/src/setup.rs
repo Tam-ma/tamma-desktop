@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -876,7 +877,7 @@ pub fn run_cli_login(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(not_started)?;
+    let mut child = cmd.spawn_retrying().map_err(not_started)?;
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         spawn_lines(out, tx.clone());

@@ -3,11 +3,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use tamma_core::spawn_retry::write_executable;
 use tamma_git::{
     CheckoutMode, CreateRequest, DepsHooks, DepsMode, DepsOutcome, Git, SetupPlan, Workspace,
     WorkspaceConfig,
@@ -27,10 +27,9 @@ fn install_results_persist_for_the_next_workspace_reader() {
     let git = Git::system().unwrap();
     std::os::unix::fs::symlink(git.binary(), bin.join("git")).unwrap();
     let node = bin.join("node");
-    fs::write(&node, "#!/bin/sh\nprintf 'v22.3.0\\n'\n").unwrap();
-    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&node, "#!/bin/sh\nprintf 'v22.3.0\\n'\n").unwrap();
     let npm = bin.join("npm");
-    fs::write(
+    write_executable(
         &npm,
         r#"#!/bin/sh
 printf '%s\n' "$@" > install.args
@@ -42,7 +41,6 @@ esac
 "#,
     )
     .unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
