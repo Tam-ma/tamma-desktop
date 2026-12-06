@@ -9021,6 +9021,31 @@ mod ask_reasons {
         }
     }
 
+    /// A write or patch from a folder that does not exist, in a step that may not edit, is
+    /// outside the checkout (the folder), not the read-only step.
+    #[test]
+    fn a_write_from_a_missing_folder_in_a_read_only_step_names_outside_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let read_only = policy(75, false);
+        let write = tool(
+            "Write",
+            json!({"file_path": root.join("b.rs"), "cwd": root.join("nope")}),
+        );
+        assert_eq!(
+            read_only.baseline(Some(&root), &write),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+        let patch = tool(
+            "apply_patch",
+            json!({"cwd": root.join("nope"), "changes": [{"path": root.join("b.rs"), "kind": "add"}]}),
+        );
+        assert_eq!(
+            read_only.baseline(Some(&root), &patch),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+    }
+
     /// No ask is ever without its reason, across tools, commands, roots and dials.
     #[test]
     fn no_ask_is_left_without_a_reason() {
