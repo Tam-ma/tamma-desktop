@@ -90,6 +90,7 @@ describe("devruns payloads", () => {
     const refused = (code: unknown) => normalizeRun({ ...coding, summary: { ...coding.summary, red_refused: code } })!.coding?.redRefused;
     expect(refused("old_test_broke")).toBe("old_test_broke");
     expect(refused("tests_already_pass")).toBe("tests_already_pass");
+    expect(refused("no_evidence")).toBe("no_evidence");
     expect(refused("see /home/me/secret")).toBeNull();
   });
 

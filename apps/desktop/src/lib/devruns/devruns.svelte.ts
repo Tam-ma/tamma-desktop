@@ -99,7 +99,7 @@ export interface DebugSummary {
 }
 
 /** Why Tamma did not accept red's measured result (tammad's closed codes). */
-export const RED_REFUSALS = ["no_new_tests", "tests_already_pass", "old_test_broke", "old_test_missing", "unnamed", "test_error"] as const;
+export const RED_REFUSALS = ["no_new_tests", "tests_already_pass", "old_test_broke", "old_test_missing", "unnamed", "test_error", "no_evidence"] as const;
 export type RedRefusal = (typeof RED_REFUSALS)[number];
 
 export interface CodingSummary {

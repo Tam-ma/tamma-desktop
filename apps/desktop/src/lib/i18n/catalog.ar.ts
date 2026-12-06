@@ -1970,6 +1970,8 @@ export const ar: Record<MessageKey, string> = {
   "devruns.coding.redRefused.old_test_missing": "عدد الاختبارات القائمة التي شُغّلت بعد إضافة الاختبارات الجديدة أقل من قبل.",
   "devruns.coding.redRefused.unnamed": "تعذّر على Tamma تسمية كل اختبار فاشل في التشغيل، فلا يستطيع التمييز بين الاختبارات الجديدة والقديمة.",
   "devruns.coding.redRefused.test_error": "تعذّر على Tamma قراءة عدد الاختبارات التي شُغّلت وفشلت.",
+  "devruns.coding.redRefused.no_evidence": "لم يجد Tamma ملف اختبار متغيّرًا أو تقرير اختبار ليتحقق به من الاختبارات الجديدة.",
+  "devruns.coding.redRefusedAsked": "حصل Tamma على النتيجة نفسها ثلاث مرات فتوقّف؛ وهو يسألك أدناه.",
   "devruns.yes": "نعم",
   "devruns.no": "لا",
   "devruns.unknown": "ليس بعد",

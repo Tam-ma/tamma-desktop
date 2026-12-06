@@ -3530,6 +3530,82 @@ fn a_node_red_run_with_a_loop_title_is_accepted_through_the_driver() {
     assert_eq!(red_prompts(&f.agent).len(), 1);
 }
 
+/// Red changes no file: nothing to hash, and the run shows no new tests. The card, the event
+/// and the agent's next attempt all say "no new tests" (the agent was told "the receipt does
+/// not show a real test run" while the card said `no_new_tests`).
+#[test]
+fn a_red_step_that_changes_no_file_is_told_what_the_card_says() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        );
+    }
+    for _ in 0..4 {
+        f.runner.push(0, PASS4);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["summary"]["red_refused"], "no_new_tests", "{r}");
+    assert!(
+        r["wait"]["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("The failing tests were not accepted: the test run has no new tests."),
+        "{r}"
+    );
+    let refused: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["redRefused"] == "no_new_tests")
+            .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    for p in &prompts[1..] {
+        assert!(p.contains("shows no new tests"), "{p}");
+        assert!(!p.contains("does not show a real test run"), "{p}");
+    }
+}
+
+/// A revision that adds no tests skips red's verdict and goes on to green: the "no new tests"
+/// measured at red is not left on the summary for the rest of the run.
+#[test]
+fn a_revision_that_adds_no_tests_leaves_no_refusal_behind() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+}
+
 fn design_turns(agent: &ScriptedDevAgent) -> usize {
     agent
         .calls()

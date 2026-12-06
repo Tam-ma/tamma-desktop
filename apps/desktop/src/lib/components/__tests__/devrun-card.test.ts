@@ -156,6 +156,19 @@ describe("DevRunCard", () => {
     expect(why).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
     expect(why).toHaveTextContent(en["devruns.coding.redRefusedHint"]);
     expect(why.dataset["code"]).toBe("old_test_broke");
+    expect(why).not.toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    // Once Tamma stops and asks, the card keeps the reason and says it is asking, not that it will.
+    const asking = {
+      ...run,
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-red-1", stage_id: "red", kind: "escalation", reason_code: "repeating", question: "The failing tests were not accepted.", options: [{ id: "more_info" }, { id: "abort" }], questions: [] },
+    };
+    await rerender({ run: normalizeRun(asking)! });
+    const asked = screen.getByTestId("devrun-red-refused");
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(asked).not.toHaveTextContent(en["devruns.coding.redRefusedHint"]);
     // Accepted, or past red: nothing to explain.
     await rerender({ run: normalizeRun({ ...run, summary: { tests_written: 72, tests_failed: 72 } })! });
     expect(screen.queryByTestId("devrun-red-refused")).toBeNull();

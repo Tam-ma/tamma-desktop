@@ -298,45 +298,68 @@ pub const TESTS_NOT_RUN: &str = "tests_not_run";
 const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
 const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
-/// The verdict on a red receipt.
+/// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedVerdict {
-    Accepted,
+    Accepted {
+        written: u32,
+        failed: u32,
+    },
+    /// No counts, or no changed test file or test report to check them against.
     NoRunEvidence,
     /// The run shows no new tests.
     NoNewTests,
-    AlreadyPassing,
+    AlreadyPassing {
+        written: u32,
+        failed: u32,
+    },
     WrongReason,
 }
 
-/// Red counts only when the tests ran and every new test failed for the right reason. The
-/// failing count comes from the run's output and must equal the count written. A reason other
-/// than a failing assertion or missing code is judged first: Tamma's run refused the tests
-/// (its failing count is then 0), which says nothing about whether they pass.
-pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
-    let c = receipt.coding.clone().unwrap_or_default();
-    let (Some(written), Some(failed)) = (c.tests_written, c.tests_failed) else {
+/// Red counts only when the tests ran and every new test failed for the right reason. The one
+/// ordering both the agent's next attempt ([`judge_red`]) and the card
+/// ([`super::trusted::red_refusal`]) are judged by: a run that cannot be read, then a reason
+/// other than a failing assertion or missing code (Tamma's run refused the tests; its failing
+/// count is then 0, which says nothing about whether they pass), then no new tests (red may
+/// have changed no file, so there is nothing to hash), then the evidence, then the counts.
+pub fn red_verdict(
+    written: Option<u32>,
+    failed: Option<u32>,
+    reason: Option<&str>,
+    hashed: bool,
+    reported: bool,
+) -> RedVerdict {
+    let (Some(written), Some(failed)) = (written, failed) else {
         return RedVerdict::NoRunEvidence;
     };
-    if failed > written
-        || c.red_tests_sha256.is_none()
-        || !receipt
-            .documents
-            .iter()
-            .any(|d| d.kind == DocKind::TestReport && d.byte_len > 0)
-    {
-        return RedVerdict::NoRunEvidence;
-    }
-    if !matches!(c.fail_reason.as_deref(), Some("assertion" | "missing_code")) {
+    if !matches!(reason, Some("assertion" | "missing_code")) {
         return RedVerdict::WrongReason;
     }
     if written == 0 {
         return RedVerdict::NoNewTests;
     }
-    if failed < written {
-        return RedVerdict::AlreadyPassing;
+    if failed > written || !hashed || !reported {
+        return RedVerdict::NoRunEvidence;
     }
-    RedVerdict::Accepted
+    if failed < written {
+        return RedVerdict::AlreadyPassing { written, failed };
+    }
+    RedVerdict::Accepted { written, failed }
+}
+
+/// [`red_verdict`] on a red receipt.
+pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
+    let c = receipt.coding.clone().unwrap_or_default();
+    red_verdict(
+        c.tests_written,
+        c.tests_failed,
+        c.fail_reason.as_deref(),
+        c.red_tests_sha256.is_some(),
+        receipt
+            .documents
+            .iter()
+            .any(|d| d.kind == DocKind::TestReport && d.byte_len > 0),
+    )
 }
 
 /// The checklist items of `stage` the receipt does not show as done with evidence.
@@ -593,15 +616,14 @@ impl State {
                     return next.go(GREEN);
                 }
                 match judge_red(receipt) {
-                    RedVerdict::Accepted => {
+                    RedVerdict::Accepted { written, failed } => {
                         next.red_tests_sha256 = c.red_tests_sha256;
-                        next.tests_written = c.tests_written.unwrap_or(0);
-                        next.red_tests_failed = c.tests_failed.unwrap_or(0);
+                        next.tests_written = written;
+                        next.red_tests_failed = failed;
                         next.go(GREEN)
                     }
-                    RedVerdict::AlreadyPassing => {
-                        let written = c.tests_written.unwrap_or(0);
-                        let passing = written - c.tests_failed.unwrap_or(0);
+                    RedVerdict::AlreadyPassing { written, failed } => {
+                        let passing = written - failed;
                         next.red_rewrites += 1;
                         let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done.");
                         next.revise(RED, RED, Some(&note), true, "tests_already_pass")
@@ -1347,6 +1369,19 @@ mod tests {
         assert_eq!(judge_red(&red(0, 0, "assertion")), RedVerdict::NoNewTests);
         // A refusal measured with no new tests is still the refusal (red removed an old test).
         assert_eq!(judge_red(&red(0, 0, "test_error")), RedVerdict::WrongReason);
+        // Red changed no file: nothing to hash, and the run shows no new tests.
+        let mut unchanged = red(0, 0, "assertion");
+        if let Some(c) = unchanged.coding.as_mut() {
+            c.red_tests_sha256 = None;
+        }
+        assert_eq!(judge_red(&unchanged), RedVerdict::NoNewTests);
+        assert_eq!(
+            judge_red(&red(3, 3, "assertion")),
+            RedVerdict::Accepted {
+                written: 3,
+                failed: 3
+            }
+        );
         assert_eq!(
             judge_red(&red(2, 3, "assertion")),
             RedVerdict::NoRunEvidence
@@ -1563,11 +1598,11 @@ mod tests {
         }
     }
 
-    /// The card and event say why red was refused from Tamma's counts
-    /// ([`super::super::trusted::red_refusal`]); the agent is told from the receipt
-    /// ([`judge_red`]). For every result Tamma can measure, the two say the same thing.
+    /// The card and event say why red was refused ([`super::super::trusted::red_refusal`]);
+    /// the agent is told by the step that follows ([`State::advance`]). For every result Tamma
+    /// can measure, with or without a changed test file and a test report, the two agree.
     #[test]
-    fn judge_red_and_the_card_agree_on_every_measured_result() {
+    fn the_card_and_the_agent_agree_on_every_measured_result() {
         use super::super::trusted::{red_refusal, refusal_note, RedCounts, RedRefusal};
         let counted =
             |w: Option<u32>, f: Option<u32>, reason: &'static str, undeclared: &[&str]| RedCounts {
@@ -1576,6 +1611,7 @@ mod tests {
                 fail_reason: reason,
                 undeclared: undeclared.iter().map(|n| (*n).to_owned()).collect(),
             };
+        let at_red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         for rc in [
             counted(Some(3), Some(3), "assertion", &[]),
             counted(Some(2), Some(2), "missing_code", &[]),
@@ -1587,37 +1623,66 @@ mod tests {
             counted(Some(2), Some(0), "unnamed", &[]),
             counted(None, None, "test_error", &[]),
         ] {
-            // The receipt as the driver builds it from the counts.
-            let reason = if refusal_note(&rc).is_some() {
-                "test_error"
-            } else {
-                rc.fail_reason
-            };
-            let mut receipt = ok(
-                RED,
-                CodingReceipt {
-                    tests_written: rc.tests_written,
-                    tests_failed: rc.tests_failed,
-                    fail_reason: Some(reason.into()),
-                    red_tests_sha256: Some(SHA.into()),
-                    ..CodingReceipt::default()
-                },
-            );
-            receipt
-                .documents
-                .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
-            let want = match red_refusal(&rc) {
-                None => RedVerdict::Accepted,
-                Some(RedRefusal::NoNewTests) => RedVerdict::NoNewTests,
-                Some(RedRefusal::TestsAlreadyPass { .. }) => RedVerdict::AlreadyPassing,
-                Some(RedRefusal::TestError) => RedVerdict::NoRunEvidence,
-                Some(
-                    RedRefusal::OldTestBroke { .. }
-                    | RedRefusal::OldTestMissing
-                    | RedRefusal::Unnamed,
-                ) => RedVerdict::WrongReason,
-            };
-            assert_eq!(judge_red(&receipt), want, "{rc:?}");
+            for (hashed, reported) in [(true, true), (false, true), (true, false), (false, false)] {
+                // The receipt as the driver builds it from the counts.
+                let reason = if refusal_note(&rc).is_some() {
+                    "test_error"
+                } else {
+                    rc.fail_reason
+                };
+                let mut receipt = ok(
+                    RED,
+                    CodingReceipt {
+                        tests_written: rc.tests_written,
+                        tests_failed: rc.tests_failed,
+                        fail_reason: Some(reason.into()),
+                        red_tests_sha256: hashed.then(|| SHA.into()),
+                        ..CodingReceipt::default()
+                    },
+                );
+                if reported {
+                    receipt
+                        .documents
+                        .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
+                }
+                // What the driver puts on the card.
+                let card = red_refusal(
+                    &rc,
+                    red_verdict(
+                        rc.tests_written,
+                        rc.tests_failed,
+                        Some(reason),
+                        hashed,
+                        reported,
+                    ),
+                );
+                let next = at_red.advance(Some(&receipt), 0);
+                let told = next
+                    .failures
+                    .get(RED)
+                    .and_then(|f| f.last())
+                    .map(String::as_str);
+                let want = match &card {
+                    None => None,
+                    Some(RedRefusal::NoNewTests) => Some("no_new_tests"),
+                    Some(RedRefusal::TestsAlreadyPass { .. }) => Some("tests_already_pass"),
+                    Some(RedRefusal::TestError | RedRefusal::NoEvidence) => Some("no_run_evidence"),
+                    Some(
+                        RedRefusal::OldTestBroke { .. }
+                        | RedRefusal::OldTestMissing
+                        | RedRefusal::Unnamed,
+                    ) => Some("wrong_fail_reason"),
+                };
+                assert_eq!(
+                    told, want,
+                    "{rc:?} hashed={hashed} reported={reported} card={card:?}"
+                );
+                assert_eq!(
+                    next.stage == GREEN,
+                    card.is_none(),
+                    "{rc:?} {hashed} {reported}"
+                );
+            }
         }
     }
 

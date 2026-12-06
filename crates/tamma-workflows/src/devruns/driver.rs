@@ -2032,7 +2032,6 @@ impl Workflows {
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written;
                 facts.tests_failed = rc.tests_failed;
-                facts.red_refused = trusted::red_refusal(&rc);
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
@@ -2046,6 +2045,17 @@ impl Workflows {
                         docs.push((DocKind::TestReport, report));
                     }
                 }
+                // The card says what the agent's next attempt is told: the verdict on this
+                // receipt (its documents are these `docs`).
+                let verdict = coding::red_verdict(
+                    c.tests_written,
+                    c.tests_failed,
+                    c.fail_reason.as_deref(),
+                    c.red_tests_sha256.is_some(),
+                    docs.iter()
+                        .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
+                );
+                facts.red_refused = trusted::red_refusal(&rc, verdict);
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
@@ -2282,6 +2292,10 @@ impl Workflows {
                         {
                             row.round += 1;
                         }
+                    }
+                    // Past red (accepted, or a revision that adds no tests), nothing is refused.
+                    if stage_id != coding::RED {
+                        data.facts.red_refused = None;
                     }
                     row.stage = stage_id;
                     row.step_seq = step_seq;

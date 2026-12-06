@@ -231,7 +231,7 @@
     {#if run.stage === "red" && run.coding.redRefused}
       <p class="mt-1 text-2xs text-warn" role="status" data-testid="devrun-red-refused" data-code={run.coding.redRefused}>
         {i18n.t("devruns.coding.redRefusedTitle")}: {i18n.t(`devruns.coding.redRefused.${run.coding.redRefused}`)}
-        <span class="text-muted">{i18n.t("devruns.coding.redRefusedHint")}</span>
+        <span class="text-muted">{i18n.t(wait ? "devruns.coding.redRefusedAsked" : "devruns.coding.redRefusedHint")}</span>
       </p>
     {/if}
   {/if}

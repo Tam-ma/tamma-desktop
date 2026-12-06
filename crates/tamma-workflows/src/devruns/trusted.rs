@@ -817,11 +817,18 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum RedRefusal {
     NoNewTests,
-    TestsAlreadyPass { passing: u32, written: u32 },
-    OldTestBroke { undeclared: usize },
+    TestsAlreadyPass {
+        passing: u32,
+        written: u32,
+    },
+    OldTestBroke {
+        undeclared: usize,
+    },
     OldTestMissing,
     Unnamed,
     TestError,
+    /// Counts, but no changed test file or no test report to check them against.
+    NoEvidence,
 }
 
 impl RedRefusal {
@@ -834,6 +841,7 @@ impl RedRefusal {
             RedRefusal::OldTestMissing => "old_test_missing",
             RedRefusal::Unnamed => "unnamed",
             RedRefusal::TestError => "test_error",
+            RedRefusal::NoEvidence => "no_evidence",
         }
     }
 
@@ -849,29 +857,34 @@ impl RedRefusal {
             RedRefusal::OldTestMissing => "fewer of the existing tests ran after the new tests were added".into(),
             RedRefusal::Unnamed => "Tamma could not name every failing test in the run, so it could not tell the new tests from the old ones".into(),
             RedRefusal::TestError => "Tamma could not read how many tests ran and failed".into(),
+            RedRefusal::NoEvidence => "Tamma found no changed test file or no test report to check the new tests against".into(),
         }
     }
 }
 
-/// Why red's measured result is not accepted, or `None` when it is: every new test fails for
-/// the missing behaviour. [`super::coding::judge_red`] gives the same verdict on the receipt
-/// built from these counts, so the card, the event and the agent agree.
-pub fn red_refusal(rc: &RedCounts) -> Option<RedRefusal> {
-    Some(match rc.fail_reason {
-        "assertion" | "missing_code" => match (rc.tests_written, rc.tests_failed) {
-            (Some(0), _) => RedRefusal::NoNewTests,
-            (Some(written), Some(failed)) if failed < written => RedRefusal::TestsAlreadyPass {
-                passing: written - failed,
-                written,
+/// Why red's measured result is not accepted, or `None` when it is, from the verdict the
+/// agent's next attempt is judged by ([`super::coding::red_verdict`]) on the receipt the driver
+/// built from `rc`: the card, the event and the agent always agree.
+pub fn red_refusal(rc: &RedCounts, verdict: super::coding::RedVerdict) -> Option<RedRefusal> {
+    use super::coding::RedVerdict;
+    Some(match verdict {
+        RedVerdict::Accepted { .. } => return None,
+        RedVerdict::NoNewTests => RedRefusal::NoNewTests,
+        RedVerdict::AlreadyPassing { written, failed } => RedRefusal::TestsAlreadyPass {
+            passing: written - failed,
+            written,
+        },
+        // No counts: the run could not be read.
+        RedVerdict::NoRunEvidence if rc.tests_written.is_none() => RedRefusal::TestError,
+        RedVerdict::NoRunEvidence => RedRefusal::NoEvidence,
+        // The reasons [`refusal_note`] explains to the agent.
+        RedVerdict::WrongReason => match rc.fail_reason {
+            "old_test_broke" => RedRefusal::OldTestBroke {
+                undeclared: rc.undeclared.len(),
             },
-            _ => return None,
+            "old_test_missing" => RedRefusal::OldTestMissing,
+            _ => RedRefusal::Unnamed,
         },
-        "old_test_broke" => RedRefusal::OldTestBroke {
-            undeclared: rc.undeclared.len(),
-        },
-        "old_test_missing" => RedRefusal::OldTestMissing,
-        "unnamed" => RedRefusal::Unnamed,
-        _ => RedRefusal::TestError,
     })
 }
 
@@ -1761,6 +1774,30 @@ mod tests {
         assert_eq!((juwc.total, juwc.failed), (Some(7), Some(1)));
     }
 
+    /// What the driver puts on the card for `rc`: the verdict on the receipt built from it,
+    /// with a changed test file and a report unless `evidence` says otherwise.
+    fn card_with(rc: &RedCounts, evidence: bool) -> Option<RedRefusal> {
+        let reason = if refusal_note(rc).is_some() {
+            "test_error"
+        } else {
+            rc.fail_reason
+        };
+        red_refusal(
+            rc,
+            super::super::coding::red_verdict(
+                rc.tests_written,
+                rc.tests_failed,
+                Some(reason),
+                evidence,
+                evidence,
+            ),
+        )
+    }
+
+    fn card(rc: &RedCounts) -> Option<RedRefusal> {
+        card_with(rc, true)
+    }
+
     const ROOMBOOK_BEFORE: &str = include_str!("../../tests/fixtures/node-red-roombook/before.txt");
     const ROOMBOOK_AFTER: &str = include_str!("../../tests/fixtures/node-red-roombook/after.txt");
     const ROOMBOOK_ADDED: &str = include_str!("../../tests/fixtures/node-red-roombook/added.js");
@@ -1790,7 +1827,7 @@ mod tests {
             (Some(5), Some(5), "assertion")
         );
         assert!(rc.undeclared.is_empty());
-        assert_eq!(red_refusal(&rc), None);
+        assert_eq!(card(&rc), None);
     }
 
     #[test]
@@ -1906,12 +1943,9 @@ mod tests {
             note.contains("ac20_old_data_file_still_works ({bookings} file)"),
             "{note}"
         );
+        assert_eq!(card(&rc), Some(RedRefusal::OldTestBroke { undeclared: 2 }));
         assert_eq!(
-            red_refusal(&rc),
-            Some(RedRefusal::OldTestBroke { undeclared: 2 })
-        );
-        assert_eq!(
-            red_refusal(&rc).unwrap().text(),
+            card(&rc).unwrap().text(),
             "2 failing tests in the run are not tests the new tests declare, so Tamma counted them as existing tests that broke"
         );
     }
@@ -1925,7 +1959,7 @@ mod tests {
             undeclared: Vec::new(),
         };
         let refused = |rc: RedCounts| {
-            let r = red_refusal(&rc);
+            let r = card(&rc);
             (
                 r.as_ref().map(RedRefusal::code),
                 r.as_ref().map(RedRefusal::text),
@@ -1972,6 +2006,14 @@ mod tests {
             (
                 Some("test_error"),
                 Some("Tamma could not read how many tests ran and failed".into())
+            )
+        );
+        let unchecked = card_with(&counted(3, 3, "assertion"), false).unwrap();
+        assert_eq!(
+            (unchecked.code(), unchecked.text().as_str()),
+            (
+                "no_evidence",
+                "Tamma found no changed test file or no test report to check the new tests against"
             )
         );
     }
