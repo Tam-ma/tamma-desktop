@@ -384,7 +384,7 @@ mod tests {
         assert!(out.contains("sonnet → claude-sonnet-5-5"));
         assert!(out.contains("!contradicts_inputs:product_owner"));
         assert!(out.contains("!routing_role:planner"));
-        assert!(out.contains("note: no_tool_events"));
+        assert!(out.contains("note: stage_start_inferred"));
     }
 
     #[test]
