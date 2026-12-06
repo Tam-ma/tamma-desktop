@@ -555,11 +555,11 @@ fn type_rules(key: DocumentTypeKey) -> &'static [&'static str] {
     use DocumentTypeKey as K;
     match key {
         K::Findings => &[
-            "Rank findings by score, highest first: a finding never scores higher than the one ranked above it (FINDINGS.RANKING_UNSTABLE). Two findings may share a score.",
+            "Scores must be non-increasing by rank: rank 1 has the highest score and each later rank scores the same as or lower than the rank before it. Sort the findings by score first, then number the ranks 1, 2, 3, …; rank 9 at 0.45 followed by rank 10 at 0.6 is sent back (FINDINGS.RANKING_UNSTABLE).",
             "Every evidenceIds entry is the id of an item in evidence (FINDINGS.UNRESOLVED_EVIDENCE).",
         ],
         K::Diagnosis => &[
-            "Rank hypotheses by confidence, highest first: a hypothesis never has a higher confidence than the one ranked above it (DIAGNOSIS.RANKING_UNSTABLE).",
+            "Confidence must be non-increasing by rank: rank 1 has the highest confidence and each later rank has the same or lower confidence than the rank before it. Sort the hypotheses by confidence first, then number the ranks (DIAGNOSIS.RANKING_UNSTABLE).",
         ],
         K::Plan => &[
             "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).",
@@ -654,6 +654,22 @@ mod tests {
                 serde_json::from_str(rest.trim()).unwrap_or_else(|e| panic!("{k}: {e}"));
             let report = validate_body(*k, &example, &ReferenceSets::default());
             assert!(report.violations.is_empty(), "{k}: {:?}", report.violations);
+            // A ranked example shows more than one rank, with scores that fall.
+            let ranked = match k {
+                DocumentTypeKey::Findings => Some(("findings", "score")),
+                DocumentTypeKey::Diagnosis => Some(("hypotheses", "confidence")),
+                _ => None,
+            };
+            if let Some((list, score)) = ranked {
+                let scores: Vec<f64> = example[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x[score].as_f64().unwrap())
+                    .collect();
+                assert!(scores.len() >= 2, "{k}: {scores:?}");
+                assert!(scores.windows(2).all(|w| w[1] < w[0]), "{k}: {scores:?}");
+            }
         }
     }
 
@@ -662,6 +678,14 @@ mod tests {
     fn prompts_state_the_rules_their_first_drafts_broke() {
         for (k, rule) in [
             (DocumentTypeKey::Findings, "FINDINGS.RANKING_UNSTABLE"),
+            (
+                DocumentTypeKey::Findings,
+                "Scores must be non-increasing by rank",
+            ),
+            (
+                DocumentTypeKey::Diagnosis,
+                "Confidence must be non-increasing by rank",
+            ),
             (DocumentTypeKey::Diagnosis, "DIAGNOSIS.RANKING_UNSTABLE"),
             (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_UNNAMED"),
             (DocumentTypeKey::Review, "REVIEW.BLOCKING_ISSUE_APPROVED"),
@@ -672,6 +696,44 @@ mod tests {
             (DocumentTypeKey::Review, "`summary` is one string"),
         ] {
             assert!(prompt_contract(k).contains(rule), "{k}: {rule}");
+        }
+    }
+
+    /// The roombook-move diff review (Sonnet) as it replied: the `code-review.md` shape. Every
+    /// difference from the review contract is a violation the contract's rules now name.
+    #[test]
+    fn the_roombook_review_reply_breaks_only_rules_the_contract_states() {
+        let reply = serde_json::json!({
+            "issues": [
+                {"category": "convention", "file": "src/ics.js", "fix": "Store a movedAt and use it for DTSTAMP.",
+                    "issue": "The feed bumps SEQUENCE on a move but DTSTAMP stays the booking time.", "line": "57", "severity": "minor"},
+                {"category": "bug", "file": "src/store.js", "fix": "Check the moved bookings against each other.",
+                    "issue": "A series move skips every moved id in the clash check.", "line": "130", "severity": "major"}
+            ],
+            "summary": {"decision": "APPROVE", "text": "Checked the move, the feed and the tests."}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        let at: Vec<(&str, &str)> = report
+            .violations
+            .iter()
+            .map(|v| (v.code.as_str(), v.pointer.as_str()))
+            .collect();
+        for expected in [
+            ("SHAPE.UNRECOGNIZED_KEYS", "/issues/0"),
+            ("SHAPE.INVALID_VALUE", "/issues/0/category"),
+            ("SHAPE.INVALID_VALUE", "/issues/1/category"),
+            ("SHAPE.INVALID_TYPE", "/summary"),
+        ] {
+            assert!(at.contains(&expected), "{expected:?} in {at:?}");
+        }
+        let contract = prompt_contract(DocumentTypeKey::Review);
+        for named in [
+            "`issues[].file`",
+            "`summary` is one string",
+            "convention → style",
+            "bug → correctness",
+        ] {
+            assert!(contract.contains(named), "{named}");
         }
     }
 

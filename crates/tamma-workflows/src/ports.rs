@@ -222,6 +222,22 @@ pub fn needs_person(body: &Value) -> Option<String> {
     Some(text[..end].to_owned())
 }
 
+/// How a repair turn treats the rest of its rejected reply: only the parts a violation names
+/// change. (A repair that rewrote the whole reply dropped valid parts with the invalid one.)
+const KEEP_WHAT_PASSED: &str = "Fix each violation below at the place it points to, and keep every other part of your previous reply as it was: each token, component, finding, task or issue that no violation names stays, unchanged.\n";
+
+/// The contract's reply shape, restated after everything else for a step whose role prompt
+/// names a reply format of its own.
+fn reply_shape_reminder(key: DocumentTypeKey) -> String {
+    // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
+    let example =
+        serde_json::to_string(&examples::valid_example(key)).expect("a JSON value serializes");
+    format!(
+        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content):\n{example}\n",
+        key.wire()
+    )
+}
+
 impl AgentRequest {
     /// The prompt sent to a model: contract, brief, pinned inputs and repair context. Which
     /// inputs are given whole and which are capped is said where they are added.
@@ -312,10 +328,20 @@ impl AgentRequest {
         if self.may_ask_person {
             out.push_str(NEEDS_PERSON_RULE);
         }
+        // A role prompt comes first and may name its own reply format; the contract's shape is
+        // restated here so it is the last shape the model reads before replying.
+        if self
+            .role_prompt
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            out.push_str(&reply_shape_reminder(self.document_type));
+        }
         // The role prompts' shared rules read repair notes from a closing section with this
         // heading, so the violations go last, under it.
         if !self.violations.is_empty() {
             out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
+            out.push_str(KEEP_WHAT_PASSED);
             for v in &self.violations {
                 out.push_str(&format!(
                     "Violation {} at {}: {}\n",
@@ -2085,6 +2111,76 @@ mod tests {
         let long = "é".repeat(3000);
         let cut = needs_person(&json!({ "needsPerson": long })).unwrap();
         assert!(cut.len() <= 2000 && cut.chars().all(|c| c == 'é'));
+    }
+
+    /// The roombook-move diff review (Sonnet) replied in the shape its role prompt
+    /// `senior_developer/code-review.md` names (`file/line/issue/fix`, `summary` as an object),
+    /// which came first in the prompt. The contract's shape is now the last one it reads, and a
+    /// repair keeps what passed.
+    #[test]
+    fn a_review_step_reads_the_contract_shape_last() {
+        let role_prompt = "Reply with one JSON object of this shape:\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}";
+        let mut request = AgentRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "senior_developer".into(),
+            action: "code-review".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: Vec::new(),
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: Some(Subject {
+                kind: "diff".into(),
+                id: "wt-1".into(),
+                revision: "abc".into(),
+            }),
+            attempt: 0,
+            round: 1,
+            role_prompt: Some(role_prompt.into()),
+            may_ask_person: false,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        let role_at = prompt.find("\"issue\": \"what\"").unwrap();
+        let contract_at = prompt.find("Produce a `review`").unwrap();
+        let reminder_at = prompt.rfind("## Reply shape").unwrap();
+        assert!(
+            role_at < contract_at && contract_at < reminder_at,
+            "{prompt}"
+        );
+        // The restated shape is the contract's own example, which is a valid review.
+        let shape = prompt[reminder_at..].lines().nth(2).unwrap();
+        let example: Value = serde_json::from_str(shape).unwrap();
+        assert_eq!(example, examples::valid_example(DocumentTypeKey::Review));
+        // Nothing after it names a reply shape when there is no repair.
+        assert!(!prompt[reminder_at..].contains("\"fix\""), "{prompt}");
+
+        // A repair keeps the shape reminder, then the violations last, and keeps what passed.
+        request.violations = vec![Violation::new(
+            "SHAPE.UNRECOGNIZED_KEYS",
+            "/issues/0".into(),
+            "unrecognized keys: file, fix, issue, line",
+            true,
+        )];
+        let repair = request.render_prompt();
+        let reminder_at = repair.rfind("## Reply shape").unwrap();
+        let heading_at = repair.rfind(REPAIR_HEADING).unwrap();
+        assert!(reminder_at < heading_at, "{repair}");
+        assert!(repair[heading_at..].contains(KEEP_WHAT_PASSED), "{repair}");
+
+        // A step with no role prompt gets no reminder: the contract is already its only shape.
+        request.role_prompt = None;
+        assert!(!request.render_prompt().contains("## Reply shape"));
     }
 
     #[test]

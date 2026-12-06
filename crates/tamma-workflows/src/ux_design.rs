@@ -774,7 +774,7 @@ pub(crate) fn project_context(cwd: Option<&Path>) -> String {
         notes.push_str("Name each existing component in designSystem.components after a component file you cite.\n");
     }
     if design_tokens(&files).is_empty() {
-        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is one selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back.\n");
+        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is a selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back. A selector list (`select, input, button padding` for `select, input, button { padding: .4rem .6rem }`) counts only when every selector in it sets that property.\n");
     }
     notes.push_str("Copy each token's value exactly as the cited file declares it, with nothing added: `#6b7380`, not `#6b7380 (font-size 12px)`.\n");
     notes.push_str("In screens[].components, a string must be a name listed in designSystem.components; anything else is {\"name\": …, \"new\": true, \"reason\": …}.\n");
@@ -969,7 +969,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 format!("/designSystem/tokens/{index}/name"),
                 if plain_tokens {
-                    "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and property from a cited stylesheet, such as `body background`, or leave designSystem.tokens empty."
+                    "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a cited stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property."
                 } else {
                     "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key."
                 },
