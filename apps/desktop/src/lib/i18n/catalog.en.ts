@@ -2106,6 +2106,7 @@ export const en = {
   "devruns.status.handedOff": "Debugging the change before continuing it",
   "devruns.status.repeating": "{name} — the same result keeps coming back: tell Tamma what to change, or stop",
   "devruns.status.cannot_run_commands": "{name} — the agent cannot run commands",
+  "devruns.status.missing_tool": "{name} — needs a program Tamma could not install: skip the checks that need it, use an alternative, or stop",
   "devruns.status.error": "Tamma will try again: {message}",
   "devruns.held.title": "The step stopped partway",
   "devruns.held.body": "The agent may have changed files before it stopped, and Tamma will not run the step again by itself. Check the workspace, then run the step again or cancel.",
