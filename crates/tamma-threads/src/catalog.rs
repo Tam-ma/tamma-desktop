@@ -435,8 +435,9 @@ impl Threads {
         project["test_candidates"] = json!(config::commands::test_candidates(repo));
         // The lint command the person confirmed, bound to what it runs like the test command,
         // and what the card offers while there is none: an earlier answer whose definition
-        // changed, then the commands the project's files configure. A "no" to that offer
-        // stands until the offer changes.
+        // changed, then the commands the project's files configure. A "no" stands while every
+        // command offered is one the person said no to (the commands only, never the files
+        // that define them: a "no" gives no trust, so an unrelated edit never asks again).
         project["lint_command_confirmed"] = json!(lint.confirmed);
         project["lint_command_fingerprint"] = json!(lint.confirmed.as_ref().and_then(|_| {
             runtime_value(&inputs.runtime, "project.lint_command_fingerprint")
@@ -444,12 +445,12 @@ impl Threads {
                 .filter(|f| !f.is_empty())
         }));
         project["lint_command_current_fingerprint"] = json!(lint.current);
-        project["lint_command_declined"] = json!(
-            !lint.offer.is_empty()
-                && runtime_value(&inputs.runtime, "project.lint_command_declined")
-                    .and_then(Value::as_str)
-                    == Some(config::commands::offer_fingerprint(repo, &lint.offer).as_str())
-        );
+        let declined: Vec<Vec<String>> =
+            runtime_value(&inputs.runtime, "project.lint_command_declined")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+        project["lint_command_declined"] =
+            json!(!lint.offer.is_empty() && lint.offer.iter().all(|c| declined.contains(c)));
         project["lint_candidates"] = json!(lint.offer);
         Ok(project)
     }
@@ -481,7 +482,7 @@ impl Threads {
                     value: Some(json!(false)),
                 },
             ],
-            CommandAnswer::Declined => vec![Edit {
+            CommandAnswer::Declined(_) => vec![Edit {
                 path: "project.test_command_declined".into(),
                 value: Some(json!(true)),
             }],
@@ -498,13 +499,23 @@ impl Threads {
                     value: None,
                 },
             ]),
-            CommandAnswer::Declined => {
-                let offer = lint_state(repo, &self.inputs(Some(repo))?.runtime).offer;
-                edits.push(Edit {
+            // The commands the card showed. An earlier answer it offered again is no longer the
+            // project's lint command: removed with its digest, so it can never count as
+            // confirmed again without a new answer.
+            CommandAnswer::Declined(offer) => edits.extend([
+                Edit {
                     path: "project.lint_command_declined".into(),
-                    value: Some(json!(config::commands::offer_fingerprint(repo, &offer))),
-                });
-            }
+                    value: Some(json!(offer)),
+                },
+                Edit {
+                    path: "project.lint_command".into(),
+                    value: None,
+                },
+                Edit {
+                    path: "project.lint_command_fingerprint".into(),
+                    value: None,
+                },
+            ]),
             CommandAnswer::Unasked => {}
         }
         self.apply(Some(repo), Some("runtime"), edits, None)?;

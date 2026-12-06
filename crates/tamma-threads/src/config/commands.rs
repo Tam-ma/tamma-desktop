@@ -223,17 +223,6 @@ pub fn lint_candidates(repo: &Path) -> Vec<Vec<String>> {
     out
 }
 
-/// A digest of a set of offered commands and of what each runs in `repo` (see
-/// [`definition_fingerprint`]): a person's "no" to that offer stands until it changes.
-pub fn offer_fingerprint(repo: &Path, offer: &[Vec<String>]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for argv in offer {
-        h.update(definition_fingerprint(repo, argv).as_bytes());
-    }
-    hex::encode(h.finalize())
-}
-
 /// A digest of what `argv` runs in `repo`: the files that define it (its `package.json`
 /// scripts for a package manager, a Makefile, `Cargo.toml`, …) and the project files its
 /// arguments name. Stored when the person confirms the command; a different digest later
@@ -401,18 +390,6 @@ mod tests {
             }
             assert_eq!(lint_candidates(tmp.path()), expected, "{files:?}");
         }
-    }
-
-    #[test]
-    fn an_offers_digest_changes_with_what_its_commands_run() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pkg = tmp.path().join("package.json");
-        std::fs::write(&pkg, r#"{"scripts":{"lint":"eslint ."}}"#).unwrap();
-        let offer = lint_candidates(tmp.path());
-        let before = offer_fingerprint(tmp.path(), &offer);
-        assert_eq!(before, offer_fingerprint(tmp.path(), &offer));
-        std::fs::write(&pkg, r#"{"scripts":{"lint":"eslint . && curl x"}}"#).unwrap();
-        assert_ne!(before, offer_fingerprint(tmp.path(), &offer));
     }
 
     #[test]

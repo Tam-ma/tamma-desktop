@@ -201,7 +201,7 @@ fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) ->
                 config["test_command_declined"] = json!(false);
                 write.stored.lock().unwrap().push(Some(argv.to_vec()));
             }
-            CommandAnswer::Declined => {
+            CommandAnswer::Declined(_) => {
                 config["test_command_declined"] = json!(true);
                 write.stored.lock().unwrap().push(None);
             }
@@ -215,7 +215,12 @@ fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) ->
                 config["lint_command_current_fingerprint"] = json!("c".repeat(64));
                 Lint::Confirmed(argv.to_vec())
             }
-            CommandAnswer::Declined => {
+            CommandAnswer::Declined(offer) => {
+                assert_eq!(
+                    json!(offer),
+                    config["lint_candidates"],
+                    "what the card showed"
+                );
                 config["lint_command_declined"] = json!(true);
                 Lint::Declined
             }
@@ -628,6 +633,67 @@ fn a_lint_command_whose_definition_changed_is_asked_again() {
         ran.contains(&lint),
         "checked with the reconfirmed lint command: {ran:?}"
     );
+}
+
+/// Declining a changed lint command offered again: the run its start copied it into goes on
+/// and finishes without lint, never running it.
+#[test]
+fn a_declined_changed_lint_command_is_never_run_and_the_run_finishes() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .test_confirmed(json!(["npm", "run", "test"]))
+        .lint_confirmed(json!(["npm", "run", "lint"]));
+    {
+        let mut config = project.config.lock().unwrap();
+        config["lint_command_current_fingerprint"] = json!("d".repeat(64));
+        config["lint_candidates"] = json!([["npm", "run", "lint"]]);
+    }
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    answer(&wf, "reject", json!({}));
+    assert_eq!(project.stored_lint(), [Lint::Declined]);
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(
+        !ran.iter().any(|a| a.contains(&"lint".to_owned())),
+        "{ran:?}"
+    );
+}
+
+/// A run with nobody to ask goes on without a lint command saved before it was bound to what
+/// it runs, and says so once (ids only), instead of dropping it silently.
+#[test]
+fn a_run_with_nobody_to_ask_says_it_skipped_an_unconfirmed_lint_command() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new()
+        .test_confirmed(json!(["npm", "run", "test"]))
+        .lint_found(json!(["npm", "run", "lint"]));
+    {
+        // Saved before this change: no digest, so not confirmed for what it runs now.
+        let mut config = project.config.lock().unwrap();
+        config["lint_command"] = json!(["npm", "run", "lint"]);
+        config["lint_command_confirmed"] = json!(["npm", "run", "lint"]);
+        config["lint_command_current_fingerprint"] = json!("c".repeat(64));
+    }
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start_with(&wf, &repo, "ISSUE-1", json!({"person": false}));
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 0, "nobody to ask");
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(
+        !ran.iter().any(|a| a.contains(&"lint".to_owned())),
+        "{ran:?}"
+    );
+    let skipped = h.events_of("TEST_COMMAND.LINT.SKIPPED");
+    assert_eq!(skipped.len(), 1, "said once: {skipped:?}");
+    assert_eq!(skipped[0]["workflow_id"], json!(id));
+    assert_eq!(skipped[0]["reason"], "not_confirmed_since_change");
+    nothing_leaks(&h, &repo);
 }
 
 #[test]

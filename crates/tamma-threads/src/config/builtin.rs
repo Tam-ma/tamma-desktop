@@ -277,7 +277,7 @@ pub fn document() -> Value {
             "test_command_fingerprint": "",
             "lint_command": [],
             "lint_command_fingerprint": "",
-            "lint_command_declined": "",
+            "lint_command_declined": [],
             "build_command": [],
             "preview_command": [],
             "preview_url": "",

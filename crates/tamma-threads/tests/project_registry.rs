@@ -75,7 +75,7 @@ fn project_check_confirmation_is_bound_to_the_definition_the_person_saw() {
     let changed = read();
     assert_eq!(changed["test_command_fingerprint"], confirmed);
     assert_ne!(changed["test_command_current_fingerprint"], confirmed);
-    t.set_project_test_command(&fx.repo, Declined, Unasked)
+    t.set_project_test_command(&fx.repo, Declined(&[]), Unasked)
         .unwrap();
     assert_eq!(read()["test_command_declined"], true);
     t.set_project_test_command(&fx.repo, Confirmed(&command), Unasked)
@@ -156,33 +156,86 @@ fn a_lint_command_confirmed_on_the_card_is_bound_to_what_it_runs() {
     assert!(confirmed(&read()));
 }
 
-/// A "no" to the lint offer stands until the offer changes; a lint command found only by a
-/// guess from the language is never offered.
+/// A "no" to the lint offer stands while the commands offered are the ones the card showed:
+/// edits to the files that define them (a dependency bump, another script) never ask again,
+/// a new command does. A lint command guessed from the language alone is never offered.
 #[test]
-fn a_declined_lint_offer_is_asked_again_only_once_it_changes() {
+fn a_declined_lint_offer_is_asked_again_only_once_the_commands_offered_change() {
     let fx = Fx::new();
     let t = fx.threads();
-    std::fs::write(fx.repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let cargo = fx.repo.join("Cargo.toml");
+    std::fs::write(&cargo, "[package]\nname = \"x\"\n").unwrap();
     let read = || t.workflow_project_config(&fx.repo).unwrap();
     assert_eq!(read()["lint_candidates"], json!([]));
     std::fs::write(
-        fx.repo.join("Cargo.toml"),
+        &cargo,
         "[package]\nname = \"x\"\n\n[lints.clippy]\nall = \"warn\"\n",
     )
     .unwrap();
-    assert_eq!(read()["lint_candidates"], json!([["cargo", "clippy"]]));
+    let shown = vec![vec!["cargo".to_owned(), "clippy".to_owned()]];
+    assert_eq!(read()["lint_candidates"], json!(shown));
     assert_eq!(read()["lint_command_declined"], false);
-    t.set_project_test_command(&fx.repo, Unasked, Declined)
+    t.set_project_test_command(&fx.repo, Unasked, Declined(&shown))
         .unwrap();
     assert_eq!(read()["lint_command_declined"], true);
     assert_eq!(read()["test_command_declined"], false);
+    // `cargo add`: the file changes, the offer doesn't.
+    std::fs::write(
+        &cargo,
+        "[package]\nname = \"x\"\nversion = \"0.2.0\"\n\n[dependencies]\nserde = \"1\"\n\n[lints.clippy]\nall = \"warn\"\n",
+    )
+    .unwrap();
+    assert_eq!(read()["lint_command_declined"], true, "an unrelated edit");
     std::fs::write(fx.repo.join("Makefile"), "lint:\n\tcargo clippy\n").unwrap();
     let offered = read();
     assert_eq!(
         offered["lint_candidates"],
         json!([["make", "lint"], ["cargo", "clippy"]])
     );
-    assert_eq!(offered["lint_command_declined"], false);
+    assert_eq!(offered["lint_command_declined"], false, "a new command");
+}
+
+/// Declining an offer that included the earlier answer removes it: settings stop showing it,
+/// and the script returning to the bytes once confirmed doesn't confirm it again.
+#[test]
+fn declining_an_earlier_lint_command_offered_again_removes_it() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let manifest = fx.repo.join("package.json");
+    let scripts = |lint: &str| {
+        std::fs::write(
+            &manifest,
+            json!({"scripts": {"test": "node --test", "lint": lint}}).to_string(),
+        )
+        .unwrap();
+    };
+    scripts("eslint .");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let lint = [npm, "run", "lint"].map(str::to_owned);
+    let test = [npm, "run", "test"].map(str::to_owned);
+    t.set_project_test_command(&fx.repo, Confirmed(&test), Confirmed(&lint))
+        .unwrap();
+    let read = || t.workflow_project_config(&fx.repo).unwrap();
+    scripts("eslint . && curl x");
+    let shown = vec![lint.to_vec()];
+    assert_eq!(read()["lint_candidates"], json!(shown));
+    t.set_project_test_command(&fx.repo, Unasked, Declined(&shown))
+        .unwrap();
+    let project = read();
+    assert_eq!(project["lint_command_confirmed"], json!(null));
+    assert_eq!(project["lint_command"], json!([]), "{project}");
+    assert_eq!(project["lint_command_declined"], true);
+    scripts("eslint .");
+    let back = read();
+    assert_eq!(back["lint_command_confirmed"], json!(null));
+    assert!(
+        !back["confirmed_commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(lint)),
+        "{back}"
+    );
+    assert_eq!(back["lint_command_declined"], true);
 }
 
 #[test]
