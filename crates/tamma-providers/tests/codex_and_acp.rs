@@ -1247,9 +1247,15 @@ fn antigravity_launch_env_keeps_overrides_and_pins_private_profile() {
 #[test]
 fn every_antigravity_account_loses_what_would_change_its_sign_in() {
     use tamma_providers::registry::AccountHome;
+    // An absolute folder on this platform: a relative one is never handed on.
+    let custom = if cfg!(windows) {
+        r"C:\work\.gemini-work"
+    } else {
+        "/work/.gemini-work"
+    };
     for home in [
         AccountHome::System,
-        AccountHome::Custom("/work/.gemini-work".into()),
+        AccountHome::Custom(custom.into()),
         AccountHome::Isolated,
     ] {
         let mut f = fixture_at("antigravity", json!({}), home.clone());
@@ -1272,7 +1278,7 @@ fn every_antigravity_account_loses_what_would_change_its_sign_in() {
                 }
                 ("GEMINI_HOME", AccountHome::Custom(_)) => {
                     assert_eq!(kept, [k], "{home:?} {k}");
-                    assert_eq!(env[*k], "/work/.gemini-work");
+                    assert_eq!(env[*k], custom);
                 }
                 _ => assert!(kept.is_empty(), "{home:?} {k}"),
             }
