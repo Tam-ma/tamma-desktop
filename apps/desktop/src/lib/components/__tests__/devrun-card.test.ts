@@ -5,6 +5,7 @@ import type { DaemonOp } from "../../ipc/daemon-ops";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
 import { ar } from "../../i18n/catalog.ar";
 import { en } from "../../i18n/catalog.en";
+import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import DevRunCard from "../canvas/DevRunCard.svelte";
 
@@ -199,7 +200,7 @@ describe("DevRunCard", () => {
       waiting_for: "human",
       waiting_for_you: true,
       wait: { wait_id: "wait-shell-3", stage_id: "red", kind: "escalation", reason_code: "cannot_run_commands", question, options: [{ id: "retry" }, { id: "abort" }], questions: [] },
-      summary: { tests_passed: null, tests_ran: false, lint_passed: null, lint_ran: false },
+      summary: { tests_passed: null, tests_ran: false, lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false },
     };
     const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
     render(DevRunCard, { props: { run: normalizeRun(run)! } });
@@ -232,6 +233,68 @@ describe("DevRunCard", () => {
     expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["proceed", "more_info", "abort"]);
     await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
     expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "proceed" });
+  });
+
+  // v0.1.44 benchmark: the person confirmed `npm run lint` and the ended run's card said
+  // "Lint passes: Not configured". The card says what Tamma measured with the run's lint
+  // command, names it, and says "Not configured" only for a run with none.
+  it.each([
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: true, lint_ran: true }, "devruns.yes", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: false, lint_ran: true }, "devruns.no", "npm run lint"],
+    [{ lint_command: ["npm", "run", "lint"], lint_passed: null, lint_ran: false }, "devruns.didNotRun", "npm run lint"],
+    [{ lint_command: null, lint_passed: null, lint_ran: false }, "devruns.notConfigured", null],
+  ] as const)("shows an ended coding run's lint result with its command: %o", async (lint, key, command) => {
+    const run = {
+      run_id: "cod-lint",
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status: "completed",
+      stage: "self_review",
+      waiting_for: "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 44, tests_failed: 40, tests_passed: true, tests_ran: true, ...lint },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    i18n.setExperimental(["arabic"]);
+    for (const [locale, catalog] of [["en", en], ["ar", ar]] as const) {
+      i18n.setLocale(locale);
+      const { unmount } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+      const cell = screen.getByTestId("devrun-lint-passed");
+      expect(cell).toHaveTextContent(catalog[key]);
+      if (command) {
+        const code = screen.getByTestId("devrun-lint-command");
+        expect(code).toHaveTextContent(command);
+        // A command stays left-to-right in the Arabic view.
+        expect(code).toHaveAttribute("dir", "ltr");
+      } else expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
+      if (key !== "devruns.notConfigured") expect(cell).not.toHaveTextContent(catalog["devruns.notConfigured"]);
+      unmount();
+    }
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+  });
+
+  // The lint command is fixed when the run starts, so a run without one says so before it ends
+  // and after it is stopped, not "Did not run".
+  it.each(["active", "cancelled"] as const)("says a %s coding run with no lint command has none configured", (status) => {
+    const run = {
+      run_id: `cod-nolint-${status}`,
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status,
+      stage: "green",
+      waiting_for: status === "active" ? "agent" : "none",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_passed: null, tests_ran: false, lint_command: null, lint_passed: null, lint_ran: false },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-lint-passed")).toHaveTextContent(en["devruns.notConfigured"]);
+    expect(screen.queryByTestId("devrun-lint-command")).toBeNull();
   });
 
   it("asks with what keeps happening when a stage gets the same result again and again", () => {
