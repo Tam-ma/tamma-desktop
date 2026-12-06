@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "../i18n/i18n.svelte";
 import {
   DECISION_MODULE_POINT_ID,
   DECISION_POINT_IDS,
@@ -175,6 +176,57 @@ it.each([
     expect(result.sentence).toContain(judgment);
   },
 );
+
+it("says what was selected and never claims the selected model ran when nothing was reported", () => {
+  const p3 = evaluation({
+    pointId: "P3",
+    answers: { complexity: { type: "score", score: 1.5, confidence: 0.725, probabilities: {} } },
+    outcome: { selectedModel: "claude-haiku_4" },
+  });
+  const unknown = "the model that ran was not reported";
+  const sentences = [
+    explainDecision({ ...p3, chosenAction: "small" }).sentence,
+    explainDecision({ ...p3, mode: "observe" }).sentence,
+    explainDecision({ ...p3, mode: "recommend" }).sentence,
+    explainDecision({ ...p3, outcome: { ...p3.outcome, overridden: true } }).sentence,
+  ];
+  for (const sentence of sentences) {
+    expect(sentence).toContain("selected Claude Haiku");
+    expect(sentence).toContain(unknown);
+    expect(sentence).not.toContain("used Claude Haiku");
+  }
+  // A reported model is the one that ran; the selection is then not mentioned.
+  const reported = explainDecision({
+    ...p3,
+    chosenAction: "small",
+    outcome: { selectedModel: "claude-haiku_4", actualModel: "claude-opus_4" },
+  }).sentence;
+  expect(reported).toContain("used Claude Opus");
+  expect(reported).not.toContain("Haiku");
+  expect(reported).not.toContain(unknown);
+});
+
+describe("in Arabic", () => {
+  afterEach(() => {
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+    localStorage.clear();
+  });
+
+  it("says what was selected and that the model that ran is unknown", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const p3 = evaluation({ pointId: "P3", chosenAction: "small", outcome: { selectedModel: "claude-haiku_4" } });
+    const unknown = "ولم يُبلَّغ عن النموذج الذي عمل فعلًا";
+    for (const mode of ["act", "observe", "recommend"] as const) {
+      const sentence = explainDecision({ ...p3, mode, chosenAction: mode === "act" ? "small" : "baseline" }).sentence;
+      expect(sentence).toContain("اختار");
+      expect(sentence).toContain("Claude Haiku");
+      expect(sentence).toContain(unknown);
+    }
+    expect(explainDecision({ ...p3, outcome: { ...p3.outcome, overridden: true } }).sentence).toContain(unknown);
+  });
+});
 
 it("uses recorded facts to distinguish refusal, local overrides, model substitutions, and low confidence", () => {
   const record = evaluation({ pointId: "P4", answers: { disposition: choice("run") } });
