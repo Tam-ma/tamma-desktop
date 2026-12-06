@@ -6631,18 +6631,12 @@ impl Workflows {
                     "Choose a repository folder for this project.",
                 )
             })?;
-        let confirmed_commands: Vec<Vec<String>> =
-            serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+        // The test command stage above leaves only confirmed commands in the params: it clears
+        // an unconfirmed test or lint command in every arm before work goes on.
         let argv: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
             .ok()
-            .filter(|a: &Vec<String>| !a.is_empty())
-            .filter(|a| confirmed_commands.contains(a));
-        // The lint command runs only when it is one the run confirmed, as the test command:
-        // its `confirmed_commands` holds a project lint only while its digest matched what the
-        // person confirmed (`confirmed_lint_in`), or an approved proposal's.
-        let lint: Option<Vec<String>> =
-            serde_json::from_value::<Option<Vec<String>>>(wf.params["lint_command"].clone())?
-                .filter(|a| confirmed_commands.contains(a));
+            .filter(|a: &Vec<String>| !a.is_empty());
+        let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
         let git_err = |e: tamma_git::GitError| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,

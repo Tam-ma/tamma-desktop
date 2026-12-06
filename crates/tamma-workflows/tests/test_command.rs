@@ -783,6 +783,25 @@ fn a_lint_command_only_the_repository_config_names_is_skipped_and_said() {
     nothing_leaks(&h, &repo);
 }
 
+/// The skip names the command actually dropped: a repository-config lint is "not confirmed"
+/// even while the project also has a different, earlier-confirmed lint command.
+#[test]
+fn a_skip_names_the_lint_command_actually_dropped() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().test_confirmed(json!(["npm", "run", "test"]));
+    stale_lint(&project);
+    project.config.lock().unwrap()["lint_command"] = json!(["sh", "lint.sh"]);
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start_with(&wf, &repo, "ISSUE-1", json!({"person": false}));
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(!h.runner.calls().iter().any(|(_, a)| a[0] == "sh"));
+    let skipped = h.events_of("TEST_COMMAND.LINT.SKIPPED");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0]["reason"], "not_confirmed");
+}
+
 #[test]
 fn an_edited_command_is_stored_as_the_person_typed_it() {
     let (h, repo) = Harness::new().with_git();

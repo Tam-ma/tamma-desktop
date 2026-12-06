@@ -646,16 +646,18 @@ impl Workflows {
         Ok(())
     }
 
-    /// Records, once per run, that it checks without the lint command its params carried
+    /// Records, once per run, that it checks without the lint command its params carry
     /// because nobody confirmed it (or what it runs changed since): ids and a reason only.
+    /// Called before the params are cleared, so a failure here leaves the lint to clear (and
+    /// the skip to say) on the retry.
     fn note_lint_skipped(&self, wf: &WorkflowRow, repo: &Path) -> Result<()> {
         if wf.outputs.get("lint_skipped").is_some() {
             return Ok(());
         }
-        // A lint command the person confirmed once, bound to what it ran then; or one only the
-        // project's own config or the run's caller named.
+        // The dropped command is the one the person confirmed once, bound to what it ran then;
+        // or one only the project's own config or the run's caller named.
         let (reason, message) = if self.test_command_config(repo)?["lint_command_confirmed"]
-            .is_null()
+            != wf.params["lint_command"]
         {
             (
                 "not_confirmed",
@@ -692,12 +694,16 @@ impl Workflows {
     /// Clears unconfirmed commands from the run params (the test command when `test`, and a
     /// lint command not in its `confirmed_commands`) so the checks never stop on them, while
     /// letting the run continue without stopping unfinished work. A dropped lint command is
-    /// said once ([`Self::note_lint_skipped`]). The executor never runs either regardless.
+    /// said once ([`Self::note_lint_skipped`]). This gate is the one place that keeps an
+    /// unconfirmed command from running: `run_implement` runs what the params carry after it.
     fn clear_unconfirmed(&self, wf: &WorkflowRow, repo: &Path, test: bool) -> Result<Stage> {
         let test = test && !wf.params["test_command"].is_null();
         let lint = !has_confirmed_lint(wf) && !wf.params["lint_command"].is_null();
         if !test && !lint {
             return Ok(Stage::Ready);
+        }
+        if lint {
+            self.note_lint_skipped(wf, repo)?;
         }
         let now = self.now();
         self.tx(|tx| {
@@ -711,9 +717,6 @@ impl Workflows {
             )?;
             Ok(())
         })?;
-        if lint {
-            self.note_lint_skipped(wf, repo)?;
-        }
         Ok(Stage::Updated)
     }
 
@@ -789,6 +792,9 @@ impl Workflows {
                 {
                     return Ok(Stage::Ready);
                 }
+                if clear_lint {
+                    self.note_lint_skipped(wf, repo)?;
+                }
                 for c in [Some(&argv), lint.as_ref()].into_iter().flatten() {
                     if !confirmed.contains(c) {
                         confirmed.push(c.clone());
@@ -813,9 +819,6 @@ impl Workflows {
                     )?;
                     Ok(())
                 })?;
-                if clear_lint {
-                    self.note_lint_skipped(wf, repo)?;
-                }
                 Ok(Stage::Updated)
             }
             TestCommandState::Declined => self.clear_unconfirmed(wf, repo, true),
