@@ -1,5 +1,6 @@
 //! D10-1: workspace authority, tenant-local data, blob/key isolation, atomic publish and
 //! recovery.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

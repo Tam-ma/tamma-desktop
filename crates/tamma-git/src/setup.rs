@@ -8,10 +8,10 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -850,7 +850,8 @@ impl Workspace {
             .create(true)
             .append(true)
             .open(&log_path)?;
-        let mut cmd = Command::new(&resolved);
+        let mut cmd = Cmd::new(&resolved);
+        cmd.act_as("deps.install");
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(&rec.worktree_path))
             .env_clear()
@@ -860,12 +861,10 @@ impl Workspace {
             .stderr(log);
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt as _;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -958,18 +957,16 @@ pub(crate) fn setup_env(
 }
 
 #[cfg(unix)]
-fn shell(command: &str) -> Command {
-    use std::os::unix::process::CommandExt as _;
-    let mut cmd = Command::new("/bin/sh");
+fn shell(command: &str) -> Cmd {
+    let mut cmd = Cmd::new("/bin/sh");
     cmd.arg("-c").arg(command).process_group(0);
     cmd
 }
 
 #[cfg(windows)]
-fn shell(command: &str) -> Command {
-    use std::os::windows::process::CommandExt as _;
+fn shell(command: &str) -> Cmd {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new("cmd");
+    let mut cmd = Cmd::new("cmd");
     cmd.arg("/D")
         .arg("/S")
         .arg("/C")

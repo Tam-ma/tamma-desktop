@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use tamma_decide::{
     ChatIntentState, ClarityState, DurationBucket, FailureClass, FileKind, IssueCategory,
     IssueSeverity, ReviewVerdict, RoleKind, SizeBucket, StageKind, ToolKind,

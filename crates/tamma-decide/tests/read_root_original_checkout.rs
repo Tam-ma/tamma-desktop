@@ -8,6 +8,7 @@
 //! - `.env*` and other secrets in the original checkout staying `fs.read.secrets` (101);
 //! - symlinks from the original checkout to outside (`/etc`, `$HOME`) never widening reads;
 //! - in-place runs (no read roots) remaining unchanged.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

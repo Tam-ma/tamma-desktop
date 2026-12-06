@@ -1,10 +1,11 @@
 //! Fail closed on every OS: a backend that does not confine never yields a confined spawn, and
 //! policies that would widen the limits are refused. Neutral temporary folders only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
+use tamma_core::process::Cmd as Command;
 
 use tamma_sandbox::{
     Backend, BackendKind, Check, Policy, PolicyError, ProbeLaunch, Purpose, RunPaths, Sandbox,

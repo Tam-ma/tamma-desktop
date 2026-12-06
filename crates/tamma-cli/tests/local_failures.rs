@@ -1,4 +1,5 @@
 //! File, process and transport errors must reach callers as stable CLI errors.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::Value;

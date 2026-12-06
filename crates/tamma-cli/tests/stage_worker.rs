@@ -1,4 +1,5 @@
 //! The network worker must deliver the daemon's stage graph even after a rejected command.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

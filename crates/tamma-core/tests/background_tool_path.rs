@@ -1,4 +1,5 @@
 //! A separate process owns this test's installed PATH cache.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use std::{
     path::PathBuf,

@@ -1,6 +1,7 @@
 //! Windows, against the real `tammad` binary: a daemon Desktop launched (`--desktop-child`)
 //! drains and releases the state root once the app that launched it is gone; a command-line
 //! daemon under the same circumstances keeps running.
+#![allow(clippy::disallowed_types)]
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -3,6 +3,7 @@
 //! next account without switching; an unattended folder falls back on its own; the routing
 //! dry run marks the used-up account and shows the fallback; and the used-up state ends at the
 //! reset time.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

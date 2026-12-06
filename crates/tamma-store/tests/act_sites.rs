@@ -11,7 +11,7 @@
 //! extra copy of a listed one, or an instrumented site whose function lost its event. To list a
 //! gap: `ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then
 //! `python3 scripts/act-sites-table.py`.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod source_scan;
@@ -27,7 +27,7 @@ const BASELINE: &str = "docs/spec/act-sites.v1.json";
 const KINDS: &[(&str, &str)] = &[
     (
         "spawn",
-        r"Command::new\(|CommandBuilder::new\(|\.spawn_command\(|\.cmd\(",
+        r"\bCommand::new\(|CommandBuilder::(new|from_argv)\(|\.spawn_command\(",
     ),
     (
         "fs_write",
@@ -52,7 +52,14 @@ const WRITE_MODE: &str = r"\.(write|append|create|create_new|truncate)\s*\(\s*(?
 
 /// Calls that build an event: the store's own types, the act recorder, and a row in a crate's
 /// event outbox (drained into the store in the same order).
-const EMIT_CALLS: &str = r"(?i:\binsert\s+into\s+(event_)?outbox\s*\()|\bNewEvent::new\s*\(|\bNewEvent\s*\{|\bProviderEvent::new\s*\(|\bProviderEvent\s*\{|\bAppendRequest::[a-z_]+\s*\(|\bAppendRequest\s*\{|\bact_emit\s*\(|\bact_fact\s*\(";
+const EMIT_CALLS: &str = r"(?i:\binsert\s+into\s+(event_)?outbox\s*\()|\bNewEvent::new\s*\(|\bNewEvent\s*\{|\bProviderEvent::new\s*\(|\bProviderEvent\s*\{|\bAppendRequest::[a-z_]+\s*\(|\bAppendRequest\s*\{|\bact_emit\s*\(|\bact_fact\s*\(|\bact_own::record\s*\(";
+
+/// The recording helpers: every act they perform is recorded inside them, so production code
+/// calls them instead of the raw API, and a call to one is not a site. Their own raw sites are
+/// the ones they wrap. `tamma_core::process::Cmd` is std's `Command` recording
+/// `ACT.PROCESS.STARTED` on every run; the git runner (`Git::cmd`) builds on it.
+const HELPERS: &[&str] = &["crates/tamma-core/src/process.rs"];
+const HELPER: &str = "(recording helper)";
 
 /// A type or impl declaration, which names the event types without building one.
 const DECLARATION: &str = r"^\s*(pub(\([a-z]+\))?\s+)?(struct|enum|impl|type)\b";
@@ -205,7 +212,9 @@ fn scan(files: &[(String, String)]) -> BTreeMap<Key, Site> {
     let space = Regex::new(r"\s+").unwrap();
     let mut sites: BTreeMap<Key, Site> = BTreeMap::new();
     for (key, body) in &bodies {
-        let events = if emitting.contains(key) {
+        let events = if HELPERS.contains(&body.file.as_str()) {
+            vec![HELPER.to_owned()]
+        } else if emitting.contains(key) {
             let joined = body.lines.join("\n");
             let mut named: Vec<String> = event_type
                 .captures_iter(&joined)
@@ -427,8 +436,8 @@ fn every_site_that_acts_records_an_event_or_is_a_listed_gap() {
     assert!(
         sites
             .keys()
-            .any(|(f, _, k, _)| f.ends_with("tamma-git/src/runner.rs") && k == "spawn"),
-        "the scan finds git's own spawns"
+            .any(|(f, _, k, _)| f == HELPERS[0] && k == "spawn"),
+        "the scan finds the spawn the recording helper wraps"
     );
     let path = source_scan::repo_root().join(BASELINE);
     if std::env::var_os("ACT_SITES_BLESS").is_some() {
@@ -574,4 +583,59 @@ fn the_scan_attributes_sites_to_their_function() {
     assert_eq!(span("inner"), vec![(2, 4)]);
     assert_eq!(span("outer"), vec![(0, 1), (5, 7)]);
     assert!(span("t").is_empty(), "test code is not production code");
+}
+
+#[test]
+fn a_new_uninstrumented_spawn_fails_and_a_recorded_one_passes() {
+    let text = [
+        "fn starts_a_tool() {",
+        "    let out = std::process::Command::new(\"rg\").output();",
+        "}",
+        "fn starts_it_recorded() {",
+        "    let out = tamma_core::process::Cmd::new(\"rg\").output();",
+        "}",
+        "fn runs_git(git: &Git) {",
+        "    git.cmd(dir).args([\"status\"]).run();",
+        "}",
+        "fn records_by_hand() {",
+        "    let child = pty.spawn_command(builder);",
+        "    tamma_core::act_own::record(act);",
+        "}",
+    ]
+    .join("\n");
+    let found = check("", &text);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("starts_a_tool: new spawn"),
+        "only the raw spawn is a gap: Cmd and the git runner record every run: {found:?}"
+    );
+    // The recording helper's own raw site is the one it wraps.
+    let helper = vec![(
+        HELPERS[0].to_owned(),
+        "pub fn new(p: &str) -> Cmd {\n    Cmd { inner: Command::new(p) }\n}\n".to_owned(),
+    )];
+    assert!(failures(&scan(&helper), &BTreeMap::new()).is_empty());
+}
+
+/// Every action id a call site names for its program runs (`Cmd::act_as`) is an id in the
+/// shipped matrix: a typo would record an act no level or policy knows.
+#[test]
+fn every_act_as_id_is_in_the_shipped_matrix() {
+    let root = source_scan::repo_root();
+    let matrix =
+        std::fs::read_to_string(root.join("crates/tamma-decide/src/matrix/action-matrix-v2.toml"))
+            .unwrap();
+    let act_as = Regex::new(r#"\.act_as\(\s*"([^"]+)"\s*\)"#).unwrap();
+    let mut ids = BTreeSet::new();
+    for (file, text) in repo_files() {
+        for c in act_as.captures_iter(&text) {
+            ids.insert((c[1].to_owned(), file.clone()));
+        }
+    }
+    assert!(ids.len() >= 5, "the scan finds the act_as calls: {ids:?}");
+    let unknown: Vec<_> = ids
+        .iter()
+        .filter(|(id, _)| !matrix.contains(&format!("id       = \"{id}\"")))
+        .collect();
+    assert!(unknown.is_empty(), "not action ids: {unknown:?}");
 }
