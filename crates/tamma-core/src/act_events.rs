@@ -201,6 +201,8 @@ enum Token {
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
 /// escape (`C:\Users\<name>`), and a word holding one is never shown.
 fn tokens(command: &str) -> Vec<Token> {
+    /// A heredoc delimiter no line equals: a line never holds a newline.
+    const UNMATCHED_DELIMITER: &str = "\n";
     struct Words {
         out: Vec<Token>,
         word: String,
@@ -216,8 +218,14 @@ fn tokens(command: &str) -> Vec<Token> {
             if self.in_word {
                 let text = std::mem::take(&mut self.word);
                 if std::mem::take(&mut self.want_delim) {
-                    // `<<\EOF` ends at a line `EOF`.
-                    self.heredocs.push(text.replace('\\', ""));
+                    // A delimiter holding a backslash ends at a line the shell decides by
+                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
+                    // told here, so the body runs to the end of the input (fail closed).
+                    self.heredocs.push(if text.contains('\\') {
+                        UNMATCHED_DELIMITER.into()
+                    } else {
+                        text.clone()
+                    });
                 }
                 self.out.push(Token::Word {
                     text,
@@ -329,15 +337,22 @@ fn tokens(command: &str) -> Vec<Token> {
                 } else {
                     ('(', ')')
                 };
-                // Up to the matching close. Quotes or backticks inside may hold a close or
-                // another substitution of their own, so where it ends can't be shown: then it
-                // runs to the end of the input (fail closed).
+                // Up to the matching close. Quotes, backticks or another expansion inside may
+                // hold a close of their own, so where it ends can't be shown: then it runs to
+                // the end of the input (fail closed).
                 let mut depth = 0usize;
                 let mut end = i + 1;
                 while end < chars.len() {
                     match chars[end] {
                         '\\' => end += 1,
                         '\'' | '"' | '`' => {
+                            end = chars.len();
+                            break;
+                        }
+                        '$' | '<' | '>'
+                            if chars.get(end + 1) == Some(&'(')
+                                || chars[end] == '$' && chars.get(end + 1) == Some(&'{') =>
+                        {
                             end = chars.len();
                             break;
                         }
@@ -1404,12 +1419,22 @@ mod tests {
                 format!("cat {win_file} && cat \"{win_file}\" && cat '{win_file}'"),
                 "cat <arg> && cat <arg> && cat <arg>",
             ),
+            // A heredoc delimiter holding a backslash: the body runs to the end.
             (
-                format!("cat <<\\EOF\n{pw}\nEOF\nls"),
-                "cat << <arg> ; ls",
+                format!("cat <<\\EOF\n{pw}\nEOF\nls {pw}"),
+                "cat << <arg>",
+            ),
+            (
+                format!("cat <<\"E\\OF\"\nEOF\ncat {pw}\nE\\OF"),
+                "cat << <arg>",
             ),
             // A parameter expansion is one word.
             (format!("ls ${{a:-x {pw} y}} z"), "ls <arg> z"),
+            // An expansion inside another may hold its close: it runs to the end.
+            (format!("ls ${{A:-$(x }} {pw})}} && cat {pw}"), "ls <arg>"),
+            (format!("ls $(echo ${{x)}} {pw}) && cat {pw}"), "ls <arg>"),
+            (format!("ls $(a <(b) {pw}) && cat {pw}"), "ls <arg>"),
+            ("ls $((1 + 2)) src".into(), "ls <arg> src"),
             // An assignment needs a variable's name.
             (
                 format!("http://u:{pw}@h.example/p=1 curl"),
