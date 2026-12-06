@@ -130,6 +130,7 @@ fn a_stopped_store_writer_does_not_record_a_successful_repair() {
     let inputs = HealthInputs {
         store: &store,
         native: None,
+        context: None,
     };
     store.shutdown();
     let request = HealRequest {
@@ -164,6 +165,7 @@ fn a_deep_health_check_reports_a_read_failure_and_can_retry_the_same_store() {
     let inputs = HealthInputs {
         store: &store,
         native: None,
+        context: None,
     };
     let offline = dir.path().join("unmounted");
     std::fs::rename(root.path(), &offline).unwrap();

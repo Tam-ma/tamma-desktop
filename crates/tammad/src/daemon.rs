@@ -481,6 +481,17 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         tracing::warn!(?reconcile, "blob store reconciled at startup");
     }
 
+    // Store B right after A: its own folder, connections and lock, never ATTACHed to A. When it
+    // cannot open the daemon still runs; B writes answer Unavailable and health warns.
+    let context = {
+        let dir = root.context_dir();
+        tokio::task::spawn_blocking(move || {
+            tamma_context::ContextHandle::open(&dir, tamma_context::ContextConfig::default())
+        })
+        .await
+        .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))?
+    };
+
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
     #[cfg(target_os = "macos")]
@@ -503,6 +514,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    server_state.context = Some(Arc::new(context));
     // H6 secret scan: keyed HMACs of this computer's secrets and identity. The keychain entry
     // is read on a background thread (the macOS keychain waits for its start-up check).
     let net_digests = open_net_digests(&config, &user_session_secret);
@@ -902,6 +914,9 @@ async fn cleanup_failed_start(
     }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
+    }
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
@@ -1752,6 +1767,7 @@ fn start_watchdog(state: Arc<ServerState>, period: Option<Duration>, shutdown: C
                         let inputs = crate::telemetry::HealthInputs {
                             store: &state.store,
                             native: state.native.as_deref(),
+                            context: state.context.as_deref(),
                         };
                         state.health.watchdog_tick(&inputs);
                     })
@@ -1847,6 +1863,9 @@ async fn serve(
     }
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
+    }
+    if let Some(context) = state.context.clone() {
+        let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;

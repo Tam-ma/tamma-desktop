@@ -1,0 +1,866 @@
+//! One project's folder: its index, live and sealed segments, blobs and `tmp/`.
+//!
+//! Only the writer thread holds a [`Project`]. A batch appends its frames, syncs the segments,
+//! and only then commits the index, so the index never points at bytes that are not on disk.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::error::{ContextError, Result};
+use crate::frame::{self, HEADER_LEN, MAX_BODY};
+use crate::names::{pad, thread_dir_name, ThreadKey};
+use crate::perms::{self, Owner};
+use crate::record::{redact_record, Receipt, Record};
+
+pub(crate) const INDEX: &str = "index.sqlite";
+const ZSTD_LEVEL: i32 = 3;
+
+/// The `data` fields that move to a blob once they reach [`BLOB_MIN`] bytes after redaction.
+pub(crate) const BLOB_FIELDS: [&str; 4] = ["text", "input", "result", "error"];
+pub(crate) const BLOB_MIN: usize = 4096;
+/// A value above this is cut to it before hashing.
+pub(crate) const BLOB_CAP: usize = 32 << 20;
+const HEAD_CHARS: usize = 512;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS threads (thread_key TEXT PRIMARY KEY, dir TEXT NOT NULL UNIQUE,
+    workflow_id TEXT, thread_id TEXT, stage_id TEXT,
+    next_seq INTEGER NOT NULL, created_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS segments (thread_key TEXT NOT NULL, first_seq INTEGER NOT NULL, last_seq INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('live','sealed')),
+    bytes_raw INTEGER NOT NULL, bytes_stored INTEGER NOT NULL,
+    PRIMARY KEY (thread_key, first_seq));
+CREATE TABLE IF NOT EXISTS records (thread_key TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+    at_ms INTEGER NOT NULL, turn_id TEXT, attempt_id TEXT, call_id TEXT,
+    segment_first_seq INTEGER NOT NULL, offset INTEGER NOT NULL, len INTEGER NOT NULL,
+    PRIMARY KEY (thread_key, seq));
+CREATE INDEX IF NOT EXISTS records_turn ON records (turn_id);
+CREATE INDEX IF NOT EXISTS records_call ON records (call_id);
+CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, stored_bytes INTEGER NOT NULL,
+    refs INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS record_blobs (thread_key TEXT NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL,
+    PRIMARY KEY (thread_key, seq, hash));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+";
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+    enc.include_checksum(true)?;
+    enc.write_all(bytes)?;
+    Ok(enc.finish()?)
+}
+
+fn decompress(stored: &[u8], what: &Path) -> Result<Vec<u8>> {
+    zstd::stream::decode_all(stored)
+        .map_err(|e| ContextError::Corrupt(format!("{}: {e}", what.display())))
+}
+
+/// Cuts `text` to at most `cap` bytes on a char boundary.
+fn cut(text: &str, cap: usize) -> &str {
+    let mut end = cap.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The blobs a record's `data` references: hash to original length.
+fn blob_refs(data: &Value) -> BTreeMap<String, u64> {
+    BLOB_FIELDS
+        .iter()
+        .filter_map(|k| {
+            let stub = data.get(*k)?;
+            let hash = stub.get("$blob")?.as_str()?.strip_prefix("sha256:")?;
+            Some((hash.to_owned(), stub["bytes"].as_u64().unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// Opens (creating owner-only first, so `-wal` and `-shm` inherit `0600`) a project index.
+fn open_index(dir: &Path) -> Result<Connection> {
+    let path = dir.join(INDEX);
+    perms::private_options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    let conn = Connection::open(&path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+/// Re-counts each blob's references from `record_blobs`.
+fn recount(tx: &Transaction<'_>, hashes: &BTreeSet<String>) -> Result<()> {
+    for hash in hashes {
+        tx.execute(
+            "UPDATE blobs SET refs = (SELECT COUNT(*) FROM record_blobs rb WHERE rb.hash = blobs.hash)
+             WHERE hash = ?1",
+            [hash],
+        )?;
+    }
+    Ok(())
+}
+
+/// Drops the index rows of the segment `first` of the thread in folder `dir` from `offset` on.
+fn delete_from(tx: &Transaction<'_>, dir: &str, first: u64, offset: u64) -> Result<()> {
+    const PICK: &str = "thread_key = (SELECT thread_key FROM threads WHERE dir = ?1)
+        AND segment_first_seq = ?2 AND offset >= ?3";
+    let hashes = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT DISTINCT hash FROM record_blobs WHERE (thread_key, seq) IN
+             (SELECT thread_key, seq FROM records WHERE {PICK})"
+        ))?;
+        let rows = stmt.query_map(params![dir, first, offset], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    };
+    tx.execute(
+        &format!(
+            "DELETE FROM record_blobs WHERE (thread_key, seq) IN
+             (SELECT thread_key, seq FROM records WHERE {PICK})"
+        ),
+        params![dir, first, offset],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM records WHERE {PICK}"),
+        params![dir, first, offset],
+    )?;
+    recount(tx, &hashes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveSeg {
+    first_seq: u64,
+    len: u64,
+}
+
+#[derive(Debug)]
+struct ThreadState {
+    dir: String,
+    workflow_id: Option<String>,
+    thread_id: Option<String>,
+    stage_id: Option<String>,
+    next_seq: u64,
+    created_ms: i64,
+    last_ms: i64,
+    live: Option<LiveSeg>,
+}
+
+/// One segment's bytes for this batch.
+#[derive(Debug)]
+struct Append {
+    dir: String,
+    first_seq: u64,
+    new: bool,
+    len_after: u64,
+    buf: Vec<u8>,
+}
+
+/// One record's index row for this batch.
+#[derive(Debug)]
+struct Row {
+    key: ThreadKey,
+    seq: u64,
+    kind: String,
+    at_ms: i64,
+    turn_id: Option<String>,
+    attempt_id: Option<String>,
+    call_id: Option<String>,
+    first_seq: u64,
+    offset: u64,
+    len: u32,
+    hashes: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct Batch {
+    appends: BTreeMap<ThreadKey, Append>,
+    new_blobs: BTreeMap<String, (usize, usize)>,
+    rows: Vec<Row>,
+}
+
+/// A segment to seal: its thread, folder, last seq and live state.
+type Sealable = (ThreadKey, String, u64, LiveSeg);
+
+/// The last decompressed sealed segment, kept for the next read.
+pub(crate) type SegCache = Option<(PathBuf, Arc<Vec<u8>>)>;
+
+#[derive(Debug)]
+pub(crate) struct Project {
+    pub(crate) id: String,
+    dir: PathBuf,
+    conn: Connection,
+    owner: Owner,
+    threads: HashMap<ThreadKey, ThreadState>,
+    tmp_seq: u64,
+}
+
+impl Project {
+    /// Opens a project for writing, creating its folder and index on first use.
+    pub(crate) fn open(dir: PathBuf, id: &str, owner: Owner) -> Result<Self> {
+        perms::ensure_dir(&dir, owner)?;
+        let conn = open_index(&dir)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('project_id', ?1)",
+            [id],
+        )?;
+        Self::finish(dir, id.to_owned(), conn, owner)
+    }
+
+    /// Opens a project folder found on disk, naming it from its index. `None` when the folder
+    /// never got as far as recording its project id, so it holds no records.
+    pub(crate) fn open_existing(dir: PathBuf, owner: Owner) -> Result<Option<Self>> {
+        if !dir.join(INDEX).is_file() {
+            return Ok(None);
+        }
+        let conn = open_index(&dir)?;
+        let id: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        id.map(|id| Self::finish(dir, id, conn, owner)).transpose()
+    }
+
+    fn finish(dir: PathBuf, id: String, conn: Connection, owner: Owner) -> Result<Self> {
+        let mut project = Project {
+            id,
+            dir,
+            conn,
+            owner,
+            threads: HashMap::new(),
+            tmp_seq: 0,
+        };
+        project.recover()?;
+        project.load()?;
+        Ok(project)
+    }
+
+    fn live_path(&self, dir: &str, first: u64) -> PathBuf {
+        self.dir
+            .join("live")
+            .join(dir)
+            .join(format!("{}.seg", pad(first)))
+    }
+
+    fn blob_dir(&self, hash: &str) -> PathBuf {
+        self.dir.join("blobs").join(&hash[..2])
+    }
+
+    fn tmp_path(&mut self) -> PathBuf {
+        self.tmp_seq += 1;
+        self.dir.join("tmp").join(format!("{}.part", self.tmp_seq))
+    }
+
+    /// Makes `parent/child` an owner-only folder, and `parent` too.
+    fn ensure_sub(&self, parent: &str, child: &str) -> Result<PathBuf> {
+        let base = self.dir.join(parent);
+        perms::ensure_dir(&base, self.owner)?;
+        let dir = base.join(child);
+        perms::ensure_dir(&dir, self.owner)?;
+        Ok(dir)
+    }
+
+    // ---- recovery ----------------------------------------------------------------------
+
+    /// Crash recovery: clears `tmp/`, finishes or undoes half-done seals, truncates torn
+    /// frames, drops index rows past them, re-indexes frames that have no row, and moves each
+    /// thread's `next_seq` past every indexed seq.
+    fn recover(&mut self) -> Result<()> {
+        let tmp = self.dir.join("tmp");
+        match std::fs::remove_dir_all(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        perms::ensure_dir(&tmp, self.owner)?;
+        for (dir, first, path) in list_live(&self.dir.join("live"))? {
+            self.recover_segment(&dir, first, &path)?;
+        }
+        // Never reuse a seq a receipt may already have handed out: keep the committed counter
+        // when it is ahead (rows lost past a truncation), take the indexed maximum when it is
+        // behind (frames synced but never committed).
+        self.conn.execute(
+            "UPDATE threads SET next_seq = MAX(next_seq,
+                 COALESCE((SELECT MAX(seq) FROM records r WHERE r.thread_key = threads.thread_key), 0) + 1)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn recover_segment(&mut self, dir: &str, first: u64, seg: &Path) -> Result<()> {
+        let sealed_dir = self.dir.join("sealed").join(dir);
+        if let Some((zst, last)) = find_sealed(&sealed_dir, first)? {
+            let stored = std::fs::read(&zst)?;
+            let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
+            if !frame::scan(&raw).frames.is_empty() {
+                // The seal got as far as its rename: finish it.
+                self.index_frames(dir, first, &raw, Some((last, stored.len() as u64)))?;
+                std::fs::remove_file(seg)?;
+                return Ok(());
+            }
+            std::fs::remove_file(&zst)?;
+        }
+        let bytes = std::fs::read(seg)?;
+        let scan = frame::scan(&bytes);
+        if scan.valid_end < bytes.len() as u64 {
+            let file = perms::private_options().write(true).open(seg)?;
+            file.set_len(scan.valid_end)?;
+            file.sync_all()?;
+        }
+        if scan.frames.is_empty() {
+            let tx = self.conn.transaction()?;
+            delete_from(&tx, dir, first, 0)?;
+            tx.execute(
+                "DELETE FROM segments WHERE first_seq = ?2
+                 AND thread_key = (SELECT thread_key FROM threads WHERE dir = ?1)",
+                params![dir, first],
+            )?;
+            tx.commit()?;
+            std::fs::remove_file(seg)?;
+            return Ok(());
+        }
+        self.index_frames(dir, first, &bytes[..scan.valid_end as usize], None)
+    }
+
+    /// Brings the index in line with one segment's whole frames. `sealed` is `(last_seq,
+    /// stored bytes)` when the bytes come from a finished `.zst`.
+    fn index_frames(
+        &mut self,
+        dir: &str,
+        first: u64,
+        bytes: &[u8],
+        sealed: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let scan = frame::scan(bytes);
+        let records = scan
+            .frames
+            .iter()
+            .map(|f| {
+                let body = frame::body_at(bytes, f.offset, f.len)?;
+                Ok((*f, serde_json::from_slice::<Record>(body)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (state, last, stored) = match sealed {
+            Some((last, stored)) => ("sealed", Some(last), stored),
+            None => ("live", None, scan.valid_end),
+        };
+        let now = now_ms();
+        let blobs_root = self.dir.join("blobs");
+        let tx = self.conn.transaction()?;
+        let mut touched = BTreeSet::new();
+        for (f, rec) in &records {
+            let key = rec.thread_key.as_str();
+            tx.execute(
+                "INSERT OR IGNORE INTO threads
+                 (thread_key, dir, workflow_id, thread_id, stage_id, next_seq, created_ms, last_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+                params![
+                    key,
+                    dir,
+                    rec.workflow_id,
+                    rec.thread_id,
+                    rec.stage_id,
+                    rec.at_ms
+                ],
+            )?;
+            tx.execute(
+                "UPDATE threads SET last_ms = MAX(last_ms, ?2) WHERE thread_key = ?1",
+                params![key, rec.at_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO segments (thread_key, first_seq, last_seq, state, bytes_raw, bytes_stored)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (thread_key, first_seq) DO UPDATE SET last_seq = excluded.last_seq,
+                     state = excluded.state, bytes_raw = excluded.bytes_raw,
+                     bytes_stored = excluded.bytes_stored",
+                params![key, first, last, state, scan.valid_end, stored],
+            )?;
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO records (thread_key, seq, kind, at_ms, turn_id, attempt_id,
+                 call_id, segment_first_seq, offset, len) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    key,
+                    rec.seq,
+                    rec.kind,
+                    rec.at_ms,
+                    rec.turn_id,
+                    rec.attempt_id,
+                    rec.call_id,
+                    first,
+                    f.offset,
+                    f.len
+                ],
+            )?;
+            // A frame that was synced but never committed: count its blobs back in.
+            let refs = if added == 1 {
+                blob_refs(&rec.data)
+            } else {
+                BTreeMap::new()
+            };
+            for (hash, bytes) in refs {
+                let path = blobs_root.join(&hash[..2]).join(format!("{hash}.zst"));
+                let stored = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                tx.execute(
+                    "INSERT OR IGNORE INTO blobs (hash, bytes, stored_bytes, refs, created_ms)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![hash, bytes, stored, now],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO record_blobs (thread_key, seq, hash) VALUES (?1, ?2, ?3)",
+                    params![key, rec.seq, hash],
+                )?;
+                touched.insert(hash);
+            }
+        }
+        delete_from(&tx, dir, first, scan.valid_end)?;
+        recount(&tx, &touched)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads threads and live segments into memory.
+    fn load(&mut self) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.thread_key, t.dir, t.workflow_id, t.thread_id, t.stage_id, t.next_seq,
+                    t.created_ms, t.last_ms, s.first_seq, s.bytes_raw
+             FROM threads t LEFT JOIN segments s
+               ON s.thread_key = t.thread_key AND s.state = 'live'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let first: Option<u64> = r.get(8)?;
+            let len: Option<u64> = r.get(9)?;
+            Ok((
+                ThreadKey::from_stored(r.get(0)?),
+                ThreadState {
+                    dir: r.get(1)?,
+                    workflow_id: r.get(2)?,
+                    thread_id: r.get(3)?,
+                    stage_id: r.get(4)?,
+                    next_seq: r.get(5)?,
+                    created_ms: r.get(6)?,
+                    last_ms: r.get(7)?,
+                    live: first
+                        .zip(len)
+                        .map(|(first_seq, len)| LiveSeg { first_seq, len }),
+                },
+            ))
+        })?;
+        self.threads = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(())
+    }
+
+    // ---- writing -----------------------------------------------------------------------
+
+    /// Writes a batch. The outer error means nothing in the batch is committed (the caller
+    /// drops this project so the next open recovers it); inner errors refuse one record.
+    pub(crate) fn write(
+        &mut self,
+        drafts: Vec<(Record, Option<String>)>,
+    ) -> Result<Vec<Result<Receipt>>> {
+        let mut batch = Batch::default();
+        let results: Vec<Result<Receipt>> = drafts
+            .into_iter()
+            .map(|(record, worktree)| self.prepare(record, worktree.as_deref(), &mut batch))
+            .collect::<Result<Vec<_>>>()?;
+        for append in batch.appends.values() {
+            let dir = self.ensure_sub("live", &append.dir)?;
+            let path = dir.join(format!("{}.seg", pad(append.first_seq)));
+            let mut file = perms::private_options()
+                .append(true)
+                .create(append.new)
+                .open(&path)?;
+            file.write_all(&append.buf)?;
+            file.sync_data()?;
+            if append.new {
+                perms::sync_dir(&dir)?;
+            }
+        }
+        self.commit(&batch)?;
+        Ok(results)
+    }
+
+    /// Redacts one record, moves its large values to blobs, numbers it and frames it. The
+    /// outer error fails the whole batch (a blob that cannot be written); the inner one only
+    /// this record.
+    fn prepare(
+        &mut self,
+        record: Record,
+        worktree: Option<&str>,
+        batch: &mut Batch,
+    ) -> Result<Result<Receipt>> {
+        // Redaction first: before a seq, a hash or any byte on disk.
+        let mut record = redact_record(record, worktree);
+        let Value::Object(data) = &mut record.data else {
+            return Ok(Err(ContextError::Invalid(
+                "data must be a JSON object".into(),
+            )));
+        };
+        let mut hashes = BTreeSet::new();
+        for field in BLOB_FIELDS {
+            let Some(value) = data.get_mut(field) else {
+                continue;
+            };
+            let (text, json): (Cow<'_, str>, bool) = match &*value {
+                Value::String(s) => (Cow::Borrowed(s.as_str()), false),
+                other => (Cow::Owned(other.to_string()), true),
+            };
+            if text.len() < BLOB_MIN {
+                continue;
+            }
+            let (hash, stub) = self.put_blob(&text, json, &mut batch.new_blobs)?;
+            *value = stub;
+            hashes.insert(hash);
+        }
+        let key = record.thread_key.clone();
+        let thread = self
+            .threads
+            .entry(key.clone())
+            .or_insert_with(|| ThreadState {
+                dir: thread_dir_name(&key),
+                workflow_id: record.workflow_id.clone(),
+                thread_id: record.thread_id.clone(),
+                stage_id: record.stage_id.clone(),
+                next_seq: 1,
+                created_ms: record.at_ms,
+                last_ms: record.at_ms,
+                live: None,
+            });
+        record.seq = thread.next_seq;
+        let body = serde_json::to_vec(&record)?;
+        if body.len() > MAX_BODY {
+            return Ok(Err(ContextError::TooLarge(body.len())));
+        }
+        thread.next_seq += 1;
+        thread.last_ms = record.at_ms;
+        let new = thread.live.is_none();
+        let live = thread.live.get_or_insert(LiveSeg {
+            first_seq: record.seq,
+            len: HEADER_LEN,
+        });
+        let append = batch.appends.entry(key.clone()).or_insert_with(|| Append {
+            dir: thread.dir.clone(),
+            first_seq: live.first_seq,
+            new,
+            len_after: live.len,
+            buf: if new {
+                frame::header().to_vec()
+            } else {
+                Vec::new()
+            },
+        });
+        let framed = frame::encode(&body);
+        let offset = live.len;
+        live.len += framed.len() as u64;
+        append.len_after = live.len;
+        append.buf.extend_from_slice(&framed);
+        batch.rows.push(Row {
+            key: key.clone(),
+            seq: record.seq,
+            kind: record.kind.clone(),
+            at_ms: record.at_ms,
+            turn_id: record.turn_id.clone(),
+            attempt_id: record.attempt_id.clone(),
+            call_id: record.call_id.clone(),
+            first_seq: live.first_seq,
+            offset,
+            len: body.len() as u32,
+            hashes,
+        });
+        Ok(Ok(Receipt {
+            project_id: self.id.clone(),
+            thread_key: key,
+            seq: record.seq,
+        }))
+    }
+
+    /// Stores one large value as a blob (once per distinct hash) and returns its stub.
+    fn put_blob(
+        &mut self,
+        text: &str,
+        json: bool,
+        new_blobs: &mut BTreeMap<String, (usize, usize)>,
+    ) -> Result<(String, Value)> {
+        let kept = cut(text, BLOB_CAP);
+        let hash = sha256_hex(kept.as_bytes());
+        let known = new_blobs.contains_key(&hash)
+            || self
+                .conn
+                .query_row("SELECT 1 FROM blobs WHERE hash = ?1", [&hash], |_| Ok(()))
+                .optional()?
+                .is_some();
+        if !known {
+            let packed = compress(kept.as_bytes())?;
+            let dir = self.ensure_sub("blobs", &hash[..2])?;
+            let tmp = self.tmp_path();
+            perms::write_atomic(&tmp, &dir, &format!("{hash}.zst"), &packed)?;
+            new_blobs.insert(hash.clone(), (kept.len(), packed.len()));
+        }
+        let mut stub = json!({
+            "$blob": format!("sha256:{hash}"),
+            "bytes": text.len(),
+            "head": kept.chars().take(HEAD_CHARS).collect::<String>(),
+        });
+        if kept.len() < text.len() {
+            stub["truncated_bytes"] = json!(text.len() - kept.len());
+        }
+        if json {
+            stub["enc"] = json!("json");
+        }
+        Ok((hash, stub))
+    }
+
+    fn commit(&mut self, batch: &Batch) -> Result<()> {
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        for (key, append) in &batch.appends {
+            let t = &self.threads[key];
+            tx.execute(
+                "INSERT INTO threads (thread_key, dir, workflow_id, thread_id, stage_id, next_seq,
+                 created_ms, last_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (thread_key) DO UPDATE SET next_seq = excluded.next_seq,
+                     last_ms = excluded.last_ms",
+                params![
+                    key.as_str(),
+                    t.dir,
+                    t.workflow_id,
+                    t.thread_id,
+                    t.stage_id,
+                    t.next_seq,
+                    t.created_ms,
+                    t.last_ms
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO segments (thread_key, first_seq, last_seq, state, bytes_raw, bytes_stored)
+                 VALUES (?1, ?2, NULL, 'live', ?3, ?3)
+                 ON CONFLICT (thread_key, first_seq) DO UPDATE SET bytes_raw = excluded.bytes_raw,
+                     bytes_stored = excluded.bytes_stored",
+                params![key.as_str(), append.first_seq, append.len_after],
+            )?;
+        }
+        for (hash, (bytes, stored)) in &batch.new_blobs {
+            tx.execute(
+                "INSERT OR IGNORE INTO blobs (hash, bytes, stored_bytes, refs, created_ms)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![hash, bytes, stored, now],
+            )?;
+        }
+        let mut touched = BTreeSet::new();
+        for row in &batch.rows {
+            tx.execute(
+                "INSERT INTO records (thread_key, seq, kind, at_ms, turn_id, attempt_id, call_id,
+                 segment_first_seq, offset, len) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    row.key.as_str(),
+                    row.seq,
+                    row.kind,
+                    row.at_ms,
+                    row.turn_id,
+                    row.attempt_id,
+                    row.call_id,
+                    row.first_seq,
+                    row.offset,
+                    row.len
+                ],
+            )?;
+            for hash in &row.hashes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO record_blobs (thread_key, seq, hash) VALUES (?1, ?2, ?3)",
+                    params![row.key.as_str(), row.seq, hash],
+                )?;
+                touched.insert(hash.clone());
+            }
+        }
+        recount(&tx, &touched)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- sealing -----------------------------------------------------------------------
+
+    fn take_sealable(&mut self, due: impl Fn(&LiveSeg, i64) -> bool) -> Vec<Sealable> {
+        self.threads
+            .iter_mut()
+            .filter_map(|(key, t)| {
+                let ready = t.live.as_ref().is_some_and(|l| due(l, t.last_ms));
+                let live = if ready { t.live.take() } else { None };
+                live.map(|l| (key.clone(), t.dir.clone(), t.next_seq - 1, l))
+            })
+            .collect()
+    }
+
+    fn seal_each(&mut self, due: impl Fn(&LiveSeg, i64) -> bool) -> Result<usize> {
+        let ready = self.take_sealable(due);
+        let count = ready.len();
+        for (key, dir, last, live) in ready {
+            self.seal(&key, &dir, last, live)?;
+        }
+        Ok(count)
+    }
+
+    /// Seals every live segment that has passed `seal_bytes`.
+    pub(crate) fn seal_full(&mut self, seal_bytes: u64) -> Result<usize> {
+        self.seal_each(|live, _| live.len >= seal_bytes)
+    }
+
+    /// Seals every live segment whose thread has not been written for `idle_ms`.
+    pub(crate) fn seal_idle(&mut self, now: i64, idle_ms: i64) -> Result<usize> {
+        self.seal_each(|_, last| now - last >= idle_ms)
+    }
+
+    /// Seals everything, when the project is closed.
+    pub(crate) fn seal_all(&mut self) -> Result<usize> {
+        self.seal_each(|_, _| true)
+    }
+
+    /// When the next live segment falls idle, in ms since the epoch.
+    pub(crate) fn next_idle(&self, idle_ms: i64) -> Option<i64> {
+        self.threads
+            .values()
+            .filter(|t| t.live.is_some())
+            .map(|t| t.last_ms + idle_ms)
+            .min()
+    }
+
+    /// Compresses a live segment to `sealed/`, points the index at it, then drops the `.seg`.
+    fn seal(&mut self, key: &ThreadKey, dir: &str, last: u64, live: LiveSeg) -> Result<()> {
+        let seg = self.live_path(dir, live.first_seq);
+        let raw = std::fs::read(&seg)?;
+        let packed = compress(&raw)?;
+        let sealed_dir = self.ensure_sub("sealed", dir)?;
+        let tmp = self.tmp_path();
+        let name = format!("{}-{}.zst", pad(live.first_seq), pad(last));
+        perms::write_atomic(&tmp, &sealed_dir, &name, &packed)?;
+        self.conn.execute(
+            "UPDATE segments SET state = 'sealed', last_seq = ?3, bytes_raw = ?4, bytes_stored = ?5
+             WHERE thread_key = ?1 AND first_seq = ?2",
+            params![key.as_str(), live.first_seq, last, raw.len(), packed.len()],
+        )?;
+        std::fs::remove_file(&seg)?;
+        Ok(())
+    }
+
+    // ---- reading -----------------------------------------------------------------------
+
+    /// One record by `(thread_key, seq)`.
+    pub(crate) fn read(&self, key: &ThreadKey, seq: u64, cache: &mut SegCache) -> Result<Record> {
+        let (first, offset, len, last): (u64, u64, u32, Option<u64>) = self
+            .conn
+            .query_row(
+                "SELECT r.segment_first_seq, r.offset, r.len, s.last_seq
+                 FROM records r JOIN segments s
+                   ON s.thread_key = r.thread_key AND s.first_seq = r.segment_first_seq
+                 WHERE r.thread_key = ?1 AND r.seq = ?2",
+                params![key.as_str(), seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or(ContextError::NotFound)?;
+        let dir = thread_dir_name(key);
+        // A live segment has no last seq yet; a sealed one is named by both ends.
+        let bytes = match last {
+            None => Arc::new(std::fs::read(self.live_path(&dir, first))?),
+            Some(last) => {
+                let path = self.dir.join("sealed").join(&dir).join(format!(
+                    "{}-{}.zst",
+                    pad(first),
+                    pad(last)
+                ));
+                match cache {
+                    Some((cached, bytes)) if *cached == path => bytes.clone(),
+                    _ => {
+                        let raw = Arc::new(decompress(&std::fs::read(&path)?, &path)?);
+                        *cache = Some((path, raw.clone()));
+                        raw
+                    }
+                }
+            }
+        };
+        let body = frame::body_at(&bytes, offset, len)?;
+        Ok(serde_json::from_slice(body)?)
+    }
+
+    /// A blob's bytes by `sha256:<hex>`, checked against the hash. Never wrong bytes.
+    pub(crate) fn blob(&self, hash_ref: &str) -> Result<Vec<u8>> {
+        let hash = hash_ref
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| ContextError::Invalid(format!("`{hash_ref}` is not a blob hash")))?;
+        let path = self.blob_dir(hash).join(format!("{hash}.zst"));
+        let stored = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ContextError::NotFound)
+            }
+            other => other?,
+        };
+        let raw = decompress(&stored, &path)?;
+        if sha256_hex(&raw) != hash.to_ascii_lowercase() {
+            return Err(ContextError::Corrupt(format!(
+                "blob {hash} does not match its hash"
+            )));
+        }
+        Ok(raw)
+    }
+}
+
+/// Every `live/<thread_dir>/<first_seq>.seg`. Other files and folders are left alone.
+fn list_live(live: &Path) -> Result<Vec<(String, u64, PathBuf)>> {
+    let mut out = Vec::new();
+    for thread in read_dir_or_empty(live)? {
+        if !thread.file_type()?.is_dir() {
+            continue;
+        }
+        let dir = thread.file_name().to_string_lossy().into_owned();
+        for seg in read_dir_or_empty(&thread.path())? {
+            let name = seg.file_name().to_string_lossy().into_owned();
+            if let Some(first) = name.strip_suffix(".seg").and_then(|n| n.parse().ok()) {
+                out.push((dir.clone(), first, seg.path()));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The `.zst` a seal of the segment starting at `first` wrote, with its last seq.
+fn find_sealed(sealed: &Path, first: u64) -> Result<Option<(PathBuf, u64)>> {
+    let prefix = format!("{}-", pad(first));
+    for entry in read_dir_or_empty(sealed)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let last = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".zst"))
+            .and_then(|n| n.parse().ok());
+        if let Some(last) = last {
+            return Ok(Some((entry.path(), last)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_dir_or_empty(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        other => Ok(other?.collect::<std::io::Result<_>>()?),
+    }
+}
