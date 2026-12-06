@@ -665,6 +665,9 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm install --no-save wrangler@npm:evil",
         "npm install --no-save @scope",
         "npm install --no-save Wrangler",
+        "npm install --no-save evil.tgz",
+        "npm i --no-save x@y.tar",
+        "npm i --no-save x@1.tar.gz",
     ] {
         let cls = bash(&run, &ctx, spec);
         assert_ne!(cls.action_id, "deps.add", "{spec}");

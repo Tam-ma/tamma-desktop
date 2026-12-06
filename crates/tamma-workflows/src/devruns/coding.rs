@@ -827,7 +827,7 @@ impl State {
             let c = choice.trim().to_ascii_lowercase();
             match c.as_str() {
                 // The brief carries the skip note from now on.
-                missing_tool::CHOICE_SKIP => next.tools.skip_last(),
+                missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
                 CHOICE_MORE_INFO => {
                     if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
                         let n = format!("The person's guidance: {a}");
@@ -1694,11 +1694,11 @@ mod tests {
         let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(
             ids,
-            [missing_tool::CHOICE_SKIP, CHOICE_MORE_INFO, CHOICE_ABORT]
+            [missing_tool::CHOICE_PROCEED, CHOICE_MORE_INFO, CHOICE_ABORT]
         );
 
         // Skip: the step runs again, told to report the wrangler checks as n/a.
-        let skipped = s.apply_human(Some(missing_tool::CHOICE_SKIP), None, 0);
+        let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None, 0);
         assert!(skipped.pending.is_none() && !skipped.is_terminal());
         assert_eq!(skipped.tools.skipped, ["wrangler"]);
         assert!(

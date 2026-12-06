@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 /// The reason code of the wait a step stops at when it needs a program it could not install.
 pub const MISSING_TOOL: &str = "missing_tool";
-/// Skip the checks that need the missing program (the run goes on without them).
-pub const CHOICE_SKIP: &str = "proceed";
+/// Skip the checks that need the missing program (the run goes on without them): the
+/// debug policy's "proceed".
+pub use super::debug::CHOICE_PROCEED;
 /// The escalation code of a step blocked by the same program after the person answered.
 pub const STILL_MISSING: &str = "missing_tool_after_answer";
 /// The escalation code of a step that got, right after the person's answer, the same result
@@ -145,7 +146,7 @@ pub fn question(stage_label: &str, t: &MissingTool) -> String {
 pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
     vec![
         WaitChoice::new(
-            CHOICE_SKIP,
+            CHOICE_PROCEED,
             &format!("Skip the checks that need {}", key(&t.tool)),
         ),
         WaitChoice::new(
@@ -205,7 +206,7 @@ mod tests {
         let q = question("Fixing the cause", &t);
         assert!(q.starts_with("Fixing the cause: this needs wrangler, and Tamma could not install it because a global install was refused and the project allows no packages. How should it go on"), "{q}");
         let ids: Vec<String> = options(&t).into_iter().map(|o| o.id).collect();
-        assert_eq!(ids, [CHOICE_SKIP, "more_info", "abort"]);
+        assert_eq!(ids, [CHOICE_PROCEED, "more_info", "abort"]);
     }
 
     #[test]

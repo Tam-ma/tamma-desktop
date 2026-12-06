@@ -1755,7 +1755,7 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["npm install --no-save wrangler@4", "npm install -D wrangler", "npm install --no-save @cloudflare/workers-types@^4"], not_match = ["npm install -g wrangler", "npm install --no-save https://example.invalid/w.tgz", "npm install --no-save git+https://example.invalid/w.git", "npm install --no-save ../wrangler", "npm install --no-save file:../w"] }
+examples = { match = ["npm install --no-save wrangler@4", "npm install -D wrangler", "npm install --no-save @cloudflare/workers-types@^4"], not_match = ["npm install -g wrangler", "npm install --no-save https://example.invalid/w.tgz", "npm install --no-save git+https://example.invalid/w.git", "npm install --no-save ../wrangler", "npm install --no-save file:../w", "npm install --no-save evil.tgz"] }
 
 [[form]]
 id = "npm.i.package"
@@ -1770,7 +1770,7 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler"] }
+examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler", "npm i --no-save x@y.tar"] }
 
 [[form]]
 id = "curl.local"

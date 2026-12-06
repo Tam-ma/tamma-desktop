@@ -662,7 +662,7 @@ impl State {
             // Skip the checks that need the program, or try again with the person's
             // alternative: either way the step runs again, told what the person chose.
             match c.as_str() {
-                missing_tool::CHOICE_SKIP => next.tools.skip_last(),
+                missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
                 CHOICE_MORE_INFO => {}
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
             }
@@ -1496,7 +1496,7 @@ mod tests {
         let w = s.pending.clone().expect("asked at once");
         assert_eq!(w.reason_code, MISSING_TOOL);
         assert!(w.question.contains("needs wrangler"), "{}", w.question);
-        let skipped = s.apply_human(Some(missing_tool::CHOICE_SKIP));
+        let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED));
         assert!(skipped.pending.is_none() && !skipped.is_terminal());
         assert!(skipped
             .brief()
