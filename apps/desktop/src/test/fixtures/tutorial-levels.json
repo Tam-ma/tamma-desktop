@@ -1489,6 +1489,12 @@
       "locked": false
     },
     {
+      "about": "Install an AI provider's command-line tool with the provider's own official install command.",
+      "id": "provider.cli.install",
+      "level": 90,
+      "locked": false
+    },
+    {
       "about": "Start, stop or restart a service on the computer.",
       "id": "system.service.control",
       "level": 90,

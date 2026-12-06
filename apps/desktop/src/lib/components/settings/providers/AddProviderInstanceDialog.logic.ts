@@ -191,3 +191,23 @@ export function accountFolderErrorMessage(
   }
   return error.message;
 }
+
+/** Where a tool stands on this computer, for ordering the provider list. */
+function setupRank(detection: { readonly installed: boolean; readonly authState: string } | undefined): number {
+  if (!detection?.installed) return 2;
+  return detection.authState === "authenticated" ? 0 : 1;
+}
+
+/**
+ * Every built-in provider, none hidden: installed and signed in first, then installed, then not
+ * installed (or not checked yet). Within a group the reviewed table's order is kept.
+ */
+export function orderDriversBySetup<T extends { readonly driverKind: string }>(
+  drivers: readonly T[],
+  detections: Readonly<Record<string, { readonly installed: boolean; readonly authState: string } | undefined>>,
+): T[] {
+  return drivers
+    .map((driver, index) => ({ driver, index, rank: setupRank(detections[driver.driverKind]) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.driver);
+}
