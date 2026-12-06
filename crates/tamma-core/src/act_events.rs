@@ -208,7 +208,7 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
 /// Whether a name holds a credential anywhere, including after a separator (`thr-<token>`,
 /// `key.<token>.pem`), where a scan for tokens that start a word would miss it. Each suffix
 /// that starts after a separator is checked whole, so a token that itself holds `-` or `.`
-/// (`xoxb-…`, `sk-ant-…`, a JWT) still matches its pattern.
+/// (a Slack bot token, an Anthropic key, a JWT) still matches its pattern.
 fn holds_credential(name: &str) -> bool {
     std::iter::once(0)
         .chain(
