@@ -364,6 +364,9 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         "orc.chat" => Some("send chat messages as the person"),
         "workflow.start" => Some("start work directly"),
         "schedule.create" => Some("schedule work"),
+        // Clearing what Tamma keeps is the person's choice (Desktop) or the autonomy policy's
+        // (`tamma storage clear`), never an agent's.
+        "storage.clear" => Some("clear Tamma's storage"),
         _ => None,
     }
 }
@@ -400,6 +403,8 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
+            // Only the daemon records what a storage clear removed.
+            || ty.starts_with("STORAGE.")
     })
 }
 

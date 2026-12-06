@@ -18,7 +18,8 @@
 //!
 //! Every act event carries `workflowId`, `turnId` and `toolCallId` in its payload (the last is
 //! `null` for turn-level facts and for what a turn's end observes) and is tagged `threadId`, so a
-//! thread's own acts are one tag query.
+//! thread's own acts are one tag query. [`STORAGE_CLEARED`], Tamma's own act outside any turn,
+//! has all three `null` and no tag.
 
 use std::path::Path;
 
@@ -63,6 +64,9 @@ pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
 /// A command ran with an allowance beyond the turn's sandbox (a local test server), and the
 /// decision that gave it.
 pub const SANDBOX_LOOSENED: &str = "ACT.SANDBOX.LOOSENED";
+/// Tamma cleared one item of its own storage (the Storage page): a file or folder removed, a
+/// folder emptied, or a log truncated, and what that freed.
+pub const STORAGE_CLEARED: &str = "ACT.STORAGE.CLEARED";
 
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
@@ -91,6 +95,7 @@ pub const ALL_TYPES: &[&str] = &[
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
     SANDBOX_LOOSENED,
+    STORAGE_CLEARED,
 ];
 
 /// The one tag every act event carries: its thread.
@@ -1134,6 +1139,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
         SANDBOX_LOOSENED => &["allowance", "redeemed"],
+        STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],
         _ => return None,
     })
 }
@@ -1786,7 +1792,7 @@ mod tests {
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
         assert_eq!(Decision::Unknown.as_str(), "unknown");
-        assert_eq!(ALL_TYPES.len(), 25);
+        assert_eq!(ALL_TYPES.len(), 26);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }
