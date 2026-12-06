@@ -1374,6 +1374,7 @@ export const ar: Record<MessageKey, string> = {
   "dock.status.error": "يحتاج إلى متابعة",
   "dock.status.done": "مكتمل",
   "dock.error.fallback": "تحتاج هذه الخطوة إلى متابعة",
+  "dock.outputGone": "لم تعد مخرجات هذا الوكيل متاحة. يحتفظ بها Tamma للأدوار الأخيرة فقط، ولا يحتفظ بها بعد إعادة تشغيله.",
 
   "message.status.queued": "في الانتظار",
   "message.status.delivered": "تم التسليم فورًا",

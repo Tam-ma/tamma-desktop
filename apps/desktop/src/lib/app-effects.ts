@@ -122,8 +122,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
           if (r.decisionId) ui.focusDecision = r.decisionId;
           return;
         case "decision":
-          ui.focusDecision = r.decisionId;
-          ui.openRight("lawh");
+          ui.openDecision(r.decisionId);
           return;
         case "settings":
           ui.showSettings(ui.settingsSection, ui.settingsPage);
