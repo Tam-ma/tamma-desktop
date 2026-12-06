@@ -818,6 +818,7 @@ impl LiveTurn {
         consume: bool,
     ) -> Disposition {
         let asked_at = Instant::now();
+        self.policy.checkout_memo.asking(&req.request_id);
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -1306,6 +1307,7 @@ impl TurnEventSink for RegistrySink {
                 input,
                 tool_set,
             } => {
+                self.turn.policy.checkout_memo.tool_started(call_id, name);
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
                 self.turn.act_tool_started(call_id, name, input, *tool_set);
@@ -1316,6 +1318,7 @@ impl TurnEventSink for RegistrySink {
                 is_error,
                 exit_code,
             } => {
+                self.turn.policy.checkout_memo.tool_completed(call_id);
                 self.turn.lock().shell.completed(call_id, output, *is_error);
                 self.turn.net_watch_end(call_id, output);
                 self.turn
@@ -4149,3 +4152,6 @@ mod registry_contract_tests;
 
 #[cfg(test)]
 mod orchestrator_route_tests;
+
+#[cfg(test)]
+mod git_spawn_tests;

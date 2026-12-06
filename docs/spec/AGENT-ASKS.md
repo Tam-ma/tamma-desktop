@@ -62,6 +62,15 @@ to the answer. The read-only summary carries the slowest of the calls it batches
 #552's request and answer events are to carry the same delay, with a `slow_auto_approval`
 reason, once it lands.
 
+On a read-only step, a pinned project check may run only while the checkout is clean at its
+pinned commit. Checking that starts `git` four times. v0.1.46 checked it at every place one
+approval needed the turn's test commands, in the approval event and again in the decision: 44
+`git` processes for one Bash approval, about a second on a busy machine (g46). Now each approval
+checks once and keeps the answer until it is decided, so it starts `git` at most four times. It
+checks again within the approval after a tool call that may write started or ended alongside it,
+and keeps nothing while one runs; a read (`Read`, `Grep`, `Glob` ...) changes nothing. The next
+approval checks again, so an edit made between two approvals is seen, whoever made it.
+
 ## Checked again at dispatch
 
 The Orchestrator's allow is checked again when the tool call is dispatched, as the rules' own
