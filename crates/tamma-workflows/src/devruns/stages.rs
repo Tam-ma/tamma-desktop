@@ -799,7 +799,7 @@ fn shown_command(argv: &[String]) -> String {
         .join(" ");
     // Only the first MAX_LINE characters are ever shown, so a pinned command longer than
     // MAX_REDACT is cut before redacting, at the last whole word (the half word is dropped).
-    // A performance guard, not a security one: it keeps redaction linear on hostile input
+    // A performance guard, not a security one: it bounds redaction on hostile input
     // (thousands of URLs in one word).
     const MAX_REDACT: usize = 4096;
     let joined = if joined.len() > MAX_REDACT {
@@ -831,9 +831,13 @@ fn shown_command(argv: &[String]) -> String {
             let port = rest.contains('/')
                 && !before_path.is_empty()
                 && before_path.bytes().all(|b| b.is_ascii_digit());
-            // An IPv6 host: `[`, hex digits, and its `]` before any `/` (`[::1]:8080/`).
+            // An IPv6 host: `[`, hex digits, and its `]` before any `/` with another `:` before
+            // it, since an IPv6 address always has two (`[::1]:8080/`, never `[bad:a]/`).
             let ipv6 = host.strip_prefix('[').is_some_and(|digits| {
-                digits.bytes().all(|b| b.is_ascii_hexdigit()) && before_path.contains(']')
+                digits.bytes().all(|b| b.is_ascii_hexdigit())
+                    && before_path
+                        .find(']')
+                        .is_some_and(|close| before_path[..close].contains(':'))
             });
             if port || ipv6 {
                 // Keep `scheme://host:` and search again right after it.
@@ -1329,8 +1333,11 @@ mod tests {
             ),
         ] {
             let shown = shown_command(&argv(&args));
-            assert!(!shown.contains(&secret), "{args:?} → {shown}");
-            assert!(shown.contains(kept), "{args:?} → {shown}");
+            assert!(
+                !shown.contains(&secret),
+                "the row keeping {kept} shows its password"
+            );
+            assert!(shown.contains(kept), "the row keeping {kept} lost it");
         }
     }
 
@@ -1363,8 +1370,11 @@ mod tests {
             (vec!["git", "clone", hash.as_str()], "https://h/r.git"),
         ] {
             let shown = shown_command(&argv(&args));
-            assert!(!shown.contains(&secret), "{args:?} → {shown}");
-            assert!(shown.contains(kept), "{args:?} → {shown}");
+            assert!(
+                !shown.contains(&secret),
+                "the row keeping {kept} shows its password"
+            );
+            assert!(shown.contains(kept), "the row keeping {kept} lost it");
         }
         // A path's `@` with no `user:` before it stays.
         assert_eq!(
@@ -1376,6 +1386,9 @@ mod tests {
         for url in [
             "https://reg.example:8443/@scope/pkg",
             "http://[::1]:8080/@x",
+            "http://[::1]/@x",
+            "https://[2001:db8::1]:8443/x@scope/p",
+            "https://[fe80::1%25en0]:80/@s",
         ] {
             assert_eq!(
                 shown_command(&argv(&["npm", "i", url])),
@@ -1386,14 +1399,17 @@ mod tests {
         // all digits before the `/`.
         let mixed = format!("https://u:8a/{secret}@h/r.git");
         let shown = shown_command(&argv(&["git", "clone", mixed.as_str()]));
-        assert!(!shown.contains(&secret), "{shown}");
+        assert!(!shown.contains(&secret), "the password is shown");
         // A kept port or IPv6 address never hides a later URL's password in the same word.
-        for word in [
+        for (row, word) in [
             format!("--repos=https://h:8443/x,https://u:a/{secret}@h2/b"),
             format!("--repos=http://[::1]:8080/x,https://u:a/{secret}@h2/b"),
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let shown = shown_command(&argv(&["fetch", word.as_str()]));
-            assert!(!shown.contains(&secret), "{word} → {shown}");
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
             assert!(shown.contains("h2/b"), "{shown}");
         }
         // Thousands of kept addresses in one word, then a password: no stack overflow and
@@ -1404,7 +1420,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let shown = shown_command(&argv(&["fetch", many.as_str()]));
-        assert!(!shown.contains(&secret), "{shown}");
+        assert!(!shown.contains(&secret), "the password is shown");
         assert!(shown.starts_with("`fetch"), "{shown}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -1416,21 +1432,30 @@ mod tests {
         let pad = "a".repeat(4096 - "fetch ".len() - 1);
         let wide = format!("{pad}é https://u:{secret}@h/r.git");
         let shown = shown_command(&argv(&["fetch", wide.as_str()]));
-        assert!(!shown.contains(&secret), "{shown}");
+        assert!(!shown.contains(&secret), "the password is shown");
         assert!(shown.starts_with("`fetch"), "{shown}");
         // One word longer than the cut has no whole word to keep.
         assert_eq!(shown_command(&argv(&[&"a".repeat(5000)])), "` …`");
         // A password-only userinfo, a scheme glued to a word, and a user that only looks
         // like an IPv6 host (review of 7ba61880).
-        for word in [
+        for (row, word) in [
             format!("redis://:a/{secret}@h:6379/0"),
             format!("x_https://u:a/{secret}@h/r"),
             format!("https://[bob:a/{secret}@h"),
             format!("https://[bad:a/{secret}@h"),
             format!("https://[bob:a]/{secret}@h"),
-        ] {
+            format!("https://[bad:a]/{secret}@h"),
+            format!("https://[:a]/{secret}@h"),
+            format!("https://[a:]{secret}/x@h"),
+            format!("https://[:{secret}]/x@h"),
+            format!("https://u:/{secret}@h"),
+            format!("https://[bob:a:b]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
             let shown = shown_command(&argv(&["f", word.as_str()]));
-            assert!(!shown.contains(&secret), "{word} → {shown}");
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
         }
     }
 
