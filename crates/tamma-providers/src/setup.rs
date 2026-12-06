@@ -19,7 +19,6 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::Stdio;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

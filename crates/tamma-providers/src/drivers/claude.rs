@@ -19,10 +19,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -262,7 +262,9 @@ fn spawn_peer(
     // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
     let (resolved, args) =
         crate::detect::launch_target(program, args, &env, cfg!(windows)).map_err(not_started)?;
-    let mut cmd = Command::new(resolved);
+    let mut cmd = Cmd::new(resolved);
+    // The agent CLI for a turn.
+    cmd.act_as("model.turn");
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())

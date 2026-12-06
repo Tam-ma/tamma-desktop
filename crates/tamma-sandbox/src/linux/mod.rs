@@ -30,9 +30,9 @@ mod enforce;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 
@@ -173,7 +173,7 @@ impl Backend for LinuxBwrap {
         }
     }
 
-    fn wrap(&self, policy: &Policy, mut probe: ProbeLaunch) -> Result<Command, Unavailable> {
+    fn wrap(&self, policy: &Policy, mut probe: ProbeLaunch) -> Result<Cmd, Unavailable> {
         // Loopback to the run's ports needs the proxy forwarded into the namespace; until
         // then any port is a rule this backend can't keep.
         if !policy.network().allowed_ports().is_empty() {
@@ -202,14 +202,14 @@ impl Backend for LinuxBwrap {
         match self.level {
             Level::Full => {
                 let bwrap = trusted_bwrap(&self.bwrap)?;
-                let mut cmd = Command::new(bwrap);
+                let mut cmd = Cmd::new(bwrap);
                 cmd.args(plan.bwrap_args(policy, &probe_path)?)
                     .arg(&probe_path)
                     .args(probe.args());
                 Ok(cmd)
             }
             Level::Reduced => {
-                let mut cmd = Command::new(&probe_path);
+                let mut cmd = Cmd::new(&probe_path);
                 cmd.args(probe.args());
                 Ok(cmd)
             }

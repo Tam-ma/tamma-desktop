@@ -15,6 +15,7 @@ name = "tamma-sandbox-probe"
 path = "src/bin/tamma-sandbox-probe.rs"
 
 [dependencies]
+tamma-core.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 thiserror.workspace = true

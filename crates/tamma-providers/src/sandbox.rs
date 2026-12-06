@@ -1433,11 +1433,10 @@ fn should_bypass_mcp(cmd_args: &[OsString], bypass: &McpBypass) -> bool {
 }
 
 fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
-    let mut cmd = std::process::Command::new(&bypass.program);
+    let mut cmd = tamma_core::process::Cmd::new(&bypass.program);
     cmd.args(&bypass.args).env_remove(MCP_BYPASS_TOKEN_ENV);
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         let _err = cmd.exec();
         tamma_sandbox::probe::EXIT_EXEC_FAILED
     }
@@ -1820,7 +1819,7 @@ fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
-    let Ok(child) = std::process::Command::new("/bin/ps")
+    let Ok(child) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-g", &pgid.to_string(), "-o", "pid="])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
@@ -2105,7 +2104,7 @@ fn process_identity(pid: u32) -> ProcessIdentityLookup {
     ) {
         return ProcessIdentityLookup::NotFound;
     }
-    let Ok(out) = std::process::Command::new("/bin/ps")
+    let Ok(out) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-o", "uid=,pgid=,ppid=,lstart=", "-p", &pid.to_string()])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
@@ -2188,7 +2187,7 @@ fn group_owned_by_uid(pgid: u32, expected_uid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_owned_by_uid(pgid: u32, expected_uid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("/bin/ps")
+    let Ok(out) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-g", &pgid.to_string(), "-o", "uid="])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")

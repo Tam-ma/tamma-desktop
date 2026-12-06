@@ -2,6 +2,7 @@
 //! confirmation (loopback redirect and typed code), bindings that follow projects, the event
 //! long-poll with acknowledgement and a persisted cursor, gap → reconcile, routing by
 //! repository id, disconnect, and that only ids ever reach the gateway.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;

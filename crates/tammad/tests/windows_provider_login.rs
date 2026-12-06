@@ -1,4 +1,5 @@
 //! Real CLI smoke test, run explicitly by the Windows provider detection job.
+#![allow(clippy::disallowed_types)]
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 

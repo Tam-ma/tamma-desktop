@@ -229,8 +229,14 @@
       "locked": false
     },
     {
-      "about": "Create or switch a local branch.",
+      "about": "Create a local branch. Moving to one that exists is `git.switch.ref`.",
       "id": "git.branch.create",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Move HEAD to an existing branch or commit.",
+      "id": "git.switch.ref",
       "level": 20,
       "locked": false
     },
@@ -1221,6 +1227,12 @@
     {
       "about": "Add lines to the project's .gitignore in a marked Tamma block, after a repository check.",
       "id": "repo.ignore.add",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run.",
+      "id": "net.listen.local",
       "level": 80,
       "locked": false
     },

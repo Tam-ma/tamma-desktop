@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Output, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use tamma_core::process::Cmd;
 
 use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
 use crate::policy::{Policy, Purpose, RunPaths};
@@ -206,6 +207,17 @@ impl Sandbox {
         if policy.network().allowed_ports().contains(&sentinel_port) {
             return Err(Unavailable::SpawnFailed);
         }
+        // The act names the program the sandbox runs, not the runner around it.
+        let runs = match &mode {
+            Mode::Run(cmd) => cmd.split_first().map(|(program, rest)| {
+                let rest: Vec<String> = rest
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                (program.to_string_lossy().into_owned(), rest)
+            }),
+            Mode::Noop(_) => None,
+        };
         let args = ProbeArgs {
             nonce: nonce.clone(),
             canary: self.canary.clone(),
@@ -219,6 +231,10 @@ impl Sandbox {
         };
         let launch = ProbeLaunch::new(self.probe.clone(), probe::build_args(&args));
         let mut command = self.backend.wrap(policy, launch)?;
+        command.act_as("shell.run.sandboxed");
+        if let Some((program, rest)) = &runs {
+            command.records_as(program, rest);
+        }
         command.env_clear();
         // Never tammad's own stdin (its parent pipe) or stderr (its log): the caller opts in.
         command.stdin(Stdio::null()).stderr(Stdio::null());
@@ -245,7 +261,7 @@ type OnSpawnHook = Box<dyn FnOnce(u32) -> Result<(), Unavailable>>;
 /// needs with [`Self::env`]; the policy's variables (`TMPDIR`, proxy, caches) are set last.
 /// stdin and stderr start as null; stdout is always piped (the probe's report comes first).
 pub struct SandboxedCommand {
-    command: std::process::Command,
+    command: Cmd,
     env: Vec<(OsString, OsString)>,
     policy_env: Vec<(String, String)>,
     run_root: PathBuf,
@@ -353,7 +369,6 @@ impl SandboxedCommand {
         self.command.stdout(Stdio::piped());
         #[cfg(unix)]
         if !self.inherit_process_group {
-            use std::os::unix::process::CommandExt;
             // Its own process group, so a failed spawn takes every descendant with it.
             self.command.process_group(0);
         }
@@ -405,7 +420,7 @@ impl SandboxedCommand {
 }
 
 fn configure_direct<'a>(
-    command: &mut std::process::Command,
+    command: &mut Cmd,
     cwd: &Path,
     env: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
 ) {
@@ -725,7 +740,7 @@ fn ensure_canary(path: &Path) -> Result<(), Unavailable> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use tamma_core::process::Cmd as Command;
 
     /// Runs `/bin/sh -c <script>` in place of the probe.
     #[derive(Debug)]

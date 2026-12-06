@@ -119,6 +119,7 @@ threads. Older events aren't retagged.
 | `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.SANDBOX.LOOSENED`, `ACT.STORAGE.CLEARED` | all four |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
+| Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
 
 The agent's `role`, when the turn has one, is on `ACT.SESSION.STARTED` only.
 
@@ -253,7 +254,7 @@ change is a deletion. Files committed in the same tool call are named by the com
 | `ACT.GIT.COMMITTED` | `sha`, `parents`, `branch`, `via` (`commit`, `amend`, `merge`, `cherry-pick`, `revert`, `rebase`, `pull`). One event per new commit, oldest first, at most 50 per moved branch; when more were made, the first listed carries `truncated: true`. No message. | `git.commit`, `git.commit.amend`, `git.merge.local`, `git.cherry_pick`, `git.rebase`, `git.pull` |
 | `ACT.GIT.BRANCH_CREATED` | `branch`, `sha` | `git.branch.create` |
 | `ACT.GIT.BRANCH_DELETED` | `branch`, `sha` | `git.branch.delete.local` |
-| `ACT.GIT.BRANCH_SWITCHED` | `from`, `to` (`null` = detached), `sha` | the tool call's (no action id names a switch) |
+| `ACT.GIT.BRANCH_SWITCHED` | `from`, `to` (`null` = detached), `sha` | `git.switch.ref` |
 | `ACT.GIT.MERGED` | `branch`, `from`, `sha`, `fastForward` | `git.merge.local` |
 | `ACT.GIT.REBASED` | `branch`, `from`, `sha` | `git.rebase` |
 | `ACT.GIT.RESET` | `branch`, `from`, `sha` (a branch moved to a commit that doesn't descend from where it was, or a reflog `reset`) | the tool call's |
@@ -303,6 +304,155 @@ fingerprint of their body. When a later turn of the same thread has the same con
 event is not written again: that turn's `ACT.SESSION.ENDED` lists it in `unchanged`
 (`{"mcpStatus": "<hash>", …}`), which points back at the event that holds it. A change is written
 in full. Tamma remembers the last 4096 thread and kind pairs.
+
+## Tamma's own acts
+
+What Tamma itself does outside an agent's tool call is recorded too: every program it starts,
+including its own git runs (checkpoints, worktrees, merge back, hooks), dev-run checks and
+previews, dependency installs, the agent CLIs it launches, terminals, `ps`/`lsof` probes, and
+the background service the Desktop app starts. The recorder is `crates/tamma-core/src/act_own.rs`.
+Call sites never record by hand; the shared helpers do:
+
+- `tamma_core::process::Cmd` is `std::process::Command` with one difference: `spawn`, `output`,
+  `status`, their `_retrying` forms, `exec` and `spawn_std` (for a process group or `pre_exec`)
+  each record the act before the program starts (`exec` also waits for it to reach the store,
+  since it never returns). Production code has no other way to start a program: clippy's
+  `disallowed-types` (`clippy.toml`) refuses `std::process::Command` everywhere but
+  `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
+  import is caught too. `open::that`, `open::with`, `open::that_detached` and `open::with_detached`
+  are refused the same way (clippy's `disallowed-methods`; the Desktop app opens links through
+  `external::open_recorded`, which records the act and then calls `open::that_detached`), and the site lint
+  (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
+  `tokio::process::Command`'s included.
+- The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.
+- A terminal's PTY records through the same act (`tamma_core::process::started`).
+
+These events carry `actionId`, `level` (the action's level in the shipped matrix, `null` for a
+plumbing id), `decision: "auto"`, `decidedBy: "tamma"` and `actor: "tamma"`. They happen outside
+any run, so `workflowId`, `turnId` and `toolCallId` are `null`, and they have no tag.
+
+**Stored small.** The stored payload leaves out what a reader can restore
+(`act_events::slim`): every `null` field, `decision: "auto"`, and on Tamma's own types
+`decidedBy` and `actor: "tamma"`. A reader takes an absent field as that default (`null`,
+`"auto"`, `"tamma"`); the tests read events through `act_events::full`, which fills them back.
+An event stored before slimming, with every field written out, reads the same. A stored
+`git status` is `{"actionId":"git.read","level":1,"program":"git","subcommand":"status","argc":2,"cwd":"~/p"}`.
+The helpers live in `tamma-core`, so every act family can store the same envelope shape.
+
+### `ACT.PROCESS.STARTED`
+
+| field | meaning |
+|---|---|
+| `program` | The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`), at most 200 characters, with a network host shown as `[HOST]`. A name shaped like a credential (a known token shape, or a long run of mixed letters and digits) is `[REDACTED]`. Behind a sandbox runner it is the program the sandbox runs, not the runner. |
+| `subcommand` | From a closed set per program: git's own subcommands (after `-c`, `-C`, `--config-env` and the other global options), and a fixed list for `cargo`, `npm`/`pnpm`/`yarn`/`bun`, `go`, `docker`, `kubectl`, `gh`, `pip`/`uv`/`poetry`, `brew`/`apt`. Anything else is `null`: a host (`ssh prod-db`), a target (`curl localhost`) or text (`echo …`) never becomes a subcommand. |
+| `argc` | How many arguments it got. The arguments themselves are never recorded: they can carry a prompt, a commit message, a script or a token. |
+| `cwd` | The folder it ran in, shown as paths are (home as `~`, other absolute paths redacted), at most 200 characters, or `null`. |
+
+The action id: a git run's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
+`git.commit`, `worktree add` → `worktree.create`, `push` → `git.push`, `fetch` → `git.fetch`, …;
+the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by prefix, by git's
+own abbreviations, down to one letter (`--del` is `--delete`, `--m` is `--mirror`, `--h` is
+`--hard`; an abbreviation git would find ambiguous takes the riskier reading), and in clusters.
+An option that would lower the id (`rm --cached`, `branch --list`, `config --get`) counts only
+written in full. Every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
+and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`) is
+`git.branch.delete.remote`. `config --unset` and the other config writes are config writes;
+`checkout .`, `checkout -f` and `switch --discard-changes` are `git.restore.file`;
+`reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
+`fs.delete`; `branch -df` and `symbolic-ref -d` are `git.branch.delete.local.unmerged`;
+`checkout <commit> <path>` and `checkout -f -b` are `git.restore.file`. Moving HEAD to an
+existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout -` with no
+path, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
+`git.branch.create`. A one-word `checkout <word>` is `git.restore.file`: the word may be a ref or
+a path, and nothing on disk tells them apart (a tracked file deleted from the folder is restored).
+So is `-m`/`--merge` on `checkout` or `switch` (local edits merged into the files) and
+`switch --orphan` (every tracked file leaves the work tree). `switch -C`/`--force-create` is
+`git.reset.hard`;
+`update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
+`git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
+refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
+`shell.run.local` or higher, never a lower-risk id: an unknown subcommand maps to it, and an
+option outside the known list (display and selection options, and the ones the map reads) lifts
+any id below 40 to it. So does anything that can make git run a program: a global option before
+the subcommand other than a folder (`-C`, `--git-dir`, `--work-tree`) or no pager, a `-c`
+setting that isn't known (a fixed list of keys, each with the values it may take: an "off"
+value counts only for the key it turns off, so `core.fsmonitor=false` is known and
+`core.pager=false` is not; filter drivers turned off; the runner's `core.pager=cat`; and
+`core.hooksPath` only at this platform's null device (`/dev/null` on Unix, `NUL` on Windows)
+or at an absolute path ending in `.no-hooks` or `.no-hooks/none`, Tamma's own empty hooks
+folders; a relative one resolves inside the checkout, which can ship hooks there), `-u`, `-c` and `--template=<folder>`
+on `clone`, `fetch`, `pull`, `ls-remote`, `init`, `submodule` and `lfs`, and
+`submodule foreach`. Every argument is read, past a `--` too: a `--` may be an option's value
+(`commit -m -- --amend`), so the riskier reading wins.
+A test reads every id from the source and checks it against the matrix, another that every id
+below level 40 is in the list the floor lifts (`LOW_GIT_IDS`), and the site lint checks
+every `act_as` id. Otherwise the id is the one the call site names (`model.turn` for an agent
+CLI, `test.run` for a project check, `preview.run`, `deps.install`, `human.channel` for a
+terminal the person opens, `shell.run.elevated` for the CLI install's administrator prompt,
+`shell.run.sandboxed` for a sandboxed run); `sudo`, `su`, `doas`, `pkexec`, `runas`, `gsudo` (in any
+case, `Sudo.Exe` included) and an AppleScript run "with administrator privileges" are `shell.run.elevated`; else `shell.run.local`.
+
+The act is recorded before the program runs, so a program that hangs or is killed is still
+recorded; its exit is an outcome, not an act, and stays with the caller's own events.
+
+### `ACT.ACTS.DROPPED`
+
+No dropped act is silent. An act recorded while no sink is installed, refused by a full queue,
+or in a batch the store failed to append (or the sink panicked on) is counted, and the first
+batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plumbing.events`):
+
+| field | meaning |
+|---|---|
+| `count` | Acts dropped since the last such event. |
+| `noSink` | Recorded with no sink installed (before the daemon opened its store), or queued when the sink went away. |
+| `queueFull` | Refused by a full queue. |
+| `sinkFailed` | In a batch the store failed to append, or the sink panicked on. |
+
+### How own acts reach the store, and what bounds them
+
+- **Never blocking.** `act_own::record` puts the event on a bounded queue (8192) and returns. One
+  writer thread appends queued events to the event store in batches (one transaction each). On a
+  full queue an act at or above level 40 waits up to 100 ms for room, once per burst: after one
+  wait in vain the next urgent acts don't wait until the queue takes an event again, so a burst
+  never stalls its caller for longer. Whatever the queue can't take is counted
+  (`ACT.ACTS.DROPPED`). `flush` never blocks either: past its 10-second limit it gives up and
+  reports what is still queued. A sink that panics is caught and counted, and the writer
+  carries on.
+- **No recursion.** The sink (the store's append) runs only on the writer thread, and `record`
+  on that thread returns at once. So the event store's own write path (its SQLite writes, its
+  blob files) never records an act, and recording can never feed itself.
+- **Coalescing is opt-in and fails closed.** Only an act whose action id has a known level of at
+  most 3 (`git.read`, `git.fetch`, `fs.read`, `forge.read`, `model.turn`), or that its site
+  marks as foldable (`Cmd::foldable`: probes, a run's repeated project checks, `git add`), is
+  ever folded. Every other act, and every act whose id has no
+  level (`human.channel`), is its own event. A foldable act has a key: program, subcommand,
+  action id and folder, so a storm in one checkout never hides acts in another. A key passes 10 events one by one per 10-minute window. Past that, the
+  window's acts are folded into one event (the latest one, with `coalesced: n`) written when the
+  window ends, and the storm goes on in a window twice as long with no new burst, up to 24 hours.
+  A quiet window ends the storm. At most 4096 keys are tracked; acts on a new key past that are
+  recorded one by one.
+- **Nothing waits in memory at shutdown.** `act_own::flush` and closing the sink write out every
+  coalesced count still waiting for its window to end. The daemon closes the sink before the
+  store shuts down, on a late failed start too (`cleanup_failed_start`); a start that fails
+  before anything else opened drops it, which does the same. If the writer doesn't
+  finish within 10 seconds, the daemon logs how many queued events were lost.
+- **Marked sites** (`Cmd::foldable`, folded whatever their level): a run's project checks
+  (`test.run`, `tamma-workflows/src/ports.rs`), `git add` (in `process.rs`), the run-ports `lsof`/`ps` snapshots,
+  the daemon's memory samples (`ps`/`tasklist`, `telemetry.rs`), the peer checks on each
+  native-host connection (`ps`/`lsof`, `ipc/native.rs`), the Desktop app's service check
+  (`daemon_service.rs`) and the terminal process table (`tamma-pty/src/process.rs`). The checkout
+  reads after each agent tool call (`git status`, `git for-each-ref`, …, `observe.rs`) fold as
+  `git.read`.
+- **Size.** Every field is capped (names and folders at 200 characters, subcommands from a closed
+  set). A benchmark-like run (400 git reads, 20 adds and commits, 30 test runs, 10 installs, 50
+  helpers over 30 minutes) writes 150 events of about 130 bytes of type and payload, about
+  19 KB, plus the store's row for each (about 130 bytes). `a_benchmark_like_run_stays_within_its_byte_budget`
+  in `act_own.rs` fails when type and payload grow past 21 KiB.
+- **Where no store is.** In a process without the event store (the Desktop app, the `tamma` CLI,
+  the `tamma mcp` server it runs for agents, and the sandbox probe), `record` counts the act as
+  dropped and records nothing: those sites go through `Cmd`, but their acts don't reach store A
+  until those processes forward them to the daemon (a later change). [ACT-SITES.md](ACT-SITES.md)
+  counts them separately.
 
 ## Size
 
@@ -396,9 +546,10 @@ the act was done, and limits them to what the repository records:
 - **Outside the checkout.** Files changed outside the turn's working folder aren't read: the
   command line is the record. Ignored files (`.gitignore`) aren't listed.
 - **Tamma's own git acts outside a turn** (workflow commit steps, merge-back, checkpoint restore)
-  aren't observed this way. They keep their own events (`REPO.COMMIT_PUSH.RECORDED`,
-  `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`). A worktree checkout the Storage
-  page removes is `ACT.STORAGE.CLEARED`.
+  aren't observed this way. Each git command Tamma runs is `ACT.PROCESS.STARTED` with the
+  subcommand's action id ([Tamma's own acts](#tammas-own-acts)), and the act keeps its family
+  event (`REPO.COMMIT_PUSH.RECORDED`, `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`).
+  A worktree checkout the Storage page removes is `ACT.STORAGE.CLEARED`.
 
 ## Sandbox: what can't be detected
 

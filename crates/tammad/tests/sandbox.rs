@@ -3,6 +3,7 @@
 //!
 //! Uses neutral temporary folders for home, state root, run worktree and scratch; never touches
 //! the developer's real home, keychain, or `~/.tamma`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

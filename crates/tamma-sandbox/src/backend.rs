@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
 use crate::policy::Policy;
 use crate::probe::Check;
@@ -188,7 +188,7 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// the returned command's environment and then sets it, the working folder and stdio; a
     /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
     /// stdout must reach the caller unchanged: the probe's report is its first line.
-    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable>;
 
     /// What a local test server ([`crate::Network::local_server`]) reaches under this backend.
     fn local_server(&self) -> LocalServerReach {

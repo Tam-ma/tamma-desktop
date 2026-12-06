@@ -83,6 +83,7 @@ AFTER = [
     ("git.stash", "ACT.GIT.STASHED"),
     ("git.branch.create.remote", "ACT.GIT.PUSHED"),
     ("git.branch.create", "ACT.GIT.BRANCH_CREATED"),
+    ("git.switch.ref", "ACT.GIT.BRANCH_SWITCHED"),
     ("git.branch.delete.remote", "ACT.GIT.PUSHED (deleted)"),
     ("git.branch.delete", "ACT.GIT.BRANCH_DELETED"),
     ("git.init", "ACT.FILES.CHANGED"),
@@ -105,6 +106,26 @@ AFTER = [
     ("agent.delegate", "act.kind=agent (sub-agent type)"),
     ("agent.parallel", "act.kind=agent"),
 ]
+
+PROCESS = "ACT.PROCESS.STARTED when Tamma itself runs it"
+
+
+def own_process_ids():
+    """Action ids Tamma's own program runs record: the git subcommand map in
+    `tamma_core::process` and every `act_as("…")` in production code."""
+    text = (ROOT / "crates/tamma-core/src/process.rs").read_text().split("#[cfg(test)]")[0]
+    ids = set(re.findall(r'=> "([a-z][a-z0-9_.]+)"', text))
+    ids.update(re.findall(r'unwrap_or_else\(\|\| \{[^}]*"([a-z][a-z0-9_.]+)"', text, re.S))
+    ids.add("shell.run.local")
+    for root in ("crates", "apps/desktop/src-tauri/src"):
+        for rs in (ROOT / root).rglob("*.rs"):
+            if "/tests/" in str(rs) or "target" in rs.parts:
+                continue
+            body = rs.read_text(errors="replace")
+            ids.update(re.findall(r'act_as\("([a-z][a-z0-9_.]+)"\)', body))
+            ids.update(re.findall(r'Some\(if [^)]*\{\s*"([a-z][a-z0-9_.]+)"', body))
+    return ids
+
 
 TOOL_KINDS = ("Bash", "Edit", "Read", "Write", "WebFetch", "WebSearch", "mcp__", "mcp(", "Agent", "tool(")
 
@@ -130,6 +151,7 @@ def shell_reached():
 def main():
     matrix = tomllib.loads(MATRIX.read_text())
     shell = shell_reached()
+    process = own_process_ids()
     print("| action id | level | what it is | event today | event after |")
     print("|---|---|---|---|---|")
     for a in matrix["action"]:
@@ -154,6 +176,8 @@ def main():
             after.append(TOOL + (f"; {extra}" if extra else ""))
         if own:
             after.append(own)
+        if aid in process:
+            after.append(PROCESS)
         if not after:
             # Matched only by a Tamma cloud API route or cloud workflow: no Desktop code path.
             today = [f"{GATE} when asked (cloud API route only; no Desktop code performs it)"]

@@ -1,5 +1,6 @@
 //! Security tests: only a USER session may change governance, policy, overrides,
 //! approval decisions, or Fast-decisions / workflow consent.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,4 +1,5 @@
 //! Account and launch diagnostics may be displayed or recorded by the daemon.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_providers::driver::McpServerSpec;
 use tamma_providers::drivers::codex::RpcLaunch;

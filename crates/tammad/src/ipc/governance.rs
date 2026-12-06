@@ -834,7 +834,7 @@ fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn ps_parents(program: &std::ffi::OsStr) -> Result<HashMap<u32, u32>, SnapshotError> {
-    let out = std::process::Command::new(program)
+    let out = tamma_core::process::Cmd::new(program)
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
