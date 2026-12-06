@@ -771,15 +771,17 @@ fn shown_command(argv: &[String]) -> String {
     // list, a URL inside another's query) and whatever the password holds but `/?#`, quotes
     // included.
     static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").expect("static regex")
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").expect("static regex")
     });
     // What that leaves: a password with an unencoded `/` or `#` (`u:pa/ss@host`). A `:` after
     // the scheme and an `@` later in the word; a path's `@` with no `user:` before it is kept.
     // A `host:port/` (digits, then `/`) or an IPv6 `[…]` host is an address, not a password,
     // so a scoped package path after it (`https://reg.example:8443/@scope/pkg`) is kept. The
-    // price: a password that is all digits before a `/` is shown.
+    // price: a password that is all digits before a `/` is shown. The user may be empty
+    // (`redis://:pa/ss@h`: a host never is), and no `\b` before the scheme, since a scheme
+    // glued to a word (`x_https://`) is still one.
     static USERINFO_SPLIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s@:/]+):([^\s@]*)@")
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.\-]*://)([^\s@:/]*):([^\s@]*)@")
             .expect("static regex")
     });
     let clip = |text: &str, max: usize| {
@@ -796,9 +798,9 @@ fn shown_command(argv: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     // Only the first MAX_LINE characters are ever shown, so a pinned command longer than
-    // MAX_REDACT is cut before redacting, at the last whole word: a word cut in half could
-    // be half a secret the redactor no longer recognises, so it is dropped, not shown. This
-    // keeps redaction linear on hostile input (thousands of URLs in one word).
+    // MAX_REDACT is cut before redacting, at the last whole word (the half word is dropped).
+    // A performance guard, not a security one: it keeps redaction linear on hostile input
+    // (thousands of URLs in one word).
     const MAX_REDACT: usize = 4096;
     let joined = if joined.len() > MAX_REDACT {
         let mut cut = MAX_REDACT;
@@ -822,18 +824,23 @@ fn shown_command(argv: &[String]) -> String {
         let mut out = String::with_capacity(line.len());
         let mut at = 0;
         while let Some(m) = USERINFO_SPLIT.captures_at(line, at) {
-            let whole = m.get(0).expect("group 0 always matches");
-            let host = m.get(2).expect("group 2 is not optional");
+            let whole = m.get_match();
+            let (_, [scheme, host, rest]) = m.extract();
             out.push_str(&line[at..whole.start()]);
-            let port = m[3].split_once('/').is_some_and(|(digits, _)| {
-                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            let before_path = rest.split_once('/').map_or(rest, |(head, _)| head);
+            let port = rest.contains('/')
+                && !before_path.is_empty()
+                && before_path.bytes().all(|b| b.is_ascii_digit());
+            // An IPv6 host: `[`, hex digits, and its `]` before any `/` (`[::1]:8080/`).
+            let ipv6 = host.strip_prefix('[').is_some_and(|digits| {
+                digits.bytes().all(|b| b.is_ascii_hexdigit()) && before_path.contains(']')
             });
-            if port || m[2].starts_with('[') {
+            if port || ipv6 {
                 // Keep `scheme://host:` and search again right after it.
-                at = host.end() + 1;
+                at = whole.start() + scheme.len() + host.len() + 1;
                 out.push_str(&line[whole.start()..at]);
             } else {
-                out.push_str(&m[1]);
+                out.push_str(scheme);
                 at = whole.end();
             }
         }
@@ -1411,6 +1418,20 @@ mod tests {
         let shown = shown_command(&argv(&["fetch", wide.as_str()]));
         assert!(!shown.contains(&secret), "{shown}");
         assert!(shown.starts_with("`fetch"), "{shown}");
+        // One word longer than the cut has no whole word to keep.
+        assert_eq!(shown_command(&argv(&[&"a".repeat(5000)])), "` …`");
+        // A password-only userinfo, a scheme glued to a word, and a user that only looks
+        // like an IPv6 host (review of 7ba61880).
+        for word in [
+            format!("redis://:a/{secret}@h:6379/0"),
+            format!("x_https://u:a/{secret}@h/r"),
+            format!("https://[bob:a/{secret}@h"),
+            format!("https://[bad:a/{secret}@h"),
+            format!("https://[bob:a]/{secret}@h"),
+        ] {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            assert!(!shown.contains(&secret), "{word} → {shown}");
+        }
     }
 
     /// A coding run shows the last verify's lint run to green, red review and self-review:
