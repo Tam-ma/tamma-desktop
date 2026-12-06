@@ -44,6 +44,8 @@ async fn a_torn_last_frame_is_truncated_and_its_rows_dropped() {
         .unwrap();
     assert_eq!(std::fs::metadata(&seg).unwrap().len(), end);
     assert!(end < full - 5);
+    // One frame cut short: nothing worth a copy.
+    assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
     assert_eq!(
         store.read(&refs[1].context_ref()).await.unwrap().data["text"],
         "entry 1"
@@ -189,12 +191,12 @@ async fn a_new_segment_with_a_torn_header_is_dropped() {
         let store = ContextStore::open_with(&ctx(&dir), config.clone()).unwrap();
         write_n(&store, "p", "t", 1).await;
     }
-    // Seq 1 is sealed; the crash came while seq 2's new segment had 5 header bytes, and its
+    // Seq 1 is sealed; the crash came while seq 2's new segment had 11 header bytes, and its
     // row had already been committed by a disk that then lost the bytes.
     let live = thread_path(&ctx(&dir), "p", "live", "t");
     std::fs::create_dir_all(&live).unwrap();
     let torn = live.join("00000000000000000002.seg");
-    std::fs::write(&torn, b"TCTXS").unwrap();
+    std::fs::write(&torn, b"TCTXSEG1\x01\0\0").unwrap();
     let conn = index(&ctx(&dir), "p");
     conn.execute_batch(
         "INSERT INTO segments VALUES ('t:t', 2, NULL, 'live', 60, 60);
@@ -214,6 +216,8 @@ async fn a_new_segment_with_a_torn_header_is_dropped() {
     let store = ContextStore::open_with(&ctx(&dir), config).unwrap();
     assert!(!torn.exists());
     assert!(files(&fresh).is_empty());
+    // A header cut short holds no record: nothing to keep a copy of.
+    assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
     let conn = index(&ctx(&dir), "p");
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM records"), 1);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM segments"), 1);
@@ -840,4 +844,179 @@ async fn a_half_sealed_segment_from_a_newer_format_is_left_alone() {
         "the sealed file is kept"
     );
     assert_eq!(std::fs::read(&seg).unwrap(), raw, "the live file is kept");
+}
+
+/// Four records of `p/t` whose frames after the first all have a body length with low byte
+/// 0x7B, `{`: zeros before one of them read as an empty frame followed by `{`.
+async fn brace_lengths(dir: &tempfile::TempDir) -> (Vec<Receipt>, Vec<u8>) {
+    let store = ContextStore::open_with(&ctx(dir), quick()).unwrap();
+    let mut refs = write_n(&store, "p", "t", 1).await;
+    let bytes = std::fs::read(live_seg(&ctx(dir), "p", "t")).unwrap();
+    // `entry 0` is 7 chars; seqs 2-4 have as many digits as seq 1.
+    let first_len = bytes.len() - 16 - 8;
+    let pad = (0x7B + 256 - (first_len - 7) % 256) % 256;
+    for _ in 0..3 {
+        let text = "x".repeat(pad);
+        refs.push(
+            store
+                .submit_turn_output(out("p", "t", json!({ "text": text })))
+                .await
+                .unwrap(),
+        );
+    }
+    drop(store);
+    let bytes = std::fs::read(live_seg(&ctx(dir), "p", "t")).unwrap();
+    for at in &frame_offsets(&bytes)[1..] {
+        assert_eq!(bytes[*at], 0x7B, "length low byte at {at}");
+    }
+    (refs, bytes)
+}
+
+#[tokio::test]
+async fn zero_fill_before_a_frame_whose_length_starts_with_a_brace_keeps_the_project() {
+    // (frame the zeros go before, whether they replace the frame before it)
+    for (case, (before, in_place)) in [(3, false), (2, false), (2, true)].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (refs, bytes) = brace_lengths(&dir).await;
+        let offsets = frame_offsets(&bytes);
+        let at = offsets[before];
+        let damaged = if in_place {
+            // The frame before is zeroed where it lies.
+            let mut d = bytes.clone();
+            d[offsets[before - 1]..at].fill(0);
+            d
+        } else {
+            [&bytes[..at], &[0u8; 8][..], &bytes[at..]].concat()
+        };
+        std::fs::write(live_seg(&ctx(&dir), "p", "t"), &damaged).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        for (i, r) in refs.iter().enumerate() {
+            let read = store.read(&r.context_ref()).await;
+            if in_place && i == before - 1 {
+                assert!(matches!(read, Err(ContextError::NotFound)), "case {case}");
+            } else {
+                assert_eq!(
+                    read.unwrap().data["text"],
+                    refs_text(i, &bytes),
+                    "case {case}"
+                );
+            }
+        }
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 5, "case {case}");
+        drop(store);
+        // And it stays usable across a reopen.
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        assert_eq!(
+            store.read(&next.context_ref()).await.unwrap().seq,
+            5,
+            "case {case}"
+        );
+    }
+}
+
+/// The text record `i` of [`brace_lengths`] was written with.
+fn refs_text(i: usize, bytes: &[u8]) -> String {
+    if i == 0 {
+        return "entry 0".into();
+    }
+    let first_len = frame_offsets(bytes)[1] - 16 - 8;
+    "x".repeat((0x7B + 256 - (first_len - 7) % 256) % 256)
+}
+
+/// A frame with a valid CRC whose body is JSON but not a record.
+fn not_a_record() -> Vec<u8> {
+    let body = br#"{"not":"a record"}"#;
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend(crc32fast::hash(body).to_le_bytes());
+    frame.extend(body);
+    frame
+}
+
+#[tokio::test]
+async fn a_valid_frame_that_is_not_a_record_is_quarantined_not_fatal() {
+    for (case, middle) in [true, false].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let bytes = std::fs::read(&seg).unwrap();
+        let at = if middle {
+            frame_offsets(&bytes)[1]
+        } else {
+            bytes.len()
+        };
+        let damaged = [&bytes[..at], &not_a_record()[..], &bytes[at..]].concat();
+        std::fs::write(&seg, &damaged).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        for (i, r) in refs.iter().enumerate() {
+            let rec = store.read(&r.context_ref()).await.unwrap();
+            assert_eq!(rec.data["text"], format!("entry {i}"), "case {case}");
+        }
+        assert_eq!(std::fs::read(&seg).unwrap(), bytes, "case {case}");
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), damaged, "case {case}");
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 4, "case {case}");
+    }
+}
+
+#[tokio::test]
+async fn a_tail_of_more_than_one_cut_frame_keeps_a_copy() {
+    // The last two or three records damaged, or plain garbage appended.
+    for (case, bad_last) in [2usize, 3, 0].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 5).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let offsets = frame_offsets(&bytes);
+        for at in &offsets[5 - bad_last..] {
+            bytes[at + 8 + 4] ^= 0x20;
+        }
+        if bad_last == 0 {
+            bytes.extend(std::iter::repeat_n(b'x', 1000));
+        }
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(copies.len(), 1, "case {case}");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes, "case {case}");
+        let kept = 5 - bad_last;
+        assert_eq!(
+            std::fs::metadata(&seg).unwrap().len() as usize,
+            offsets.get(kept).copied().unwrap_or(bytes.len() - 1000),
+            "case {case}"
+        );
+        for (i, r) in refs.iter().enumerate() {
+            let read = store.read(&r.context_ref()).await;
+            if i < kept {
+                assert_eq!(
+                    read.unwrap().data["text"],
+                    format!("entry {i}"),
+                    "case {case}"
+                );
+            } else {
+                assert!(matches!(read, Err(ContextError::NotFound)), "case {case}");
+            }
+        }
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 6, "case {case}");
+    }
 }

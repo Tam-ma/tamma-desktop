@@ -74,16 +74,20 @@ pub fn scan(bytes: &[u8]) -> Scan {
     }
 }
 
-/// The body length of a whole, valid frame at `pos`: its CRC matches, and its body starts as
-/// a JSON object, as every record does. The second rule matters: the CRC of nothing is 0, so
-/// without it any run of zero bytes, the usual leftover of a file extended but never written,
-/// would read as empty frames.
+/// The body length of a whole, valid frame at `pos`: its CRC matches, and its body is not empty
+/// and starts as a JSON object, as every record does. The CRC of nothing is 0, so without these
+/// rules any run of zero bytes, the usual leftover of a file extended but never written, would
+/// read as empty frames.
 fn frame_at(bytes: &[u8], pos: usize) -> Option<u32> {
     let head_end = pos + FRAME_HEAD as usize;
     if bytes.get(head_end) != Some(&b'{') {
         return None;
     }
     let len = u32_at(bytes, pos);
+    if len == 0 {
+        // The `{` above belongs to whatever follows, not to this frame.
+        return None;
+    }
     let end = head_end + len as usize;
     let whole = len as usize <= MAX_BODY && bytes.len() >= end;
     (whole && crc32fast::hash(&bytes[head_end..end]) == u32_at(bytes, pos + 4)).then_some(len)
@@ -96,7 +100,8 @@ fn next_frame(bytes: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The version a segment's header names, when it is newer than this build reads. Such a file
-/// was written by a newer Tamma and is never rewritten here.
+/// was written by a newer Tamma and is never rewritten here. A damaged version field looks the
+/// same: any flip in bytes 9-11, or in byte 8 other than its lowest bit, names a version above 1.
 pub fn newer_version(bytes: &[u8]) -> Option<u32> {
     (bytes.len() >= HEADER_LEN as usize && bytes[..8] == MAGIC[..])
         .then(|| u32_at(bytes, 8))
@@ -113,6 +118,18 @@ pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
         return bytes.len() < HEADER_LEN as usize && header().starts_with(bytes);
     }
     next_frame(bytes, at + 1).is_none()
+}
+
+/// Whether a torn tail can be cut without keeping a copy: zero fill (a file extended but never
+/// written), or one frame cut short, whose length fits and reaches the end of the file or past
+/// it. Anything else (several damaged frames, garbage) may hold record bytes, so it is copied
+/// to quarantine first.
+pub fn disposable_tail(tail: &[u8]) -> bool {
+    if tail.iter().all(|b| *b == 0) || tail.len() < FRAME_HEAD as usize {
+        return true;
+    }
+    let len = u32_at(tail, 0) as usize;
+    len <= MAX_BODY && tail.len() <= FRAME_HEAD as usize + len
 }
 
 /// Every whole frame of a damaged segment. Past a bad frame it searches for the next valid one.
@@ -317,6 +334,44 @@ mod tests {
         assert!(!torn_tail(&mid, scan(&mid).valid_end));
         let kept: Vec<u64> = salvage(&mid).iter().map(|f| f.offset).collect();
         assert_eq!(kept, vec![HEADER_LEN, at]);
+    }
+
+    #[test]
+    fn an_empty_frame_is_never_whole_whatever_follows_it() {
+        // Zero fill, then a frame whose length's low byte is `{`: the zeros read as a frame
+        // of length 0 and CRC 0 whose next byte is `{`.
+        let body = format!("{{\"t\":\"{}\"}}", "x".repeat(0x7B - 8));
+        assert_eq!(body.len() & 0xff, 0x7B);
+        let mut seg = segment(&RECORDS[..1]);
+        let zeros_at = seg.len() as u64;
+        seg.extend([0u8; 8]);
+        let at = seg.len() as u64;
+        seg.extend(encode(body.as_bytes()));
+        let s = scan(&seg);
+        assert_eq!(s.valid_end, zeros_at);
+        assert!(!torn_tail(&seg, s.valid_end));
+        let kept: Vec<u64> = salvage(&seg).iter().map(|f| f.offset).collect();
+        assert_eq!(kept, vec![HEADER_LEN, at]);
+    }
+
+    #[test]
+    fn only_zero_fill_or_one_cut_frame_is_disposable() {
+        let frame = encode(RECORDS[0]);
+        assert!(disposable_tail(&[0u8; 4096]));
+        assert!(disposable_tail(&frame[..5]));
+        assert!(disposable_tail(&frame[..frame.len() - 1]));
+        // Whole length, bad CRC: still one frame.
+        let mut bad = frame.clone();
+        bad[FRAME_HEAD as usize] ^= 1;
+        assert!(disposable_tail(&bad));
+        // Two frames' worth, or garbage whose length is out of range: keep a copy.
+        let two = [bad.clone(), bad].concat();
+        assert!(!disposable_tail(&two));
+        assert!(!disposable_tail(&[b'x'; 1000]));
+        let mut over = vec![0u8; 16];
+        over[..4].copy_from_slice(&((MAX_BODY as u32) + 1).to_le_bytes());
+        over[8] = 1;
+        assert!(!disposable_tail(&over));
     }
 
     #[test]

@@ -355,13 +355,15 @@ impl Project {
         refuse_newer(&bytes, seg)?;
         let scan = frame::scan(&bytes);
         let whole = scan.valid_end == bytes.len() as u64;
-        if !whole && !frame::torn_tail(&bytes, scan.valid_end) {
+        let all_records = scan.frames.iter().all(|f| is_record(&bytes, f));
+        if !all_records || (!whole && !frame::torn_tail(&bytes, scan.valid_end)) {
             // Damage in the middle, not a write that never finished: keep everything.
             return self.quarantine(dir, first, seg, &bytes);
         }
         if !whole {
-            if bytes.len() as u64 - scan.valid_end > FRAME_HEAD + MAX_BODY as u64 {
-                // More is cut than one frame can hold: keep a copy of what goes.
+            let tail = &bytes[scan.valid_end as usize..];
+            if scan.valid_end > 0 && !frame::disposable_tail(tail) {
+                // More than one cut frame or zero fill goes: keep a copy of it first.
                 self.keep_copy(dir, first, seg, &bytes)?;
             }
             let file = perms::private_options().write(true).open(seg)?;
@@ -414,7 +416,10 @@ impl Project {
     /// file is rebuilt from every frame that is still whole, so intact records stay readable.
     fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
         self.keep_copy(dir, first, seg, bytes)?;
-        let frames = frame::salvage(bytes);
+        let frames: Vec<frame::Frame> = frame::salvage(bytes)
+            .into_iter()
+            .filter(|f| is_record(bytes, f))
+            .collect();
         let mut rebuilt = frame::header().to_vec();
         for f in &frames {
             let start = f.offset as usize;
@@ -977,13 +982,20 @@ fn parse_live(name: &str) -> Option<u64> {
     name.strip_suffix(".seg")?.parse().ok()
 }
 
-/// `<first_seq>-<last_seq>.zst`.
+/// Whether a whole frame's body is a record. A frame with a valid CRC and a `{` body that is not
+/// one is damage, and goes to quarantine like any other.
+fn is_record(bytes: &[u8], f: &frame::Frame) -> bool {
+    frame::body_at(bytes, f.offset, f.len)
+        .is_ok_and(|body| serde_json::from_slice::<Record>(body).is_ok())
+}
+
 /// Refuses a segment a newer Tamma wrote: it is never rewritten, truncated or deleted here, so
-/// the project stays closed until that version opens it again.
+/// the project stays closed until that version opens it again. A damaged version field is
+/// refused the same way, since it cannot be told from a newer one.
 fn refuse_newer(bytes: &[u8], path: &Path) -> Result<()> {
     match frame::newer_version(bytes) {
         Some(v) => Err(ContextError::Unavailable(format!(
-            "{} is segment format v{v}, newer than this build reads (v{})",
+            "{} is segment format v{v}, newer than this build reads (v{}), or its header is damaged",
             path.display(),
             frame::VERSION
         ))),
@@ -991,6 +1003,7 @@ fn refuse_newer(bytes: &[u8], path: &Path) -> Result<()> {
     }
 }
 
+/// `<first_seq>-<last_seq>.zst`.
 fn parse_sealed(name: &str) -> Option<(u64, u64)> {
     let (first, last) = name.strip_suffix(".zst")?.split_once('-')?;
     Some((first.parse().ok()?, last.parse().ok()?))
