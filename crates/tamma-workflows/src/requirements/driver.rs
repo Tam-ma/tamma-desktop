@@ -1935,7 +1935,8 @@ impl Workflows {
             };
             let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
             if held {
-                let for_tamma = author.person && plan == Plan::Which;
+                // Only an asked question can be ambiguous, and only the person's message is asked about.
+                let for_tamma = plan == Plan::Which;
                 hold_message(tx, &row.run_id, message_id, text, author.person, for_tamma)?;
             }
             Ok(Some((row, plan, held)))
