@@ -58,6 +58,9 @@ export type DaemonOp =
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
+  // Whether the confirmed test command may run a local test server; only the person sets it.
+  | { op: "sandbox_local_server_get" }
+  | { op: "sandbox_local_server_set"; enabled: boolean }
   | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
   // One project's own Tamma chat model (outranks the global order for that project only).
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
@@ -85,6 +88,7 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  | { op: "workflow_timing"; workflow_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }

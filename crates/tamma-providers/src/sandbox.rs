@@ -29,6 +29,21 @@ use tamma_sandbox::{
 /// the verified OS sandbox.
 pub const EXEC_MARKER: &str = "tamma-sandbox-exec";
 
+/// `<launcher> tamma-sandbox-exec --forward-stderr <refused marker>`: copies stdin (a watched
+/// command's stderr) to stderr, and at its end records a refused listen. A process, not a thread,
+/// so a background child that outlives the command keeps its stderr after the launcher returns.
+#[cfg(unix)]
+const FORWARD_STDERR_FLAG: &str = "--forward-stderr";
+
+/// The stderr forwarder's exit code when it saw (and recorded) a refused listen.
+#[cfg(unix)]
+const FORWARD_SAW_REFUSAL: i32 = 10;
+
+/// How long the launcher waits, after its command ended, for the stderr forwarder to finish. A
+/// background child that still holds the command's stderr keeps the forwarder going after that.
+#[cfg(unix)]
+const FORWARD_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Environment variable Claude Code uses to wrap every spawned shell command.
 pub const CLAUDE_SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 
@@ -39,6 +54,34 @@ pub const CLAUDE_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
 /// launcher lets that exact control-plane bridge connect to `tammad`'s socket while confining
 /// every agent shell command.
 pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
+
+/// The variable Tamma puts in front of an approved run of the project's confirmed test command
+/// when the person allowed a local test server (`net.listen.local`) for the run. Its value is a
+/// one-use ticket the launcher redeems: that one command runs with the allowance.
+pub const LOCAL_SERVER_TICKET_ENV: &str = "TAMMA_LOCAL_SERVER_TICKET";
+
+/// How long a ticket stays good after Tamma wrote it (the command starts right after approval).
+#[cfg(unix)]
+const LOCAL_SERVER_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What the launcher tells the agent after a listen was refused in a turn where the person may
+/// allow a local test server. Agent-facing, plain English.
+pub const LOCAL_SERVER_REFUSED_NOTE: &str = "tamma: the sandbox refused to let this command open \
+a local server (listen or bind). That is why it failed. This run is not allowed to run a local \
+test server yet. Run the project's confirmed test command again, exactly as confirmed and from \
+the run folder: Tamma then asks the person once whether the test command may run a local test \
+server, and if they allow it, the test command runs with one for the rest of the run. If they \
+already said no, tests that need a server can't run in this run. Don't write a shim or another \
+workaround for this.";
+
+/// Per-turn files for the local test server (`net.listen.local`): where Tamma leaves one-use
+/// tickets for approved test commands, and the marker the launcher writes when the sandbox
+/// refused a listen. Both under the launchers folder, which confined commands can't reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServerFiles {
+    pub tickets_dir: PathBuf,
+    pub refused_marker: PathBuf,
+}
 
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
 #[cfg(unix)]
@@ -97,6 +140,11 @@ impl CommandSandbox {
     /// Which OS confinement backend passed the self-test.
     pub fn kind(&self) -> BackendKind {
         self.sandbox.kind()
+    }
+
+    /// What a local test server reaches under this backend.
+    pub fn local_server(&self) -> tamma_sandbox::LocalServerReach {
+        self.sandbox.local_server()
     }
 
     pub fn probe(&self) -> &Path {
@@ -187,15 +235,19 @@ impl CommandSandbox {
     /// Materializes a per-turn launcher script and JSON config under
     /// `<state_root>/sandbox/launchers/` (owner-only permissions, unreadable from inside the
     /// sandbox). Cleaned up automatically when the returned [`LauncherGuard`] drops.
+    ///
+    /// With `local_server`, the turn also gets [`LocalServerFiles`]: the confirmed test command
+    /// may then run with a local test server once the person allowed it for the run.
     pub fn prepare_launcher(
         &self,
         policy: &Policy,
         read_only: &[PathBuf],
         mcp_bypass: Option<McpBypass>,
+        local_server: bool,
     ) -> Result<LauncherGuard, Unavailable> {
         #[cfg(not(unix))]
         {
-            let _ = (policy, read_only, mcp_bypass);
+            let _ = (policy, read_only, mcp_bypass, local_server);
             Err(Unavailable::UnsupportedOs)
         }
         #[cfg(unix)]
@@ -228,6 +280,28 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&seen_marker);
                 return Err(e);
             }
+            let local_server = if local_server {
+                let files = LocalServerFiles {
+                    tickets_dir: launchers_dir.join(format!("{id}.tickets")),
+                    refused_marker: launchers_dir.join(format!("{id}.listen-refused")),
+                };
+                if let Err(e) = ensure_private_dir(&files.tickets_dir) {
+                    // Tamma's own launcher state, not an agent act: undo this setup.
+                    let _ = std::fs::remove_file(&failure_marker);
+                    let _ = std::fs::remove_file(&seen_marker);
+                    let _ = std::fs::remove_dir_all(&pgids_dir);
+                    return Err(e);
+                }
+                Some(files)
+            } else {
+                None
+            };
+            let drop_local_server = || {
+                if let Some(files) = &local_server {
+                    // Tamma's own sandbox ticket files, not an agent act.
+                    let _ = std::fs::remove_dir_all(&files.tickets_dir);
+                }
+            };
 
             let cfg = LauncherConfig {
                 probe: self.probe.clone(),
@@ -243,6 +317,7 @@ impl CommandSandbox {
                 seen_nonce: seen_nonce.clone(),
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
+                local_server: local_server.clone(),
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
@@ -250,6 +325,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                drop_local_server();
                 return Err(e);
             }
 
@@ -278,6 +354,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                drop_local_server();
                 return Err(e);
             }
             Ok(LauncherGuard {
@@ -290,6 +367,7 @@ impl CommandSandbox {
                 seen_nonce,
                 pgids_dir,
                 scratch: policy.scratch().to_path_buf(),
+                local_server,
             })
         }
     }
@@ -360,9 +438,15 @@ pub struct LauncherGuard {
     seen_nonce: String,
     pgids_dir: PathBuf,
     scratch: PathBuf,
+    local_server: Option<LocalServerFiles>,
 }
 
 impl LauncherGuard {
+    /// The turn's local test server files, when the turn may have one.
+    pub fn local_server(&self) -> Option<&LocalServerFiles> {
+        self.local_server.as_ref()
+    }
+
     pub fn script_path(&self) -> &Path {
         &self.script_path
     }
@@ -419,6 +503,11 @@ impl Drop for LauncherGuard {
         let _ = std::fs::remove_file(&self.failure_marker);
         let _ = std::fs::remove_file(&self.seen_marker);
         let _ = std::fs::remove_dir_all(&self.pgids_dir);
+        if let Some(files) = &self.local_server {
+            // Tamma's own sandbox ticket files and marker, not an agent act.
+            let _ = std::fs::remove_dir_all(&files.tickets_dir);
+            let _ = std::fs::remove_file(&files.refused_marker);
+        }
     }
 }
 
@@ -430,6 +519,9 @@ pub struct PreparedTurnSandbox {
     pub policy: Policy,
     pub read_only: Vec<PathBuf>,
     pub receipt: Confined,
+    /// The turn may run the confirmed test command with a local test server once the person
+    /// allows it: the setting is on and the backend shares this computer's loopback.
+    pub local_server: bool,
 }
 
 /// The first word of a value's debug form: an enum's variant name without its fields.
@@ -464,6 +556,14 @@ struct ControllerInner {
     seen_marker: Option<PathBuf>,
     seen_marker_id: Option<MarkerIdentity>,
     seen_nonce: Option<String>,
+    /// The armed turn's local test server files ([`TurnSandboxController::arm_local_server`]).
+    local_server: Option<LocalServerFiles>,
+    /// Tickets minted for approved requests, by request id, until the driver takes them: the
+    /// command to send back (with the ticket in front) and the ticket's file.
+    tickets: std::collections::HashMap<String, (String, PathBuf)>,
+    /// Tickets the driver put in an approved command, by request id, until the call's act event
+    /// asks whether the launcher spent it ([`TurnSandboxController::local_server_ticket_spent`]).
+    handed: std::collections::HashMap<String, PathBuf>,
 }
 
 /// Shared per-turn confinement state between `ProviderHub`, the running driver, and `LiveTurn`'s
@@ -501,6 +601,9 @@ impl TurnSandboxController {
         inner.seen_marker = None;
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
+        inner.local_server = None;
+        inner.tickets.clear();
+        inner.handed.clear();
     }
 
     /// Hands a verified turn policy to the driver about to run. Does **not** set
@@ -674,6 +777,87 @@ impl TurnSandboxController {
         self.wrapper_seen.store(true, Ordering::SeqCst);
     }
 
+    /// Lets the armed turn give the confirmed test command a local test server (`files` from
+    /// [`LauncherGuard::local_server`]). Cleared when the turn's sandbox guard drops.
+    pub fn arm_local_server(&self, files: LocalServerFiles) {
+        if self.active.load(Ordering::SeqCst) && !self.latched_failed.load(Ordering::SeqCst) {
+            self.lock().local_server = Some(files);
+        }
+    }
+
+    /// A verified, armed turn for tests of the approval side, which can't run a real wrapper.
+    #[cfg(test)]
+    pub(crate) fn arm_for_tests(&self, files: LocalServerFiles) {
+        self.active.store(true, Ordering::SeqCst);
+        self.wrapper_seen.store(true, Ordering::SeqCst);
+        self.lock().local_server = Some(files);
+    }
+
+    /// Whether this turn may give the confirmed test command a local test server: its sandbox
+    /// is verified and was prepared with [`LocalServerFiles`].
+    pub fn local_server_armed(&self) -> bool {
+        self.is_verified() && self.lock().local_server.is_some()
+    }
+
+    /// Whether the launcher saw the sandbox refuse a listen in this turn.
+    pub fn listen_refused_seen(&self) -> bool {
+        let marker = self
+            .lock()
+            .local_server
+            .as_ref()
+            .map(|f| f.refused_marker.clone());
+        // Tamma creates the launchers folder owner-only: no one else can put a marker there.
+        marker.is_some_and(|m| std::fs::symlink_metadata(&m).is_ok_and(|meta| meta.is_file()))
+    }
+
+    /// Writes a one-use ticket for `request_id`'s `command` (once; later calls keep the first).
+    /// `false` when the turn has no local test server files or the ticket could not be written.
+    pub fn mint_local_server_ticket(&self, request_id: &str, command: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.tickets.contains_key(request_id) {
+            return true;
+        }
+        let Some(dir) = inner.local_server.as_ref().map(|f| f.tickets_dir.clone()) else {
+            return false;
+        };
+        let Ok(nonce) = random_hex(16) else {
+            return false;
+        };
+        let path = dir.join(&nonce);
+        if write_ticket(&path, &command_digest(command)).is_err() {
+            return false;
+        }
+        inner.tickets.insert(
+            request_id.to_owned(),
+            (with_local_server_ticket(command, &nonce), path),
+        );
+        true
+    }
+
+    /// Takes `request_id`'s ticketed command, which the driver sends back in place of the
+    /// approved one: the same command with its ticket in front. When the request was not
+    /// allowed, the ticket is destroyed instead and `None` comes back.
+    pub fn take_local_server_ticket(&self, request_id: &str, allowed: bool) -> Option<String> {
+        let mut inner = self.lock();
+        let (ticketed, path) = inner.tickets.remove(request_id)?;
+        if allowed {
+            inner.handed.insert(request_id.to_owned(), path);
+            return Some(ticketed);
+        }
+        // Tamma's own sandbox ticket file, not an agent act: a refused request's ticket must
+        // never work.
+        let _ = std::fs::remove_file(path);
+        None
+    }
+
+    /// Whether the launcher spent the ticket handed out for `request_id` (its file is gone),
+    /// once: `None` when no ticket went out with that request. A spent ticket gave the command
+    /// the allowance only when it was the ticket's command, run from the run root. Reads only.
+    pub fn local_server_ticket_spent(&self, request_id: &str) -> Option<bool> {
+        let path = self.lock().handed.remove(request_id)?;
+        Some(std::fs::symlink_metadata(path).is_err())
+    }
+
     pub fn is_latched_failed(&self) -> bool {
         self.poll_failure_marker();
         self.latched_failed.load(Ordering::SeqCst)
@@ -706,6 +890,172 @@ impl Drop for ActiveSandboxGuard {
         inner.seen_marker = None;
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
+        inner.local_server = None;
+        inner.tickets.clear();
+        inner.handed.clear();
+    }
+}
+
+/// The command an approved request runs with when it carries a local test server ticket:
+/// the ticket in front of the confirmed test command, which is otherwise unchanged.
+pub fn with_local_server_ticket(command: &str, ticket: &str) -> String {
+    format!("{LOCAL_SERVER_TICKET_ENV}={ticket} {command}")
+}
+
+/// What a ticket holds: the SHA-256 (hex) of the one command it was minted for.
+fn command_digest(command: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(command.as_bytes()))
+}
+
+/// Creates an owner-only ticket file holding `digest`; never replaces one.
+fn write_ticket(path: &Path, digest: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // Tamma's own sandbox ticket file, not an agent act: the act is the approved call
+    // (`ACT.TOOL.*`, then `ACT.SANDBOX.LOOSENED`).
+    opts.open(path)?.write_all(digest.as_bytes())
+}
+
+/// The text of the first `eval '…'` in a command line, up to its first `'`. Claude Code runs the
+/// approved command as `eval '<command>'` and writes each `'` in it as `'"'"'`, so the agent's
+/// own text can never hold a raw `eval '`: the first one is Claude Code's. A confirmed test
+/// command has no quote ([`crate::approvals::ReadPolicy::confirmed_test_command`]), so a command
+/// cut short at an embedded one simply fails its ticket's digest.
+#[cfg(unix)]
+fn evaluated(line: &str) -> Option<&str> {
+    const OPEN: &str = "eval '";
+    let rest = &line[line.find(OPEN)? + OPEN.len()..];
+    rest.split('\'').next()
+}
+
+/// The ticket a command carries and the command it carries it for: Claude Code's evaluated
+/// text must be exactly `TAMMA_LOCAL_SERVER_TICKET=<32 hex> <command>`.
+#[cfg(unix)]
+fn ticket_in(cmd_args: &[OsString]) -> Option<(String, String)> {
+    let prefix = format!("{LOCAL_SERVER_TICKET_ENV}=");
+    cmd_args.iter().find_map(|arg| {
+        let text = evaluated(arg.to_str()?)?;
+        let (hex, command) = text.strip_prefix(&prefix)?.split_at_checked(32)?;
+        let command = command.strip_prefix(' ')?;
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            .then(|| (hex.to_owned(), command.to_owned()))
+    })
+}
+
+/// Redeems the command's ticket: `true` once, for a fresh ticket Tamma wrote in this turn's
+/// tickets folder for exactly this command. The file is claimed and removed whatever it holds,
+/// so a ticket never works twice.
+#[cfg(unix)]
+fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
+    static CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some((nonce, command)) = ticket_in(cmd_args) else {
+        return false;
+    };
+    // Claiming is renaming the ticket to a name only this launcher uses: of two commands with
+    // the same ticket, one rename wins. Not removing it: APFS lets two `unlink`s of one file
+    // both succeed. Every check below reads the claimed file, which no one else can reach.
+    // Tamma's own sandbox ticket file, not an agent act.
+    let claimed = files.tickets_dir.join(format!(
+        "{nonce}.{}.{}.spent",
+        std::process::id(),
+        CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::rename(files.tickets_dir.join(nonce), &claimed).is_err() {
+        return false;
+    }
+    // No owner check: Tamma creates the tickets folder owner-only, inside the owner-only
+    // launchers folder, so only this user (or root, whom no check stops) can put a file there.
+    let fresh = std::fs::symlink_metadata(&claimed).is_ok_and(|m| {
+        m.is_file()
+            && m.modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age <= LOCAL_SERVER_TICKET_TTL)
+    });
+    let for_this_command = fresh
+        && std::fs::read(&claimed).is_ok_and(|held| held == command_digest(&command).as_bytes());
+    // Tamma's own sandbox ticket file, not an agent act: the spent ticket, gone with the
+    // turn's tickets folder if this fails.
+    let _ = std::fs::remove_file(&claimed);
+    for_this_command
+}
+
+/// The stderr forwarder ([`FORWARD_STDERR_FLAG`]): stdin to stderr unchanged; at the end, a
+/// refused listen seen in it is recorded for Tamma (`refused_marker`) and told to the agent.
+#[cfg(unix)]
+fn forward_stderr(refused_marker: &Path) -> i32 {
+    use std::io::{Read, Write};
+    let mut refusal = ListenRefusal::default();
+    let mut input = std::io::stdin().lock();
+    let mut sink = std::io::stderr().lock();
+    let mut buf = [0u8; 4096];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                refusal.feed(&buf[..n]);
+                let _ = sink.write_all(&buf[..n]);
+                let _ = sink.flush();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !refusal.finish() {
+        return 0;
+    }
+    // Tamma asks the person on the next run of the confirmed test command.
+    let _ = write_private_file_atomic(refused_marker, b"1", 0o600);
+    let _ = writeln!(sink, "{LOCAL_SERVER_REFUSED_NOTE}");
+    FORWARD_SAW_REFUSAL
+}
+
+/// Spots a listen or bind the sandbox refused, in a command's output, one line at a time.
+/// Node: `listen EPERM: operation not permitted`; Go: `bind: operation not permitted`;
+/// Python: a `PermissionError: [Errno 1] Operation not permitted` with no path after it.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct ListenRefusal {
+    line: Vec<u8>,
+    seen: bool,
+}
+
+#[cfg(unix)]
+impl ListenRefusal {
+    const MAX_LINE: usize = 4096;
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.end_line();
+            } else if self.line.len() < Self::MAX_LINE {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.trim_end_matches('\r');
+        self.seen |= line.contains("listen EPERM")
+            || line.contains("bind EPERM")
+            || line.contains("bind: operation not permitted")
+            || line.contains("listen: operation not permitted")
+            || line.ends_with("[Errno 1] Operation not permitted");
+        self.line.clear();
+    }
+
+    fn finish(mut self) -> bool {
+        self.end_line();
+        self.seen
     }
 }
 
@@ -877,6 +1227,8 @@ struct LauncherConfig {
     pgids_dir: PathBuf,
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
+    #[serde(default)]
+    local_server: Option<LocalServerFiles>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -900,6 +1252,12 @@ pub fn exec_main() -> i32 {
 
 /// Testable entry point taking `argv[1..]`.
 pub fn exec_main_with(args: &[OsString]) -> i32 {
+    #[cfg(unix)]
+    if let [marker, flag, refused_marker] = args {
+        if marker == EXEC_MARKER && flag == FORWARD_STDERR_FLAG {
+            return forward_stderr(Path::new(refused_marker));
+        }
+    }
     let parsed = match parse_exec_args(args) {
         Ok(p) => p,
         Err((maybe_marker, maybe_id)) => {
@@ -1223,7 +1581,23 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         for ro in &cfg.read_only {
             builder = builder.read_only(ro);
         }
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .ok_or(Unavailable::ProgramRejected)?;
+        // A ticket counts only from the run folder itself, where the confirmed test command
+        // was approved (in a subfolder it could run a `package.json` the agent wrote there).
+        let granted = cfg
+            .local_server
+            .as_ref()
+            .is_some_and(|files| redeem_ticket(files, cmd_args))
+            && std::fs::canonicalize(&cfg.run_root).is_ok_and(|root| root == cwd);
+        if granted {
+            builder = builder.local_test_server();
+        }
         let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        // Only a turn that could get the allowance watches for a refused listen.
+        let watch = (!granted).then_some(cfg.local_server.as_ref()).flatten();
 
         let (program, args): (PathBuf, Vec<OsString>) = if cmd_args.len() == 1 {
             (
@@ -1242,10 +1616,6 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             (PathBuf::from("/bin/sh"), argv)
         };
 
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .ok_or(Unavailable::ProgramRejected)?;
         if !(cwd.starts_with(policy.run_root()) || cwd.starts_with(policy.scratch())) {
             return Err(Unavailable::ProgramRejected);
         }
@@ -1253,7 +1623,19 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
         cmd.stdin(Stdio::inherit());
-        cmd.stderr(Stdio::inherit());
+        // A watched command's stderr goes through the forwarder (spawned below, in this
+        // launcher's process group); otherwise it is the launcher's own.
+        let forward = match watch {
+            Some(files) => {
+                let (reader, writer) = std::io::pipe().map_err(|_| Unavailable::SpawnFailed)?;
+                cmd.stderr(writer.into());
+                Some((reader, files))
+            }
+            None => {
+                cmd.stderr(Stdio::inherit());
+                None
+            }
+        };
 
         if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
             let clean = tamma_core::tool_path::sanitize(&raw_path);
@@ -1285,6 +1667,23 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid)?;
         cmd.inherit_process_group(true);
 
+        let forwarder = match forward {
+            Some((reader, files)) => Some(
+                // Tamma's own stderr forwarder: the command it forwards for is the agent's act.
+                tamma_core::process::Cmd::new(&cfg.probe)
+                    .arg(EXEC_MARKER)
+                    .arg(FORWARD_STDERR_FLAG)
+                    .arg(&files.refused_marker)
+                    .stdin(reader)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .map_err(|_| Unavailable::SpawnFailed)?,
+            ),
+            None => None,
+        };
+        // The pipe's write end went into `cmd`, which spawning consumes: once the command and
+        // anything it left running close their stderr, the forwarder sees its end.
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
@@ -1297,12 +1696,16 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             let _ = verified.child().wait();
             return Err(e);
         }
+        let mut stdout_refusal = ListenRefusal::default();
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
         loop {
             match verified.stdout().read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if watch.is_some() {
+                        stdout_refusal.feed(&buf[..n]);
+                    }
                     let _ = out.write_all(&buf[..n]);
                     let _ = out.flush();
                 }
@@ -1315,6 +1718,27 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed)?;
+        // A short wait for the forwarder; never for a background child that outlives the
+        // command and still holds its stderr.
+        let forwarder_saw = forwarder.and_then(|mut f| {
+            let until = std::time::Instant::now() + FORWARD_DRAIN;
+            loop {
+                match f.try_wait() {
+                    Ok(Some(status)) => return Some(status.code() == Some(FORWARD_SAW_REFUSAL)),
+                    Ok(None) if std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    _ => return None,
+                }
+            }
+        });
+        if let Some(files) = watch {
+            if stdout_refusal.finish() && forwarder_saw != Some(true) {
+                // Tamma asks the person on the next run of the confirmed test command.
+                let _ = write_private_file_atomic(&files.refused_marker, b"1", 0o600);
+                eprintln!("{LOCAL_SERVER_REFUSED_NOTE}");
+            }
+        }
         Ok(match status.code() {
             Some(c) => c,
             None => status.signal().map_or(1, |sig| 128 + sig),

@@ -197,6 +197,9 @@ export interface PendingApproval {
   checkChanges?: CheckChange[];
   /** The request asks to run its command without the sandbox (`shell.run.unsandboxed`). */
   sandboxOff?: true;
+  /** The confirmed test command asks to run a local test server (`net.listen.local`); the
+   * answer holds for the rest of the run. */
+  localServer?: true;
   turnId: string;
   requestId: string;
   toolName: string;
@@ -360,7 +363,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       // turning the sandbox off as an ordinary command.
       const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
       const routing = approvalRouting(p["routing"]);
-      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const localServer = !sandboxOff && p["local_server"] === true;
+      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }
