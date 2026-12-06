@@ -7,3 +7,5 @@ b2e6ab715b905b08b0a6177399078c3a8c4eb8ec:crates/tamma-store/tests/secret_guard.r
 ef06128f2b0e8c0bc4154f5c9e2bd5af8c5d3eda:crates/tamma-decide/tests/command_map_entries.rs:generic-api-key:491
 # Fake key thumbprint (not a real key) in the account-state test of #269's branch commit.
 2de7f442a520e0a35fae298357e0c686e74437cb:apps/desktop/src/lib/components/__tests__/account-state.test.ts:generic-api-key:52
+# Fake token fixture (not a real key) in #524's lookup log test (branch commit); replaced with a runtime-built value in a later commit. Listed on main because gitleaks scans every fetched branch.
+db1f303fb46236891977ebbb1559ab0e28e5d873:crates/tamma-providers/src/hub/tool_lookup_tests.rs:github-pat:266
