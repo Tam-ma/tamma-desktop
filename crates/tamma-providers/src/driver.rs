@@ -1425,7 +1425,7 @@ fn tool_target(input: &serde_json::Value) -> String {
         .iter()
         .map(|(key, value)| {
             let name = shown(key, TOOL_VALUE_MAX);
-            if tamma_core::redact::is_sensitive_key(key) {
+            if crate::record_text::is_secret_name(key) {
                 return format!("{name}: {HIDDEN}");
             }
             let value = match value {
@@ -1765,7 +1765,8 @@ mod streaming_tests {
         start(
             "4",
             "mcp__linear__save_issue",
-            serde_json::json!({"title": "Fix it", "labels": ["a", "b"], "api_key": "x", "n": 3}),
+            serde_json::json!({"title": "Fix it", "labels": ["a", "b"], "api_key": "x", "n": 3,
+                               "session": "s", "username": "u"}),
         );
         done("1", "\n  test result: ok\nmore", false);
         done("2", "fatal: not a repo", true);
@@ -1794,7 +1795,8 @@ mod streaming_tests {
                 // value is hidden.
                 (
                     "mcp__linear__save_issue",
-                    "api_key: <hidden>, labels: [2 item(s)], n: 3, title: \"Fix it\"",
+                    "api_key: <hidden>, labels: [2 item(s)], n: 3, session: <hidden>, \
+                     title: \"Fix it\", username: <hidden>",
                     None
                 ),
             ]

@@ -12,7 +12,10 @@
 //!   `--user x`, `--header x`), attached or not;
 //! - the value of `-u`, `-p`, `-H` and `-a` (curl's user, a database password, a header,
 //!   redis' password), attached (`-pPW`) or not (`-u user:pw`). Other programs give those
-//!   letters other meanings; their value is hidden all the same.
+//!   letters other meanings; their value is hidden all the same;
+//! - a heredoc's body (only its line count is kept) and a here-string's word (`<<< x`);
+//! - what is piped into an option that reads a credential from stdin
+//!   (`echo x | docker login --password-stdin`).
 
 use std::sync::OnceLock;
 
@@ -49,6 +52,45 @@ fn assignment() -> &'static Regex {
 fn secret_long(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SECRET_WORDS.iter().any(|w| name.contains(w))
+}
+
+/// Whether a field named `name` may hold a credential: the shared sensitive-key rule, or any
+/// of [`SECRET_WORDS`] (`auth`, `key`, `session`, `user`, …).
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    tamma_core::redact::is_sensitive_key(name) || secret_long(name)
+}
+
+/// The delimiter of a heredoc a line opens (`<<EOF`, `<<-EOF`, `<< 'EOF'`), not a here-string.
+fn heredoc_delimiter(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#)
+            .expect("constant regex compiles")
+    })
+    .captures(line)
+    .map(|c| c[1].to_owned())
+}
+
+/// Hides what a pipeline feeds an option that reads a credential from stdin
+/// (`--password-stdin`): every word of the commands before the last `|` ahead of it, past the
+/// first program's name.
+fn hide_piped_secret(words: &mut [String]) {
+    let Some(flag) = words
+        .iter()
+        .position(|w| w.starts_with("--") && w.ends_with("stdin") && secret_long(w))
+    else {
+        return;
+    };
+    let Some(pipe) = words[..flag].iter().rposition(|w| w == "|") else {
+        return;
+    };
+    let start = words[..pipe]
+        .iter()
+        .rposition(|w| matches!(w.as_str(), ";" | "&&" | "||"))
+        .map_or(0, |i| i + 1);
+    for w in &mut words[(start + 1).min(pipe)..pipe] {
+        *w = HIDDEN.to_owned();
+    }
 }
 
 /// A line's words: split on spaces and tabs outside quotes, a quoted part staying in its word
@@ -88,14 +130,27 @@ fn words(line: &str) -> Vec<String> {
 /// with one space; line breaks are kept.
 fn scrub_command_line(text: &str) -> String {
     let text = url_userinfo().replace_all(text, format!("${{1}}{HIDDEN}@"));
+    let all: Vec<&str> = text.split('\n').collect();
     let mut lines = Vec::new();
-    for line in text.split('\n') {
+    let mut at = 0;
+    while at < all.len() {
+        let line = all[at];
+        at += 1;
         let mut hide_next = false;
         let mut words_out = Vec::new();
         for word in words(line) {
             let word = word.as_str();
             if std::mem::take(&mut hide_next) {
                 words_out.push(HIDDEN.to_owned());
+                continue;
+            }
+            if word == "<<<" {
+                hide_next = true;
+                words_out.push(word.to_owned());
+                continue;
+            }
+            if word.starts_with("<<<") {
+                words_out.push(format!("<<<{HIDDEN}"));
                 continue;
             }
             if let Some(long) = word.strip_prefix("--") {
@@ -105,7 +160,8 @@ fn scrub_command_line(text: &str) -> String {
                     }
                     Some(_) => words_out.push(word.to_owned()),
                     None => {
-                        hide_next = secret_long(long);
+                        // `--password-stdin` takes no value: what it reads comes down the pipe.
+                        hide_next = secret_long(long) && !long.ends_with("stdin");
                         words_out.push(word.to_owned());
                     }
                 }
@@ -129,7 +185,21 @@ fn scrub_command_line(text: &str) -> String {
                     .into_owned(),
             );
         }
+        hide_piped_secret(&mut words_out);
         lines.push(words_out.join(" "));
+        // A heredoc's body is content the command was given: only its size is kept.
+        if let Some(delim) = heredoc_delimiter(line) {
+            let body = all[at..]
+                .iter()
+                .position(|l| l.trim() == delim)
+                .unwrap_or(all.len() - at);
+            lines.push(format!("<heredoc: {body} line(s) hidden>"));
+            at += body;
+            if at < all.len() {
+                lines.push(delim);
+                at += 1;
+            }
+        }
     }
     lines.join("\n")
 }
@@ -212,6 +282,18 @@ mod tests {
             (
                 format!("redis-cli -a \"{fake} x\" ping"),
                 "redis-cli -a <hidden> ping",
+            ),
+            (
+                format!("cat > .env <<'EOF'\nDB={fake}\nmore {fake}\nEOF\ncargo test"),
+                "cat > .env <<'EOF' ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF ⏎ cargo test",
+            ),
+            (
+                format!("mysql app <<< \"{fake}\""),
+                "mysql app <<< <hidden>",
+            ),
+            (
+                format!("echo {fake} | docker login --password-stdin -u bot"),
+                "echo <hidden> | docker login --password-stdin -u <hidden>",
             ),
         ];
         for (i, (command, want)) in cases.iter().enumerate() {
