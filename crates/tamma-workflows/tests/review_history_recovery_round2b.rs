@@ -396,7 +396,7 @@ fn restored_diff_reviews_keep_the_saved_author_and_fail_when_their_checkout_or_r
             .unwrap();
         let output = json!({"implement":{"subject":{"kind":"diff","id":"invoice-diff","revision":head},"head":head,"base_oid":head,
             "worktree_id":if case=="lost-checkout"{"previous-checkout"}else{&checkout.worktree_id},"review_round":round,
-            "green":{"devrun_id":"saved-invoice-author"},"devrun_authors":[{"provider_instance_id":"invoice-editor","model":"ledger"}]}});
+            "green":{"devrun_id":"saved-invoice-author"},"devrun_authors":[{"provider_instance_id":"invoice-editor","model_resolved":"ledger"}]}});
         let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
         db.execute("INSERT INTO dev_runs(run_id,kind,workflow_id,engine,project_id,thread_id,wire_thread_id,origin,status,phase,stage,waiting_for,started_at_ms,updated_at_ms)
             VALUES('saved-invoice-author','coding','desktop-coding','local','shop','billing','wire','issue','completed','done','verify','none',0,0)",[]).unwrap();
@@ -417,7 +417,7 @@ fn restored_diff_reviews_keep_the_saved_author_and_fail_when_their_checkout_or_r
         for _ in 0..3 {
             h.chat.push(ChatReply {
                 output_tokens: 1,
-                model: None,
+                models: Default::default(),
                 text: json!({"decision":"revise","reason":"Include invoice tax."}).to_string(),
                 tool_calls: vec![],
                 provider_instance_id: None,

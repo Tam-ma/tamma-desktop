@@ -1,6 +1,7 @@
 //! Every completed turn appends one `COST.TURN.RECORDED` record: Tamma's own turns included,
-//! with the model that actually ran, unknown counts kept as "not reported", and the price-table
-//! version and unit prices stored with the cost.
+//! priced by the reported model (else the resolved one, its source saying which), unknown
+//! counts kept as "not reported", and the price-table version and unit prices stored with the
+//! cost.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -46,6 +47,8 @@ struct Fixture {
     hub: Arc<ProviderHub>,
     factory: Arc<ScriptedFactory>,
     events: Arc<Mutex<Vec<ProviderEvent>>>,
+    /// The last [`Fixture::finish`] turn's result.
+    last_result: Mutex<Option<Value>>,
 }
 
 impl Fixture {
@@ -81,6 +84,7 @@ impl Fixture {
             hub,
             factory,
             events,
+            last_result: Mutex::default(),
         }
     }
 
@@ -492,6 +496,7 @@ impl Fixture {
         }
         let r = self.hub.run_turn(spec(turn)).unwrap();
         assert_eq!(r["status"], "completed", "{r}");
+        *self.last_result.lock().unwrap() = Some(r);
         let finish = self
             .events
             .lock()
@@ -506,14 +511,22 @@ impl Fixture {
 }
 
 /// `actualModel` is present only when the tool reported the model, and is then exactly that.
+/// Otherwise the record's model is the resolved one (absent for a placeholder).
 fn assert_actual_only_when_reported(rec: &TurnUsageRecord, finish: &Value, source: &str) {
     assert_eq!(json_source(rec), source, "{finish}");
     assert_eq!(finish["modelSource"], source, "{finish}");
-    assert_eq!(finish["resolvedModel"], rec.model.as_str(), "{finish}");
-    if source == "reported" {
-        assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}");
-    } else {
-        assert!(finish.get("actualModel").is_none(), "{finish}");
+    match source {
+        "reported" => assert_eq!(finish["actualModel"], rec.model.as_str(), "{finish}"),
+        "unresolved" => {
+            assert!(finish.get("actualModel").is_none(), "{finish}");
+            assert!(finish.get("resolvedModel").is_none(), "{finish}");
+            assert_eq!(finish["resolvedModelSource"], "unresolved", "{finish}");
+        }
+        _ => {
+            assert!(finish.get("actualModel").is_none(), "{finish}");
+            assert_eq!(finish["resolvedModel"], rec.model.as_str(), "{finish}");
+            assert_eq!(finish["resolvedModelSource"], source, "{finish}");
+        }
     }
 }
 
@@ -524,6 +537,38 @@ fn finish_actual_model_is_the_reported_model() {
     assert_actual_only_when_reported(&rec, &finish, "reported");
     assert_eq!(finish["actualModel"], "claude-opus-4-1");
     assert_eq!(finish["model"], "claude-haiku-4-5");
+}
+
+/// The tool reports a different model than Tamma asked it for: each stored field holds its
+/// own kind, and the result the workflows read does too.
+#[test]
+fn a_reported_model_other_than_the_resolved_one_keeps_each_kind_apart() {
+    let fx = Fixture::new();
+    let (rec, finish) = fx.finish(Some("claude-haiku-4-5"), Some("claude-opus-4-1"));
+    assert_eq!(finish["model"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["requestedModel"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["resolvedModel"], "claude-haiku-4-5", "{finish}");
+    assert_eq!(finish["resolvedModelSource"], "selected", "{finish}");
+    assert_eq!(finish["actualModel"], "claude-opus-4-1", "{finish}");
+    assert_eq!(finish["modelSource"], "reported", "{finish}");
+    // The usage record is priced on the model that ran.
+    assert_eq!(rec.model, "claude-opus-4-1");
+    let result = fx.last_result.lock().unwrap().clone().unwrap();
+    assert_eq!(result["model_requested"], "claude-haiku-4-5", "{result}");
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
+    assert_eq!(result["model_reported"], "claude-opus-4-1", "{result}");
+    assert!(result.get("model_used").is_none(), "{result}");
+}
+
+/// Nothing reported: the result the workflows read has no reported model, never the resolved
+/// one in its place.
+#[test]
+fn an_unreported_turn_result_has_no_reported_model() {
+    let fx = Fixture::new();
+    let _ = fx.finish(Some("claude-haiku-4-5"), None);
+    let result = fx.last_result.lock().unwrap().clone().unwrap();
+    assert_eq!(result["model_resolved"], "claude-haiku-4-5", "{result}");
+    assert!(result["model_reported"].is_null(), "{result}");
 }
 
 #[test]
