@@ -251,3 +251,34 @@ async fn rows_past_a_truncation_give_back_their_blob_refs() {
     assert_eq!(count(&conn, "SELECT refs FROM blobs"), 1);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM record_blobs"), 1);
 }
+
+#[tokio::test]
+async fn a_frame_with_a_malformed_blob_reference_reindexes_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 1).await;
+    }
+    // A segment the writer never made (a tampered disk): its stubs name no real blob, one of
+    // them too short to cut a folder name from.
+    let body = serde_json::to_vec(&json!({
+        "v": 1, "seq": 1, "at_ms": 1, "kind": "turn_output", "project_id": "p",
+        "thread_key": "t:forged",
+        "data": { "text": { "$blob": "sha256:" }, "result": { "$blob": "sha256:../x" } },
+    }))
+    .unwrap();
+    let mut seg = b"TCTXSEG1".to_vec();
+    seg.extend_from_slice(&1u32.to_le_bytes());
+    seg.extend_from_slice(&0u32.to_le_bytes());
+    seg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    seg.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+    seg.extend_from_slice(&body);
+    let live = thread_path(&ctx(&dir), "p", "live", "forged");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("00000000000000000001.seg"), seg).unwrap();
+
+    let _store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let conn = index(&ctx(&dir), "p");
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM records"), 2);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM blobs"), 0);
+}

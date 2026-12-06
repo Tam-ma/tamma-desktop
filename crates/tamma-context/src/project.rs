@@ -83,13 +83,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// `<hex>` of a `sha256:<hex>` reference, when it is exactly 64 hex characters: the only
+/// shape that is ever used as a path.
+fn blob_hash(hash_ref: &str) -> Option<&str> {
+    hash_ref
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether a value has the shape of a blob stub. One the writer did not make is forged.
+fn is_stub(value: &Value) -> bool {
+    value.get("$blob").is_some()
+}
+
 /// The blobs a record's `data` references: hash to original length.
 fn blob_refs(data: &Value) -> BTreeMap<String, u64> {
     BLOB_FIELDS
         .iter()
         .filter_map(|k| {
             let stub = data.get(*k)?;
-            let hash = stub.get("$blob")?.as_str()?.strip_prefix("sha256:")?;
+            let hash = blob_hash(stub.get("$blob")?.as_str()?)?;
             Some((hash.to_owned(), stub["bytes"].as_u64().unwrap_or(0)))
         })
         .collect()
@@ -524,7 +537,9 @@ impl Project {
                 Value::String(s) => (Cow::Borrowed(s.as_str()), false),
                 other => (Cow::Owned(other.to_string()), true),
             };
-            if text.len() < BLOB_MIN {
+            // A producer's own `{"$blob": …}` would pass for a reference: store it as a blob
+            // too, so every stub in a record is one the writer made.
+            if text.len() < BLOB_MIN && !is_stub(value) {
                 continue;
             }
             let (hash, stub) = self.put_blob(&text, json, &mut batch.new_blobs)?;
@@ -802,9 +817,7 @@ impl Project {
 
     /// A blob's bytes by `sha256:<hex>`, checked against the hash. Never wrong bytes.
     pub(crate) fn blob(&self, hash_ref: &str) -> Result<Vec<u8>> {
-        let hash = hash_ref
-            .strip_prefix("sha256:")
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        let hash = blob_hash(hash_ref)
             .ok_or_else(|| ContextError::Invalid(format!("`{hash_ref}` is not a blob hash")))?;
         let path = self.blob_dir(hash).join(format!("{hash}.zst"));
         let stored = match std::fs::read(&path) {

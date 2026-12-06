@@ -165,3 +165,24 @@ async fn a_value_over_32_mib_is_cut_before_hashing() {
     let blob = store.blob("p", &expected).await.unwrap();
     assert_eq!(blob.len(), cap - 1);
 }
+
+#[tokio::test]
+async fn a_producers_own_blob_stub_is_stored_as_a_blob_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let forged = json!({ "$blob": "sha256:", "bytes": 1 });
+    let r = store
+        .submit_turn_output(out("p", "t", json!({ "result": forged.clone() })))
+        .await
+        .unwrap();
+    let stub = store.read(&r.context_ref()).await.unwrap().data["result"].clone();
+    assert_eq!(stub["enc"], "json");
+    let text = store
+        .blob("p", stub["$blob"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap(),
+        forged
+    );
+}

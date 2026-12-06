@@ -97,8 +97,9 @@ impl Receipt {
     }
 }
 
-/// Scrubs one string: worktree paths made relative, then the credential shapes, personal
-/// details (home folders, contacts) and control or BiDi characters.
+/// Scrubs one string: worktree paths made relative, control and BiDi characters dropped, then
+/// the credential shapes and personal details (home folders, contacts). Stripping comes first
+/// so a token split by an invisible character cannot pass redaction and be rejoined after it.
 fn scrub(text: &str, worktree: Option<&str>) -> String {
     let relative = match worktree {
         Some(root) => text
@@ -106,7 +107,7 @@ fn scrub(text: &str, worktree: Option<&str>) -> String {
             .replace(&format!("{root}\\"), ""),
         None => text.to_owned(),
     };
-    strip_control_and_bidi(&redact_personal(&redact(&relative)))
+    redact_personal(&redact(&strip_control_and_bidi(&relative))).into_owned()
 }
 
 fn sensitive(key: &str) -> bool {
@@ -166,6 +167,18 @@ mod tests {
         assert!(!out.contains(&token), "{out}");
         assert!(!out.contains("plain-value"), "{out}");
         assert!(out.contains(REDACTED));
+    }
+
+    #[test]
+    fn a_token_split_by_an_invisible_character_is_still_redacted() {
+        let body = "Z9y8X7w6".repeat(5);
+        for split in ['\u{200E}', '\u{7}', '\u{202E}'] {
+            let joined = ["gh", "p_", &body].concat();
+            let hidden = format!("gh{split}p_{body}");
+            let out = redact_value(json!({ "text": hidden }), None).to_string();
+            assert!(!out.contains(&joined), "{out}");
+            assert!(out.contains(REDACTED), "{out}");
+        }
     }
 
     #[test]
