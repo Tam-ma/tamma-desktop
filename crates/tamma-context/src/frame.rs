@@ -120,12 +120,16 @@ pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
     next_frame(bytes, at + 1).is_none()
 }
 
-/// Whether a torn tail can be cut without keeping a copy: zero fill (a file extended but never
-/// written), or one frame cut short, whose length fits and reaches past the end of the file.
-/// Anything else (a whole frame that fails its CRC, several damaged frames, garbage) may hold
-/// record bytes, so it is copied to quarantine first.
-pub fn disposable_tail(tail: &[u8]) -> bool {
-    if tail.iter().all(|b| *b == 0) || tail.len() < FRAME_HEAD as usize {
+/// Whether a tail is zero fill: a file extended but never written. It holds no record bytes.
+pub fn zero_fill(tail: &[u8]) -> bool {
+    tail.iter().all(|b| *b == 0)
+}
+
+/// Whether a tail is shaped like one frame cut short: a frame head cut short, or a length that
+/// fits and reaches past the end of the file. A damaged length can take this shape too, so it
+/// only says what a torn write looks like, not that the tail is one.
+pub fn one_cut_frame(tail: &[u8]) -> bool {
+    if tail.len() < FRAME_HEAD as usize {
         return true;
     }
     let len = u32_at(tail, 0) as usize;
@@ -355,23 +359,24 @@ mod tests {
     }
 
     #[test]
-    fn only_zero_fill_or_one_cut_frame_is_disposable() {
+    fn tails_are_told_apart_by_shape() {
         let frame = encode(RECORDS[0]);
-        assert!(disposable_tail(&[0u8; 4096]));
-        assert!(disposable_tail(&frame[..5]));
-        assert!(disposable_tail(&frame[..frame.len() - 1]));
-        // Whole length, bad CRC: the bytes of an acknowledged record, damaged. Keep a copy.
+        assert!(zero_fill(&[0u8; 4096]));
+        assert!(!zero_fill(&frame[..5]));
+        assert!(one_cut_frame(&frame[..5]));
+        assert!(one_cut_frame(&frame[..frame.len() - 1]));
+        // Whole length, bad CRC: not a cut frame.
         let mut bad = frame.clone();
         bad[FRAME_HEAD as usize] ^= 1;
-        assert!(!disposable_tail(&bad));
-        // Two frames' worth, or garbage whose length is out of range: keep a copy.
+        assert!(!one_cut_frame(&bad));
+        // Two frames' worth, or garbage whose length is out of range.
         let two = [bad.clone(), bad].concat();
-        assert!(!disposable_tail(&two));
-        assert!(!disposable_tail(&[b'x'; 1000]));
+        assert!(!one_cut_frame(&two));
+        assert!(!one_cut_frame(&[b'x'; 1000]));
         let mut over = vec![0u8; 16];
         over[..4].copy_from_slice(&((MAX_BODY as u32) + 1).to_le_bytes());
         over[8] = 1;
-        assert!(!disposable_tail(&over));
+        assert!(!one_cut_frame(&over));
     }
 
     #[test]

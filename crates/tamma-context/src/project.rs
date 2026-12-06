@@ -350,6 +350,8 @@ impl Project {
                 std::fs::remove_file(seg)?;
                 return Ok(());
             }
+            // No record in it: the seal was cut short. Its bytes were made from the live `.seg`,
+            // which is still here and is recovered below, so nothing is lost with it.
             std::fs::remove_file(&zst)?;
         }
         let bytes = std::fs::read(seg)?;
@@ -362,9 +364,14 @@ impl Project {
             return self.quarantine(dir, first, seg, &bytes);
         }
         if !whole {
+            // A torn write never reached the index (frames are synced before their commit), so
+            // a committed row past the cut means acknowledged bytes are going: keep a copy. So
+            // does any tail not shaped like one cut frame. Only zero fill never needs one.
             let tail = &bytes[scan.valid_end as usize..];
-            if scan.valid_end > 0 && !frame::disposable_tail(tail) {
-                // More than one cut frame or zero fill goes: keep a copy of it first.
+            let keep = scan.valid_end > 0
+                && !frame::zero_fill(tail)
+                && (self.indexed_from(dir, first, scan.valid_end)? || !frame::one_cut_frame(tail));
+            if keep {
                 self.keep_copy(dir, first, seg, &bytes)?;
             }
             let file = perms::private_options().write(true).open(seg)?;
@@ -378,6 +385,20 @@ impl Project {
             return Ok(());
         }
         self.index_frames(dir, first, &records, scan.valid_end, None)
+    }
+
+    /// Whether a committed record of segment `first` starts at `offset` or later.
+    fn indexed_from(&self, dir: &str, first: u64, offset: u64) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM records r JOIN threads t ON t.thread_key = r.thread_key
+                 WHERE t.dir = ?1 AND r.segment_first_seq = ?2 AND r.offset >= ?3 LIMIT 1",
+                params![dir, first, offset],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Drops every index row of segment `first` of the thread in folder `dir`.
@@ -396,12 +417,38 @@ impl Project {
     /// Copies a damaged segment to `quarantine/<thread_dir>/`, keeping the newest
     /// [`QUARANTINE_KEEP`] copies of the thread.
     fn keep_copy(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
+        let name = format!("{}-{}.seg", pad(now_ms() as u64), pad(first));
+        self.keep_named(dir, &name, seg, bytes)
+    }
+
+    /// Copies a sealed file that holds no readable record to quarantine, once: a copy already
+    /// there is not made again on the next open.
+    fn keep_sealed_copy(
+        &mut self,
+        dir: &str,
+        (first, last): (u64, u64),
+        zst: &Path,
+        stored: &[u8],
+    ) -> Result<()> {
+        let suffix = format!("-{}-{}.zst", pad(first), pad(last));
+        let copied = std::fs::read_dir(self.dir.join("quarantine").join(dir)).is_ok_and(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(&suffix))
+        });
+        if copied {
+            return Ok(());
+        }
+        let name = format!("{}{suffix}", pad(now_ms() as u64));
+        self.keep_named(dir, &name, zst, stored)
+    }
+
+    /// Writes `bytes` as `quarantine/<dir>/<name>`, keeping the newest [`QUARANTINE_KEEP`]
+    /// copies of the thread. Names start with the time, so they sort oldest first.
+    fn keep_named(&mut self, dir: &str, name: &str, seg: &Path, bytes: &[u8]) -> Result<()> {
         let qdir = self.ensure_sub("quarantine", dir)?;
         let tmp = self.tmp_path();
-        // Time first, so names sort oldest first.
-        let name = format!("{}-{}.seg", pad(now_ms() as u64), pad(first));
-        perms::write_atomic(&tmp, &qdir, &name, bytes)?;
-        tracing::warn!(segment = %seg.display(), copy = %qdir.join(&name).display(), "context: damaged segment copied to quarantine");
+        perms::write_atomic(&tmp, &qdir, name, bytes)?;
+        tracing::warn!(segment = %seg.display(), copy = %qdir.join(name).display(), "context: damaged segment copied to quarantine");
         let mut copies: Vec<PathBuf> = std::fs::read_dir(&qdir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<_>>()?;
@@ -461,7 +508,8 @@ impl Project {
     }
 
     /// A sealed file the index does not know (an index rolled back or lost): index it, so its
-    /// records read again. A file that does not decode is left for its floor to guard.
+    /// records read again. A newer format refuses the project. A file with no readable record
+    /// is copied to quarantine once and left for its floor to guard.
     fn recover_sealed(&mut self, dir: &str, first: u64, last: u64, zst: &Path) -> Result<()> {
         let known: Option<i64> = self
             .conn
@@ -477,10 +525,11 @@ impl Project {
         }
         let stored = std::fs::read(zst)?;
         let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
+        refuse_newer(&raw, zst)?;
         let parsed = parse_frames(&raw, &frame::scan(&raw).frames);
         if parsed.0.is_empty() {
-            tracing::warn!(file = %zst.display(), "context: a sealed file holds no readable record");
-            return Ok(());
+            // Nothing to index: keep a copy, and leave the file for its name's floor to guard.
+            return self.keep_sealed_copy(dir, (first, last), zst, &stored);
         }
         self.index_sealed(dir, first, (last, stored.len() as u64), zst, &raw, &parsed)
     }

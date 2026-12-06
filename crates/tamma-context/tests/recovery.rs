@@ -44,8 +44,10 @@ async fn a_torn_last_frame_is_truncated_and_its_rows_dropped() {
         .unwrap();
     assert_eq!(std::fs::metadata(&seg).unwrap().len(), end);
     assert!(end < full - 5);
-    // One frame cut short: nothing worth a copy.
-    assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
+    // Its row was committed, so these were acknowledged bytes: a copy is kept.
+    let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read(&copies[0]).unwrap().len() as u64, full - 5);
     assert_eq!(
         store.read(&refs[1].context_ref()).await.unwrap().data["text"],
         "entry 1"
@@ -418,6 +420,23 @@ async fn a_sealed_file_that_does_not_decode_still_sets_the_floor() {
         "the name 1-3 of the unreadable file still counts"
     );
     assert!(zst.exists(), "an unreadable sealed file is kept");
+    drop(store);
+    assert_one_sealed_copy(&dir, b"no longer zstd").await;
+}
+
+/// One quarantine copy of the sealed file's stored bytes, made once: a reopen that recovers
+/// the project again copies nothing more.
+async fn assert_one_sealed_copy(dir: &tempfile::TempDir, stored: &[u8]) {
+    for _ in 0..2 {
+        let copies = files(&thread_path(&ctx(dir), "p", "quarantine", "t"));
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), stored);
+        let store = ContextStore::open_with(&ctx(dir), quick()).unwrap();
+        store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1128,7 +1147,7 @@ async fn finishing_a_seal_skips_a_frame_that_is_not_a_record() {
 }
 
 #[tokio::test]
-async fn a_sealed_file_with_no_record_is_left_for_its_floor() {
+async fn a_sealed_file_with_no_record_is_copied_once_and_left_for_its_floor() {
     let dir = tempfile::tempdir().unwrap();
     sealed_three(&dir).await;
     let zst = sealed(&ctx(&dir), "p", "t").remove(0);
@@ -1139,18 +1158,107 @@ async fn a_sealed_file_with_no_record_is_left_for_its_floor() {
     for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
         let _ = std::fs::remove_file(project.join(name));
     }
-    // Opened by a write, then again by a reopen: the file holds nothing to index or copy.
-    for want in [4, 5] {
-        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
-        let next = store
-            .submit_turn_output(out("p", "t", json!({})))
-            .await
-            .unwrap();
-        assert_eq!(next.seq, want, "the name 1-3 still counts");
-        assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
-    }
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 4, "the name 1-3 still counts");
+    drop(store);
+    assert_one_sealed_copy(&dir, &stored).await;
     assert_eq!(std::fs::read(&zst).unwrap(), stored);
 }
 
 /// A version-1 segment header.
 const SEGMENT_HEADER: [u8; 16] = *b"TCTXSEG1\x01\0\0\0\0\0\0\0";
+
+#[tokio::test]
+async fn a_flipped_length_bit_in_the_last_frame_keeps_a_copy() {
+    for bit in 0..32 {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let last = frame_offsets(&bytes)[2];
+        bytes[last + bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+        assert_eq!(copies.len(), 1, "length bit {bit}");
+        assert_eq!(
+            std::fs::read(&copies[0]).unwrap(),
+            bytes,
+            "length bit {bit}"
+        );
+        assert_eq!(
+            store.read(&refs[1].context_ref()).await.unwrap().data["text"],
+            "entry 1"
+        );
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 4, "length bit {bit}");
+    }
+}
+
+#[tokio::test]
+async fn a_torn_write_that_never_committed_goes_without_a_copy() {
+    for cut in 1..40u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await
+        };
+        // Seq 3's frame was being written when the power went: its commit never happened.
+        index(&ctx(&dir), "p")
+            .execute_batch("DELETE FROM records WHERE seq = 3; UPDATE threads SET next_seq = 3;")
+            .unwrap();
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let full = std::fs::metadata(&seg).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        file.set_len(full - cut).unwrap();
+        drop(file);
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        assert!(
+            !thread_path(&ctx(&dir), "p", "quarantine", "t").exists(),
+            "cut {cut}"
+        );
+        assert_eq!(
+            store.read(&refs[1].context_ref()).await.unwrap().data["text"],
+            "entry 1"
+        );
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 3, "cut {cut}: seq 3 was never handed out");
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_file_from_a_newer_format_refuses_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    sealed_three(&dir).await;
+    let zst = sealed(&ctx(&dir), "p", "t").remove(0);
+    let mut raw = zstd::stream::decode_all(&std::fs::read(&zst).unwrap()[..]).unwrap();
+    as_newer(&mut raw);
+    let stored = zstd::stream::encode_all(&raw[..], 3).unwrap();
+    std::fs::write(&zst, &stored).unwrap();
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.submit_turn_output(out("p", "t", json!({}))).await,
+        Err(ContextError::Unavailable(_))
+    ));
+    assert_eq!(std::fs::read(&zst).unwrap(), stored, "never rewritten");
+    assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
+}
