@@ -229,6 +229,8 @@ cases! {
     RolesSet "roles_set" => "provider.roles.set", r#"{"roles":[{"role":"developer","entries":[{"instance_id":"a","model":"m"}]}],"expected_revision":3}"#;
     RoutingSwitchingSet "routing_switching_set" => "provider.routing.switching.set", r#"{"threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0}"#
         => r#"{"auto_return_on_recovery":true,"expected_revision":0,"mode":"auto_within_tier","preemptive_threshold_pct":90}"#;
+    SandboxLocalServerGet "sandbox_local_server_get" => "provider.sandbox.local_server", "{}";
+    SandboxLocalServerSet "sandbox_local_server_set" => "provider.sandbox.local_server.set", r#"{"enabled":false}"#;
     ProjectTammaModelClear "project_tamma_model_clear" => "provider.routing.chain.remove", r#"{"project_id":"p"}"#
         => r#"{"chain_id":"desktop-orchestrator@p"}"#;
     TammaStatus "tamma_status" => "orc.status", "{}";
