@@ -953,7 +953,9 @@ impl ImplementRequest {
             prompt.push_str(r);
             prompt.push('\n');
         }
-        const MAX: usize = 64 * 1024;
+        // The diagnosis and the open review keep their tail within 32 KiB, which bounds the
+        // implementer's largest prompt (see `documents::MAX_PROMPT_DOCUMENT_BYTES`).
+        const MAX: usize = 32 * 1024;
         let fence = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), MAX);
         // The plan and the test spec are given whole, like every other stage gets them; they are
         // bounded where they are accepted (`documents::MAX_PROMPT_DOCUMENT_BYTES`).
@@ -2221,18 +2223,19 @@ mod tests {
     }
 
     /// The implementer gets the plan and the test spec whole too: a fence that kept only the
-    /// tail sent a plan over 64 KiB without its first tasks.
+    /// tail sent a long plan without its first tasks. Both documents here are longer than the
+    /// fence the diagnosis keeps and within the accepted bound.
     #[test]
     fn the_implementer_gets_the_whole_plan_and_test_spec() {
-        let tasks: Vec<Value> = (1..=40)
+        let tasks: Vec<Value> = (1..=20)
             .map(|n| json!({"id": format!("T{n}"), "title": format!("Planned step {n}"), "testIntent": "t".repeat(2000)}))
             .collect();
         let plan = json!({"summary": "A long plan.", "tasks": tasks});
-        let spec = json!({"cases": [{"id": "FIRST_CASE", "behavior": "b".repeat(70 * 1024)}, {"id": "LAST_CASE"}]});
+        let spec = json!({"cases": [{"id": "FIRST_CASE", "behavior": "b".repeat(40 * 1024)}, {"id": "LAST_CASE"}]});
         for doc in [&plan, &spec] {
             let len = doc.to_string().len();
             assert!(
-                len > 64 * 1024 && len <= crate::documents::MAX_PROMPT_DOCUMENT_BYTES,
+                len > 32 * 1024 && len <= crate::documents::MAX_PROMPT_DOCUMENT_BYTES,
                 "{len}"
             );
         }
@@ -2258,7 +2261,7 @@ mod tests {
         let prompt = request.render_prompt();
         for marker in [
             "\"title\":\"Planned step 1\"",
-            "\"title\":\"Planned step 40\"",
+            "\"title\":\"Planned step 20\"",
             "FIRST_CASE",
             "LAST_CASE",
         ] {

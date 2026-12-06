@@ -2310,7 +2310,7 @@ fn an_oversized_plan_is_sent_back_and_never_stored() {
     let plans = calls_of(&h, K::Plan);
     let repair = plans[1].render_prompt();
     assert!(
-        repair.contains("PLAN.TOO_LARGE") && repair.contains("at most 96 KiB"),
+        repair.contains("PLAN.TOO_LARGE") && repair.contains("at most 48 KiB"),
         "{repair}"
     );
     let stored = wf

@@ -144,19 +144,25 @@ impl ValidationReport {
     }
 }
 
-/// The largest plan or test spec Tamma accepts, as compact JSON. Every later stage gets these
-/// two documents whole (`ports::AgentRequest::render_prompt`, `ImplementRequest::render_prompt`),
-/// so their size is bounded here, where they are accepted, rather than cut in a prompt. At about
-/// 4 bytes a token, 96 KiB is about 25k tokens: the implementer's largest prompt (the plan, the
-/// test spec and the 60 KiB requirements, `requirements::stages::MAX_DOCUMENT_BYTES`) stays near
-/// 65k tokens, about half of a 128k-token context, which leaves room for the code it reads. The
-/// largest benchmark plan so far was 21 KB. This is Tamma's prompt budget, not a wire-contract
-/// rule, so [`validate_body`] does not apply it.
-pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 96 * 1024;
+/// The largest plan or test spec Tamma accepts, in bytes of compact JSON. Every later stage gets
+/// these two documents whole (`ports::AgentRequest::render_prompt`,
+/// `ImplementRequest::render_prompt`), so their size is bounded here, where they are accepted,
+/// rather than cut in a prompt.
+///
+/// The implementer's prompt is the largest. At every cap its main parts are: the requirements
+/// (60 KiB, `requirements::stages::MAX_DOCUMENT_BYTES`), the plan and the test spec (48 KiB each),
+/// the diagnosis and the open review (32 KiB each, `ImplementRequest::render_prompt`) and the
+/// design brief (32 KiB, `ux_design::MAX_BRIEF_BYTES`): 252 KiB, about 65k–85k tokens at 3–4
+/// bytes a token. The request, the person's answers and check output come on top, each fenced.
+/// That keeps the worst case within about two thirds of a 128k-token context, the smallest
+/// Tamma plans for, with room for the code the implementer reads. The largest benchmark plan so
+/// far was 21 KB. This is Tamma's prompt budget, not a wire-contract rule, so [`validate_body`]
+/// does not apply it; [`with_prompt_budget`] does.
+pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
 
 /// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
 /// big; `None` for every other document and for one within the bound.
-pub fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
+fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
     let (code, what) = match key {
         DocumentTypeKey::Plan => ("PLAN.TOO_LARGE", "plan"),
         DocumentTypeKey::TestSpec => ("TEST_SPEC.TOO_LARGE", "test spec"),
@@ -175,6 +181,31 @@ pub fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Vio
             true,
         )
     })
+}
+
+/// `report` with the prompt budget applied: a valid plan or test spec over
+/// [`MAX_PROMPT_DOCUMENT_BYTES`] becomes invalid. Everything that accepts or validates one goes
+/// through this, so validating and registering agree.
+pub fn with_prompt_budget(
+    report: ValidationReport,
+    key: DocumentTypeKey,
+    body: &Value,
+) -> ValidationReport {
+    match prompt_budget_violation(key, body).filter(|_| report.ok) {
+        Some(too_large) => ValidationReport::from_violations(vec![too_large]),
+        None => report,
+    }
+}
+
+/// [`with_prompt_budget`] for a contract envelope (its `documentType` and `body`).
+pub fn envelope_with_prompt_budget(report: ValidationReport, envelope: &Value) -> ValidationReport {
+    match envelope["documentType"]
+        .as_str()
+        .map(DocumentTypeKey::parse)
+    {
+        Some(Ok(key)) => with_prompt_budget(report, key, &envelope["body"]),
+        _ => report,
+    }
 }
 
 /// Shape → semantic → caller reference sets, each layer only on a clean previous layer.

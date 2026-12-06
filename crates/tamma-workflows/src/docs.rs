@@ -335,17 +335,6 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(raw: Value) -> Result<T> {
     serde_json::from_value(raw).map_err(|e| WorkflowError::invalid(format!("invalid params: {e}")))
 }
 
-/// Refuses a plan or test spec over the prompt bound (see
-/// [`crate::documents::MAX_PROMPT_DOCUMENT_BYTES`]).
-fn within_prompt_budget(key: DocumentTypeKey, body: &Value) -> Result<()> {
-    match crate::documents::prompt_budget_violation(key, body) {
-        Some(v) => Err(violations_error(
-            &crate::documents::ValidationReport::from_violations(vec![v]),
-        )),
-        None => Ok(()),
-    }
-}
-
 fn violations_error(report: &crate::documents::ValidationReport) -> WorkflowError {
     WorkflowError::coded(
         tamma_core::ErrorCode::InvalidParams,
@@ -363,9 +352,13 @@ impl Workflows {
     pub fn document_validate(&self, raw: Value) -> Result<Value> {
         let p: ValidateParams = parse(raw)?;
         let report = match (p.envelope, p.document_type, p.body) {
-            (Some(env), None, None) => validate_envelope(&env, &p.refs),
+            (Some(env), None, None) => crate::documents::envelope_with_prompt_budget(
+                validate_envelope(&env, &p.refs),
+                &env,
+            ),
             (None, Some(t), Some(body)) => {
-                validate_body(DocumentTypeKey::parse(&t)?, &body, &p.refs)
+                let key = DocumentTypeKey::parse(&t)?;
+                crate::documents::with_prompt_budget(validate_body(key, &body, &p.refs), key, &body)
             }
             _ => {
                 return Err(WorkflowError::invalid(
@@ -400,12 +393,14 @@ impl Workflows {
                         "pass either `envelope` or `document_type` + `body`",
                     ));
                 }
-                let report = validate_envelope(envelope, &p.refs);
+                let report = crate::documents::envelope_with_prompt_budget(
+                    validate_envelope(envelope, &p.refs),
+                    envelope,
+                );
                 if !report.ok {
                     return Err(violations_error(&report));
                 }
                 let env: DocumentEnvelope = serde_json::from_value(envelope.clone())?;
-                within_prompt_budget(env.document_type, &env.body)?;
                 if let Some(existing) = get_document(tx, &env.document_id)? {
                     if existing.envelope == env {
                         return Ok(json!({"document": existing, "replayed": true}));
@@ -431,11 +426,14 @@ impl Workflows {
                     ));
                 };
                 let key = DocumentTypeKey::parse(t)?;
-                let report = validate_body(key, body, &p.refs);
+                let report = crate::documents::with_prompt_budget(
+                    validate_body(key, body, &p.refs),
+                    key,
+                    body,
+                );
                 if !report.ok {
                     return Err(violations_error(&report));
                 }
-                within_prompt_budget(key, body)?;
                 for (field, v) in [
                     ("issue_id", &p.issue_id),
                     ("workflow_id", &p.workflow_id),
