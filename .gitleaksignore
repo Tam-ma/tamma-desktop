@@ -15,3 +15,5 @@ db1f303fb46236891977ebbb1559ab0e28e5d873:crates/tamma-providers/src/hub/tool_loo
 # Fake basic-auth CLI examples (not real credentials) in #532's redaction test and spec (branch commit); to be replaced in a later commit.
 711c867fc36dd5263a28e390607139558e22626d:crates/tamma-core/src/act_events.rs:curl-auth-user:666
 711c867fc36dd5263a28e390607139558e22626d:docs/spec/ACT-EVENTS.md:curl-auth-user:119
+# This file's own earlier comment line (commit c8a3419, since reworded) matched the basic-auth rule; no credential.
+c8a3419b7aa5a8ba50fd2f7e7d275a08a68e51b0:.gitleaksignore:curl-auth-user:15
