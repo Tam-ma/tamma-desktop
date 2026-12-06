@@ -225,7 +225,7 @@ fn chat_and_steering_without_a_project_use_the_default_project_and_no_hub_lists_
     let h = common::Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "No provider accounts are connected.".into(),
         tool_calls: vec![ToolCall {
             tool: "provider.accounts".into(),

@@ -615,7 +615,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         ),
     ] {
         fx.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: String::new(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -792,7 +792,7 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     call(&mut setup, "governance.dial.set", json!({"value":100})).await;
     let propose = |fx: &Fx| {
         fx.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: String::new(),
             tool_calls: vec![ToolCall {
                 tool: "workflow.start".into(),
@@ -2046,7 +2046,7 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
 
     // Seed project chat in proj-a and proj-b.
     fx.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "We will keep API v1 backwards compatible.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -2059,7 +2059,7 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
     )
     .await;
     fx.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Noted for proj-b.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -2166,7 +2166,7 @@ async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
 
     // 3. orc.tool.orc.ask binds via agent_token and answers using proj-a chat context.
     fx.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Keep API v1 endpoints intact as requested in project chat.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),

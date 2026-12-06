@@ -499,9 +499,14 @@ pub struct Facts {
     #[serde(default)]
     pub shell_failures: Vec<super::shell::ShellFailure>,
     // --- both ---
-    /// Who wrote the run's turns: (provider instance, model).
-    #[serde(default)]
+    /// Who wrote the run's turns, as stored before the kinds of model were named:
+    /// (provider instance, a model of unnamed kind). Read for the accounts only; their models
+    /// are unknown. Never written now ([`Self::turn_authors`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<(String, String)>,
+    /// Who wrote the run's turns: the account and the turn's models by kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_authors: Vec<crate::ports::TurnAuthor>,
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,

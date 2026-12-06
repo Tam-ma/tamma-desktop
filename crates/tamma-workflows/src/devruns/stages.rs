@@ -53,7 +53,8 @@ pub struct DevTurn {
 pub struct DevReply {
     pub raw: String,
     pub provider_instance_id: Option<String>,
-    pub model: Option<String>,
+    /// The turn's models by kind; only `models.reported` is the model that ran.
+    pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
     pub shell: super::shell::ShellTally,
 }
@@ -306,7 +307,7 @@ impl DevAgent for ScriptedDevAgent {
         Ok(DevReply {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
-            model: None,
+            models: Default::default(),
             shell: next.shell,
         })
     }
