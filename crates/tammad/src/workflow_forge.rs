@@ -190,14 +190,19 @@ impl Forge for WorkflowForge {
             .as_deref()
             .filter(|h| tamma_git::runner::is_full_oid(h))
             .ok_or_else(|| PortError::fatal("missing reviewed commit"))?;
-        if git
+        // `-q`: a detached HEAD prints nothing and exits 1, rather than git's own error.
+        let on = git
             .cmd(&wt)
-            .args(["symbolic-ref", "HEAD"])
-            .run()
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run_allow_fail()
             .map_err(git_error)?
-            .text()
-            != branch
-        {
+            .text();
+        if on.is_empty() {
+            return Err(PortError::fatal(
+                "implementation worktree is on a detached HEAD, not the run's branch",
+            ));
+        }
+        if on != branch {
             return Err(PortError::fatal(
                 "implementation worktree switched branches",
             ));
@@ -778,7 +783,8 @@ mod tests {
                 previous: Some(json!({"mode": "local"})),
                 merge_allowed: true,
             });
-            assert!(result.is_err(), "{head}: {result:?}");
+            let err = result.expect_err(&head).to_string();
+            assert!(err.contains("detached HEAD"), "{head}: {err}");
             let main = git.resolve_commit(&fx.repo, "refs/heads/main").unwrap().oid;
             assert_eq!(main, fx.base_oid);
             let run_branch = git.resolve_commit(&fx.repo, &fx.branch).unwrap().oid;

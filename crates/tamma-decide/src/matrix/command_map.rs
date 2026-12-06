@@ -216,6 +216,9 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
+    /// its HEAD never moves the person's own checkout.
+    RequiresLinkedWorktree,
 }
 
 /// One option specification inside a [`CommandFormSpec`].
@@ -1143,8 +1146,6 @@ pub fn is_non_neg_int(value: &str) -> bool {
     !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
-/// character. Without the `+` the word is a time to set the clock to.
 /// A safe local branch name: `[A-Za-z0-9._/-]+`, not `HEAD`, no `..`, no leading `-`.
 pub fn is_branch_name(value: &str) -> bool {
     !value.is_empty()
@@ -1156,9 +1157,9 @@ pub fn is_branch_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
-/// What `git checkout` moves to, by its spelling: `-` (where `HEAD` was before), or a branch
-/// name or commit id no part of which starts with `.` (git refuses such a branch name), so `.`
-/// and `./x` are paths, never targets.
+/// What `git switch` or `git checkout --detach` moves to, by its spelling: `-` (where `HEAD` was
+/// before), or a branch name or commit id no part of which starts with `.` (git refuses such a
+/// branch name). Neither command reads the word as a path, so nothing on disk is consulted.
 pub fn is_checkout_target(value: &str) -> bool {
     value == "-"
         || is_branch_name(value)
@@ -1167,6 +1168,8 @@ pub fn is_checkout_target(value: &str) -> bool {
                 .all(|p| !p.is_empty() && !p.starts_with('.'))
 }
 
+/// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
+/// character. Without the `+` the word is a time to set the clock to.
 pub fn is_date_format(value: &str) -> bool {
     value
         .strip_prefix('+')

@@ -187,7 +187,7 @@
       "locked": false
     },
     {
-      "about": "Create a local branch.",
+      "about": "Create a local branch. Moving to one that exists is `git.switch.ref`.",
       "id": "git.branch.create",
       "level": 20,
       "locked": false

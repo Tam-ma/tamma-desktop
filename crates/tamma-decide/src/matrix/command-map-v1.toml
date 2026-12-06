@@ -834,17 +834,33 @@ subcommand = ["switch"]
 action_id = "git.branch.create"
 verb = ["write"]
 where = ["in"]
-required_any_option = ["-c", "-C", "--create", "--force-create"]
+required_any_option = ["-c", "--create"]
 double_dash = "forbidden"
 options = [
-  { names = ["-c", "-C", "--create", "--force-create", "-q", "--quiet"], arity = "flag" },
+  { names = ["-c", "--create", "-q", "--quiet"], arity = "flag" },
 ]
 positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
 guards = ["requires_same_repo"]
-examples = { match = ["git switch -c feature-x"] }
+examples = { match = ["git switch -c feature-x"], not_match = ["git switch -C main", "git switch --force-create main"] }
 
 [[form]]
-id = "git.checkout.ref"
+id = "git.checkout.detach"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.switch.ref"
+verb = ["write"]
+where = ["in"]
+required_any_option = ["--detach"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--detach"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "checkout_target" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
+examples = { match = ["git checkout --detach fix/x", "git checkout -q --detach 0123456789abcdef0123456789abcdef01234567"], not_match = ["git checkout main", "git checkout -q main", "git checkout --detach main src/app.js", "git checkout -f --detach main", "git checkout --detach -- src/app.js"] }
+
+[[form]]
+id = "git.checkout.previous"
 command = "git"
 subcommand = ["checkout"]
 action_id = "git.switch.ref"
@@ -852,11 +868,11 @@ verb = ["write"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["-q", "--quiet", "--detach"], arity = "flag" },
+  { names = ["-q", "--quiet"], arity = "flag" },
 ]
-positionals = { pre_dd = [{ kind = { kind = "checkout_target" }, repeat = { type = "exact", count = 1 } }] }
-guards = ["requires_same_repo", "requires_cwd_in_run"]
-examples = { match = ["git checkout main", "git checkout -", "git checkout -q 0123456789abcdef0123456789abcdef01234567", "git checkout --detach fix/x"], not_match = ["git checkout -f main", "git checkout --force main", "git checkout -m main", "git checkout -- src/app.js", "git checkout .", "git checkout ./src", "git checkout -b fix/x", "git checkout -B main", "git checkout main src/app.js", "git checkout HEAD"] }
+positionals = { pre_dd = [{ kind = { kind = "literal", value = "-" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
+examples = { match = ["git checkout -", "git checkout -q -"], not_match = ["git checkout - src/app.js", "git checkout main", "git checkout -f -"] }
 
 [[form]]
 id = "git.switch.ref"
@@ -870,7 +886,7 @@ options = [
   { names = ["-q", "--quiet", "--detach"], arity = "flag" },
 ]
 positionals = { pre_dd = [{ kind = { kind = "checkout_target" }, repeat = { type = "exact", count = 1 } }] }
-guards = ["requires_same_repo", "requires_cwd_in_run"]
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
 examples = { match = ["git switch main", "git switch -", "git switch --detach 0123456789abcdef0123456789abcdef01234567"], not_match = ["git switch -f main", "git switch --discard-changes main", "git switch -c fix/x", "git switch -C main", "git switch --merge main"] }
 
 [[form]]

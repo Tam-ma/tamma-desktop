@@ -12144,15 +12144,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 true
             }
             ArgKind::BranchName => super::command_map::is_branch_name(value),
-            ArgKind::CheckoutTarget => {
-                let cwd = self
-                    .eff_ctx
-                    .cwd
-                    .as_deref()
-                    .or(self.eff_ctx.run_root.as_deref());
-                super::command_map::is_checkout_target(value)
-                    && cwd.is_some_and(|c| c.join(value).symlink_metadata().is_err())
-            }
+            ArgKind::CheckoutTarget => super::command_map::is_checkout_target(value),
             ArgKind::RemoteName => {
                 if !is_plain_git_remote_name(value) {
                     return false;
@@ -12359,6 +12351,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
             }
+            FormGuard::RequiresLinkedWorktree => self
+                .eff_ctx
+                .run_root
+                .as_deref()
+                .and_then(|root| resolve_git_repo_for_dir(root, self.eff_ctx))
+                .is_some_and(|repo| repo.git_dir != repo.common_dir),
         }
     }
 

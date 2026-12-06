@@ -496,8 +496,8 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
         worktree_edits: true,
         ..run.policy(CHECKS)
     };
-    let line =
-        "cd {WT}; git status --short | head -3; git checkout -q {FIRST}; npm run lint | tail -5";
+    let line = "cd {WT}; git status --short | head -3; git checkout -q --detach {FIRST}; \
+                npm run lint | tail -5";
     let req = bash(&run.fill(line));
     let d = edits.classify_decision("", "", Some(&run.worktree), &req);
     let parts: Vec<(&str, &str)> = d
@@ -512,29 +512,35 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
         &run,
         &edits,
         &[
-            ("git checkout -q {FIRST}", "git.switch.ref", false),
+            ("git checkout -q --detach {FIRST}", "git.switch.ref", false),
             ("git checkout --detach {SHA}", "git.switch.ref", false),
+            ("git checkout --detach {NAME}", "git.switch.ref", false),
             ("git switch --detach {FIRST}", "git.switch.ref", false),
-            ("git checkout {NAME}", "git.switch.ref", false),
             ("git switch -q {NAME}", "git.switch.ref", false),
             ("git checkout -", "git.switch.ref", false),
+            ("git checkout -q -", "git.switch.ref", false),
             ("git switch -", "git.switch.ref", false),
         ],
     );
     // Anywhere but the run's worktree: the person's own checkout of the project.
     for line in [
-        "cd {PROJ} && git checkout -q {FIRST}",
-        "git -C {PROJ} checkout -q {FIRST}",
+        "cd {PROJ} && git checkout -q --detach {FIRST}",
+        "git -C {PROJ} checkout --detach {FIRST}",
         "cd {PROJ} && git switch --detach {FIRST}",
-        "cd {PROJ} && git checkout main",
+        "cd {PROJ} && git switch main",
         "cd {PROJ} && git switch -",
     ] {
         let line = run.fill(line);
         let (action, asks) = run.decide(&edits, &bash(&line));
         assert!(asks, "{line}: {action}");
     }
-    // Checkouts that throw work away, restore files or move a branch keep their own actions.
+    // Checkouts that throw work away, restore files, merge or move a branch keep their own
+    // actions. One word after `checkout` may be a ref or a path, so it is never a move.
     for line in [
+        "git checkout {FIRST}",
+        "git checkout -q {FIRST}",
+        "git checkout {NAME}",
+        "git checkout main",
         "git checkout -f {FIRST}",
         "git checkout --force {NAME}",
         "git switch --discard-changes {NAME}",
@@ -542,23 +548,95 @@ fn a_checkout_in_the_runs_worktree_runs_without_asking() {
         "git checkout src/ops.js",
         "git checkout .",
         "git checkout {FIRST} src/ops.js",
+        "git checkout - src/ops.js",
+        "git checkout --detach src/ops.js src/time.js",
         "git checkout -B {NAME}",
-        "git switch -C {NAME}",
         "git checkout -m {NAME}",
+        "git checkout --merge {NAME}",
+        "git switch -m {NAME}",
+        "git switch --merge {NAME}",
     ] {
         let line = run.fill(line);
         let (action, _) = run.decide(&edits, &bash(&line));
         assert_ne!(action, "git.switch.ref", "{line}");
     }
-    // `-b` makes a branch: its own action, at its own level.
+    // `-C` and `--force-create` reset a branch that may exist, as `checkout -B` does: they ask.
+    for line in ["git switch -C {NAME}", "git switch --force-create {NAME}"] {
+        let line = run.fill(line);
+        let (action, asks) = run.decide(&edits, &bash(&line));
+        assert!(asks, "{line}: {action}");
+        assert_ne!(action, "git.branch.create", "{line}");
+    }
+    // `-b` and `-c` make a branch: their own action, at its own level.
     table(
         &run,
         &edits,
-        &[("git checkout -b fix/x", "git.branch.create", false)],
+        &[
+            ("git checkout -b fix/x", "git.branch.create", false),
+            ("git switch -c fix/y", "git.branch.create", false),
+        ],
     );
     // A read-only turn changes no files.
     let (action, asks) = run.decide(&run.policy(CHECKS), &req);
     assert!(asks, "{action}");
+}
+
+/// A tracked file deleted from the run's worktree: `git checkout <it>` brings it back from the
+/// index, so a one-word checkout is never a move, whatever the word names on disk.
+#[test]
+fn a_checkout_of_a_deleted_tracked_file_is_not_a_move() {
+    let run = Run::new("gridgone");
+    for f in ["README.md", "src/engine.js"] {
+        std::fs::remove_file(run.worktree.join(f)).unwrap();
+    }
+    std::fs::remove_dir_all(run.worktree.join("test")).unwrap();
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..run.policy(CHECKS)
+    };
+    for line in [
+        "git checkout README.md",
+        "git checkout test",
+        "git checkout test/a.test.js",
+        "git checkout src/engine.js",
+        "git -C src checkout engine.js",
+        "cd {WT}/src && git checkout engine.js",
+        "git checkout -q README.md",
+        "git checkout --quiet test",
+    ] {
+        let line = run.fill(line);
+        let (action, asks) = run.decide(&edits, &bash(&line));
+        assert_ne!(action, "git.switch.ref", "{line}");
+        assert!(asks, "{line}: {action}");
+    }
+}
+
+/// When the run works in the person's own checkout (no linked worktree), moving HEAD moves
+/// their checkout: every move asks.
+#[test]
+fn a_move_in_the_persons_own_checkout_asks() {
+    let run = Run::new("gridown");
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        read_roots: Vec::new(),
+        ..run.policy(CHECKS)
+    };
+    for line in [
+        "git switch {NAME}",
+        "git switch -",
+        "git checkout -",
+        "git checkout --detach {FIRST}",
+        "git switch --detach {FIRST}",
+    ] {
+        let line = run.fill(line);
+        let req = bash(&line);
+        let d = edits.classify_decision("", "", Some(&run.project), &req);
+        let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
+        assert!(asks, "{line}: {}", d.action.primary.action_id);
+        // The same line in the run's worktree is a move that runs.
+        let (action, asks) = run.decide(&edits, &req);
+        assert_eq!((action.as_str(), asks), ("git.switch.ref", false), "{line}");
+    }
 }
 
 /// A check command nobody confirmed still asks.

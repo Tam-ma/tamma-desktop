@@ -1035,7 +1035,7 @@ note     = "Owner answer v2-3. A fixed list of locations; a path that also match
 [[action]]
 id       = "git.branch.create"
 level    = 20
-about    = "Create a local branch."
+about    = "Create a local branch. Moving to one that exists is `git.switch.ref`."
 examples = ["git switch -c fix/x", "git checkout -b fix/x"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
@@ -1048,14 +1048,12 @@ carved_from = ["tool:git_operations.write"]
 id       = "git.switch.ref"
 level    = 20
 about    = "Move HEAD to an existing branch or commit."
-examples = ["git checkout main", "git checkout -", "git switch --detach 1a2b3c4"]
+examples = ["git switch main", "git checkout -", "git checkout --detach 1a2b3c4"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
 app      = "git"
 verb     = ["write"]
 where    = ["in"]
-carved_from = ["tool:git_operations.write"]
-note     = "Only in the run's own worktree: anywhere else, the person's checkout included, no form matches and the command asks."
 
 [[action]]
 id       = "thread.message"
@@ -1351,7 +1349,7 @@ app      = "git"
 verb     = ["write"]
 where    = ["in"]
 aliases  = ["tool:git_operations.write"]
-note     = "The cloud key also covers push, checkout, stash and pull. Those are now `git.push`, `git.branch.create` and `git.switch.ref`, `git.stash` and `git.pull`."
+note     = "The cloud key also covers push, checkout, stash and pull. Those are now `git.push`, `git.branch.create`, `git.stash` and `git.pull`."
 
 [[action]]
 id       = "lawh.publish.own"
