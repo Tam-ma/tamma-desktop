@@ -1,17 +1,14 @@
-//! A command line as a handoff record keeps it: default deny. A copy of #532's
-//! `tamma_core::act_events::shown_command` as of 950134173, with its later ae565496d (a `:`
-//! before the `@` hides the word), so a command an attempt ran reads the same in the handoff
-//! record as in its act events; #547 keeps one copy once both are on main. Stricter here, not in
-//! #532 yet (each marked "Not in #532's copy yet" where it is):
-//! - a word holding a backslash is never parsed as a URL;
-//! - an scp-style `host:path` shows neither part (#532 shows the host);
-//! - a number given as an option is shown only as `head`'s or `tail`'s count, at most 4 digits;
-//! - an operator keeps its fd number (`3<<EOF`, `10<<EOF`, `0<<<x` are a heredoc or here-string),
-//!   and a line continuation inside it is dropped (`<\⏎<EOF` is a heredoc);
-//! - a heredoc delimiter holding `$` (`<<$'EOF'`) has no end, like one holding `\`;
-//! - with an unquoted delimiter, a body line ending in an odd run of `\` joins the next, so
-//!   that next line doesn't end the body;
-//! - only a space or a tab separates words (a no-break space stays in its word).
+//! A command line as a handoff record keeps it: default deny. A copy of
+//! `tamma_core::act_events::shown_command` as of #565 (b01654058), which took this copy's
+//! stricter rules (a backslash word is never a URL, scp-style paths, numbers as options, fd
+//! numbers and continuations in operators, `$` in a delimiter, blanks), so a command an attempt
+//! ran reads the same in the handoff record as in its act events; #547 keeps one copy. Still
+//! different here (each marked "Not in act_events yet" where it is):
+//! - a `\` before a CRLF escapes the `\r`, as in the shell, so it joins no lines (act_events
+//!   folds it, and `cat <<EO\` CRLF reads as `<<EOF` there, ending the body early);
+//! - after a heredoc body line that ends in a continuation, the body still ends at the
+//!   delimiter's next line, and the command after it is shown (act_events runs the body to the
+//!   end of the input).
 //!
 //! Shown: each program, operators and redirections, option names, an environment variable's
 //! name, URLs without their credentials, path, query and fragment, and the few argument
@@ -64,9 +61,9 @@ fn tokens(command: &str) -> Vec<Token> {
                 if std::mem::take(&mut self.want_delim) {
                     // A delimiter holding a backslash ends at a line the shell decides by
                     // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
-                    // told here, so the body runs to the end of the input (fail closed). Not in
-                    // #532's copy yet: the same for a `$`, since `<<$'EOF'` reads as `$EOF` here
-                    // but ends at `EOF` in the shell.
+                    // told here, so the body runs to the end of the input (fail closed). The same
+                    // for a `$`, since `<<$'EOF'` reads as `$EOF` here but ends at `EOF` in the
+                    // shell.
                     let delim = if text.contains(['\\', '$']) {
                         UNMATCHED_DELIMITER.into()
                     } else {
@@ -167,8 +164,9 @@ fn tokens(command: &str) -> Vec<Token> {
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
                 for (delim, tabs, joins) in std::mem::take(&mut w.heredocs) {
-                    // Not in #532's copy yet: after a line ending in a continuation (unquoted
-                    // delimiter), the next line can't end the body.
+                    // After a line ending in a continuation (unquoted delimiter), the next line
+                    // can't end the body. Not in act_events yet: a later delimiter line still
+                    // ends it.
                     let mut continued = false;
                     while pos < chars.len() {
                         let end = chars[pos..]
@@ -195,7 +193,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 }
                 i = pos - 1;
             }
-            // Not in #532's copy yet: only a space or a tab separates words, as in the shell.
+            // Only a space or a tab separates words, as in the shell.
             // Any other blank (a no-break space) stays in its word, so a heredoc delimiter
             // followed by one isn't cut short.
             ' ' | '\t' => w.flush(),
@@ -232,7 +230,7 @@ fn tokens(command: &str) -> Vec<Token> {
                     String::new()
                 };
                 op.push(c);
-                // Not in #532's copy yet: the operator's length leaves out a fd number, so
+                // The operator's length leaves out a fd number, so
                 // `10<<EOF` and `3<<-EOF` keep their whole operator, and a line continuation
                 // inside it is dropped as the shell drops it (`<\⏎<EOF` is `<<EOF`).
                 loop {
@@ -470,8 +468,7 @@ fn url_host(raw: &str) -> Option<String> {
 /// (`name@host`, `name:password@host`) and an scp-style path (`host:path`) hidden; anything else
 /// `<arg>`, including another user's home (`~name/…`).
 fn shown_word(text: &str) -> String {
-    // Not in #532's copy yet: a backslash is a shell escape here, but a URL parser reads it as
-    // a path separator (`https://u:1234\@h` would show `u:1234` as a host and port).
+    // A backslash is a shell escape here, but a URL parser reads it as a path separator (`https://u:1234\@h` would show `u:1234` as a host and port).
     if substitutes(text) || text.contains('\\') {
         return "<arg>".into();
     }
@@ -490,7 +487,7 @@ fn shown_word(text: &str) -> String {
             text.to_owned()
         };
     };
-    // As in #532's ae565496d: a `:` before the `@` is `user:password@host`, or a path holding
+    // A `:` before the `@` is `user:password@host`, or a path holding
     // `@`; either way it can't be split safely.
     if host.contains('@') || login.contains(':') {
         return "<arg>".into();
@@ -526,8 +523,8 @@ fn option_name(text: &str, flags: &str) -> String {
         return text.to_owned();
     }
     match letters.chars().next() {
-        // Not in #532's copy yet: a digit may start a number given as an option (`-123456`),
-        // which may be a PIN; none of it is shown.
+        // A digit may start a number given as an option (`-123456`), which may be a PIN; none
+        // of it is shown.
         Some(first) if first.is_ascii_digit() => "-<arg>".into(),
         Some(first) if first.is_ascii_alphanumeric() && letters.chars().count() == 1 => {
             format!("-{first}")
@@ -538,8 +535,7 @@ fn option_name(text: &str, flags: &str) -> String {
 }
 
 /// A count given as a short option to a program that takes one (`head -20`): shown, and it
-/// takes no value. Not in #532's copy yet: only `head`'s and `tail`'s, at most 4 digits, never
-/// after `--`.
+/// takes no value: only `head`'s and `tail`'s, at most 4 digits, never after `--`.
 fn count(program: &str, text: &str) -> bool {
     matches!(program, "head" | "tail")
         && (2..=5).contains(&text.len())
@@ -849,8 +845,8 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
 /// most `max` characters.
 pub(crate) fn shown_command(command: &str, max: usize) -> String {
     // A control or BiDi character, a `\r` too, stays in its word, which is then not plain and
-    // never shown (`ls x\x1bsecret` is `ls <arg>`, as in #532). A `\` before a CRLF escapes the
-    // `\r`, as in the shell, so a heredoc's `EOF\r` line or a `<<EO\` CRLF opener ends no body
+    // never shown (`ls x\x1bsecret` is `ls <arg>`, as in act_events). Not in act_events yet: a `\`
+    // before a CRLF escapes the `\r`, as in the shell, so a heredoc's `EOF\r` line or a `<<EO\` CRLF opener ends no body
     // early.
     let line = rendered(command.trim());
     let line = tamma_core::homes::scrub_with_homes(&line, &[]);
@@ -1151,7 +1147,7 @@ mod tests {
                 "cargo test -p tamma-core <arg> && make build",
             ),
             ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
-            // A longer number is no count, and none of it is shown (stricter than #532).
+            // A longer number is no count, and none of it is shown.
             (format!("head -{} src/a.rs", "1234567"), "head -<arg> <arg>"),
             ("cargo build -p ../x".into(), "cargo build -p <arg>"),
             // Only in this copy so far: one row per form, so one failure hides no other.
