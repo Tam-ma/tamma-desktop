@@ -6,8 +6,8 @@
 //! the large one), and the fastest large sample is compared with the fastest small one, per
 //! run. Samples are timed by the CPU this thread used, so other processes taking the core do
 //! not count; and the fastest of several equal-length samples sheds what is left (cache and
-//! scheduler effects). Linear work gives about 8 at most, capped work about 1, and quadratic
-//! work up to 64.
+//! scheduler effects). Linear work gives about 8, capped work about 1, and quadratic work up
+//! to 64.
 
 use std::time::Duration;
 
@@ -15,7 +15,10 @@ use std::time::Duration;
 pub const GROWTH: usize = 8;
 
 /// The largest ratio of large to small time per run that still passes: one and a half times
-/// linear growth. Clean runs stay under 5 (small inputs carry fixed costs).
+/// linear growth. In 100 clean runs of each test under heavy load the highest ratios were 8.2
+/// (r6), 8.0 (r2) and 5.0 (r5): linear work gives about 8, and a fixed cost per call pulls it
+/// lower. So this leaves about 1.5x headroom over the worst clean run, and a quadratic term
+/// shows only once it outgrows the linear work, which that fixed cost hides at small sizes.
 pub const MAX_RATIO: f64 = 12.0;
 
 /// How many samples of each size are timed.
@@ -45,15 +48,18 @@ fn timed(repeats: u32, run: &mut dyn FnMut()) -> Duration {
     for _ in 0..repeats {
         run();
     }
-    thread_time().saturating_sub(t0)
+    thread_time() - t0
 }
 
-/// Runs of `once` that make a sample of at least `MIN_SAMPLE`.
+/// Runs of `once` that make a sample of at least `MIN_SAMPLE`, at most `MAX_REPEATS`: a run too
+/// fast to time (a zero reading included) takes all of them.
 fn repeats_for(once: Duration) -> u32 {
     let per = once.as_nanos().max(1);
-    u32::try_from(MIN_SAMPLE.as_nanos().div_ceil(per))
-        .unwrap_or(MAX_REPEATS)
-        .clamp(1, MAX_REPEATS)
+    let runs = MIN_SAMPLE
+        .as_nanos()
+        .div_ceil(per)
+        .min(u128::from(MAX_REPEATS));
+    u32::try_from(runs).expect("capped at MAX_REPEATS")
 }
 
 /// Panics if `run(GROWTH * n)` takes more than `MAX_RATIO` times as long as `run(n)`.
@@ -71,7 +77,7 @@ pub fn assert_no_blowup(label: &str, n: usize, mut run: impl FnMut(usize)) {
     let catch_up = (large_once.as_secs_f64() / small_once.as_secs_f64().max(f64::MIN_POSITIVE))
         .round()
         .clamp(1.0, GROWTH as f64) as u32;
-    let small_repeats = large_repeats.saturating_mul(catch_up);
+    let small_repeats = large_repeats * catch_up;
 
     let mut small = Vec::with_capacity(SAMPLES);
     let mut large_samples = Vec::with_capacity(SAMPLES);
@@ -92,4 +98,22 @@ pub fn assert_no_blowup(label: &str, n: usize, mut run: impl FnMut(usize)) {
          slower ({small_t:?} -> {large_t:?}, fastest of {SAMPLES}); linear work would be about \
          {GROWTH}x, so this is superlinear"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_is_sized_to_last_the_minimum_and_never_more_than_the_cap() {
+        // Slower than a sample: one run is a sample.
+        assert_eq!(repeats_for(MIN_SAMPLE), 1);
+        assert_eq!(repeats_for(MIN_SAMPLE * 3), 1);
+        // Faster: enough runs to fill it, rounded up.
+        assert_eq!(repeats_for(MIN_SAMPLE / 4), 4);
+        assert_eq!(repeats_for(MIN_SAMPLE / 3 + Duration::from_nanos(1)), 3);
+        // Too fast to time, or read as zero: the cap.
+        assert_eq!(repeats_for(Duration::from_nanos(1)), MAX_REPEATS);
+        assert_eq!(repeats_for(Duration::ZERO), MAX_REPEATS);
+    }
 }

@@ -531,6 +531,28 @@ fn sibling_substitutions(n: usize) -> String {
     format!("echo {}", vec!["$(rm -rf ~)"; n].join(" "))
 }
 
+/// The smaller of the two sibling counts the scaling check times.
+const SIBLINGS: usize = 10;
+
+/// How many parts the classifier decided for `n` siblings (one per sibling, plus the command).
+fn sibling_parts(n: usize) -> usize {
+    bash_fixture(sibling_substitutions(n)).part_decisions.len()
+}
+
+/// A scaling check says nothing about the work per sibling if the larger count is past the
+/// segment cap (256), where the classifier gives up after one decision and costs the same
+/// whatever the count is: no quadratic could fail it.
+#[test]
+fn the_large_sibling_size_still_does_per_sibling_work() {
+    let large = SIBLINGS * scaling::GROWTH;
+    assert!(
+        sibling_parts(large) > sibling_parts(SIBLINGS),
+        "{large} siblings decided {} parts, {SIBLINGS} decided {}: the larger size is past a cap",
+        sibling_parts(large),
+        sibling_parts(SIBLINGS)
+    );
+}
+
 #[test]
 fn performance_bounds_on_huge_deep_and_wide_commands() {
     // Huge, deep and wide commands never drop below 85.
@@ -571,7 +593,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
     scaling::assert_no_blowup("`$( ` nesting", 250, |n| {
         bash_fixture(nested_substitutions("$( ", n));
     });
-    scaling::assert_no_blowup("sibling substitutions", 40, |n| {
+    scaling::assert_no_blowup("sibling substitutions", SIBLINGS, |n| {
         bash_fixture(sibling_substitutions(n));
     });
 }

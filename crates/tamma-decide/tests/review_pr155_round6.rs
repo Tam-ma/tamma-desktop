@@ -440,9 +440,10 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
     // Unbounded, the two loops double the directories at each of the 20 levels (about a
     // million listings). The shared path budgets (512 expanded paths, 2048 path evaluations)
     // stop it first; count the listings rather than time them, which a loaded runner cannot
-    // change.
+    // change. It lists 385 today, and 1,152 with every budget tripled, so the bound sits just
+    // above today's count: a looser one passes a budget raised several times over.
     assert!(
-        reads.dirs_listed <= 2048,
+        reads.dirs_listed <= 400,
         "glob bomb listed {} directories; the path budget must stop it",
         reads.dirs_listed
     );

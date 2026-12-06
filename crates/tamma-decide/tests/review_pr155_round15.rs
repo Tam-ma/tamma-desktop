@@ -367,10 +367,12 @@ fn round15_perf_12kb_2000_component_path_fails_closed_fast() {
     assert_eq!(lv_w, 101, "oversized write path got {lv_w}");
     assert!(lv_d >= 85, "oversized git diff path got {lv_d}");
 
-    // The 2.5 s grew with the number of components. Growing the path 8x, up to the size above,
-    // must not cost much more than 8x: a 1 s bound failed on loaded runners, while the growth
-    // rate is the same on any machine.
-    scaling::assert_no_blowup("R15 deep path components", 250, |n| {
+    // The 2.5 s grew with the number of components. Growing the path 8x must not cost much more
+    // than 8x: a 1 s bound failed on loaded runners, while the growth rate is the same on any
+    // machine. Each call carries a fixed cost that hides a small quadratic term, so the large
+    // size is the largest the 16 KiB command cap allows (2,720 components; all three commands
+    // stay under it), where a quadratic has the most room to show.
+    scaling::assert_no_blowup("R15 deep path components", 340, |n| {
         let path = vec!["a1234"; n].join("/");
         bash_with(&ctx, &format!("cat {path}"));
         bash_with(&ctx, &format!("echo x > {path}"));
