@@ -392,9 +392,12 @@ pub(crate) enum AfterFailure {
 /// Why a provider turn stopped, in words for the thread, when Tamma recovers from it by running
 /// the step again: a turn that did not finish (the next turn may pick another account or
 /// model), or a provider failure with no kind. Closed codes only: the provider's own message
-/// never reaches the thread. An account out of usage is not here: when every account is out
-/// the step waits for a reset instead of failing, and a single account's `quota_exhausted`
-/// turn already failed over inside the hub.
+/// never reaches the thread. Not here: an account out of usage (when every account is out the
+/// step waits for a reset instead of failing), and an account that cannot use its model
+/// (`model_unavailable`: running the step again would ask the same account for the same
+/// model). Either one already moved to the next account inside the hub, even partway through
+/// the work, unless the step's outcome is unknown; a step that still fails for them wakes the
+/// Orchestrator.
 fn recoverable(code: Option<&str>) -> Option<&'static str> {
     match code? {
         "unavailable" => Some("its AI provider was unavailable"),
@@ -1323,6 +1326,16 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
                     "`{key}` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
                 )));
             }
+            // The start card shows it for the person to confirm: all of it must show.
+            let shows = cmd.as_array().into_iter().flatten().all(|a| {
+                a.as_str()
+                    .is_some_and(crate::test_command::shows_as_it_runs)
+            });
+            if !shows {
+                return Err(bad_arguments(format!(
+                    "`{key}` has a character that doesn't show (a control, invisible or text-direction character)."
+                )));
+            }
         }
     }
     if let Some(lint) = out.as_object_mut().and_then(|o| o.remove("lint_command")) {
@@ -2169,6 +2182,10 @@ impl Workflows {
         self.orc_project_chat(raw, principal, None)
     }
 
+    /// `orc.approve_start {project_id, proposal_id, test_command?, lint_command?}`: the person
+    /// approves a start card. The commands it shows, as shown or as typed in `test_command` /
+    /// `lint_command` (a cleared lint is declined), are confirmed for the project before the
+    /// run starts (see [`crate::test_command::start_card_checks`]).
     pub fn orc_approve_start(&self, raw: Value, principal: &str) -> Result<Value> {
         let id = raw["proposal_id"]
             .as_str()
@@ -2178,7 +2195,10 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
         // Atomically claim the proposal (`recorded` -> `approving`) before starting the workflow
         // so a concurrent newer proposal cannot supersede it mid-approval and start a stale run.
-        let (args, claimed): (Value, bool) = self.tx(|tx| {
+        // The person may have edited the commands the card shows; approving it confirms them
+        // (as edited) for the project, like an answer on the checks card. A repeat approval of
+        // one already approved only replays its start.
+        let (args, checks, claimed) = self.tx(|tx| {
             if crate::policy::decide(tx, "platform-task:workflow.control")?.decision
                 == Decision::Denied
             {
@@ -2220,16 +2240,34 @@ impl Workflows {
                     )));
                 }
             };
-            Ok((serde_json::from_str(&body)?, claimed))
+            let mut args: Value = serde_json::from_str(&body)?;
+            let checks = if claimed {
+                Some(crate::test_command::start_card_checks(
+                    &mut args, &raw, principal,
+                )?)
+            } else {
+                None
+            };
+            Ok((args, checks, claimed))
         })?;
-        let result = match self.start_with_approved_lint(args, principal) {
+        // Recorded before the start, so the run's checks stage never races it. A start that then
+        // fails leaves them confirmed: the person's answer about the commands stands, and the card
+        // waits again only for the start itself, showing the commands as confirmed (edits too).
+        let confirmed = checks.as_ref().map_or(Ok(()), |checks| {
+            let repo = args["repo_path"].as_str().map(Path::new);
+            self.confirm_start_checks(project, id, repo, checks, principal)
+        });
+        // What the card shows if the start fails: the commands as the person approved them.
+        let shown = serde_json::to_string(&args)?;
+        let result = match confirmed.and_then(|()| self.start_with_approved_lint(args, principal)) {
             Ok(res) => res,
             Err(e) => {
                 if claimed {
                     let _ = self.tx(|tx| {
                         tx.execute(
                             "UPDATE orc_messages
-                             SET state = CASE
+                             SET body = ?3,
+                                 state = CASE
                                  WHEN EXISTS (
                                      SELECT 1 FROM orc_messages newer
                                      WHERE newer.project_id = orc_messages.project_id
@@ -2242,7 +2280,7 @@ impl Workflows {
                                AND project_id = ?2
                                AND kind = 'start.proposal'
                                AND state = 'approving'",
-                            [id, project],
+                            [id, project, shown.as_str()],
                         )?;
                         Ok(())
                     });

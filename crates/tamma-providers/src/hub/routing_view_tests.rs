@@ -72,6 +72,7 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
         CannotRun {
             code: "fixture".into(),
         },
+        ModelUnavailable { until_ms: 9000 },
     ];
     let mut watched = Vec::new();
     let decisions = exclusions
@@ -120,6 +121,7 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
             ActiveSubscriptionHasQuota { .. } => "the active fixture subscription",
             RestrictionsUnenforced => "cannot enforce",
             CannotRun { .. } => "cannot_run",
+            ModelUnavailable { .. } => "model unavailable until",
         };
         assert!(
             suspended

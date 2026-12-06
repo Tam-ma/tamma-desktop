@@ -476,6 +476,11 @@ pub struct Facts {
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
     pub guarded_test_files: Vec<String>,
+    /// The run's red hash was recorded before the guarded files were kept, over each whole file
+    /// as read (no line-end change, no test part): it is checked the same way, so a run resumed
+    /// across the upgrade does not read as an edit of its tests.
+    #[serde(default)]
+    pub whole_file_red_hash: bool,
     /// Tamma's own lint run after verify rewrote the guarded tests (a fixing formatter): the
     /// hash after it, and verify's hash before it. A later step that left them as the linter
     /// did reports verify's hash, so the formatter's change is not counted as the agent's.
@@ -507,6 +512,10 @@ pub struct Facts {
     /// The debug hand-off's fix and how it verified it (green's next attempt reads it).
     #[serde(default)]
     pub debug_fix: Option<String>,
+    /// What the person answered about missing programs before this run started (a debug
+    /// hand-off's coding run's answers): its policy starts with them.
+    #[serde(default)]
+    pub answered_tools: super::missing_tool::Answered,
     /// The tail of Desktop's last lint run (local; the next prompt reads it).
     #[serde(default)]
     pub last_lint_output: Option<String>,
@@ -585,11 +594,13 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
 }
 
 /// Stored facts. A run recorded before `guarded_test_files` was kept guards its red files: red
-/// always guards at least those, so an empty list beside red files is such a run.
+/// always guards at least those, so an empty list beside red files is such a run, and its red
+/// hash was taken over the whole files as read (`Facts::whole_file_red_hash`).
 fn facts_from_json(raw: &str) -> Facts {
     let mut facts: Facts = serde_json::from_str(raw).unwrap_or_default();
-    if facts.guarded_test_files.is_empty() {
+    if facts.guarded_test_files.is_empty() && !facts.red_files.is_empty() {
         facts.guarded_test_files.clone_from(&facts.red_files);
+        facts.whole_file_red_hash = true;
     }
     facts
 }
@@ -714,8 +725,8 @@ mod tests {
     }
 
     /// A run that red finished before `guarded_test_files` was kept, resumed at green: it
-    /// guards the red files it recorded, so green's hash is taken over the same files as the
-    /// accepted one and an unchanged test is not called an edit.
+    /// guards the red files it recorded, hashed the way they were recorded then, so an
+    /// unchanged test is not called an edit.
     #[test]
     fn a_run_recorded_before_guarded_files_guards_its_red_files() {
         let old = r#"{"red_files":["tests/greet_test.rs"],"red_tests_sha256":"ab"}"#;
@@ -728,17 +739,47 @@ mod tests {
             facts_from_json(kept).guarded_test_files,
             ["a_test.rs", "b_test.rs"]
         );
-        // What red hashed then is what green hashes now.
+        // What red hashed then is what green hashes now: before this build, red hashed each
+        // whole file as read. An inline Rust test module and CRLF line ends are where the two
+        // ways differ.
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::create_dir_all(dir.path().join("tests")).unwrap();
-        std::fs::write(
-            dir.path().join("tests/greet_test.rs"),
-            "#[test]\nfn greets() {}\n",
-        )
-        .unwrap();
-        assert_eq!(
-            super::super::trusted::red_tests_sha256(dir.path(), &f.guarded_test_files),
-            super::super::trusted::red_tests_sha256(dir.path(), &f.red_files)
-        );
+        let cases = [
+            (
+                "src/lib.rs",
+                "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n",
+            ),
+            ("tests/greet_test.rs", "#[test]\r\nfn greets() {}\r\n"),
+        ];
+        for (path, body) in cases {
+            std::fs::write(dir.path().join(path), body).unwrap();
+            // The hash a build before this one recorded: path, NUL, whole content, NUL.
+            let mut old = Vec::new();
+            old.extend_from_slice(path.as_bytes());
+            old.push(0);
+            old.extend_from_slice(body.as_bytes());
+            old.push(0);
+            let recorded = crate::requirements::stages::sha256_hex(&old);
+            let saved = format!(r#"{{"red_files":["{path}"],"red_tests_sha256":"{recorded}"}}"#);
+            let f = facts_from_json(&saved);
+            assert!(f.whole_file_red_hash, "{path}");
+            assert_eq!(
+                super::super::driver::red_hash(dir.path(), &f),
+                Some(recorded),
+                "{path}"
+            );
+            // A run recorded by this build keeps its own way of hashing.
+            let current = format!(r#"{{"red_files":["{path}"],"guarded_test_files":["{path}"]}}"#);
+            let f = facts_from_json(&current);
+            assert!(!f.whole_file_red_hash);
+            assert_eq!(
+                super::super::driver::red_hash(dir.path(), &f),
+                Some(super::super::trusted::red_tests_sha256(
+                    dir.path(),
+                    &[path.to_owned()]
+                ))
+            );
+        }
     }
 }
