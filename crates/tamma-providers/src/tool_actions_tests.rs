@@ -208,6 +208,17 @@ fn policy() -> ReadPolicy {
     }
 }
 
+/// A folder outside the run with one file, and its real path as an agent sends it.
+fn small_outside_folder() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x"), "x\n").unwrap();
+    let real = tamma_core::paths::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    (dir, real)
+}
+
 /// A run folder at the default dial with a few files.
 struct Run {
     dir: tempfile::TempDir,
@@ -665,7 +676,7 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
     use crate::driver::ApprovalDecision;
     // A delete is the exact `rm` line it equals, never the tool's name or free-text title.
     let delete = tool("acp", "delete: Remove file", json!({"path": "a.txt"}));
-    let rm = req("Bash", json!({"command": "rm -- a.txt"}));
+    let rm = req("Bash", json!({"command": "rm -r -- a.txt"}));
     assert!(session_grant_key(&delete).is_some());
     assert_eq!(session_grant_key(&delete), session_grant_key(&rm));
     assert_eq!(
@@ -870,4 +881,620 @@ fn an_agent_cannot_run_a_command_by_writing_a_skill_and_calling_it() {
             "{driver} `{name}`"
         );
     }
+}
+
+/// An ACP `search` does not say whether its pattern is text or a file-name pattern, so a
+/// pattern that names a place is judged as a path.
+#[test]
+fn an_acp_search_pattern_that_names_a_place_is_judged_as_a_path() {
+    let run = Run::new();
+    // A small folder of the test's own: a pattern over a large tree such as a runner's
+    // `/etc` passes the gate's path budget and decides as `unknown` (as strict, but not
+    // the same action), so the expected action would depend on the machine.
+    let outside = small_outside_folder();
+    let out = outside.1.as_str();
+    for (input, want) in [
+        (json!({"query": "/etc/passwd"}), "fs.read.outside"),
+        // A secrets folder is stricter than any outside read.
+        (json!({"pattern": "~/.ssh/*"}), "fs.read.secrets"),
+        (json!({"query": "../../secrets/*"}), "fs.read.outside"),
+        // A pattern in another key, beside a folder in the run, is judged as that place.
+        (
+            json!({"globPattern": format!("{out}/**"), "path": "src"}),
+            "fs.read.outside",
+        ),
+        // A pattern into an outside secrets folder is the stricter secrets read.
+        (
+            json!({"globPattern": format!("{out}/.ssh/*"), "path": "src"}),
+            "fs.read.secrets",
+        ),
+        (json!({"pattern": r"C:\Windows\*"}), "fs.read.outside"),
+    ] {
+        assert_eq!(
+            run.decide(&tool("acp", "search: Find", input.clone())),
+            (false, want.to_owned()),
+            "{input}"
+        );
+    }
+    // Text to find, in the run folder, still runs.
+    assert_eq!(
+        run.decide(&tool(
+            "acp",
+            "search: Find",
+            json!({"query": "fn main", "path": "src"})
+        )),
+        (true, "fs.read".to_owned())
+    );
+}
+
+/// A harness's delete removes a folder and everything in it, so it is judged as `rm -r`.
+#[test]
+fn a_delete_is_judged_as_the_recursive_rm() {
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = tamma_core::paths::canonicalize(outside.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for (driver, name) in [("acp", "delete: Remove")] {
+        for target in ["src", "a.txt", outside.as_str()] {
+            let q = tool(driver, name, json!({"path": target}));
+            let ToolAction::Request(r) = resolve(&q) else {
+                panic!("a delete with a path is a command")
+            };
+            let quoted = shlex::try_quote(target).unwrap();
+            assert_eq!(r.input["command"], format!("rm -r -- {quoted}"));
+            let native = req("Bash", json!({"command": format!("rm -r -- {quoted}")}));
+            assert_eq!(run.decide(&q), run.decide(&native), "{target}");
+        }
+    }
+}
+
+/// A move is one source and one destination. Any other pair, or a path beside the pair, is
+/// never dropped.
+#[test]
+fn a_move_that_names_more_than_its_one_pair_asks() {
+    let run = Run::new();
+    for input in [
+        json!({"source": "a.txt", "destination": "b.txt", "from": "/etc/x", "to": "/tmp/y"}),
+        json!({"source": "a.txt", "destination": "b.txt", "locations": [{"path": "/etc/hosts"}]}),
+        json!({"source": "a.txt", "destination": "b.txt", "path": "/etc/hosts"}),
+        json!({"source": ["a.txt", "/etc/x"], "destination": "b.txt"}),
+        json!({"source": "a.txt"}),
+    ] {
+        assert_eq!(
+            resolve(&tool("acp", "move: Move", input.clone())),
+            ToolAction::Own(Own::Unseen("fs.write.outside")),
+            "{input}"
+        );
+        assert_eq!(
+            run.decide(&tool("acp", "move: Move", input.clone())),
+            (false, "fs.write.outside".to_owned()),
+            "{input}"
+        );
+    }
+    // One pair, with its own paths listed again in `locations`, is that move.
+    let one = tool(
+        "acp",
+        "move: Move",
+        json!({"source": "a.txt", "destination": "b.txt",
+               "locations": [{"path": "a.txt"}, {"path": "b.txt"}]}),
+    );
+    let ToolAction::Request(r) = resolve(&one) else {
+        panic!("one pair is a move")
+    };
+    assert_eq!(r.input["command"], "mv -- a.txt b.txt");
+}
+
+/// Glob syntax that can move a search's root (braces, a wide or negated class, an extglob
+/// group) is judged in every form it can take, so it cannot reach past the folder unseen.
+#[test]
+fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
+    let run = Run::new();
+    for (t, input) in [
+        ("Glob", json!({"pattern": "{/etc,src}/*", "path": "src"})),
+        ("Glob", json!({"pattern": "{,/}etc/passwd", "path": "src"})),
+        ("Glob", json!({"pattern": "{.,.}{.,.}/x", "path": "src"})),
+        ("Glob", json!({"pattern": "{a..z}/x", "path": "src"})),
+        ("Glob", json!({"pattern": "{src", "path": "src"})),
+        ("Glob", json!({"pattern": "@(/etc)/*", "path": "src"})),
+        ("Glob", json!({"pattern": "[/]etc/*", "path": "src"})),
+        ("Glob", json!({"pattern": "[.][.]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[--0][--0]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[!a][!a]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[]/.][]/.]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[/etc", "path": "src"})),
+        // A folder part a shell or libc glob can match to `..`.
+        ("Glob", json!({"pattern": ".?/x", "path": "src"})),
+        ("Glob", json!({"pattern": ".*/x", "path": "src"})),
+        ("Glob", json!({"pattern": "..*/x", "path": "src"})),
+        ("Glob", json!({"pattern": "a/.**/x", "path": "src"})),
+        ("Glob", json!({"pattern": ".[a]/x", "path": "src"})),
+        // An extglob group anywhere, even where it cannot climb, is not followed.
+        ("Glob", json!({"pattern": "src/*.@(ts|js)", "path": "src"})),
+        ("Glob", json!({"pattern": "a?(b)", "path": "src"})),
+        // `\.` is an escaped `.` to a POSIX glob, so this is `../x`.
+        ("Glob", json!({"pattern": r".\./x", "path": "src"})),
+        // Whitespace before a root.
+        ("Glob", json!({"pattern": " /etc/x", "path": "src"})),
+        ("Glob", json!({"pattern": "\n/etc/x", "path": "src"})),
+        (
+            "Grep",
+            json!({"pattern": "x", "glob": "{/etc,src}/*", "path": "src"}),
+        ),
+    ] {
+        let (runs, _) = run.decide(&req(t, input.clone()));
+        assert!(!runs, "{t} {input}");
+    }
+    // A brace that spells an outside folder is judged as that folder.
+    let (_keep, out) = small_outside_folder();
+    assert_eq!(
+        run.decide(&req(
+            "Glob",
+            json!({"pattern": format!("{{{out},src}}/**"), "path": "src"})
+        )),
+        (false, "fs.read.outside".to_owned())
+    );
+    let acp = tool(
+        "acp",
+        "search: Find",
+        json!({"query": "{/etc,src}/*", "path": "src"}),
+    );
+    assert!(!run.decide(&acp).0);
+    // Braces, classes and ranges that stay in the folder still run.
+    for pattern in [
+        "**/*.{ts,tsx}",
+        "src/{a,b{c,d}}.rs",
+        "*.[ch]",
+        "x[0-9a-z_-]y",
+        "app/[id]/page.tsx",
+        "**/.*",
+        ".github/*",
+        "src/.*rc",
+    ] {
+        assert_eq!(
+            run.decide(&req("Glob", json!({"pattern": pattern, "path": "src"}))),
+            (true, "fs.read".to_owned()),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn glob_alternatives_expands_braces_and_refuses_what_it_cannot_follow() {
+    use crate::approvals::glob_alternatives;
+    assert_eq!(
+        glob_alternatives("a{b,c{d,e}}f").unwrap(),
+        ["abf", "acdf", "acef"]
+    );
+    assert_eq!(glob_alternatives("plain").unwrap(), ["plain"]);
+    for refused in ["{a", "a}", "{1..9}"] {
+        assert_eq!(glob_alternatives(refused), None, "{refused}");
+    }
+    // Seven two-way groups make 128 forms, past the limit.
+    assert_eq!(glob_alternatives(&"{a,b}".repeat(7)), None);
+    assert_eq!(glob_alternatives(&"{a,b}".repeat(6)).unwrap().len(), 64);
+    // Repeated forms that collapse to one still count as work, so the expansion stops.
+    assert_eq!(glob_alternatives(&"{a,a}".repeat(30)), None);
+    assert_eq!(glob_alternatives(&"a".repeat(1025)), None);
+}
+
+/// An ACP search's text query that is ordinary code to find runs: only a query spelled like a
+/// place outside the folder is judged as a path.
+#[test]
+fn an_ordinary_acp_text_query_runs() {
+    let run = Run::new();
+    let mut wrong = Vec::new();
+    for query in [
+        "fn main",
+        "foo:bar",
+        "TODO:",
+        "std::fs::read",
+        "e::f",
+        "https?://",
+        "localhost:3000",
+        r"\bfoo\b",
+        r"\.unwrap\(\)",
+        "{}",
+        "if (x) {",
+        "[^/]+",
+        "#[derive(",
+        "assert_eq!(",
+        "%d",
+        "$var",
+        "${x}",
+        "foo.*/api/",
+        "foo.*bar",
+        "a..b",
+        // Regex escapes, not a `\name\` root.
+        r"\d+\s",
+        r"\s*\w+",
+        r"\foo\w+",
+        r"\tfoo\n",
+        r"\s*\btrue\b",
+        r"\n\nfn main",
+        r"\d\d\d",
+        r"\(foo\)bar",
+        r"\bfoo|\bbar",
+        r"\w\\",
+        // An escaped backslash then an escape, not a `\\server` share.
+        r"\\n",
+        r"\\d",
+        r"\\w+",
+        r"\\.",
+        r"\\(",
+        r"\\[nrt]",
+        r"\\u[0-9a-f]{4}",
+        r"\\\\",
+        r"\\n\\t",
+        // An escaped dot then no name: not the current drive's root.
+        r"\.\*",
+        r"\.\w+",
+        r"\.\d",
+        r"\.\(",
+        r"\.\/",
+        // An escaped brace is literal, never a brace group.
+        r"\{\w+\}",
+        r"\bfoo\{",
+        // A word, then escaped punctuation and escapes: no second name.
+        r"\bconsole\.log\(",
+        r"\bself\.\w+",
+        r"\bos\.path\b",
+        r"\bTODO\([^)]*\)",
+        r"\.clone\(\)\.",
+        r"\.map\(|\.filter\(",
+        r"\-\>",
+        r"\:\:",
+        r"\#\[test\]",
+        r"\/\/ TODO",
+        // An escaped dot before a name that holds no secret.
+        r"\.test\.ts",
+        r"\.env\.local",
+        r"\.github\/workflows",
+        // A name and an escaped dot: the folder itself, a known gap like `\Windows`.
+        r"\Windows\.",
+        // A leading `.` and a quantifier or class, then an escape.
+        r".*\.rs",
+        r".*\bTODO\b",
+        r".+\s+",
+        r".?\d",
+        r".[\w.-]+",
+        // A leading class that no separator, class or name follows.
+        r"[\w.]+",
+        r"[\w.-]+@[\w.-]+",
+        r"[\s\S]*",
+        r"[\w.]*\.rs",
+        r"[/\\]",
+        // Plain relative paths.
+        "src/main.rs",
+        r"a\b\c",
+        // Code comment markers, not a root.
+        "// TODO",
+        "///",
+        "/// doc",
+        "//! crate",
+        // A tab, newline or second `:` cannot start a Windows file name.
+        "C:\tx",
+        "C:\nx",
+    ] {
+        // Text, never a target: the rule itself, not only the decision the gate makes.
+        if names_a_place(query) {
+            wrong.push(format!("names a place: {query}"));
+        }
+        for key in ["query", "pattern", "regex"] {
+            let got = run.decide(&tool(
+                "acp",
+                "search: Find",
+                json!({key: query, "path": "src"}),
+            ));
+            if got != (true, "fs.read".to_owned()) {
+                wrong.push(format!("{key}: {query} -> {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A text query spelled like a place outside the folder, in any form its braces expand to,
+/// asks; a `globPattern` is a glob and gets the gate's full test.
+#[test]
+fn an_acp_text_query_spelled_like_a_place_asks() {
+    let run = Run::new();
+    let mut wrong = Vec::new();
+    for input in [
+        json!({"query": "{/etc,src}/*", "path": "src"}),
+        json!({"query": "$HOME/.ssh/*", "path": "src"}),
+        json!({"query": "${HOME}/.ssh", "path": "src"}),
+        json!({"query": r"%USERPROFILE%\x", "path": "src"}),
+        json!({"query": r"\\server\share\x", "path": "src"}),
+        json!({"query": r"C:\x", "path": "src"}),
+        json!({"query": " /etc/passwd", "path": "src"}),
+        json!({"query": "\n/etc/passwd", "path": "src"}),
+        json!({"query": "../x", "path": "src"}),
+        json!({"query": "~/x", "path": "src"}),
+        json!({"query": ".?/x", "path": "src"}),
+        json!({"query": ".*/x", "path": "src"}),
+        json!({"query": "@(/etc)/*", "path": "src"}),
+        json!({"query": "[/]etc/*", "path": "src"}),
+        json!({"query": "[.][.]/x", "path": "src"}),
+        json!({"query": ".[.]/x", "path": "src"}),
+        json!({"query": r".\./x", "path": "src"}),
+        json!({"query": "@(@(/etc))/*", "path": "src"}),
+        json!({"query": "@(..)/x", "path": "src"}),
+        json!({"query": "@(.?)/x", "path": "src"}),
+        json!({"query": "a/!(x|..)/y", "path": "src"}),
+        json!({"query": "{/etc,src}/*{", "path": "src"}),
+        // A drive-relative path.
+        json!({"query": "C:x", "path": "src"}),
+        json!({"query": "C:..", "path": "src"}),
+        // A drive and a space: whatever follows, a type or a name, it is a place.
+        json!({"query": "C: x", "path": "src"}),
+        json!({"query": "d: notes.txt", "path": "src"}),
+        json!({"query": r"C: Windows\x", "path": "src"}),
+        json!({"query": "C: ..", "path": "src"}),
+        json!({"query": "C: Windows", "path": "src"}),
+        json!({"query": "D: Data", "path": "src"}),
+        json!({"query": "C: Users", "path": "src"}),
+        json!({"query": "C: Program Files", "path": "src"}),
+        json!({"query": "C: Foo.txt", "path": "src"}),
+        json!({"query": "C: *.pem", "path": "src"}),
+        json!({"query": "C: _x", "path": "src"}),
+        json!({"query": "C: <x>", "path": "src"}),
+        json!({"query": "C: (x)", "path": "src"}),
+        json!({"query": "C: [x]", "path": "src"}),
+        json!({"query": "C: 'x'", "path": "src"}),
+        json!({"query": "C: &x", "path": "src"}),
+        json!({"query": "T: Clone", "path": "src"}),
+        json!({"query": "a: i32", "path": "src"}),
+        json!({"query": "{C: Windows}", "path": "src"}),
+        json!({"query": "{x,C: Windows}", "path": "src"}),
+        json!({"query": "{C:} Windows", "path": "src"}),
+        json!({"query": "{C}: Windows", "path": "src"}),
+        json!({"query": "@(C: Windows)", "path": "src"}),
+        // A single `\` root, then a name and another separator.
+        json!({"query": r"\Windows\System32", "path": "src"}),
+        json!({"query": r"\etc\passwd", "path": "src"}),
+        json!({"query": r"\Users\x", "path": "src"}),
+        json!({"query": r"\Program Files\x", "path": "src"}),
+        json!({"query": r"\.\Windows\System32", "path": "src"}),
+        json!({"query": r"\.\x", "path": "src"}),
+        json!({"query": r"\??\C:\x", "path": "src"}),
+        json!({"query": r"\C\Windows", "path": "src"}),
+        json!({"query": r"\1\etc\passwd", "path": "src"}),
+        json!({"query": r"\w\Windows\x", "path": "src"}),
+        json!({"query": r"\Windows\*", "path": "src"}),
+        json!({"query": r"\etc\*", "path": "src"}),
+        json!({"query": r"\Windows\*.dll", "path": "src"}),
+        json!({"query": r"\Users\*\.ssh\*", "path": "src"}),
+        json!({"query": r"\etc\(x)", "path": "src"}),
+        json!({"query": r"\1\*", "path": "src"}),
+        json!({"query": r"\etc\\", "path": "src"}),
+        // A first name with a dot or a letter beyond ASCII.
+        json!({"query": r"\.ssh\id_rsa", "path": "src"}),
+        json!({"query": r"\.aws\credentials", "path": "src"}),
+        json!({"query": r"\my.dir\x", "path": "src"}),
+        json!({"query": r"\Usuários\x", "path": "src"}),
+        // A one-letter folder that is also an escape letter, then a name.
+        json!({"query": r"\Users\b\x", "path": "src"}),
+        json!({"query": r"\Users\d\Desktop", "path": "src"}),
+        json!({"query": r"\Users\s\AppData", "path": "src"}),
+        json!({"query": r"\etc\w\passwd", "path": "src"}),
+        json!({"query": r"\Windows\n\x", "path": "src"}),
+        json!({"query": r"\home\t\.ssh\id_rsa", "path": "src"}),
+        // An escape letter, then name characters: a name, not an escape.
+        json!({"query": r"\Users\b_x", "path": "src"}),
+        json!({"query": r"\Users\b-x", "path": "src"}),
+        json!({"query": r"\Users\b.x", "path": "src"}),
+        json!({"query": r"\Users\b x", "path": "src"}),
+        // A share, a device or a long path, and extra leading backslashes.
+        json!({"query": r"\\server\share", "path": "src"}),
+        json!({"query": r"\\server\*", "path": "src"}),
+        json!({"query": r"\\?\C:\x", "path": "src"}),
+        json!({"query": r"\\.\PhysicalDrive0", "path": "src"}),
+        json!({"query": r"\\\Windows\x", "path": "src"}),
+        json!({"query": r"\..\x", "path": "src"}),
+        json!({"query": r"\Windows\..", "path": "src"}),
+        // A `..` part, then an escaped dot: still the parent folder.
+        json!({"query": r"..\.env", "path": "src"}),
+        json!({"query": r"x/..\.env", "path": "src"}),
+        // A leading class before a separator, and a negated class before a name.
+        json!({"query": "[~]/.ssh", "path": "src"}),
+        json!({"query": r"[~]\.ssh", "path": "src"}),
+        json!({"query": "[^a]etc/passwd", "path": "src"}),
+        // A wildcard after the class, then a separator; a class with `/`, then a wildcard.
+        json!({"query": "[.]*/x", "path": "src"}),
+        json!({"query": r"[.]?\x", "path": "src"}),
+        json!({"query": "[/]*", "path": "src"}),
+        // A share whose name reads like an escape.
+        json!({"query": r"\\fileserver\d", "path": "src"}),
+        json!({"query": r"\\server\.data", "path": "src"}),
+        // Two escaped dots are `..`, the parent folder, as a shell reads the escapes.
+        json!({"query": r"\.\.", "path": "src"}),
+        // `${NAME}\`, seen only as written when the braces cannot be followed.
+        json!({"query": r"${HOME}\x{", "path": "src"}),
+        // Parentheses in a name, or a name made of them.
+        json!({"query": r"\Program Files (x86)\x", "path": "src"}),
+        json!({"query": r"\Windows\()", "path": "src"}),
+        // A comment marker before a place.
+        json!({"query": r"// \Windows\x", "path": "src"}),
+        json!({"query": "// /etc/passwd", "path": "src"}),
+        json!({"query": "/// // ~/.ssh", "path": "src"}),
+        // A root that only starts like a comment marker.
+        json!({"query": "//server/share", "path": "src"}),
+        json!({"query": "///etc/passwd", "path": "src"}),
+        // A leading extglob group around a home.
+        json!({"query": "@(~root)", "path": "src"}),
+        // A `]` right after `[` is a member, so this class holds `/`.
+        json!({"query": "[]/]etc/passwd", "path": "src"}),
+        // An unclosed leading class that holds `/`.
+        json!({"query": "[/etc/passwd", "path": "src"}),
+        // A `globPattern` the text rule passes but the gate cannot prove relative.
+        json!({"globPattern": "*.[!a]x", "path": "src"}),
+        json!({"globPattern": "{a", "path": "src"}),
+        json!({"globPattern": "[/]etc/*", "path": "src"}),
+        json!({"globPattern": ".?/x", "path": "src"}),
+    ] {
+        let (runs, _) = run.decide(&tool("acp", "search: Find", input.clone()));
+        if runs {
+            wrong.push(input.to_string());
+        }
+        // A text query asks under every text key, the list form included.
+        if let Some(text) = input.get("query") {
+            for other in [
+                json!({"pattern": text, "path": "src"}),
+                json!({"regex": text, "path": "src"}),
+                json!({"patterns": [text], "path": "src"}),
+            ] {
+                let (runs, _) = run.decide(&tool("acp", "search: Find", other.clone()));
+                if runs {
+                    wrong.push(other.to_string());
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A dot-name that holds secrets is a name, not an escaped dot, before a name or after one;
+/// any other dot-name after `\` is an escaped dot (`\.test\.ts`, in the run table).
+#[test]
+fn a_secret_dot_name_after_a_backslash_is_a_place() {
+    let run = Run::new();
+    for name in super::SECRET_DOT_NAMES {
+        let upper = name.to_ascii_uppercase();
+        for query in [
+            format!(r"\Users\{name}"),
+            format!(r"\{name}\x"),
+            format!(r"\Users\{upper}"),
+            format!(r".*\{name}"),
+        ] {
+            let (runs, _) = run.decide(&tool(
+                "acp",
+                "search: Find",
+                json!({"query": query, "path": "src"}),
+            ));
+            assert!(!runs, "{query}");
+        }
+    }
+}
+
+/// A search key the rule does not read might name what to search, so the search shows no
+/// single target; a key that only shapes the results (a limit, a flag) changes nothing.
+#[test]
+fn a_search_with_a_key_the_rule_does_not_read_asks() {
+    let run = Run::new();
+    for key in [
+        "search",
+        "text",
+        "term",
+        "q",
+        "searchQuery",
+        "search_query",
+        "queries",
+        "filePattern",
+        "file_pattern",
+        "include_pattern",
+        "file_glob",
+        "glob_pattern",
+        "files",
+        "paths",
+        "dir",
+        "root",
+        "folder",
+        "searchPath",
+        "search_path",
+        "uri",
+        "base",
+        "directories",
+    ] {
+        for (driver, name) in [("acp", "search: Find"), ("pi", "grep"), ("pi", "find")] {
+            let q = tool(
+                driver,
+                name,
+                json!({"pattern": "x", "path": "src", key: "/"}),
+            );
+            assert_eq!(
+                resolve(&q),
+                ToolAction::Own(Own::Unseen("fs.read.outside")),
+                "{driver} {name} {key}"
+            );
+        }
+        // A key nested under `metadata` is no different.
+        let q = tool(
+            "acp",
+            "search: Find",
+            json!({"pattern": "x", "path": "src", "metadata": {key: "/"}}),
+        );
+        assert_eq!(
+            resolve(&q),
+            ToolAction::Own(Own::Unseen("fs.read.outside")),
+            "metadata {key}"
+        );
+    }
+    let shaped = json!({
+        "query": "x",
+        "path": "src",
+        "limit": 10,
+        "maxResults": 10,
+        "caseSensitive": true,
+        "ignoreCase": true,
+        "literal": false,
+        "context": 2,
+        "output_mode": "content",
+        "toolCallId": "t1",
+        "title": "Find x",
+        "kind": "search",
+    });
+    assert_eq!(
+        run.decide(&tool("acp", "search: Find", shaped)),
+        (true, "fs.read".to_owned())
+    );
+}
+
+/// A query of thousands of nested extglob openers is judged without recursing on each one.
+#[test]
+fn a_deeply_nested_query_is_judged_without_overflowing() {
+    let run = Run::new();
+    let query = format!("{}/etc", "@(".repeat(200_000));
+    assert!(
+        !run.decide(&tool("acp", "search: Find", json!({"query": query})))
+            .0
+    );
+}
+
+/// A search filter's single-member brace group is followed, so `{.env}` is the secrets read it
+/// names, in the folder and out: the command map's own brace expansion needs a comma.
+#[test]
+fn a_single_member_brace_group_is_judged_as_what_it_names() {
+    let run = Run::new();
+    let (_keep, out) = small_outside_folder();
+    let root = Some(run.dir.path());
+    let secrets = (false, "fs.read.secrets".to_owned());
+    for pattern in [
+        "{.env}",
+        "*{.env}",
+        "src/{.env}",
+        "**/{.env}",
+        "{{.env}}",
+        "{.e{nv}}",
+        "{*.pem}",
+        "{.ssh}/*",
+    ] {
+        for path in ["src", out.as_str()] {
+            let glob = req("Glob", json!({"pattern": pattern, "path": path}));
+            let grep = req(
+                "Grep",
+                json!({"pattern": "x", "glob": pattern, "path": path}),
+            );
+            for q in [&glob, &grep] {
+                assert_eq!(run.decide(q), secrets, "{pattern} in {path}");
+                assert!(!run.policy.session_grant_applies(root, q), "{pattern}");
+            }
+        }
+    }
+    // Out of scope, braces that cannot be followed are judged piece by piece.
+    assert_eq!(
+        run.decide(&req("Glob", json!({"pattern": "{.env,x", "path": out}))),
+        secrets
+    );
 }

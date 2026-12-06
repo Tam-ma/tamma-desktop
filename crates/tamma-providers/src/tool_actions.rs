@@ -13,8 +13,8 @@
 //!   tool set is one of the gate's own shapes or nothing.
 //! - A tool that reads, edits, searches, deletes, moves or runs a command keeps its own
 //!   arguments: its path or command line is judged exactly as a native request's would be.
-//!   A delete or move becomes the `rm`/`mv` command line it equals, so the command map's
-//!   per-path rules decide it.
+//!   A delete becomes `rm -r -- paths` (the recursive form, as a harness's delete may remove a
+//!   folder) and a move `mv -- from to`, so the command map's per-path rules decide them.
 //! - A request whose target it does not show (no path, no command) is [`Own::Unseen`]: it
 //!   names the strictest action the tool could be and always asks.
 //! - An ACP agent's tool is mapped by the protocol's tool kind, never by its title.
@@ -122,6 +122,8 @@ enum Shape {
     Grep,
     /// A file-name search (`Glob`): `path` plus a name pattern.
     Glob,
+    /// A search that does not say which of the two it is (ACP's `search` kind).
+    Search,
     /// List one folder.
     List,
     Edit,
@@ -239,7 +241,7 @@ fn acp_shape(name: &str) -> Option<Shape> {
         "edit" => Shape::Edit,
         "delete" => Shape::Delete,
         "move" => Shape::Move,
-        "search" => Shape::Grep,
+        "search" => Shape::Search,
         "execute" => Shape::Shell(false),
         "think" => Shape::Fixed("agent.analyze"),
         "fetch" => Shape::Fetch,
@@ -351,9 +353,11 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
                 ),
             }
         }
+        // The harness's delete removes a folder with everything in it, so it is judged as the
+        // recursive `rm`, whether or not the target is a folder now.
         Shape::Delete => match paths(input, true).as_slice() {
             [] => unseen("fs.delete.outside"),
-            many => shell_line(req, "rm", many),
+            many => shell_line(req, "rm -r", many),
         },
         Shape::Move => match move_paths(input) {
             Some(pair) => shell_line(req, "mv", &pair),
@@ -364,7 +368,7 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
             [dir] => request(req, "Glob", with_cwd(input, json!({ "path": dir }))),
             many => shell_line(req, "ls", many),
         },
-        Shape::Grep | Shape::Glob => search(req, shape),
+        Shape::Grep | Shape::Glob | Shape::Search => search(req, shape),
         Shape::Shell(posix) => match command(input) {
             Some(cmd) => {
                 let mut out = Map::new();
@@ -468,6 +472,55 @@ fn mcp_call(
     }
 }
 
+/// The keys [`search`] reads: its folders, patterns, filters and working folder.
+const SEARCH_KEYS: &[&str] = &[
+    "path",
+    "dir_path",
+    "targetDirectory",
+    "directory",
+    "targetDirectories",
+    "locations",
+    "metadata",
+    "pattern",
+    "globPattern",
+    "query",
+    "regex",
+    "patterns",
+    "include",
+    "glob",
+    "cwd",
+    "workingDirectory",
+    "workdir",
+];
+
+/// Search keys that only shape the results (how many, which case, how much context) or label
+/// the call (an ACP tool call's own fields), and never say where to look.
+const SEARCH_OPTIONS: &[&str] = &[
+    "limit",
+    "max_results",
+    "maxResults",
+    "head_limit",
+    "offset",
+    "ignoreCase",
+    "ignore_case",
+    "caseSensitive",
+    "case_sensitive",
+    "literal",
+    "fixed_strings",
+    "multiline",
+    "context",
+    "-i",
+    "-n",
+    "-A",
+    "-B",
+    "-C",
+    "output_mode",
+    "toolCallId",
+    "title",
+    "kind",
+    "status",
+];
+
 /// A search: Claude's `Grep` (`path` + `glob`) or `Glob` (`path` + `pattern`). A search that
 /// names neither a pattern nor a folder shows nothing to judge; one with a pattern and no
 /// folder searches the working folder, as every harness's search does. Every spelling of the
@@ -475,6 +528,17 @@ fn mcp_call(
 /// no single target, so a person decides.
 fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     let input = &req.input;
+    // A key the rule does not read might name what to search (`q`, `dir`, `filePattern`), so
+    // the search shows no single target.
+    let unread = |v: &Value, known: &[&str]| {
+        v.as_object().is_some_and(|m| {
+            m.keys()
+                .any(|k| !known.contains(&k.as_str()) && !SEARCH_OPTIONS.contains(&k.as_str()))
+        })
+    };
+    if unread(input, SEARCH_KEYS) || unread(&input["metadata"], &["path", "pattern", "include"]) {
+        return unseen("fs.read.outside");
+    }
     let dirs = distinct(
         [
             "path",
@@ -500,17 +564,28 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             .flat_map(|k| strings(&input[*k]))
             .chain(strings(&input["metadata"]["pattern"])),
     );
+    // ACP's `globPattern` is a glob by name; its other pattern keys may be text to find.
+    let globs = strings(&input["globPattern"]);
     let filters = distinct(
         ["include", "glob"]
             .iter()
             .flat_map(|k| strings(&input[*k]))
             .chain(strings(&input["metadata"]["include"])),
     );
-    // A content search's pattern is text to find; a file-name search's is a path.
-    let targets = if shape == Shape::Glob {
-        &patterns
-    } else {
-        &filters
+    // A content search's pattern is text to find; a file-name search's is a path. A search
+    // that does not say which it is is judged both ways: its filters and its `globPattern` are
+    // paths under the folder (the gate refuses any it cannot prove relative), and a text
+    // pattern is a path too when it is spelled like a place.
+    let targets = match shape {
+        Shape::Glob => patterns.clone(),
+        Shape::Search => distinct(
+            filters
+                .iter()
+                .chain(&globs)
+                .chain(patterns.iter().filter(|p| names_a_place(p)))
+                .cloned(),
+        ),
+        _ => filters,
     };
     if (dirs.is_empty() && patterns.is_empty()) || dirs.len() > 1 || targets.len() > 1 {
         return unseen("fs.read.outside");
@@ -519,15 +594,315 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     if let Some(dir) = dirs.into_iter().next() {
         out.insert("path".into(), Value::String(dir));
     }
-    let (tool, key) = if shape == Shape::Glob {
-        ("Glob", "pattern")
-    } else {
+    // `Glob`'s pattern and `Grep`'s filter are both judged as a path under the folder.
+    let (tool, key) = if shape == Shape::Grep {
         ("Grep", "glob")
+    } else {
+        ("Glob", "pattern")
     };
     if let Some(t) = targets.first() {
         out.insert(key.into(), Value::String(t.clone()));
     }
     request(req, tool, with_cwd(input, Value::Object(out)))
+}
+
+/// Whether a text pattern is spelled like a place outside its folder, in any form its braces
+/// expand to: a root (`/`, a `\\server` share, a `\name\` root, a drive letter and `:`), a
+/// home (`~`), a variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the
+/// gate's [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a
+/// leading extglob group or class around a root. Leading whitespace is skipped. This is
+/// narrower than the gate's glob test on purpose: ordinary searches (`TODO:`, `std::fs`,
+/// `// TODO`, `[^/]+`, `{}`, `${x}`, `%d`, `\bfoo\.bar\(`) are text and must not ask; a real
+/// glob field is judged by the gate, which refuses anything it cannot prove relative.
+fn names_a_place(pattern: &str) -> bool {
+    // As written, and each form (or, when its braces cannot be followed, each piece between
+    // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`). A brace
+    // or comma a backslash escapes is literal, as a shell and a regex read it: `\{\w+\}`.
+    let forms = crate::approvals::glob_forms(&hide_escaped_braces(pattern));
+    std::iter::once(pattern.to_owned())
+        .chain(forms.iter().map(|f| show_escaped_braces(f)))
+        .any(|form| {
+            let form = form.trim_start();
+            spelled_like_a_place(form) || spelled_like_a_place(after_comment_markers(form))
+        })
+}
+
+/// Stand-ins for an escaped `{`, `,` and `}` while braces are expanded: characters from the
+/// private use area, which no brace rule reads.
+const HIDDEN_BRACES: [(char, char); 3] = [('{', '\u{E000}'), (',', '\u{E001}'), ('}', '\u{E002}')];
+
+/// `pattern` with each brace or comma that follows an unescaped backslash hidden.
+fn hide_escaped_braces(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                let hidden = HIDDEN_BRACES.iter().find(|(b, _)| *b == next);
+                out.push(hidden.map_or(next, |(_, h)| *h));
+            }
+        }
+    }
+    out
+}
+
+fn show_escaped_braces(form: &str) -> String {
+    form.chars()
+        .map(|c| {
+            HIDDEN_BRACES
+                .iter()
+                .find(|(_, h)| *h == c)
+                .map_or(c, |(b, _)| *b)
+        })
+        .collect()
+}
+
+/// The extglob group openers a leading group may start with.
+const EXTGLOB_OPENERS: [&str; 5] = ["@(", "!(", "+(", "*(", "?("];
+
+fn spelled_like_a_place(p: &str) -> bool {
+    // Leading extglob groups are stripped in a loop, not by recursion: `@(@(/etc))/*`.
+    let mut inner = p;
+    while let Some(rest) = EXTGLOB_OPENERS.iter().find_map(|g| inner.strip_prefix(g)) {
+        inner = rest;
+    }
+    opens_at_a_root(p)
+        || opens_at_a_root(inner)
+        || crate::approvals::climbs_out(&read_escapes(p))
+        || opens_with_a_class_before_a_place(p)
+}
+
+/// A leading class that can match a root, a home, a dot or a drive (a negated class can),
+/// then a separator, another class, a name, or a wildcard before a separator (`[/]etc`,
+/// `[.][.]/x`, `[]/]etc`, `[^a]etc`, `[.]*/x`, and `[/]*`), or an unclosed one (`[/etc`). A class that a quantifier or nothing follows (`[^/]+`, `[\w.]+`,
+/// `[\s\S]*`, `[/\\]`) spells no more than one character.
+fn opens_with_a_class_before_a_place(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix('[') else {
+        return false;
+    };
+    // A `]` right after `[` is a member, as glob engines read it: `[]/]etc`.
+    let body_start = usize::from(rest.starts_with(']'));
+    let (class, after) = match rest[body_start..].find(']') {
+        Some(end) => (
+            &rest[..body_start + end],
+            Some(&rest[body_start + end + 1..]),
+        ),
+        None => (rest, None),
+    };
+    // A negated class matches almost anything, a separator, `~` and `.` among them.
+    let wide = class.starts_with(['^', '!']) || class.contains(['/', '\\', '~', '.', ':']);
+    let place_follows = after.is_none_or(|a| {
+        // A wildcard before the next separator (not an escape): `[.]*/x` is `.*/x`.
+        let tail = read_escapes(a);
+        let wildcard_then_separator = tail
+            .find(['/', '\\'])
+            .is_some_and(|end| tail[..end].contains(['*', '?']));
+        a.starts_with(|c: char| {
+            matches!(c, '/' | '\\' | '[' | '~' | '.' | '_' | '-') || c.is_alphanumeric()
+        }) || wildcard_then_separator
+            // A class that holds `/`, then a wildcard: `[/]*` is `/*`.
+            || (class.contains('/') && a.starts_with(['*', '?']))
+    });
+    wide && place_follows
+}
+
+/// `p` with each backslash that reads as a regex escape dropped, so only the backslashes that
+/// can be separators are left for the climb test: `.*\.rs` is `.*.rs`, while `.?\x`,
+/// `..\.env` (after a `..` part) and `.*\.ssh` (a secret dot-name) keep theirs.
+fn read_escapes(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut part_start = 0;
+    for (i, c) in p.char_indices() {
+        if c == '\\' {
+            let next = p[i + 1..].split(['\\', '/']).next().unwrap_or_default();
+            let escape =
+                next.starts_with(|n: char| ESCAPE_LETTERS.contains(n)) || escaped_punctuation(next);
+            if escape && &out[part_start..] != ".." {
+                continue;
+            }
+        }
+        out.push(c);
+        if matches!(c, '/' | '\\') {
+            part_start = out.len();
+        }
+    }
+    out
+}
+
+/// A root (`/` but not a comment marker, a `\\server` share, a `\name\` root, a drive), a
+/// home (`~`), or a variable that opens a path.
+fn opens_at_a_root(p: &str) -> bool {
+    (p.starts_with('/') && !opens_with_a_comment_marker(p))
+        || p.starts_with('~')
+        || opens_with_a_backslash_root(p)
+        || names_a_drive(p)
+        || opens_with_variable(p)
+}
+
+/// `//`, `///` or `//!` then whitespace or nothing: a code comment to find, not a root
+/// (`//server/share` and `///etc` are still roots). What follows it is judged on its own.
+fn opens_with_a_comment_marker(p: &str) -> bool {
+    after_comment_markers(p).len() < p.len()
+}
+
+/// The regex characters a path name does not hold. Parentheses are not among them: a name
+/// may hold a balanced pair (`Program Files (x86)`).
+const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
+
+/// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
+/// (`(foo` in `\(foo\)bar`).
+fn regex_like(name: &str) -> bool {
+    name.contains(REGEX_ONLY) || name.matches('(').count() != name.matches(')').count()
+}
+
+/// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
+const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
+
+/// Dot-names that hold credentials. After a backslash, any other `.name` is a regex's escaped
+/// dot (`\.test\.ts`, `\.env\.local`, `\bconsole\.log`); one of these is a name, so
+/// `\.ssh\id_rsa` and `\Users\.aws` are places. Matched without regard to case, as Windows
+/// names are.
+const SECRET_DOT_NAMES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gcloud",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".password-store",
+    ".vault-token",
+];
+
+/// The run of name characters a segment starts with.
+fn name_run(segment: &str) -> &str {
+    let end = segment
+        .find(|c: char| !(c.is_alphanumeric() || "_-. ".contains(c)))
+        .unwrap_or(segment.len());
+    &segment[..end]
+}
+
+/// Whether a segment starts with a lone regex escape letter (`b` in `\bfoo\b`, `w+`), not a
+/// name: a single name character, and an escape letter.
+fn lone_escape(segment: &str) -> bool {
+    let run = name_run(segment);
+    run.chars().count() == 1 && ESCAPE_LETTERS.contains(run)
+}
+
+/// Whether a segment is one escaped punctuation character and what follows it (`(`, `)`,
+/// `[^)]*`, `.log`, `-`), not a name that opens with punctuation (`(x)`, `-foo`, `..`, a
+/// secret dot-name).
+fn escaped_punctuation(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let secret = SECRET_DOT_NAMES
+        .iter()
+        .any(|n| name_run(segment).trim_end().eq_ignore_ascii_case(n));
+    first.is_ascii_punctuation()
+        && segment != ".."
+        && !secret
+        && (chars.as_str().is_empty() || first == '.' || regex_like(segment))
+}
+
+/// Whether a segment after a separator names a folder or file: not empty, not an escape.
+fn names_a_folder(segment: &str) -> bool {
+    !segment.is_empty() && !lone_escape(segment) && !escaped_punctuation(segment)
+}
+
+/// A backslash root, judged by its first part and the names after it:
+/// - `\\.\`, `\\?\` and `\??\` (a device, a long path, the NT prefix);
+/// - `\\server\` then anything (a share), and `\name\` then a name, a glob or nothing (a
+///   root folder): a first name holds no regex character (dots, spaces, letters beyond ASCII
+///   and paired parentheses are fine), as in `\Windows\System32`, `\Users\b\x`, `\etc\*`,
+///   `\etc\(x)`, `\.ssh\id_rsa`;
+/// - `\.\` then a name: the current drive's root (`\.\x`, not `\.\w+`); `\..\` is a name;
+/// - a first part that is an escape letter (`\w`, `\1`, `\\n`) then a glob or two names;
+/// - a first part that is escaped punctuation (`\.unwrap`, `\-`, `\/`) then two names.
+///
+/// A later part names something only when it is not an escape: `\bfoo\b`, `\foo\w+` and
+/// `\bconsole\.log\(` are regexes. Three or more leading backslashes are read as one.
+fn opens_with_a_backslash_root(p: &str) -> bool {
+    let rest = p.trim_start_matches('\\');
+    let slashes = p.len() - rest.len();
+    if slashes == 0 {
+        return false;
+    }
+    let Some((first, after)) = rest.split_once(['\\', '/']) else {
+        return false;
+    };
+    if matches!((slashes, first), (2, "." | "?") | (1, "??")) {
+        return true;
+    }
+    let later: Vec<&str> = after.split(['\\', '/']).collect();
+    let names = later.iter().filter(|s| names_a_folder(s)).count();
+    let glob_next = after.starts_with(['*', '?', '[']);
+    if first == "." {
+        names >= 1
+    } else if regex_like(first) {
+        false
+    } else if lone_escape(first) {
+        glob_next || names >= 2
+    } else if first.is_empty() || escaped_punctuation(first) {
+        names >= 2
+    } else {
+        // `\\server\` is a share whatever follows (`\\fileserver\d`); a trailing separator
+        // names the folder itself (`\etc\`).
+        slashes == 2 || glob_next || names >= 1 || later.iter().all(|s| s.is_empty())
+    }
+}
+
+/// What is left of a pattern after any leading comment markers (`//`, `///`, `//!` then
+/// whitespace), stripped in a loop: `// /etc/passwd` is `/etc/passwd`.
+fn after_comment_markers(mut p: &str) -> &str {
+    while let Some(rest) = ["///", "//!", "//"].iter().find_map(|marker| {
+        p.strip_prefix(marker)
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    }) {
+        p = rest.trim_start();
+    }
+    p
+}
+
+/// A drive letter and `:`: `C:\x`, and the drive-relative `C:x`, `C:..` and `C: x` (a file
+/// whose name starts with a space, in the drive's current folder). What follows is not read
+/// for a type: `T: Clone` and `C: Windows` look the same, so both are places.
+fn names_a_drive(p: &str) -> bool {
+    match p.as_bytes() {
+        // No Windows file name starts with `:`, a tab or a newline: `e::f`, `C:\t`, `C:\nx`.
+        [d, b':', rest @ ..] if d.is_ascii_alphabetic() => !rest
+            .first()
+            .is_some_and(|c| *c == b':' || (c.is_ascii_whitespace() && *c != b' ')),
+        _ => false,
+    }
+}
+
+/// `$NAME/…`, `${NAME}/…` or `%NAME%…`: a variable a shell or Windows expands to a folder.
+fn opens_with_variable(p: &str) -> bool {
+    let name_len = |s: &str| {
+        s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len())
+    };
+    if let Some(rest) = p.strip_prefix("${") {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with('}') && rest[n + 1..].starts_with(['/', '\\'])
+    } else if let Some(rest) = p.strip_prefix('$') {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with(['/', '\\'])
+    } else if let Some(rest) = p.strip_prefix('%') {
+        let n = name_len(rest);
+        n > 0 && rest[n..].starts_with('%')
+    } else {
+        false
+    }
 }
 
 fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
@@ -628,20 +1003,41 @@ fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     out
 }
 
-/// A move's source and destination.
+/// A move's source and destination: the one pair the request names. Every spelling of a pair
+/// and every path it names beside them count; a request that names more than one pair, half a
+/// pair, or a path outside its pair shows no single move, so a person decides.
 fn move_paths(input: &Value) -> Option<[String; 2]> {
+    let mut pairs: Vec<[String; 2]> = Vec::new();
     for (from, to) in [
         ("source", "destination"),
         ("from", "to"),
         ("old_path", "new_path"),
         ("sourcePath", "destinationPath"),
     ] {
-        if let (Some(a), Some(b)) = (first_str(input, &[from]), first_str(input, &[to])) {
-            return Some([a, b]);
+        match (
+            strings(&input[from]).as_slice(),
+            strings(&input[to]).as_slice(),
+        ) {
+            ([], []) => {}
+            ([a], [b]) => {
+                let pair = [a.clone(), b.clone()];
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            _ => return None,
         }
     }
-    match paths(input, false).as_slice() {
-        [a, b] => Some([a.clone(), b.clone()]),
+    let others = paths(input, false);
+    match pairs.as_slice() {
+        [pair] => others
+            .iter()
+            .all(|p| pair.contains(p))
+            .then(|| pair.clone()),
+        [] => match others.as_slice() {
+            [a, b] => Some([a.clone(), b.clone()]),
+            _ => None,
+        },
         _ => None,
     }
 }
