@@ -7,16 +7,22 @@
 //!
 //! How an act reaches the store:
 //!
-//! 1. [`record`] returns at once when no sink is installed (tests, tools without a store), or
-//!    when it runs on the writer thread (see below).
+//! 1. [`record`] returns at once when it runs on the writer thread (see below), and counts the
+//!    act as dropped when no sink is installed (tests, tools without a store, a daemon that
+//!    hasn't opened its store yet).
 //! 2. A per-key limit lets ordinary acts through one by one ([`BURST`] per [`WINDOW`]) and
 //!    folds a storm (a poll loop, a burst of `git rev-parse`) into one event per window that
 //!    carries `coalesced: n`. While the storm lasts each window is twice as long as the last, up
 //!    to [`MAX_WINDOW`], so a poller that never stops writes about one event a day; a quiet
 //!    window ends the storm. Memory is bounded by [`MAX_KEYS`].
 //! 3. The finished event goes on a bounded queue ([`QUEUE`]); a full queue drops it and counts
-//!    the drop, and the next event written carries `dropped: n`.
-//! 4. One writer thread hands queued events to the installed sink, in batches.
+//!    the drop.
+//! 4. One writer thread hands queued events to the installed sink, in batches. A batch the sink
+//!    fails to append is counted as dropped too.
+//!
+//! No drop is silent: every act dropped for want of a sink, queue room or a working append is
+//! counted, and the first batch the sink takes after that starts with one
+//! [`act::ACTS_DROPPED`] event carrying the counts by reason.
 //!
 //! No recursion: the sink (the event store's append) runs only on the writer thread, and
 //! [`record`] on that thread returns without recording. Whatever the store's own write path does
@@ -27,7 +33,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -60,8 +66,9 @@ pub struct OwnEvent {
     pub tags: Vec<(String, String)>,
 }
 
-/// What a sink does with a batch of events: append them to the event store.
-pub type Sink = Arc<dyn Fn(Vec<OwnEvent>) + Send + Sync>;
+/// What a sink does with a batch of events: append them to the event store. An `Err` means the
+/// batch wasn't kept; its events are counted as dropped.
+pub type Sink = Arc<dyn Fn(Vec<OwnEvent>) -> Result<(), String> + Send + Sync>;
 /// An action id's level in the shipped matrix (`None` when the matrix doesn't know it).
 pub type Levels = fn(&str) -> Option<u8>;
 
@@ -82,6 +89,7 @@ struct Installed {
     id: u64,
     sink: Sink,
     levels: Levels,
+    tx: SyncSender<Msg>,
 }
 
 struct Shared {
@@ -89,12 +97,42 @@ struct Shared {
     any: AtomicBool,
     next_id: AtomicU64,
     limiter: Mutex<Limiter>,
-    dropped: AtomicU64,
+    drops: Drops,
     tx: OnceLock<SyncSender<Msg>>,
+}
+
+/// Acts dropped since the last [`act::ACTS_DROPPED`] event, by reason.
+#[derive(Default)]
+struct Drops {
+    /// Recorded while no sink was installed, or queued when the sink went away.
+    no_sink: AtomicU64,
+    /// Not taken by the queue: it was full, or the writer thread never started.
+    queue_full: AtomicU64,
+    /// In a batch the sink failed to append.
+    sink_failed: AtomicU64,
+}
+
+impl Drops {
+    /// Takes the counts (`[no_sink, queue_full, sink_failed]`), leaving zeros.
+    fn take(&self) -> [u64; 3] {
+        [&self.no_sink, &self.queue_full, &self.sink_failed].map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
+    /// Puts counts taken by [`Drops::take`] back.
+    fn restore(&self, counts: [u64; 3]) {
+        for (c, n) in [&self.no_sink, &self.queue_full, &self.sink_failed]
+            .into_iter()
+            .zip(counts)
+        {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
 }
 
 enum Msg {
     Event(OwnEvent),
+    /// A sink came in: report earlier drops now, not at the next act.
+    Wake,
     /// Every event queued before this one has been handed to the sink.
     Flush(mpsc::Sender<()>),
 }
@@ -106,7 +144,7 @@ fn shared() -> &'static Shared {
         any: AtomicBool::new(false),
         next_id: AtomicU64::new(1),
         limiter: Mutex::new(Limiter::default()),
-        dropped: AtomicU64::new(0),
+        drops: Drops::default(),
         tx: OnceLock::new(),
     })
 }
@@ -124,9 +162,17 @@ thread_local! {
 pub fn install(sink: Sink, levels: Levels) -> SinkGuard {
     let s = shared();
     let id = s.next_id.fetch_add(1, Ordering::Relaxed);
-    s.tx.get_or_init(start_writer);
-    *lock(&s.installed) = Some(Arc::new(Installed { id, sink, levels }));
+    let tx = s.tx.get_or_init(start_writer).clone();
+    *lock(&s.installed) = Some(Arc::new(Installed {
+        id,
+        sink,
+        levels,
+        tx: tx.clone(),
+    }));
     s.any.store(true, Ordering::Release);
+    // Wakes the writer to report acts dropped before this sink came in. A full queue needs no
+    // wake: the writer reports them with its next batch.
+    let _ = tx.try_send(Msg::Wake);
     SinkGuard { id }
 }
 
@@ -189,14 +235,21 @@ impl Drop for ScopeGuard {
     }
 }
 
-/// Records one of Tamma's own acts. Never blocks, never fails: an act that can't be recorded
-/// (no sink, the writer thread itself, a full queue) is skipped or counted.
+/// Records one of Tamma's own acts. Never blocks, never fails: an act on the writer thread is
+/// skipped (see the module docs), and one that can't be recorded (no sink, a full queue) is
+/// counted and reported later in an [`act::ACTS_DROPPED`] event.
 pub fn record(act: OwnAct) {
-    let s = shared();
-    if !s.any.load(Ordering::Acquire) || ON_WRITER.with(Cell::get) {
+    if ON_WRITER.with(Cell::get) {
         return;
     }
-    let Some(installed) = lock(&s.installed).clone() else {
+    let s = shared();
+    let installed = if s.any.load(Ordering::Acquire) {
+        lock(&s.installed).clone()
+    } else {
+        None
+    };
+    let Some(installed) = installed else {
+        s.drops.no_sink.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let scope = SCOPE
@@ -221,21 +274,15 @@ pub fn record(act: OwnAct) {
 }
 
 fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coalesced: u64) {
-    let Some(tx) = s.tx.get() else {
-        return;
-    };
-    let dropped = s.dropped.swap(0, Ordering::Relaxed);
-    let event = finish(act, scope, installed.levels, coalesced, dropped);
-    match tx.try_send(Msg::Event(event)) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-            s.dropped.fetch_add(dropped + 1, Ordering::Relaxed);
-        }
+    let event = finish(act, scope, installed.levels, coalesced);
+    if installed.tx.try_send(Msg::Event(event)).is_err() {
+        s.drops.queue_full.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// The event as the store keeps it: the act's fields plus the ones every act event carries.
-fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64, dropped: u64) -> OwnEvent {
+/// The event as the store keeps it: the act's fields plus the ones every act event carries,
+/// less any field its type doesn't allow ([`act::sanitize`]; their names go in `dropped`).
+fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEvent {
     let OwnAct {
         event_type,
         action_id,
@@ -257,8 +304,9 @@ fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64, dropped: u
     if coalesced > 0 {
         body.insert("coalesced".into(), json!(coalesced));
     }
-    if dropped > 0 {
-        body.insert("dropped".into(), json!(dropped));
+    let removed = act::sanitize(event_type, &mut body);
+    if !removed.is_empty() {
+        body.insert("dropped".into(), json!(removed));
     }
     let mut tags = Vec::new();
     if let Some(w) = &scope.workflow_id {
@@ -283,7 +331,8 @@ fn start_writer() -> SyncSender<Msg> {
         .name("tamma-act-writer".into())
         .spawn(move || writer(&rx));
     if let Err(e) = spawned {
-        // The queue's receiver went with the closure: every send now fails and is counted.
+        // The queue's receiver went with the closure: every send now fails and is counted
+        // (as `queueFull`); with no writer there is no sink to report the count to.
         eprintln!("tamma: act events are off, the writer thread didn't start: {e}");
     }
     tx
@@ -304,6 +353,7 @@ fn writer(rx: &Receiver<Msg>) {
         while let Some(m) = next.take() {
             match m {
                 Msg::Event(e) => batch.push(e),
+                Msg::Wake => {}
                 Msg::Flush(done) => flushed.push(done),
             }
             if batch.len() < BATCH {
@@ -311,19 +361,58 @@ fn writer(rx: &Receiver<Msg>) {
             }
         }
         let installed = lock(&s.installed).clone();
-        if let Some(installed) = &installed {
-            // Storms whose window ended with no later act to carry their count.
-            let expired = lock(&s.limiter).take_expired(Instant::now());
-            for ((act, scope), n) in expired {
-                batch.push(finish(act, &scope, installed.levels, n, 0));
-            }
-            if !batch.is_empty() {
-                (installed.sink)(batch);
+        match &installed {
+            Some(installed) => write(s, installed, batch),
+            // The sink went away while these waited: they are dropped, and counted.
+            None => {
+                s.drops
+                    .no_sink
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
         }
         for done in flushed {
             let _ = done.send(());
         }
+    }
+}
+
+/// Hands `batch` to the sink, after the counts of storms whose window ended with no later act to
+/// carry them, and first an [`act::ACTS_DROPPED`] event when acts were dropped since the last.
+fn write(s: &Shared, installed: &Installed, mut batch: Vec<OwnEvent>) {
+    let expired = lock(&s.limiter).take_expired(Instant::now());
+    for ((act, scope), n) in expired {
+        batch.push(finish(act, &scope, installed.levels, n));
+    }
+    let drops = s.drops.take();
+    let acts = batch.len() as u64;
+    if drops.iter().any(|&n| n > 0) {
+        batch.insert(
+            0,
+            finish(dropped_act(drops), &Scope::default(), installed.levels, 0),
+        );
+    }
+    if batch.is_empty() {
+        return;
+    }
+    if (installed.sink)(batch).is_err() {
+        // Reported with the next batch the sink takes.
+        s.drops.restore(drops);
+        s.drops.sink_failed.fetch_add(acts, Ordering::Relaxed);
+    }
+}
+
+/// The act that reports drops: `[no_sink, queue_full, sink_failed]` and their sum.
+fn dropped_act([no_sink, queue_full, sink_failed]: [u64; 3]) -> OwnAct {
+    let mut body = Map::new();
+    body.insert("count".into(), json!(no_sink + queue_full + sink_failed));
+    body.insert("noSink".into(), json!(no_sink));
+    body.insert("queueFull".into(), json!(queue_full));
+    body.insert("sinkFailed".into(), json!(sink_failed));
+    OwnAct {
+        event_type: act::ACTS_DROPPED,
+        action_id: "plumbing.events",
+        key: String::new(),
+        body,
     }
 }
 
@@ -415,8 +504,13 @@ pub fn collect() -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let into = seen.clone();
     lock(&shared().limiter).keys.clear();
+    // Acts other tests ran with no sink in: not this test's to see.
+    shared().drops.take();
     let guard = install(
-        Arc::new(move |batch: Vec<OwnEvent>| lock(&into).extend(batch)),
+        Arc::new(move |batch: Vec<OwnEvent>| {
+            lock(&into).extend(batch);
+            Ok(())
+        }),
         |_| Some(1),
     );
     (guard, seen)
@@ -560,7 +654,10 @@ mod tests {
         let into = seen.clone();
         lock(&shared().limiter).keys.clear();
         let _g = install(
-            Arc::new(move |batch: Vec<OwnEvent>| lock(&into).extend(batch)),
+            Arc::new(move |batch: Vec<OwnEvent>| {
+                lock(&into).extend(batch);
+                Ok(())
+            }),
             |_| Some(COALESCE_MAX_LEVEL + 1),
         );
         for _ in 0..(BURST + 5) {
@@ -595,6 +692,7 @@ mod tests {
                 // The store's own write path running a program, writing a file, …
                 record(act("inside the sink"));
                 lock(&into).extend(batch);
+                Ok(())
             }),
             |_| None,
         );
@@ -615,5 +713,190 @@ mod tests {
         record(act("c"));
         flush();
         assert_eq!(mine(&seen).len(), 1);
+    }
+
+    /// Installs a sink that collects into the returned list, failing while `fail` is set.
+    fn failing_sink(fail: Arc<AtomicBool>) -> (SinkGuard, Arc<Mutex<Vec<OwnEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let into = seen.clone();
+        lock(&shared().limiter).keys.clear();
+        let guard = install(
+            Arc::new(move |batch: Vec<OwnEvent>| {
+                if fail.load(Ordering::SeqCst) {
+                    return Err("the store is gone".into());
+                }
+                lock(&into).extend(batch);
+                Ok(())
+            }),
+            |_| None,
+        );
+        (guard, seen)
+    }
+
+    fn reports(seen: &Mutex<Vec<OwnEvent>>) -> Vec<Value> {
+        lock(seen)
+            .iter()
+            .filter(|e| e.event_type == act::ACTS_DROPPED)
+            .map(|e| e.payload.clone())
+            .collect()
+    }
+
+    #[test]
+    fn acts_dropped_with_no_sink_are_reported_once_a_sink_comes_in() {
+        let _l = test_lock();
+        shared().drops.take();
+        for _ in 0..3 {
+            record(act("before the store"));
+        }
+        let (_g, seen) = failing_sink(Arc::new(AtomicBool::new(false)));
+        flush();
+        let r = reports(&seen);
+        assert_eq!(r.len(), 1, "{r:?}");
+        let r = &r[0];
+        assert!(r["noSink"].as_u64().unwrap() >= 3, "{r}");
+        assert_eq!(
+            r["count"].as_u64().unwrap(),
+            ["noSink", "queueFull", "sinkFailed"]
+                .iter()
+                .map(|k| r[k].as_u64().unwrap())
+                .sum::<u64>()
+        );
+        assert_eq!(r["actionId"], "plumbing.events");
+        assert!(act::missing_fields(r).is_empty(), "{r}");
+        assert!(r.get("dropped").is_none(), "every field is allowed: {r}");
+        // Reported once: the next act brings no second report.
+        record(act("after"));
+        flush();
+        assert_eq!(reports(&seen).len(), 1);
+        assert!(mine(&seen).is_empty() || mine(&seen).len() == 1);
+    }
+
+    #[test]
+    fn a_batch_the_sink_fails_to_append_is_reported_with_the_next_one() {
+        let _l = test_lock();
+        let fail = Arc::new(AtomicBool::new(false));
+        let (_g, seen) = failing_sink(fail.clone());
+        flush();
+        fail.store(true, Ordering::SeqCst);
+        record(act("lost"));
+        flush();
+        fail.store(false, Ordering::SeqCst);
+        record(act("kept"));
+        flush();
+        assert_eq!(mine(&seen).len(), 1, "only the kept act");
+        let r = reports(&seen);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0]["sinkFailed"].as_u64().unwrap() >= 1, "{}", r[0]);
+    }
+
+    #[test]
+    fn an_act_the_queue_cant_take_is_counted() {
+        let _l = test_lock();
+        // A queue of one that nothing drains.
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let installed = Installed {
+            id: 0,
+            sink: Arc::new(|_| Ok(())),
+            levels: |_| None,
+            tx,
+        };
+        let s = shared();
+        let before = s.drops.queue_full.load(Ordering::Relaxed);
+        enqueue(s, &installed, act("q"), &Scope::default(), 0);
+        enqueue(s, &installed, act("q"), &Scope::default(), 0);
+        assert_eq!(s.drops.queue_full.load(Ordering::Relaxed) - before, 1);
+        s.drops.take();
+    }
+
+    /// Bytes a benchmark-like run may add to the event store through Tamma's own process acts
+    /// (about 141 events of about 375 bytes, mostly the fields every act event carries). Raise it
+    /// only on purpose: growth here is growth in every run's history.
+    const RUN_BUDGET_BYTES: usize = 56 * 1024;
+
+    /// One workflow run over 30 minutes, as a benchmark task drives Tamma: hundreds of git
+    /// reads in its worktree, a few writes, test and install runs, and one-off helpers.
+    #[test]
+    fn a_benchmark_like_run_stays_within_its_byte_budget() {
+        use crate::process::started;
+        let wt = std::path::PathBuf::from("/Users/someone/Code/project/.tamma/worktrees/run-1");
+        let s = |a: &[&str]| a.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let mut plan: Vec<OwnAct> = Vec::new();
+        for i in 0..400 {
+            let args = match i % 4 {
+                0 => s(&["status", "--porcelain=v2"]),
+                1 => s(&["rev-parse", "HEAD"]),
+                2 => s(&["diff", "--stat"]),
+                _ => s(&["log", "-1", "--format=%H"]),
+            };
+            plan.push(started("git", &args, Some(&wt), None));
+        }
+        for _ in 0..20 {
+            plan.push(started("git", &s(&["add", "-A"]), Some(&wt), None));
+            plan.push(started(
+                "git",
+                &s(&["commit", "-q", "-m", "x"]),
+                Some(&wt),
+                None,
+            ));
+        }
+        for _ in 0..30 {
+            plan.push(started(
+                "cargo",
+                &s(&["test", "-q"]),
+                Some(&wt),
+                Some("test.run"),
+            ));
+        }
+        for _ in 0..10 {
+            plan.push(started(
+                "npm",
+                &s(&["install"]),
+                Some(&wt),
+                Some("deps.install"),
+            ));
+        }
+        for i in 0..50 {
+            plan.push(started(
+                &format!("helper-{i}"),
+                &s(&["--version"]),
+                None,
+                None,
+            ));
+        }
+        let scope = Scope {
+            workflow_id: Some("wf-0123456789abcdef".into()),
+            thread_id: None,
+            project_id: Some("p-0123456789abcdef".into()),
+        };
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let step = Duration::from_secs(30 * 60) / plan.len() as u32;
+        let mut written = Vec::new();
+        for (i, a) in plan.into_iter().enumerate() {
+            let now = t0 + step * i as u32;
+            written.extend(l.take_expired(now));
+            written.extend(l.admit(a, &scope, now).map(|p| (p, 0)));
+        }
+        written.extend(l.take_expired(t0 + MAX_WINDOW * 2));
+        let events: Vec<OwnEvent> = written
+            .into_iter()
+            .map(|((a, sc), n)| finish(a, &sc, |_| Some(1), n))
+            .collect();
+        let bytes: usize = events
+            .iter()
+            .map(|e| {
+                e.event_type.len()
+                    + serde_json::to_vec(&e.payload).unwrap().len()
+                    + e.tags.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            })
+            .sum();
+        println!("{} events, {bytes} bytes", events.len());
+        assert!(
+            bytes <= RUN_BUDGET_BYTES,
+            "{} events, {bytes} bytes, over the {RUN_BUDGET_BYTES} budget",
+            events.len()
+        );
+        // The storm of git reads is coalesced, not written act by act.
+        assert!(events.len() < 200, "{}", events.len());
     }
 }

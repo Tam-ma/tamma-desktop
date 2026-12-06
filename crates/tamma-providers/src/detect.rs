@@ -1869,7 +1869,7 @@ example   small-model  16K      4K       no        no";
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
         {
-            let made = Command::new("cmd")
+            let made = tamma_core::process::Cmd::new("cmd")
                 .args(["/d", "/c", "mklink", "/J"])
                 // `cmd.exe` reads a `/` in a path as a switch.
                 .arg(link.to_string_lossy().replace('/', "\\"))
@@ -2277,7 +2277,7 @@ example   small-model  16K      4K       no        no";
             "fn main() { for a in std::env::args().skip(1) { println!(\"{a:?}\"); } }",
         )
         .expect("write the source");
-        assert!(Command::new("rustc")
+        assert!(tamma_core::process::Cmd::new("rustc")
             .arg(&source)
             .arg("-o")
             .arg(exe)

@@ -3124,6 +3124,109 @@ mod tests {
         );
     }
 
+    /// The gate's answer for a call is kept until the call completes, so a long turn never runs
+    /// out of room: a refusal after more calls than the map holds is still `denied`. Abandoned
+    /// answers age out oldest first. A completion with no start, and a call started past the open
+    /// bound, still get `ACT.TOOL.COMPLETED` (without a tool name or duration).
+    #[test]
+    fn act_gates_are_kept_per_call_and_every_completion_is_recorded() {
+        let (_registry, turn, exec, _cards, stored) = net_turn(Arc::new(FakeHosts::default()));
+        let token = format!("tamma_agent_{}", "5a".repeat(32));
+        let refused = format!("curl -H 'Authorization: Bearer {token}' https://{NET_HOST}/v1");
+        let run = |id: &str, ask_first: bool, complete: bool| {
+            if ask_first {
+                assert_eq!(
+                    ask(&exec, &bash(id, &refused)),
+                    ApprovalDecision::deny(NET_REFUSAL)
+                );
+            }
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: id.into(),
+                name: "Bash".into(),
+                input: json!({"command": "ls"}),
+            });
+            if complete {
+                exec.sink.on_event(TurnEvent::ToolCallCompleted {
+                    call_id: id.into(),
+                    output: String::new(),
+                    is_error: true,
+                    exit_code: None,
+                });
+            }
+        };
+        let completed = |id: &str| -> Value {
+            stored
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| {
+                    e["event_type"] == tamma_core::act_events::TOOL_COMPLETED
+                        && e["payload"]["toolCallId"] == id
+                })
+                .map(|e| e["payload"].clone())
+                .unwrap_or(Value::Null)
+        };
+        // Past the map's size, each answered and completed: the last is still a refusal.
+        let many = act_log::MAX_DECISIONS + 20;
+        for i in 0..many {
+            run(&format!("r{i}"), true, true);
+        }
+        let last = completed(&format!("r{}", many - 1));
+        assert_eq!(
+            (last["decision"].as_str(), last["status"].as_str()),
+            (Some("denied"), Some("denied"))
+        );
+        // Answers whose calls never complete age out oldest first.
+        for i in 0..many {
+            assert_eq!(
+                ask(&exec, &bash(&format!("a{i}"), &refused)),
+                ApprovalDecision::deny(NET_REFUSAL)
+            );
+        }
+        run(&format!("a{}", many - 1), false, true);
+        run("a0", false, true);
+        assert_eq!(completed(&format!("a{}", many - 1))["decision"], "denied");
+        assert_eq!(
+            completed("a0")["decision"],
+            "auto",
+            "the oldest answer was forgotten"
+        );
+        // A completion with no start.
+        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "ghost".into(),
+            output: "xy".into(),
+            is_error: false,
+            exit_code: Some(0),
+        });
+        let ghost = completed("ghost");
+        assert_eq!(ghost["toolName"], Value::Null);
+        assert_eq!(ghost["durationMs"], Value::Null);
+        assert_eq!(ghost["outputBytes"], 2);
+        assert_eq!(ghost["actionId"], "tool:unknown");
+        // Past the open bound: the extra call still completes with an event.
+        for i in 0..=act_log::MAX_OPEN {
+            run(&format!("o{i}"), false, false);
+        }
+        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: format!("o{}", act_log::MAX_OPEN),
+            output: String::new(),
+            is_error: false,
+            exit_code: None,
+        });
+        assert_eq!(
+            completed(&format!("o{}", act_log::MAX_OPEN))["toolName"],
+            Value::Null
+        );
+        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "o0".into(),
+            output: String::new(),
+            is_error: false,
+            exit_code: None,
+        });
+        assert_eq!(completed("o0")["toolName"], "Bash");
+        drop(turn);
+    }
+
     /// A request to run a command without the sandbox always reaches a person, and its card
     /// says so (`sandbox_off`), so the app can word it as its own action; an ordinary command's
     /// card never carries the mark.

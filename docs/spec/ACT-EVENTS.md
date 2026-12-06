@@ -9,16 +9,22 @@ every place in the code that spawns, writes or calls out is in [ACT-SITES.md](AC
 
 **Act only, never content.** An act event names the act: the action id, the program, the path, the
 commit sha, the branch. It never carries command output, file contents, diffs, request or response
-bodies, prompts, search queries, query strings, environment values, tokens, or reflog author names
-and emails. Sizes (`inputBytes`, `outputBytes`) stand in for content.
+bodies, prompts, search queries or patterns, query strings, environment values, tokens, commit
+messages, or reflog author names and emails. Sizes (`inputBytes`, `outputBytes`) stand in for
+content. Free text is content too: a name a harness reports (a tool's title, a server, an agent
+type) is kept only when it is an identifier (letters, digits and `_ . : / + -`, at most 120
+characters), and is `null` otherwise.
+
+**Checked when written.** `act_emit` passes every event through `act_events::sanitize` before it
+is stored. Each type has a field allowlist (`allowed_fields`). A field outside it, a field with a
+content key (`content`, `output`, `diff`, …) at any depth, or a field with a string longer than
+300 characters is removed, and `dropped` lists the names removed. A correct recorder never sets
+`dropped`; the contract test asserts that it is absent.
 
 **No hosts.** No stored event names a network host (the rule the net-scan tests enforce for every
-stored event, act events included). Command lines show each host as `[HOST]`: URL authorities with
-their credentials, `user@host` targets, IP addresses, and domain names ending in a common
-top-level domain. A bare domain whose top-level domain is also a file extension (`docs.rs`,
-`get.sh`) can't be told from a file name and is kept; in a URL or `user@host` it is always
-removed. A web fetch records only its `scheme` and `hostClass`. Whether act events may name
-hosts is the owner's decision; until then they don't.
+stored event, act events included). A command line is recorded only as its shape (see `command`
+below), so no host, path or value from it is stored. A web fetch records only its `scheme` and
+`hostClass`.
 
 **Permanent.** Act events live in store A, Tamma's event store (`dcb_events` / `dcb_event_tags`),
 which is never deleted, pruned, compacted or expired (see
@@ -37,9 +43,25 @@ so no tool, by any name, is left out.
 
 Repo-derived events (`ACT.FILES.CHANGED`, `ACT.GIT.*`) come from reading the checkout itself
 (`crates/tamma-git/src/observe.rs`). The checkout's own git settings are the agent's, so they are
-untrusted: those reads use the guarded git defaults (`repo_guard::for_checks`: every filter
-driver off, no file-system monitor, no replace refs, no maintenance) plus no signature program,
-and `git status` skips submodules. After each tool call that may change something (every tool
+untrusted:
+
+- Its git folders must be its own. `.git` is a real folder, or a linked worktree's `.git` file
+  whose registration (`worktrees/<name>/gitdir`) points back at it. A `.git` file that points at
+  another repository, or a link anywhere on the path to the git folders, is refused, and nothing
+  is read. Every git command is then pinned to those folders (`--git-dir`, `--work-tree`).
+- Every read uses the guarded git defaults (`repo_guard::for_checks`: every filter driver off, no
+  file-system monitor, no replace refs, no maintenance) plus no signature program, and
+  `git status` skips submodules.
+- Git metadata files (`FETCH_HEAD`, reflogs, worktree registrations) are read with a size bound
+  and never through a link. Their text is never recorded, and commit messages are never read.
+- Every git command has a 20-second timeout, after which it is killed with its process group.
+  `git status` output is capped at 8 MiB and `git for-each-ref` at 4 MiB. Only the new part of a
+  reflog is read, at most its last 1 MiB. A read that is cut or fails records the marker below,
+  never a silent nothing.
+- A turn reads its checkout after at most 400 tool calls. Later calls record `observed: false`,
+  and `ACT.SESSION.ENDED` counts them in `observationsSkipped`. The turn's end still reads once.
+
+After each tool call that may change something (every tool
 but the read-only ones: `Read`, `Grep`, `Glob`, `LS`, web fetch and search, todo lists), Tamma
 runs one `git status`, one `git for-each-ref`, and reads the reflog, `FETCH_HEAD` and the worktree
 list. It compares that with the previous read and records the difference against that tool call.
@@ -60,6 +82,7 @@ as `Edit`.
 | `turnId` | The live turn (also a tag). |
 | `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by it, and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
 | `role` | The agent's role, when the turn has one. |
+| `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
 Tags: `workflowId`, `threadId`, `turnId`, and `projectId` when known. A thread's own acts are one
 tag query (`threadId = …`, type prefix `ACT.`). Older events aren't retagged.
@@ -70,13 +93,14 @@ tag query (`threadId = …`, type prefix `ACT.`). Older events aren't retagged.
 
 One pair per tool call.
 
-Both carry `toolName` (redacted, at most 120 characters: ACP harnesses name a call by a free-text
-title). `STARTED` carries `inputBytes` and the act:
+Both carry `toolName`: the harness's tool name when it is an identifier, else `null` (ACP
+harnesses name a call by a free-text title, which is content). `STARTED` carries `inputBytes` and
+the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|
-| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`), `command` (redacted command line: env values, credentials, hosts (`[HOST]`) and home folders removed, the checkout's own folder shown as `.`, other absolute paths redacted, at most 300 characters), `cwd` |
-| `file_write` / `file_read` | `paths` (relative to the checkout; outside it home folders become `~` and other absolute paths are redacted), at most 50, `more` |
+| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`; `null` when it isn't a plain name), `command` (the command line's shape, at most 300 characters). A call whose input has no command field records neither. `cwd` |
+| `file_write` / `file_read` | `paths` from the input's path fields (`file_path`, `path`, `notebook_path`, a patch's changed paths, ACP `locations`; never a search pattern, `target` or `destination`), relative to the checkout (outside it home folders become `~` and other absolute paths are redacted), at most 50, `more` |
 | `search` | none (patterns are content) |
 | `web_fetch` | `scheme`, `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). No host, path, query or fragment. A URL that doesn't parse records neither. |
 | `web_search` | none (the query is content) |
@@ -86,24 +110,42 @@ title). `STARTED` carries `inputBytes` and the act:
 | `todo` | `items` |
 | `other` | none |
 
+**The command's shape.** A command line keeps its structure and loses every value. Kept: each
+program name; the subcommand of a known tool (`git commit`, `cargo test`, `npm install`);
+operators (`|`, `&&`, `;`, redirections such as `2>`); option names (`--force`, `-am`); and env
+variable names. Every other word, an option's value, an env value, a quoted string, and a
+heredoc's body become `<arg>`. An option that takes a value in the same word (`--password=x`,
+`-px`, `-uroot`) keeps only its name (`--password=<arg>`, `-p<arg>`). So
+`curl -u user:pw https://h/x?token=1` is `curl -u <arg> <arg>`, `python -c "…"` is
+`python -c <arg>`, and `git commit -m "…"` is `git commit -m <arg>`.
+
 `COMPLETED` carries `status` (`ok`, `error`, `denied`, or `cut_off` when the turn ended first),
 `durationMs`, `outputBytes`, `exitCode` (when the harness reports one: Codex `exitCode`, Claude's
 `Exit code N` on a failed command; otherwise `null`), `sandboxed` (Tamma's verified OS sandbox
-confined the turn and the call didn't ask to leave it).
+confined the turn and the call didn't ask to leave it), and `observed` (`true` when the checkout
+was read after the call, `false` when the turn's read budget was spent, `null` for a read-only
+tool or a call cut off at the turn's end).
+
+A completion whose start Tamma never saw is still recorded as `COMPLETED`, with `toolName: null`,
+`durationMs: null`, and the gate's decision for that call if there was one (else `tool:unknown`
+at level 101). Tamma keeps at most 256 open calls and 256 gate answers per turn, dropping the
+oldest; a completion past that is recorded the same way.
 
 ### `ACT.FILES.CHANGED`
 
 At most one per tool call. `files`: `[{path, kind, from?}]`, where `kind` is `created`,
 `modified`, `deleted`, `renamed` (with `from`) or `restored` (back to its committed state). At
 most 50 entries; `count` is the total and `more` how many were left out. `truncated` means
-`git status` output was larger than 8 MiB. `actionId` is `fs.write`, or `fs.delete` when every
+`git status` output was larger than 8 MiB. When the checkout can't be read after a call (a
+refused or changed git folder, a timeout, a failed command), the event is still recorded with
+`files: []`, `count: null`, `more: 0` and `truncated: true`. `actionId` is `fs.write`, or `fs.delete` when every
 change is a deletion. Files committed in the same tool call are named by the commit instead.
 
 ### `ACT.GIT.*`
 
 | type | fields | action id |
 |---|---|---|
-| `ACT.GIT.COMMITTED` | `sha`, `parents`, `branch`, `subject` (the subject line only), `via` (`commit`, `amend`, `merge`, `cherry-pick`, `revert`, `rebase`, `pull`). One event per new commit, oldest first, at most 50 per moved branch. | `git.commit`, `git.commit.amend`, `git.merge.local`, `git.cherry_pick`, `git.rebase`, `git.pull` |
+| `ACT.GIT.COMMITTED` | `sha`, `parents`, `branch`, `via` (`commit`, `amend`, `merge`, `cherry-pick`, `revert`, `rebase`, `pull`). One event per new commit, oldest first, at most 50 per moved branch; when more were made, the first listed carries `truncated: true`. No message. | `git.commit`, `git.commit.amend`, `git.merge.local`, `git.cherry_pick`, `git.rebase`, `git.pull` |
 | `ACT.GIT.BRANCH_CREATED` | `branch`, `sha` | `git.branch.create` |
 | `ACT.GIT.BRANCH_DELETED` | `branch`, `sha` | `git.branch.delete.local` |
 | `ACT.GIT.BRANCH_SWITCHED` | `from`, `to` (`null` = detached), `sha` | the tool call's (no action id names a switch) |
@@ -111,7 +153,7 @@ change is a deletion. Files committed in the same tool call are named by the com
 | `ACT.GIT.REBASED` | `branch`, `from`, `sha` | `git.rebase` |
 | `ACT.GIT.RESET` | `branch`, `from`, `sha` (a branch moved to a commit that doesn't descend from where it was, or a reflog `reset`) | the tool call's |
 | `ACT.GIT.TAGGED` | `tag`, `sha`, `deleted` | `git.tag.local` |
-| `ACT.GIT.STASHED` | `op` (`push`, or `drop`: a pop is a drop plus the files it brings back), `count` | `git.stash` |
+| `ACT.GIT.STASHED` | `op` (`push`, or `drop`: a pop is a drop plus the files it brings back), `count` (`null` when the stash reflog couldn't be read) | `git.stash` |
 | `ACT.GIT.FETCHED` | `refs`: `[{remote, branch, from, sha}]` (remote by name, never by URL) | `git.fetch` |
 | `ACT.GIT.PULLED` | `branch`, `from`, `sha` | `git.pull` |
 | `ACT.GIT.PUSHED` | `remote`, `branch`, `sha`, `deleted` | `git.push`, `git.branch.delete.remote` |
@@ -124,7 +166,7 @@ These carry `actionId: "model.turn"`, `decision: "auto"`, `decidedBy: "tamma"` a
 | type | fields |
 |---|---|
 | `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id) |
-| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls` |
+| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget) |
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more` |
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count) |
@@ -201,8 +243,9 @@ events.
 Act events are bounded so store A can keep them forever:
 
 - 2 events per tool call, plus at most one `FILES.CHANGED` and one event per git act it caused;
-- path lists capped at 50 with a count, other lists at 50, names at 200 characters, command lines
-  at 300;
+- path lists capped at 50 with a count, other lists at 50, names at 120 characters, every string
+  at 300 (checked when written);
+- at most 400 checkout reads per turn, each git command bounded in time and output;
 - no payload field holds content;
 - read-only tools trigger no checkout read.
 

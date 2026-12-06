@@ -218,7 +218,10 @@ pub fn started(
     let sub = if is_git {
         git_subcommand(args)
     } else {
-        args.first().map(String::as_str).filter(|a| is_word(a))
+        // Only a program whose first word names what it does (`cargo test`, `gh pr`).
+        args.first()
+            .map(String::as_str)
+            .filter(|a| act::SUBCOMMAND_PROGRAMS.contains(&name.as_str()) && is_word(a))
     };
     let action_id = action.unwrap_or_else(|| {
         if is_git {
@@ -227,7 +230,7 @@ pub fn started(
             "shell.run.local"
         }
     });
-    let shown_cwd = cwd.map(|c| act::without_hosts(&act::shown_path(&c.to_string_lossy(), None)));
+    let shown_cwd = cwd.map(|c| hostless(&act::shown_path(&c.to_string_lossy(), None)));
     let mut body = Map::new();
     body.insert("program".into(), json!(name));
     body.insert("subcommand".into(), json!(sub));
@@ -254,7 +257,23 @@ fn program_name(program: &str) -> String {
         .or_else(|| base.strip_suffix(".EXE"))
         .unwrap_or(base);
     // No stored event names a network host, even one a program happens to be named after.
-    act::clip(&act::without_hosts(base), act::MAX_NAME_CHARS)
+    act::clip(&hostless(base), act::MAX_NAME_CHARS)
+}
+
+/// `text` with every path segment that looks like a network host (an IP address, or a domain
+/// name ending in a common top-level domain) shown as `[HOST]`: no stored event names a host.
+fn hostless(text: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(\d{1,3}(\.\d{1,3}){3}|([a-z0-9-]+\.)+(com|org|net|io|dev|ai|co|cloud|app|example|invalid|test|internal|local|lan|gov|edu))$",
+        )
+        .expect("constant host regex compiles")
+    });
+    text.split('/')
+        .map(|seg| if re.is_match(seg) { "[HOST]" } else { seg })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// A subcommand-shaped word: lower case, short, no paths or values.

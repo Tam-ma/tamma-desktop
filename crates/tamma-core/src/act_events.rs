@@ -62,9 +62,12 @@ pub const SANDBOX_REMOVED: &str = "ACT.SANDBOX.REMOVED";
 /// Tamma itself started a program (its own git, a check, a dev server, a helper), outside any
 /// agent's tool call. Recorded by [`crate::process::Cmd`] and the git runner.
 pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
+/// Some of Tamma's own acts couldn't be recorded (no store yet, a full queue, a failed append):
+/// how many, and why. Written once the store takes events again ([`crate::act_own`]).
+pub const ACTS_DROPPED: &str = "ACT.ACTS.DROPPED";
 
 /// The act event types Tamma's own acts use ([`crate::act_own`]).
-pub const OWN_TYPES: &[&str] = &[PROCESS_STARTED];
+pub const OWN_TYPES: &[&str] = &[PROCESS_STARTED, ACTS_DROPPED];
 
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
@@ -94,6 +97,7 @@ pub const ALL_TYPES: &[&str] = &[
     SANDBOX_BYPASSED,
     SANDBOX_REMOVED,
     PROCESS_STARTED,
+    ACTS_DROPPED,
 ];
 
 /// Tag keys every act event carries (`projectId` too, when the turn has one).
@@ -189,35 +193,6 @@ fn env_assignment() -> &'static Regex {
     })
 }
 
-/// Network endpoints in a command line, which stored events never name: URL authorities (with
-/// any credentials), `user@host` targets, IP addresses, and bare domain names that end in a
-/// common top-level domain (file names such as `build.sh` or `lib.rs` don't).
-fn host_patterns() -> &'static [(Regex, &'static str)] {
-    static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    RE.get_or_init(|| {
-        [
-            (r"(?i)\b([a-z][a-z0-9+.-]*)://[^\s'\x22/?#]*", "$1://[HOST]"),
-            (r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]*[a-z0-9]", "[HOST]"),
-            (r"\b\d{1,3}(\.\d{1,3}){3}\b", "[HOST]"),
-            (r"(?i)\[[0-9a-f]*:[0-9a-f:.]*\]", "[HOST]"),
-            (
-                r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|co|cloud|example|invalid|test|internal|local|gov|edu|info|biz|xyz|tech|site|online|me|tv|gg|uk|de|eu|us|ca|au|jp|cn|ru|fr|nl|br|ch|se|no|es|it|pl|kr)\b",
-                "[HOST]",
-            ),
-        ]
-        .into_iter()
-        .map(|(re, to)| (Regex::new(re).expect("constant host regex compiles"), to))
-        .collect()
-    })
-}
-
-/// `text` with every network endpoint replaced by `[HOST]`.
-pub fn without_hosts(text: &str) -> String {
-    host_patterns().iter().fold(text.to_owned(), |t, (re, to)| {
-        re.replace_all(&t, *to).into_owned()
-    })
-}
-
 /// A path as an act event shows it: relative to `root` when inside it, else with home folders
 /// replaced by `~` and other absolute paths redacted ([`crate::redact::redact_local_paths`]).
 pub fn shown_path(path: &str, root: Option<&Path>) -> String {
@@ -230,21 +205,293 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     clip(&crate::redact::redact_local_paths(&homed), MAX_NAME_CHARS)
 }
 
-/// A command line as an act event shows it: the checkout's own folder shortened to `.`,
-/// credentials and environment values redacted, home folders as `~`, other absolute paths
-/// redacted, clipped.
-pub fn shown_command(command: &str, root: Option<&Path>) -> String {
-    let mut text = command.replace(['\n', '\r'], " ; ");
-    if let Some(r) = root.map(|r| r.to_string_lossy().into_owned()) {
-        if !r.is_empty() {
-            text = text.replace(&r, ".");
+/// Programs whose first word after the options names what they do (`git commit`, `cargo test`).
+pub const SUBCOMMAND_PROGRAMS: &[&str] = &[
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npx",
+    "go",
+    "docker",
+    "kubectl",
+    "gh",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "make",
+    "brew",
+    "apt",
+    "apt-get",
+    "dotnet",
+    "swift",
+    "rustup",
+    "deno",
+    "terraform",
+    "helm",
+    "systemctl",
+    "tamma",
+];
+
+/// Short options whose letters right after them are a value (`-pSECRET`, `-uuser`, `-HAuth`).
+const VALUE_SHORT_OPTIONS: &[char] = &[
+    'p', 'P', 'u', 'U', 'H', 'd', 'k', 'K', 't', 'T', 'a', 'e', 'm', 'c', 'b', 'o', 'w',
+];
+
+/// Options of `sudo`, `env`, `nice` and `time` that take the next word as their value.
+const PREFIX_VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-C", "-p", "-o", "-f", "-S", "-h"];
+
+/// A shell token: a word (quotes removed), or an operator.
+#[derive(Debug, PartialEq)]
+enum Token {
+    Word { text: String, quoted: bool },
+    Op(String),
+}
+
+/// Splits one command line into words and operators, removing heredoc bodies (the lines after a
+/// `<<DELIM`, up to `DELIM`).
+fn tokens(command: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut heredocs: Vec<String> = Vec::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        let start = out.len();
+        tokenize_line(line, &mut out);
+        // A `<<` operator's next word is its delimiter; its body follows this line.
+        let mut i = start;
+        while i < out.len() {
+            if matches!(&out[i], Token::Op(op) if op.starts_with("<<") && op != "<<<") {
+                if let Some(Token::Word { text, .. }) = out.get(i + 1) {
+                    heredocs.push(text.clone());
+                }
+            }
+            i += 1;
+        }
+        for delim in heredocs.drain(..) {
+            for body in lines.by_ref() {
+                if body.trim() == delim {
+                    break;
+                }
+            }
+        }
+        out.push(Token::Op(";".into()));
+    }
+    out
+}
+
+fn tokenize_line(line: &str, out: &mut Vec<Token>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut in_word = false;
+    let flush = |word: &mut String, quoted: &mut bool, in_word: &mut bool, out: &mut Vec<Token>| {
+        if *in_word {
+            out.push(Token::Word {
+                text: std::mem::take(word),
+                quoted: *quoted,
+            });
+        }
+        *quoted = false;
+        *in_word = false;
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' | '"' => {
+                in_word = true;
+                quoted = true;
+                let close = chars[i + 1..].iter().position(|x| *x == c);
+                let end = close.map_or(chars.len(), |p| i + 1 + p);
+                word.extend(&chars[i + 1..end]);
+                i = end;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(n) = chars.get(i + 1) {
+                    word.push(*n);
+                }
+                i += 1;
+            }
+            '#' if !in_word => break,
+            c if c.is_whitespace() => flush(&mut word, &mut quoted, &mut in_word, out),
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
+                // A fd number before a redirect (`2>`) belongs to the operator.
+                let fd = in_word
+                    && matches!(c, '<' | '>')
+                    && !quoted
+                    && word.chars().all(|d| d.is_ascii_digit());
+                let mut op = if fd {
+                    std::mem::take(&mut word)
+                } else {
+                    String::new()
+                };
+                if fd {
+                    in_word = false;
+                } else {
+                    flush(&mut word, &mut quoted, &mut in_word, out);
+                }
+                op.push(c);
+                while let Some(n) = chars.get(i + 1) {
+                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && !(op == ";") {
+                        op.push(*n);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(Token::Op(op));
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+        i += 1;
+    }
+    flush(&mut word, &mut quoted, &mut in_word, out);
+}
+
+/// An option as an act event shows it: its name, never its value. `--name=value` and `-pVALUE`
+/// keep only the name, marking the dropped value with `<arg>`; a short cluster of up to four
+/// letters (`-la`, `-rf`) stays whole.
+fn shown_option(word: &str) -> String {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        let valid = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && name.len() <= 40;
+        return match (valid, value) {
+            (true, None) => format!("--{name}"),
+            (true, Some(_)) => format!("--{name}=<arg>"),
+            (false, _) => "<arg>".into(),
+        };
+    }
+    let rest = &word[1..];
+    let Some(first) = rest.chars().next().filter(char::is_ascii_alphanumeric) else {
+        return "<arg>".into();
+    };
+    if rest.len() == 1 {
+        return format!("-{first}");
+    }
+    let letters = rest.chars().all(|c| c.is_ascii_alphabetic());
+    if letters && rest.len() <= 4 && !VALUE_SHORT_OPTIONS.contains(&first) {
+        format!("-{rest}")
+    } else {
+        format!("-{first}<arg>")
+    }
+}
+
+/// A bare program name, or `<program>` when the word isn't one.
+fn shown_program(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        name.to_owned()
+    } else {
+        "<program>".into()
+    }
+}
+
+/// A command line as an act event shows it: its shape, never its values. Programs, operators,
+/// option names and a known tool's subcommand (`git commit`) are kept; every other word, option
+/// value, inline script (`python -c`), commit message (`-m`), URL, path, environment value and
+/// heredoc body becomes `<arg>` or is left out. Clipped to [`MAX_COMMAND_CHARS`].
+pub fn command_shape(command: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    // Where we are in the current simple command.
+    let mut program: Option<String> = None;
+    let mut subcommand_open = false;
+    let mut redirect_target = false;
+    // A prefix's option that takes a value (`sudo -u root`, `nice -n 5`).
+    let mut prefix_value = false;
+    for token in tokens(command) {
+        match token {
+            Token::Op(op) => {
+                let redirect = op.contains('<') || op.contains('>');
+                if !redirect {
+                    program = None;
+                    subcommand_open = false;
+                }
+                redirect_target = redirect;
+                if out.last().is_some_and(|l| l == ";") && op == ";" {
+                    continue;
+                }
+                out.push(op);
+            }
+            Token::Word { text, quoted } => {
+                if std::mem::take(&mut redirect_target) || std::mem::take(&mut prefix_value) {
+                    out.push("<arg>".into());
+                    continue;
+                }
+                match &program {
+                    None => {
+                        if !quoted && env_assignment().is_match(&text) && text.contains('=') {
+                            let name = text.split('=').next().unwrap_or_default();
+                            out.push(format!("{name}=<arg>"));
+                        } else if !quoted && PREFIXES.contains(&text.as_str()) {
+                            out.push(text);
+                        } else if !quoted && text.starts_with('-') && !out.is_empty() {
+                            // Options of a prefix (`sudo -u root`).
+                            prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
+                            out.push(shown_option(&text));
+                        } else {
+                            let name = if quoted {
+                                "<program>".into()
+                            } else {
+                                shown_program(&text)
+                            };
+                            subcommand_open = SUBCOMMAND_PROGRAMS.contains(&name.as_str());
+                            program = Some(name.clone());
+                            out.push(name);
+                        }
+                    }
+                    Some(_) if !quoted && text.starts_with('-') && text.len() > 1 => {
+                        // `git -C dir push`: the global option's value comes before the subcommand.
+                        prefix_value = subcommand_open && matches!(text.as_str(), "-C" | "-c");
+                        out.push(shown_option(&text));
+                    }
+                    Some(_) => {
+                        let sub = !quoted
+                            && subcommand_open
+                            && text.len() <= 24
+                            && text.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                            && text
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                        subcommand_open = false;
+                        out.push(if sub { text } else { "<arg>".into() });
+                    }
+                }
+            }
         }
     }
-    let text = env_assignment().replace_all(&text, "$1=[REDACTED]");
-    let text = without_hosts(&text);
-    let text = crate::redact::redact(&text);
-    let text = crate::homes::scrub_with_homes(&text, &[]);
-    clip(&crate::redact::redact_local_paths(&text), MAX_COMMAND_CHARS)
+    while out.last().is_some_and(|l| l == ";") {
+        out.pop();
+    }
+    clip(&out.join(" "), MAX_COMMAND_CHARS)
+}
+
+/// A name from a provider's stream (a tool, a server, a skill, a status) when it is an
+/// identifier, never free text: letters, digits and `_.:/+-`, no spaces, at most 120 characters.
+/// `None` for anything else (an ACP harness's free-text title, a sentence, a path with spaces).
+pub fn name_of(text: &str) -> Option<String> {
+    let t = text.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 120
+        && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '+' | '-'));
+    ok.then(|| t.to_owned())
 }
 
 /// Words that run the next word as the program.
@@ -305,6 +552,118 @@ fn walk(v: &Value, found: &mut Vec<String>) {
     }
 }
 
+/// Fields every act event may carry.
+const COMMON_FIELDS: &[&str] = &[
+    "actionId",
+    "level",
+    "decision",
+    "decidedBy",
+    "workflowId",
+    "threadId",
+    "turnId",
+    "toolCallId",
+    "role",
+    "toolActionId",
+    "dropped",
+];
+
+/// The fields an act event of `event_type` may carry besides [`COMMON_FIELDS`]. `None` for a
+/// type that isn't an act event.
+pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
+    Some(match event_type {
+        TOOL_STARTED => &[
+            "kind",
+            "toolName",
+            "inputBytes",
+            "server",
+            "tool",
+            "targetThreadId",
+            "program",
+            "command",
+            "cwd",
+            "scheme",
+            "hostClass",
+            "agentType",
+            "items",
+            "paths",
+            "more",
+        ],
+        TOOL_COMPLETED => &[
+            "toolName",
+            "status",
+            "durationMs",
+            "outputBytes",
+            "exitCode",
+            "sandboxed",
+            "observed",
+        ],
+        FILES_CHANGED => &["files", "count", "more", "truncated"],
+        GIT_COMMITTED => &["sha", "parents", "branch", "via", "truncated"],
+        GIT_BRANCH_CREATED | GIT_BRANCH_DELETED => &["branch", "sha"],
+        GIT_BRANCH_SWITCHED => &["from", "to", "sha"],
+        GIT_MERGED => &["branch", "from", "sha", "fastForward"],
+        GIT_REBASED | GIT_RESET | GIT_PULLED => &["branch", "from", "sha"],
+        GIT_TAGGED => &["tag", "sha", "deleted"],
+        GIT_STASHED => &["op", "count"],
+        GIT_FETCHED => &["refs", "more", "truncated"],
+        GIT_PUSHED => &["remote", "branch", "sha", "deleted"],
+        GIT_WORKTREE_ADDED | GIT_WORKTREE_REMOVED => &["path"],
+        SESSION_STARTED => &["harnessSessionId"],
+        SESSION_ENDED => &["status", "durationMs", "toolCalls", "observationsSkipped"],
+        MCP_CONFIGURED | MCP_STATUS => &["servers", "more"],
+        PLUGINS_LOADED => &["plugins", "skills", "slashCommands", "agents", "tools"],
+        SANDBOX_CREATED => &["sandbox", "verified"],
+        SANDBOX_BYPASSED => &["honored"],
+        SANDBOX_REMOVED => &[],
+        PROCESS_STARTED => &[
+            "program",
+            "subcommand",
+            "argc",
+            "cwd",
+            "actor",
+            "coalesced",
+            "overflow",
+        ],
+        ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
+        _ => return None,
+    })
+}
+
+/// The runtime half of "act only, never content": removes from an act event's payload every
+/// field its type doesn't allow, every field holding a content key at any depth, and every field
+/// holding a string longer than [`MAX_COMMAND_CHARS`]. Returns the removed field names (sorted),
+/// which the caller records in `dropped` so nothing is lost silently.
+pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) -> Vec<String> {
+    let allowed = allowed_fields(event_type).unwrap_or(&[]);
+    let mut dropped: Vec<String> = payload
+        .iter()
+        .filter(|(k, v)| {
+            !(COMMON_FIELDS.contains(&k.as_str()) || allowed.contains(&k.as_str()))
+                || !content_keys(v).is_empty()
+                || longest_string(v) > MAX_COMMAND_CHARS
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    dropped.sort();
+    for k in &dropped {
+        payload.remove(k);
+    }
+    dropped
+}
+
+fn longest_string(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.chars().count(),
+        Value::Array(items) => items.iter().map(longest_string).max().unwrap_or(0),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, x)| k.chars().count().max(longest_string(x)))
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// The required fields missing from `payload` (empty for a valid act event).
 pub fn missing_fields(payload: &Value) -> Vec<&'static str> {
     REQUIRED_FIELDS
@@ -320,22 +679,120 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn commands_lose_secrets_env_values_and_local_paths() {
-        let root = Path::new("/w/repo");
-        let shown = shown_command(
-            "API_TOKEN=abc123 curl -H 'Authorization: Bearer sk-live-1234567890abcdef' /w/repo/src",
-            Some(root),
-        );
-        assert!(!shown.contains("abc123"), "{shown}");
-        assert!(!shown.contains("sk-live-1234567890abcdef"), "{shown}");
-        assert!(shown.contains("API_TOKEN=[REDACTED]"), "{shown}");
-        assert!(shown.contains("./src"), "{shown}");
-        let long = "x".repeat(1000);
+    fn commands_keep_their_shape_and_lose_every_value() {
+        // Token-shaped values are built at run time: no secret-shaped literal in the source.
+        let bearer = ["Bearer ", "sk", "-live-", "1234567890abcdef"].concat();
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!("API_TOKEN=abc123 curl -H 'Authorization: {bearer}' /w/repo/src"),
+                "API_TOKEN=<arg> curl -H <arg> <arg>",
+            ),
+            (
+                "curl -u user:pw 'https://user:pw@api.vendor.example/v1?sig=abc&key=def#f'".into(),
+                "curl -u <arg> <arg>",
+            ),
+            // Unquoted, `&` ends the command (as the shell reads it): still no value is kept.
+            (
+                "curl https://h.example/v1?sig=abc&key=def".into(),
+                "curl <arg> & <program>",
+            ),
+            (
+                "mysql --password x -px --user=root".into(),
+                "mysql --password <arg> -p<arg> --user=<arg>",
+            ),
+            (
+                "cat <<'EOF' > notes.txt\nthe secret plan\nEOF\necho done".into(),
+                "cat << <arg> > <arg> ; echo <arg>",
+            ),
+            (
+                "python3 -c \"import os; print(os.environ)\"".into(),
+                "python3 -c <arg>",
+            ),
+            (
+                "git commit -am 'fix the leak in billing'".into(),
+                "git commit -a<arg> <arg>",
+            ),
+            (
+                "git -C /w/repo push origin main --force".into(),
+                "git -C <arg> push <arg> <arg> --force",
+            ),
+            (
+                "ls -la src | wc -l 2>/dev/null && rm -rf target".into(),
+                "ls -la <arg> | wc -l 2> <arg> && rm -rf <arg>",
+            ),
+            ("sudo -u root ./deploy.sh".into(), "sudo -u <arg> deploy.sh"),
+            (
+                "echo $SECRET_VALUE # a comment with words".into(),
+                "echo <arg>",
+            ),
+            (
+                "ssh deploy@build.vendor.io uptime".into(),
+                "ssh <arg> <arg>",
+            ),
+        ];
+        for (command, shape) in &cases {
+            assert_eq!(command_shape(command), *shape, "{command}");
+        }
+        let long = "a ".repeat(1000);
         assert_eq!(
-            shown_command(&long, None).chars().count(),
+            command_shape(&format!("x {long}")).chars().count(),
             MAX_COMMAND_CHARS
         );
-        assert_eq!(shown_command("a\nb", None), "a ; b");
+        assert_eq!(command_shape("a\nb"), "a ; b");
+        // `git commit -m` keeps the option, never the message.
+        assert_eq!(
+            command_shape("git commit -m 'hunter2'"),
+            "git commit -m <arg>"
+        );
+    }
+
+    #[test]
+    fn provider_names_are_identifiers_or_nothing() {
+        assert_eq!(name_of("Bash").as_deref(), Some("Bash"));
+        assert_eq!(
+            name_of("mcp__linear__create_issue").as_deref(),
+            Some("mcp__linear__create_issue")
+        );
+        assert_eq!(
+            name_of("mcp:github/create_pr").as_deref(),
+            Some("mcp:github/create_pr")
+        );
+        assert_eq!(name_of("Read file src/main.rs"), None);
+        assert_eq!(name_of("Run `cat ~/.aws/credentials`"), None);
+        assert_eq!(name_of(""), None);
+        assert_eq!(name_of(&"x".repeat(121)), None);
+    }
+
+    #[test]
+    fn sanitize_drops_fields_outside_the_contract() {
+        let mut body = serde_json::Map::new();
+        for (k, v) in [
+            ("actionId", json!("shell.run")),
+            ("kind", json!("shell")),
+            ("command", json!("ls")),
+            ("output", json!("hello")),
+            ("paths", json!([{"text": "x"}])),
+            ("cwd", json!("a".repeat(MAX_COMMAND_CHARS + 1))),
+        ] {
+            body.insert(k.into(), v);
+        }
+        let dropped = sanitize(TOOL_STARTED, &mut body);
+        assert_eq!(dropped, vec!["cwd", "output", "paths"]);
+        assert_eq!(
+            body.keys().collect::<Vec<_>>(),
+            vec!["actionId", "command", "kind"]
+        );
+        // A commit's subject line is content: not allowed on ACT.GIT.COMMITTED.
+        let mut commit = serde_json::Map::new();
+        commit.insert("sha".into(), json!("abc"));
+        commit.insert("subject".into(), json!("fix the leak"));
+        assert_eq!(sanitize(GIT_COMMITTED, &mut commit), vec!["subject"]);
+        // Every type has an allowlist; an unknown type keeps only the common fields.
+        assert!(ALL_TYPES.iter().all(|t| allowed_fields(t).is_some()));
+        let mut other = serde_json::Map::new();
+        other.insert("turnId".into(), json!("t"));
+        other.insert("kind".into(), json!("x"));
+        assert_eq!(sanitize("ACT.OTHER.THING", &mut other), vec!["kind"]);
     }
 
     #[test]
@@ -360,30 +817,6 @@ mod tests {
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
         assert_eq!(url_parts("https://user:pa/ss@evil.example/x"), None);
-    }
-
-    #[test]
-    fn commands_name_no_host() {
-        for (command, gone) in [
-            (
-                "curl -s https://user:pw@api.vendor-one.example/v1?k=1",
-                "vendor-one",
-            ),
-            ("ssh deploy@build.vendor.io uptime", "vendor"),
-            ("ping 10.1.2.3", "10.1.2.3"),
-            ("curl http://[fe80::1]:8080/", "fe80"),
-            ("dig mirror.vendor.org", "vendor"),
-            ("curl https://docs.rs/serde", "docs.rs"),
-            ("git push git@github.com:o/r.git", "github"),
-        ] {
-            let shown = shown_command(command, None);
-            assert!(!shown.contains(gone), "{command} -> {shown}");
-            assert!(shown.contains("[HOST]"), "{command} -> {shown}");
-        }
-        assert_eq!(
-            shown_command("cargo build && ./build.sh lib.rs a.txt", None),
-            "cargo build && ./build.sh lib.rs a.txt"
-        );
     }
 
     #[test]
@@ -414,7 +847,7 @@ mod tests {
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
-        assert_eq!(ALL_TYPES.len(), 26);
+        assert_eq!(ALL_TYPES.len(), 27);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }

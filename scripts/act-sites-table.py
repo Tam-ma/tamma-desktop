@@ -36,9 +36,9 @@ SUBSYSTEMS = [
     ("crates/tamma-workflows/src/db.rs", "Workflow read models written with their events",
      "the workflow events written in the same transaction (WORKFLOW.*, DOCUMENT.*)"),
     ("crates/tamma-workflows/src/devruns", "Dev runs: build, test and serve processes, reports",
-     GAP + " (DEVRUN events record the run, not each spawn)"),
+     "DEVRUN events for the run; ACT.PROCESS.STARTED for each program it starts; its file writes are a " + GAP),
     ("crates/tamma-workflows/", "Workflow engine: stages, evidence, intake, hygiene, visual checks, completion",
-     "WORKFLOW.* / DOCUMENT.* at the stage level; individual spawns and file writes are a " + GAP),
+     "WORKFLOW.* / DOCUMENT.* at the stage level; ACT.PROCESS.STARTED for each program; individual file writes are a " + GAP),
     ("crates/tamma-threads/", "Threads: tree, prompts, transfer", "THREAD.* at the thread level; individual writes are a " + GAP),
     ("crates/tamma-connectors/", "Connectors and plugins (forge, publish, vault, cache)", GAP + " (connector calls go out without an act event)"),
     ("crates/tamma-brain-client/", "Cloud client: auth, device keys, sync", GAP),
@@ -89,11 +89,16 @@ def main():
         "",
         "## How this is kept true",
         "",
-        "`crates/tamma-store/tests/act_sites.rs` scans the code on every test run. A site counts as",
-        "instrumented when the function it sits in records an event. A new site in a function that",
-        "records none fails the test, until the function records an act event or the baseline lists the",
-        "site as a known gap (`ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then run",
-        "this script). So the gap list below can only shrink without someone choosing to grow it.",
+        "`crates/tamma-store/tests/act_sites.rs` scans the code on every test run. The baseline lists",
+        "each site (file, function, kind and line text). A site counts as instrumented when the",
+        "function it sits in makes a real emit call: it builds an event (`NewEvent`, `ProviderEvent`,",
+        "`AppendRequest`, `act_emit`, `act_fact`, or a row in a crate's event outbox), or calls, by a",
+        "name unique in its crate, a function that does, through any number of helpers. Naming an",
+        "event type in a string does not count. The test fails on a new site with no event, on an",
+        "extra copy of a listed gap, and on an instrumented site whose function loses its event, until",
+        "the function records an act event or the baseline lists the site as a known gap",
+        "(`ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then run this script). So",
+        "the gap list below can only shrink without someone choosing to grow it.",
         "",
         "What the scan matches: `Command::new`, `CommandBuilder::new`, `.spawn_command(` (spawn);",
         "`fs::write/create_dir*/remove_*/rename/copy/hard_link/set_permissions`,",
@@ -132,12 +137,14 @@ def main():
         for path in files:
             text = (ROOT / path).read_text(errors="replace")
             in_file = sorted(set(EVENT.findall(text)))
-            funcs = collections.defaultdict(list)
+            funcs = collections.defaultdict(collections.Counter)
             same = set()
             for r in by_file[path]:
-                funcs[r["function"]].append(f"{r['count']} {r['kind']}")
+                funcs[r["function"]][r["kind"]] += r["count"]
                 same.update(e for e in r["events"])
-            listed = "; ".join(f"`{f}`: {', '.join(k)}" for f, k in sorted(funcs.items()))
+            listed = "; ".join(
+                f"`{f}`: {', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))}"
+                for f, kinds in sorted(funcs.items()))
             today = ", ".join(sorted(same)) if same else "none"
             others = [e for e in in_file if e not in same]
             if others:

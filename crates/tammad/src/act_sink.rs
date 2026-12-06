@@ -22,21 +22,24 @@ fn level(action_id: &str) -> Option<u8> {
     tamma_decide::matrix::effective_level(action_id).map(|(level, _)| level)
 }
 
-/// One append for the whole batch (one transaction).
-fn append(store: &Store, batch: Vec<OwnEvent>) {
-    let mut events = Vec::with_capacity(batch.len());
-    for e in batch {
-        match new_event(e) {
-            Ok(event) => events.push(event),
-            Err(err) => tracing::warn!(error = %err, "dropping an invalid act event"),
-        }
-    }
-    if events.is_empty() {
-        return;
-    }
-    if let Err(err) = store.append(AppendRequest::events(events)) {
-        tracing::warn!(error = %err, "the store refused Tamma's own act events");
-    }
+/// One append for the whole batch (one transaction). An `Err` (logged here) has the recorder
+/// count the batch as dropped and report it with the next batch the store takes.
+fn append(store: &Store, batch: Vec<OwnEvent>) -> Result<(), String> {
+    let events = batch
+        .into_iter()
+        .map(new_event)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            tracing::warn!(error = %err, "an act event Tamma recorded is invalid");
+            err.to_string()
+        })?;
+    store
+        .append(AppendRequest::events(events))
+        .map(drop)
+        .map_err(|err| {
+            tracing::warn!(error = %err, "the store refused Tamma's own act events");
+            err.to_string()
+        })
 }
 
 fn new_event(e: OwnEvent) -> Result<NewEvent, tamma_core::CoreError> {

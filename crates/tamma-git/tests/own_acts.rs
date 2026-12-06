@@ -57,7 +57,9 @@ fn a_checkpoint_commit_by_tamma_is_recorded_as_git_commit_without_its_message() 
         for leaked in ["confidential", "secret", "a.txt", "--porcelain"] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }
-        assert_eq!(e.payload["program"], "git");
         assert_eq!(e.payload["decidedBy"], "tamma");
+        if e.event_type == act::PROCESS_STARTED {
+            assert_eq!(e.payload["program"], "git");
+        }
     }
 }

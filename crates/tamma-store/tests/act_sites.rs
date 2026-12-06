@@ -2,16 +2,21 @@
 //! system, opens a network connection, or writes durable state) is in
 //! `docs/spec/act-sites.v1.json`, which `docs/spec/ACT-SITES.md` renders.
 //!
-//! A site counts as instrumented when the function it sits in records an event. A new site in a
-//! function that records none fails this test until it records one, or until the baseline lists
-//! it as a known gap (`ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then
-//! `python3 scripts/act-sites-table.py`).
+//! The baseline lists each site (its file, function, kind and line text) and whether it is
+//! instrumented: whether the function it sits in makes a real emit call. A real emit call builds
+//! an event ([`EMIT_CALLS`]) or calls, by name, a production function that does, through any
+//! number of helpers. Naming an event type in a string, or importing `act_events`, is not one.
+//!
+//! Fails when a site records no event and the baseline does not list it as a gap: a new site, an
+//! extra copy of a listed one, or an instrumented site whose function lost its event. To list a
+//! gap: `ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then
+//! `python3 scripts/act-sites-table.py`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod source_scan;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -38,103 +43,306 @@ const KINDS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Signs that a function records an event.
-const EMITS: &str = r#"NewEvent::|EventType::parse|act_emit|act_fact|act_events::|act_own::|ProviderEvent::|"[A-Z][A-Z_]+\.[A-Z][A-Z_]+\.[A-Z][A-Z_]+""#;
+/// Calls that build an event: the store's own types, the act recorder, and a row in a crate's
+/// event outbox (drained into the store in the same order).
+const EMIT_CALLS: &str = r"(?i:\binsert\s+into\s+(event_)?outbox\s*\()|\bNewEvent::new\s*\(|\bNewEvent\s*\{|\bProviderEvent::new\s*\(|\bProviderEvent\s*\{|\bAppendRequest::[a-z_]+\s*\(|\bAppendRequest\s*\{|\bact_emit\s*\(|\bact_fact\s*\(|\bact_own::record\s*\(";
 
 /// The recording helpers: every act they perform is recorded inside them, so production code
-/// calls them instead of the raw API. Their own raw sites are the ones they wrap.
-/// `tamma_core::process::Cmd` is `std::process::Command` that records `ACT.PROCESS.STARTED` on
-/// every run; the git runner builds on it, so `Git::cmd(…)` calls are not sites.
+/// calls them instead of the raw API, and a call to one is not a site. Their own raw sites are
+/// the ones they wrap. `tamma_core::process::Cmd` is std's `Command` recording
+/// `ACT.PROCESS.STARTED` on every run; the git runner (`Git::cmd`) builds on it.
 const HELPERS: &[&str] = &["crates/tamma-core/src/process.rs"];
 const HELPER: &str = "(recording helper)";
+
+/// A type or impl declaration, which names the event types without building one.
+const DECLARATION: &str = r"^\s*(pub(\([a-z]+\))?\s+)?(struct|enum|impl|type)\b";
+
+/// Names too common to resolve by name alone: a helper with one of them does not make every
+/// call of that name an emit call.
+const GENERIC_NAMES: &[&str] = &[
+    "append",
+    "apply",
+    "as_str",
+    "build",
+    "call",
+    "clear",
+    "clone",
+    "close",
+    "collect",
+    "commit",
+    "contains",
+    "default",
+    "delete",
+    "drop",
+    "entry",
+    "execute",
+    "extend",
+    "filter",
+    "finish",
+    "flush",
+    "fmt",
+    "from",
+    "get",
+    "handle",
+    "insert",
+    "into",
+    "iter",
+    "join",
+    "kill",
+    "len",
+    "lock",
+    "main",
+    "map",
+    "new",
+    "next",
+    "open",
+    "parse",
+    "process",
+    "push",
+    "read",
+    "register",
+    "remove",
+    "replace",
+    "run",
+    "send",
+    "set",
+    "spawn",
+    "start",
+    "stop",
+    "submit",
+    "take",
+    "to_string",
+    "update",
+    "wait",
+    "with",
+    "write",
+];
+
+/// A function's own name and every name it calls.
+const FN_NAME: &str = r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)";
+const CALLED: &str = r"\b([a-z_][a-z0-9_]*)\s*(?:::<[^>]*>)?\s*\(";
 const EVENT_TYPE: &str = r#""([A-Z][A-Z_]+\.[A-Z][A-Z_]+\.[A-Z][A-Z_]+)""#;
 
-#[derive(Debug, Default)]
+/// (file, function, kind, site line).
+type Key = (String, String, String, String);
+
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Site {
     count: u64,
+    /// Empty when the function makes no emit call; otherwise the event types it names, or
+    /// `(event via helper)`.
     events: Vec<String>,
 }
 
-type Sites = BTreeMap<(String, String, String), Site>;
-
-/// (file, function, kind) → site.
-fn scan() -> Sites {
+/// The repository's production Rust files: `(path, text)`.
+fn repo_files() -> Vec<(String, String)> {
     let root = source_scan::repo_root();
     let mut files = Vec::new();
     for dir in source_scan::ROOTS {
         source_scan::production_sources(&root.join(dir), &mut files);
     }
-    let mut sites = BTreeMap::new();
-    for file in files
+    files
         .iter()
         .filter(|f| f.extension().is_some_and(|e| e == "rs"))
-    {
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = std::fs::read_to_string(file).unwrap_or_default();
-        scan_file(&rel, &text, &mut sites);
-    }
-    sites
+        .map(|f| {
+            let rel = f
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, std::fs::read_to_string(f).unwrap_or_default())
+        })
+        .collect()
 }
 
-/// Adds the sites of one source file.
-fn scan_file(rel: &str, text: &str, sites: &mut Sites) {
+/// One function's production lines, across every slice of it.
+struct Body {
+    file: String,
+    name: String,
+    lines: Vec<String>,
+    /// The same lines with strings and comments blanked: where calls are looked for, so SQL such
+    /// as `CREATE TABLE x (` is not a call of `x`.
+    code: Vec<String>,
+}
+
+/// Every site in `files`.
+fn scan(files: &[(String, String)]) -> BTreeMap<Key, Site> {
+    let fn_re = Regex::new(FN_NAME).unwrap();
+    let mut bodies: BTreeMap<(String, String), Body> = BTreeMap::new();
+    for (path, text) in files {
+        let lines = source_scan::production_lines(text);
+        let mut lexer = source_scan::Lexer::default();
+        let code: Vec<String> = lines.iter().map(|l| lexer.code(l)).collect();
+        for func in functions(&lines, &fn_re) {
+            let body = bodies
+                .entry((path.clone(), func.name.clone()))
+                .or_insert_with(|| Body {
+                    file: path.clone(),
+                    name: func.name.clone(),
+                    lines: Vec::new(),
+                    code: Vec::new(),
+                });
+            let span = func.start..=func.end;
+            for (line, code) in lines[span.clone()].iter().zip(&code[span]) {
+                if !line.trim_start().starts_with("//") {
+                    body.lines.push(line.clone());
+                    body.code.push(code.clone());
+                }
+            }
+        }
+    }
+    let emitting = emitting(&bodies);
     let kinds: Vec<(&str, Regex)> = KINDS
         .iter()
         .map(|(k, re)| (*k, Regex::new(re).unwrap()))
         .collect();
-    let emits = Regex::new(EMITS).unwrap();
     let event_type = Regex::new(EVENT_TYPE).unwrap();
-    let fn_re = Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
-    let helper = HELPERS.contains(&rel);
-    let lines = source_scan::production_lines(text);
-    for func in functions(&lines, &fn_re) {
-        let body = &lines[func.start..=func.end];
-        let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
-        for line in body.iter().filter(|l| !l.trim_start().starts_with("//")) {
+    let space = Regex::new(r"\s+").unwrap();
+    let mut sites: BTreeMap<Key, Site> = BTreeMap::new();
+    for (key, body) in &bodies {
+        let events = if HELPERS.contains(&body.file.as_str()) {
+            vec![HELPER.to_owned()]
+        } else if emitting.contains(key) {
+            let joined = body.lines.join("\n");
+            let mut named: Vec<String> = event_type
+                .captures_iter(&joined)
+                .map(|c| c[1].to_owned())
+                .collect();
+            if named.is_empty() {
+                named.push("(event via helper)".to_owned());
+            }
+            named.sort();
+            named.dedup();
+            named
+        } else {
+            Vec::new()
+        };
+        for line in &body.lines {
             for (kind, re) in &kinds {
                 let n = re.find_iter(line).count() as u64;
-                if n > 0 {
-                    *counts.entry(kind).or_default() += n;
+                if n == 0 {
+                    continue;
                 }
+                let text: String = space
+                    .replace_all(line.trim(), " ")
+                    .chars()
+                    .take(160)
+                    .collect();
+                let site = sites
+                    .entry((
+                        body.file.clone(),
+                        body.name.clone(),
+                        (*kind).to_owned(),
+                        text,
+                    ))
+                    .or_default();
+                site.count += n;
+                site.events.clone_from(&events);
             }
         }
-        if counts.is_empty() {
-            continue;
-        }
-        let joined = body.join("\n");
-        let mut events: Vec<String> = event_type
-            .captures_iter(&joined)
-            .map(|c| c[1].to_owned())
+    }
+    sites
+}
+
+/// The crate a file belongs to: its path up to `/src/`.
+fn crate_of(file: &str) -> &str {
+    file.find("/src/").map_or(file, |i| &file[..i])
+}
+
+/// The functions that make a real emit call: those that build an event, then, until nothing
+/// changes, those that call one of them (`helper(`, `x.helper(`, `events::helper(`). A helper is
+/// resolved by name only within its own crate, only when no other function in that crate has the
+/// name, and never by a name common enough to be some other type's method ([`GENERIC_NAMES`]).
+fn emitting(bodies: &BTreeMap<(String, String), Body>) -> BTreeSet<(String, String)> {
+    let emit = Regex::new(EMIT_CALLS).unwrap();
+    let declaration = Regex::new(DECLARATION).unwrap();
+    let called = Regex::new(CALLED).unwrap();
+    let mut defined: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+    for (file, name) in bodies.keys() {
+        *defined.entry((crate_of(file), name.as_str())).or_default() += 1;
+    }
+    let mut out: BTreeSet<(String, String)> = bodies
+        .iter()
+        .filter(|(_, b)| {
+            b.lines
+                .iter()
+                .any(|l| !declaration.is_match(l) && emit.is_match(l))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let calls: BTreeMap<&(String, String), BTreeSet<String>> = bodies
+        .iter()
+        .map(|(k, b)| {
+            let names = b
+                .code
+                .iter()
+                .flat_map(|l| called.captures_iter(l).map(|c| c[1].to_owned()))
+                .filter(|n| *n != b.name)
+                .collect();
+            (k, names)
+        })
+        .collect();
+    loop {
+        let helpers: BTreeSet<(&str, &str)> = out
+            .iter()
+            .map(|(file, name)| (crate_of(file), name.as_str()))
+            .filter(|(krate, n)| {
+                *n != "<module>" && !GENERIC_NAMES.contains(n) && defined[&(*krate, *n)] == 1
+            })
             .collect();
-        if events.is_empty() && emits.is_match(&joined) {
-            events.push("(event via helper)".to_owned());
+        let more: Vec<(String, String)> = calls
+            .iter()
+            .filter(|(k, _)| !out.contains(**k))
+            .filter(|(k, names)| {
+                let krate = crate_of(&k.0);
+                names.iter().any(|n| helpers.contains(&(krate, n.as_str())))
+            })
+            .map(|(k, _)| (*k).clone())
+            .collect();
+        if more.is_empty() {
+            return out;
         }
-        if events.is_empty() && helper {
-            events.push(HELPER.to_owned());
-        }
-        events.sort();
-        events.dedup();
-        for (kind, count) in counts {
-            let site: &mut Site = sites
-                .entry((rel.to_owned(), func.name.clone(), kind.to_owned()))
-                .or_default();
-            site.count += count;
-            site.events.clone_from(&events);
-        }
+        out.extend(more);
     }
 }
 
-/// The sites that record no event and that the baseline doesn't list (the test's failures).
-fn unlisted_gaps(sites: &Sites, known: &BTreeMap<(String, String, String), u64>) -> Vec<String> {
+/// Why each site fails against the baseline: `known` maps a site to its listed count and whether
+/// it was instrumented. A site with no event may appear only as often as the baseline lists it as
+/// a gap; an instrumented baseline site allows no gap at all.
+fn failures(sites: &BTreeMap<Key, Site>, known: &BTreeMap<Key, (u64, bool)>) -> Vec<String> {
     sites
         .iter()
         .filter(|(_, s)| s.events.is_empty())
-        .filter(|(key, s)| known.get(*key).copied().unwrap_or(0) < s.count)
-        .map(|((file, function, kind), s)| format!("{file} {function}: {} {kind}", s.count))
+        .filter_map(|(key, s)| {
+            let (file, function, kind, line) = key;
+            match known.get(key) {
+                Some((_, true)) => Some(format!(
+                    "{file} {function}: {kind} `{line}` lost its event (the baseline has it instrumented)"
+                )),
+                Some((listed, false)) if *listed >= s.count => None,
+                Some((listed, false)) => Some(format!(
+                    "{file} {function}: {kind} `{line}` appears {} time(s), {listed} listed",
+                    s.count
+                )),
+                None => Some(format!("{file} {function}: new {kind} `{line}`")),
+            }
+        })
+        .collect()
+}
+
+fn read_baseline(value: &Value) -> BTreeMap<Key, (u64, bool)> {
+    value["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap().to_owned();
+            let instrumented = !r["events"].as_array().unwrap().is_empty();
+            (
+                (s("file"), s("function"), s("kind"), s("site")),
+                (r["count"].as_u64().unwrap(), instrumented),
+            )
+        })
         .collect()
 }
 
@@ -192,23 +400,24 @@ fn functions(lines: &[String], fn_re: &Regex) -> Vec<Func> {
     out
 }
 
-fn to_json(sites: &Sites) -> Value {
+fn to_json(sites: &BTreeMap<Key, Site>) -> Value {
     let rows: Vec<Value> = sites
         .iter()
-        .map(|((file, function, kind), s)| {
-            json!({"file": file, "function": function, "kind": kind, "count": s.count, "events": s.events})
+        .map(|((file, function, kind, site), s)| {
+            json!({"file": file, "function": function, "kind": kind, "site": site,
+                   "count": s.count, "events": s.events})
         })
         .collect();
-    json!({"version": 1, "sites": rows})
+    json!({"version": 2, "sites": rows})
 }
 
 #[test]
 fn every_site_that_acts_records_an_event_or_is_a_listed_gap() {
-    let sites = scan();
+    let sites = scan(&repo_files());
     assert!(
         sites
             .keys()
-            .any(|(f, _, k)| f == HELPERS[0] && k == "spawn"),
+            .any(|(f, _, k, _)| f == HELPERS[0] && k == "spawn"),
         "the scan finds the spawn the recording helper wraps"
     );
     let path = source_scan::repo_root().join(BASELINE);
@@ -218,25 +427,79 @@ fn every_site_that_acts_records_an_event_or_is_a_listed_gap() {
         return;
     }
     let baseline: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let known: BTreeMap<(String, String, String), u64> = baseline["sites"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            let s = |k: &str| r[k].as_str().unwrap().to_owned();
-            (
-                (s("file"), s("function"), s("kind")),
-                r["count"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    let new = unlisted_gaps(&sites, &known);
+    let found = failures(&sites, &read_baseline(&baseline));
     assert!(
-        new.is_empty(),
-        "new {} site(s) that record no event. Record an ACT event (docs/spec/ACT-EVENTS.md) in \
-         the same function, or list the gap with ACT_SITES_BLESS=1:\n{}",
-        new.len(),
-        new.join("\n")
+        found.is_empty(),
+        "{} site(s) that record no event. Record an ACT event (docs/spec/ACT-EVENTS.md) in the \
+         same function, or list the gap with ACT_SITES_BLESS=1:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+/// A synthetic file, scanned and checked against a baseline made from `before`.
+fn check(before: &str, after: &str) -> Vec<String> {
+    let file = |text: &str| vec![("crates/x/src/lib.rs".to_owned(), text.to_owned())];
+    let baseline = to_json(&scan(&file(before)));
+    failures(&scan(&file(after)), &read_baseline(&baseline))
+}
+
+#[test]
+fn an_instrumented_site_that_loses_its_event_fails() {
+    let before = "fn run_git() {\n    Command::new(\"git\");\n    act_emit(&mut st, \"ACT.TOOL.STARTED\", p);\n}\n";
+    assert!(check(before, before).is_empty());
+    let lost = check(before, "fn run_git() {\n    Command::new(\"git\");\n}\n");
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].contains("lost its event"), "{lost:?}");
+
+    // An event reached through helpers counts; cut the chain and it is lost.
+    let helpers = "fn record(s: &S) { s.store.append(AppendRequest::events(vec![e])); }\n\
+                   fn note_spawn(s: &S) { record(s); }\n\
+                   fn run_git(s: &S) {\n    Command::new(\"git\");\n    note_spawn(s);\n}\n";
+    assert!(check(helpers, helpers).is_empty());
+    let cut = helpers.replace(
+        "fn record(s: &S) { s.store.append(AppendRequest::events(vec![e])); }",
+        "fn record(s: &S) {}",
+    );
+    let lost = check(helpers, &cut);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+
+    // A helper's name in a string (SQL, a message) is not a call of it.
+    let in_sql = helpers.replace(
+        "    note_spawn(s);",
+        "    db.execute(\"CREATE TABLE note_spawn (id)\");",
+    );
+    let found = check("", &in_sql);
+    assert!(found.iter().any(|f| f.contains("new spawn")), "{found:?}");
+}
+
+#[test]
+fn naming_an_event_is_not_recording_one() {
+    for body in [
+        "    if t == \"ACT.TOOL.STARTED\" { return; }",
+        "    use tamma_core::act_events::TOOL_STARTED;",
+        "    let _ = EventType::parse(\"ACT.TOOL.STARTED\");",
+        "    emit(&app, \"ACT.TOOL.STARTED\");",
+    ] {
+        let text = format!("fn run_git() {{\n    Command::new(\"git\");\n{body}\n}}\n");
+        let found = check("", &text);
+        assert_eq!(found.len(), 1, "{body}: {found:?}");
+        assert!(found[0].contains("new spawn"), "{found:?}");
+    }
+}
+
+#[test]
+fn listed_gaps_may_not_grow_or_be_copied() {
+    let one = "fn f() {\n    std::fs::write(a, b);\n}\n";
+    let two = "fn f() {\n    std::fs::write(a, b);\n    std::fs::write(a, b);\n}\n";
+    assert!(check(one, one).is_empty());
+    assert!(check(two, one).is_empty(), "a gap that shrinks passes");
+    assert_eq!(check(one, two).len(), 1, "a copy of a listed gap fails");
+    let other = "fn f() {\n    std::fs::write(a, b);\n    std::fs::remove_file(a);\n}\n";
+    assert_eq!(
+        check(one, other).len(),
+        1,
+        "a new site beside a listed one fails"
     );
 }
 
@@ -276,7 +539,7 @@ fn the_scan_attributes_sites_to_their_function() {
 
 #[test]
 fn a_new_uninstrumented_spawn_fails_and_a_recorded_one_passes() {
-    let source = [
+    let text = [
         "fn starts_a_tool() {",
         "    let out = std::process::Command::new(\"rg\").output();",
         "}",
@@ -292,19 +555,16 @@ fn a_new_uninstrumented_spawn_fails_and_a_recorded_one_passes() {
         "}",
     ]
     .join("\n");
-    let mut sites = Sites::new();
-    scan_file("crates/x/src/lib.rs", &source, &mut sites);
-    assert_eq!(
-        unlisted_gaps(&sites, &BTreeMap::new()),
-        vec!["crates/x/src/lib.rs starts_a_tool: 1 spawn".to_owned()],
-        "only the raw spawn is a gap: Cmd and the git runner record every run"
+    let found = check("", &text);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("starts_a_tool: new spawn"),
+        "only the raw spawn is a gap: Cmd and the git runner record every run: {found:?}"
     );
     // The recording helper's own raw site is the one it wraps.
-    let mut helper = Sites::new();
-    scan_file(
-        HELPERS[0],
-        "pub fn new(p: &str) -> Cmd {\n    Cmd { inner: Command::new(p) }\n}",
-        &mut helper,
-    );
-    assert!(unlisted_gaps(&helper, &BTreeMap::new()).is_empty());
+    let helper = vec![(
+        HELPERS[0].to_owned(),
+        "pub fn new(p: &str) -> Cmd {\n    Cmd { inner: Command::new(p) }\n}\n".to_owned(),
+    )];
+    assert!(failures(&scan(&helper), &BTreeMap::new()).is_empty());
 }

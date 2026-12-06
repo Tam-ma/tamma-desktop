@@ -82,7 +82,7 @@ fn files_commits_branches_tags_stash_and_resets_are_seen() {
         vec![("a.txt".into(), FileKind::Modified)]
     );
 
-    // Two commits in one step: both, oldest first, with parents and subjects only.
+    // Two commits in one step: both, oldest first, with parents; never their messages.
     sh(&root, &["add", "a.txt"]);
     sh(&root, &["commit", "-q", "-m", "second"]);
     sh(&root, &["add", "b.txt"]);
@@ -95,21 +95,27 @@ fn files_commits_branches_tags_stash_and_resets_are_seen() {
                 sha,
                 parents,
                 branch,
-                subject,
                 via,
+                truncated,
             } => Some((
                 sha.clone(),
                 parents.clone(),
                 branch.clone(),
-                subject.clone(),
+                *truncated,
                 *via,
             )),
             _ => None,
         })
         .collect();
     assert_eq!(commits.len(), 2, "{changes:?}");
-    assert_eq!(commits[0].3, "second");
-    assert_eq!(commits[1].3, "third");
+    assert!(
+        !commits[0].3 && !commits[1].3,
+        "two commits are all of them"
+    );
+    assert!(
+        !format!("{changes:?}").contains("second"),
+        "no commit message"
+    );
     assert_eq!(commits[1].1, vec![commits[0].0.clone()]);
     assert_eq!(commits[1].2.as_deref(), Some("main"));
     assert_eq!(commits[1].4, "commit");
@@ -182,7 +188,7 @@ fn files_commits_branches_tags_stash_and_resets_are_seen() {
             c,
             RepoChange::Stashed {
                 op: "push",
-                count: 1
+                count: Some(1)
             }
         )),
         "{changes:?}"
@@ -359,5 +365,116 @@ fn reading_a_checkout_runs_no_program_its_settings_name() {
         !marker.exists(),
         "a program from the checkout's settings ran: {}",
         std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// A checkout whose `.git` points at another repository (a `.git` file naming it, or a link)
+/// is not read at all: nothing of the other repository is observed.
+#[test]
+fn a_git_entry_pointing_elsewhere_is_refused() {
+    let git = Git::system().unwrap();
+    let (_other_dir, other) = repo();
+    let (_dir, root) = repo();
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join(".git"),
+        format!("gitdir: {}\n", other.join(".git").display()),
+    )
+    .unwrap();
+    assert!(
+        RepoSnapshot::capture(&git, &root).is_none(),
+        "a .git file naming another repo"
+    );
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(other.join(".git"), root.join(".git")).unwrap();
+        assert!(
+            RepoSnapshot::capture(&git, &root).is_none(),
+            "a linked .git"
+        );
+    }
+    // Swapped after the first read: the next read refuses instead of reading the other repo.
+    let (_dir2, root2) = repo();
+    let snap = RepoSnapshot::capture(&git, &root2).expect("snapshot");
+    std::fs::rename(root2.join(".git"), root2.join("git-moved")).unwrap();
+    std::fs::write(
+        root2.join(".git"),
+        format!("gitdir: {}\n", other.join(".git").display()),
+    )
+    .unwrap();
+    assert!(snap.recapture(&git).is_none());
+}
+
+/// A worktree registration whose `gitdir` is a link to some other file never puts that file's
+/// text into an event.
+#[cfg(unix)]
+#[test]
+fn a_linked_worktree_registration_reads_out_no_file() {
+    let git = Git::system().unwrap();
+    let (dir, root) = repo();
+    let mut snap = RepoSnapshot::capture(&git, &root).expect("snapshot");
+    let secret_text = ["AKIA", "-not-a-key ", "hunter", "2"].concat();
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, &secret_text).unwrap();
+    let reg = root.join(".git/worktrees/x");
+    std::fs::create_dir_all(&reg).unwrap();
+    std::os::unix::fs::symlink(&secret, reg.join("gitdir")).unwrap();
+    // A plain file holding a path that doesn't point back is skipped too.
+    let reg2 = root.join(".git/worktrees/y");
+    std::fs::create_dir_all(&reg2).unwrap();
+    std::fs::write(reg2.join("gitdir"), format!("{}\n", secret.display())).unwrap();
+    let changes = step(&git, &mut snap);
+    assert!(
+        !changes
+            .iter()
+            .any(|c| matches!(c, RepoChange::WorktreeAdded { .. })),
+        "{changes:?}"
+    );
+    assert!(!format!("{changes:?}").contains("hunter"), "{changes:?}");
+}
+
+/// More new commits than listed: the oldest listed says older ones aren't listed. Any number of refs fits
+/// (the revisions go to git on stdin, not the command line).
+#[test]
+fn many_commits_are_capped_with_a_marker_and_many_refs_fit() {
+    let git = Git::system().unwrap();
+    let (_dir, root) = repo();
+    let head = sh(&root, &["rev-parse", "HEAD"]);
+    let refs: String = (0..3000)
+        .map(|i| format!("create refs/tags/t{i} {head}\n"))
+        .collect();
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(refs.as_bytes())?;
+            c.wait()
+        })
+        .unwrap();
+    assert!(out.success());
+    let mut snap = RepoSnapshot::capture(&git, &root).expect("snapshot");
+    for i in 0..55 {
+        sh(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
+        );
+    }
+    let changes = step(&git, &mut snap);
+    let commits: Vec<bool> = changes
+        .iter()
+        .filter_map(|c| match c {
+            RepoChange::Committed { truncated, .. } => Some(*truncated),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commits.len(), 50, "{changes:?}");
+    assert_eq!(commits.iter().filter(|t| **t).count(), 1);
+    assert!(
+        commits[0],
+        "the oldest listed says older ones aren't listed"
     );
 }
