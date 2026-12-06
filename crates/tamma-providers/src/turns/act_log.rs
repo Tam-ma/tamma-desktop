@@ -589,7 +589,8 @@ impl LiveTurn {
         );
     }
 
-    /// `ACT.TOOL.COMPLETED`, then what the call changed in the checkout.
+    /// `ACT.TOOL.COMPLETED`, carrying the files the call changed (`changed`), then the other
+    /// acts it caused in the checkout.
     pub(super) fn act_tool_completed(
         &self,
         call_id: &str,
@@ -653,6 +654,17 @@ impl LiveTurn {
             json!(self.sandbox.is_verified() && !sandbox_off),
         );
         body.insert("observed".into(), json!(observe));
+        let gate_of_call = (action_id.as_str(), level, decision, by);
+        let mut caused = if observe == Some(true) {
+            self.act_read()
+        } else {
+            Vec::new()
+        };
+        // The call's own file changes are part of its completion, not an event of their own
+        // that would repeat its ids and gate fields.
+        if let Some(i) = caused.iter().position(|c| c.folds()) {
+            body.insert("changed".into(), caused.remove(i).folded());
+        }
         let fields = if open.is_some() {
             GateFields::Decision(decision)
         } else {
@@ -671,9 +683,7 @@ impl LiveTurn {
                 body,
             );
         }
-        if observe == Some(true) {
-            self.act_observe(id, (&action_id, level, decision, by));
-        }
+        self.act_emit_caused(id, gate_of_call, caused);
     }
 
     /// The turn ended (completed, failed or cut off): open calls are closed as `cut_off`, the
@@ -749,8 +759,14 @@ impl LiveTurn {
 
     /// Reads the checkout and records what changed since the last read.
     fn act_observe(&self, tool_call_id: Option<&str>, gate: (&str, u8, Decision, &str)) {
+        let caused = self.act_read();
+        self.act_emit_caused(tool_call_id, gate, caused);
+    }
+
+    /// Reads the checkout: the acts since the last read, as events to record.
+    fn act_read(&self) -> Vec<Caused> {
         let Some(before) = self.lock().act.snapshot.take() else {
-            return;
+            return Vec::new();
         };
         let Some(after) = self.act_capture(Some(&before)) else {
             // The checkout couldn't be read (timed out, too many refs, its git folders
@@ -761,15 +777,12 @@ impl LiveTurn {
             body.insert("count".into(), Value::Null);
             body.insert("more".into(), json!(0));
             body.insert("truncated".into(), json!(true));
-            let (aid, level, decision, by) = gate;
-            body.insert("toolActionId".into(), json!(aid));
-            self.act_emit(
-                act::FILES_CHANGED,
-                tool_call_id,
-                GateFields::Full("fs.write", level, decision, by),
+            return vec![Caused {
+                event_type: act::FILES_CHANGED,
+                action_id: Some("fs.write"),
                 body,
-            );
-            return;
+                unread: true,
+            }];
         };
         let changes = tamma_git::Git::system()
             .map(|git| after.changes_since(&before, &git))
@@ -777,20 +790,71 @@ impl LiveTurn {
         let root = after.root().to_path_buf();
         let truncated = after.truncated;
         self.lock().act.snapshot = Some(after);
+        changes
+            .into_iter()
+            .map(|change| {
+                let (event_type, action_id, body) = change_event(change, &root, truncated);
+                Caused {
+                    event_type,
+                    action_id,
+                    body,
+                    unread: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Records the acts a read found, each naming the call's action in `toolActionId`.
+    fn act_emit_caused(
+        &self,
+        tool_call_id: Option<&str>,
+        gate: (&str, u8, Decision, &str),
+        caused: Vec<Caused>,
+    ) {
         let (_, level, decision, by) = gate;
-        for change in changes {
-            let (event_type, action_id, body) = change_event(change, &root, truncated);
+        for c in caused {
             // The act's own action id; the tool call's stays in `toolActionId`.
-            let mut body = body;
+            let mut body = c.body;
             body.insert("toolActionId".into(), json!(gate.0));
-            let action_id = action_id.unwrap_or(gate.0);
+            let action_id = c.action_id.unwrap_or(gate.0);
             self.act_emit(
-                event_type,
+                c.event_type,
                 tool_call_id,
                 GateFields::Full(action_id, level, decision, by),
                 body,
             );
         }
+    }
+}
+
+/// One act a checkout read found, before it is recorded.
+struct Caused {
+    event_type: &'static str,
+    /// The act's own action id; `None` keeps the tool call's.
+    action_id: Option<&'static str>,
+    body: Map<String, Value>,
+    /// The checkout couldn't be read: nothing is known about what changed.
+    unread: bool,
+}
+
+impl Caused {
+    /// Whether this is a file change a tool call's completion carries itself.
+    fn folds(&self) -> bool {
+        self.event_type == act::FILES_CHANGED && !self.unread
+    }
+
+    /// The file change as its call's completion carries it (`changed`): the files, with `more`
+    /// and `truncated` only when set. The total is the files plus `more`, and the action is
+    /// `fs.delete` when every file is deleted, else `fs.write`, so neither is stored.
+    fn folded(self) -> Value {
+        let mut m = self.body;
+        m.remove("count");
+        m.retain(|k, v| match k.as_str() {
+            "more" => v.as_u64() != Some(0),
+            "truncated" => *v != Value::Bool(false),
+            _ => true,
+        });
+        Value::Object(m)
     }
 }
 

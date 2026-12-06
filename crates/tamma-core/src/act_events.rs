@@ -1141,6 +1141,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
             "exitCode",
             "sandboxed",
             "observed",
+            "changed",
         ],
         FILES_CHANGED => &["files", "count", "more", "truncated"],
         GIT_COMMITTED => &["sha", "parents", "branch", "via", "truncated"],
@@ -1333,6 +1334,57 @@ pub struct Envelope<'a> {
     pub decision: Option<&'a str>,
     /// `None` where the event carries no gate fields (a completion whose start was recorded).
     pub decided_by: Option<&'a str>,
+}
+
+/// The files an act event says changed, read the same from either place a file list is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFiles<'a> {
+    /// `[{path, kind, from?}]`, at most [`MAX_PATHS`].
+    pub files: &'a [Value],
+    /// How many files changed, listed or not; `None` when the checkout couldn't be read.
+    pub total: Option<u64>,
+    /// `git status` output was cut, or the checkout couldn't be read.
+    pub truncated: bool,
+    /// `fs.delete` when every file was deleted, else `fs.write`.
+    pub action_id: &'a str,
+}
+
+/// The files an act event says changed: a tool call's own changes, carried by its
+/// `ACT.TOOL.COMPLETED` as `changed`, or an `ACT.FILES.CHANGED` (what the turn's end read, a
+/// change found after no tool call, or a read that failed). `None` for an event naming none.
+pub fn changed_files<'a>(event_type: &str, payload: &'a Value) -> Option<ChangedFiles<'a>> {
+    let (list, total, truncated) = match event_type {
+        TOOL_COMPLETED => {
+            let changed = payload.get("changed")?;
+            let files = changed.get("files")?.as_array()?;
+            let more = changed.get("more").and_then(Value::as_u64).unwrap_or(0);
+            let truncated = changed.get("truncated").and_then(Value::as_bool);
+            (files, Some(files.len() as u64 + more), truncated)
+        }
+        FILES_CHANGED => {
+            let files = payload.get("files")?.as_array()?;
+            let total = payload.get("count").and_then(Value::as_u64);
+            (files, total, payload.get("truncated").and_then(Value::as_bool))
+        }
+        _ => return None,
+    };
+    let deleted = !list.is_empty()
+        && list
+            .iter()
+            .all(|f| f.get("kind").and_then(Value::as_str) == Some("deleted"));
+    let derived = if deleted { "fs.delete" } else { "fs.write" };
+    Some(ChangedFiles {
+        files: list,
+        total,
+        truncated: truncated.unwrap_or(false),
+        action_id: match event_type {
+            FILES_CHANGED => payload
+                .get("actionId")
+                .and_then(Value::as_str)
+                .unwrap_or(derived),
+            _ => derived,
+        },
+    })
 }
 
 /// An act event's envelope (`thread` is its thread tag), with the defaults [`slim`] leaves out
@@ -1761,6 +1813,37 @@ mod tests {
             .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A tool call's own file changes (folded into its completion) and a standalone
+    /// `ACT.FILES.CHANGED` read as the same files, totals and action.
+    #[test]
+    fn folded_and_standalone_file_changes_read_the_same() {
+        let files = json!([{"path": "a.txt", "kind": "modified"}, {"path": "b.txt", "kind": "renamed", "from": "c.txt"}]);
+        let standalone = json!({"turnId": "t", "actionId": "fs.write", "level": 25,
+            "files": files, "count": 5, "more": 3, "truncated": false});
+        let folded = json!({"turnId": "t", "toolCallId": "c1", "status": "ok",
+            "changed": {"files": files, "more": 3}});
+        let read = changed_files(FILES_CHANGED, &standalone).unwrap();
+        assert_eq!(read, changed_files(TOOL_COMPLETED, &folded).unwrap());
+        assert_eq!(
+            (read.files.len(), read.total, read.truncated, read.action_id),
+            (2, Some(5), false, "fs.write")
+        );
+        // Every file deleted: `fs.delete`, derived for the folded form.
+        let gone = json!([{"path": "a.txt", "kind": "deleted"}]);
+        let standalone = json!({"actionId": "fs.delete", "files": gone, "count": 1, "more": 0,
+            "truncated": true});
+        let folded = json!({"changed": {"files": gone, "truncated": true}});
+        let read = changed_files(FILES_CHANGED, &standalone).unwrap();
+        assert_eq!(read, changed_files(TOOL_COMPLETED, &folded).unwrap());
+        assert_eq!((read.action_id, read.truncated), ("fs.delete", true));
+        // A read that failed (slim: its null count left out) knows no total.
+        let unread = json!({"actionId": "fs.write", "files": [], "more": 0, "truncated": true});
+        assert_eq!(changed_files(FILES_CHANGED, &unread).unwrap().total, None);
+        // A completion that changed nothing, and other types, name no files.
+        assert!(changed_files(TOOL_COMPLETED, &json!({"status": "ok"})).is_none());
+        assert!(changed_files(TOOL_STARTED, &folded).is_none());
     }
 
     /// An event written in full (as before [`slim`]) and its slim form read the same, and the
