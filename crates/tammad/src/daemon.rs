@@ -485,11 +485,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // cannot open the daemon still runs; B writes answer Unavailable and health warns.
     let context = {
         let dir = root.context_dir();
-        tokio::task::spawn_blocking(move || {
+        open_context(move || {
             tamma_context::ContextHandle::open(&dir, tamma_context::ContextConfig::default())
         })
         .await
-        .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))?
     };
 
     let workspace = open_workspace(&store, config.workspace.clone()).await;
@@ -880,6 +879,17 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         task,
         agent_pids,
         sandbox_verified,
+    })
+}
+
+/// Opens store B off the async threads. B never blocks A: even a panic while opening it leaves
+/// the daemon starting, with B unavailable and the reason in health.
+async fn open_context(
+    open: impl FnOnce() -> tamma_context::ContextHandle + Send + 'static,
+) -> tamma_context::ContextHandle {
+    tokio::task::spawn_blocking(open).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "opening the context store panicked; the daemon runs without it");
+        tamma_context::ContextHandle::unavailable(format!("opening the context store failed: {e}"))
     })
 }
 

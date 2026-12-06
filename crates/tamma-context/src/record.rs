@@ -97,21 +97,79 @@ impl Receipt {
     }
 }
 
-/// Scrubs one string: worktree paths made relative, control and BiDi characters dropped, then
-/// the credential shapes and personal details (home folders, contacts). Stripping comes first
-/// so a token split by an invisible character cannot pass redaction and be rejoined after it.
+/// Characters that render as nothing, beyond the control and BiDi set: zero-width spaces and
+/// joiners, word joiner and invisible operators, BOM, soft hyphen, grapheme joiner, Mongolian
+/// selectors, Hangul fillers, variation selectors, shorthand-format and musical controls, and
+/// tag characters. Left in, one of them splits a token so redaction misses it.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Control, BiDi and other invisible characters removed; `\n` and `\t` kept.
+fn strip_invisible(text: &str) -> String {
+    strip_control_and_bidi(text)
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .collect()
+}
+
+/// Paths under `root` made relative. Only a whole path is cut: the root must start the text or
+/// follow a space or punctuation, so `/other/repo/wt/x` keeps its place when the root is
+/// `/repo/wt`. An empty root changes nothing.
+fn relativize(text: &str, root: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in text.match_indices(root) {
+        let after = at + root.len();
+        let starts = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || "\"'`([{<=:,;".contains(p));
+        let separated = matches!(text.as_bytes().get(after), Some(b'/' | b'\\'));
+        if at >= last && starts && separated {
+            out.push_str(&text[last..at]);
+            last = after + 1;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Scrubs one string: worktree paths made relative, invisible characters dropped, then the
+/// credential shapes and personal details (home folders, contacts). Stripping comes first so a
+/// token split by an invisible character cannot pass redaction and be rejoined after it.
 fn scrub(text: &str, worktree: Option<&str>) -> String {
     let relative = match worktree {
-        Some(root) => text
-            .replace(&format!("{root}/"), "")
-            .replace(&format!("{root}\\"), ""),
+        Some(root) => relativize(text, root),
         None => text.to_owned(),
     };
-    redact_personal(&redact(&strip_control_and_bidi(&relative))).into_owned()
+    redact_personal(&redact(&strip_invisible(&relative))).into_owned()
 }
 
 fn sensitive(key: &str) -> bool {
-    let clean = strip_control_and_bidi(key);
+    let clean = strip_invisible(key);
     let normalized: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
     is_sensitive_key(key) || is_sensitive_key(&clean) || is_sensitive_key(&normalized)
 }
@@ -172,12 +230,63 @@ mod tests {
     #[test]
     fn a_token_split_by_an_invisible_character_is_still_redacted() {
         let body = "Z9y8X7w6".repeat(5);
-        for split in ['\u{200E}', '\u{7}', '\u{202E}'] {
+        let splits = [
+            '\u{7}',
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{17B4}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{2028}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2063}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{1D173}',
+            '\u{E0041}',
+            '\u{E0100}',
+        ];
+        for split in splits {
             let joined = ["gh", "p_", &body].concat();
             let hidden = format!("gh{split}p_{body}");
             let out = redact_value(json!({ "text": hidden }), None).to_string();
             assert!(!out.contains(&joined), "{out}");
             assert!(out.contains(REDACTED), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_credential_key_split_by_an_invisible_character_is_still_one() {
+        for split in ['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{E0020}'] {
+            let key = format!("pass{split}word");
+            let out = redact_value(json!({ key.clone(): "plain-value-123" }), None);
+            assert!(!out.to_string().contains("plain-value-123"), "{out}");
+            assert_eq!(out["password"], REDACTED);
+        }
+    }
+
+    #[test]
+    fn only_whole_worktree_paths_are_cut() {
+        let wt = Some("/repo/wt/");
+        assert_eq!(redact_value(json!("/repo/wt/src/a.rs"), wt), "src/a.rs");
+        assert_eq!(
+            redact_value(json!("see \"/repo/wt/b.rs\" and (/repo/wt/c.rs)"), wt),
+            "see \"b.rs\" and (c.rs)"
+        );
+        // Not a path under the root: elsewhere, a longer name, or the root alone.
+        for kept in ["/other/repo/wt/x", "/repo/wt2/x", "/repo/wt", "x/repo/wt/y"] {
+            assert_eq!(redact_value(json!(kept), wt), kept);
+        }
+        // An empty root (or only separators) changes nothing.
+        for root in ["", "/", "\\"] {
+            assert_eq!(redact_value(json!("src/a.rs"), Some(root)), "src/a.rs");
         }
     }
 

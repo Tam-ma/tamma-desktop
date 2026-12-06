@@ -33,8 +33,9 @@ mod tests;
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -61,6 +62,9 @@ pub struct ContextConfig {
     pub batch_window: Duration,
     /// The submit queue; a full queue answers `Busy` (1,024).
     pub queue_capacity: usize,
+    /// The content the queue may hold, in bytes; past it a submit answers `Busy` (256 MiB). A
+    /// single larger value is still taken when the queue is empty.
+    pub queue_bytes: usize,
     /// Project indexes kept open, least recently used closed first (8).
     pub max_open_projects: usize,
     /// The uid that must own everything under `context/` (Unix; `None` is this process's
@@ -76,6 +80,7 @@ impl Default for ContextConfig {
             max_batch: 256,
             batch_window: Duration::from_millis(100),
             queue_capacity: 1024,
+            queue_bytes: 256 << 20,
             max_open_projects: 8,
             owner_uid: None,
         }
@@ -90,6 +95,39 @@ const STOPPED: &str = "the context writer has stopped";
 pub struct ContextStore {
     tx: SyncSender<Msg>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    /// Bytes of content queued and not yet taken by the writer.
+    queued: Arc<AtomicUsize>,
+    queue_bytes: usize,
+}
+
+/// A draft's share of the queue's byte budget, given back when the draft is dropped: written,
+/// refused, or discarded with a stopped writer.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    bytes: usize,
+    pool: Arc<AtomicUsize>,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.pool.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// About how many bytes a JSON value holds in memory.
+fn approx_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.len() + 8,
+        Value::Array(items) => items.iter().map(approx_bytes).sum::<usize>() + 8,
+        Value::Object(map) => {
+            map.iter()
+                .map(|(k, v)| k.len() + approx_bytes(v))
+                .sum::<usize>()
+                + 8
+        }
+        _ => 8,
+    }
 }
 
 impl ContextStore {
@@ -118,9 +156,16 @@ impl ContextStore {
         let mut writer = Writer::new(dir.to_path_buf(), config.clone(), owner);
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.is_dir() {
-                if let Some(project) = Project::open_existing(path, owner)? {
-                    writer.adopt(project);
+            if !path.is_dir() {
+                continue;
+            }
+            // One damaged project does not take the others down: it answers its own writes
+            // with the error until it opens again.
+            match Project::open_existing(path.clone(), owner) {
+                Ok(Some(project)) => writer.adopt(project),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(project = %path.display(), error = %e, "context: a project did not open; it stays closed");
                 }
             }
         }
@@ -134,6 +179,8 @@ impl ContextStore {
         Ok(ContextStore {
             tx,
             writer: Mutex::new(Some(handle)),
+            queued: Arc::new(AtomicUsize::new(0)),
+            queue_bytes: config.queue_bytes,
         })
     }
 
@@ -164,7 +211,17 @@ impl ContextStore {
         &self,
         out: TurnOutput,
     ) -> impl Future<Output = Result<Receipt>> + Send + 'static {
+        let bytes = approx_bytes(&out.data);
+        let earlier = self.queued.fetch_add(bytes, Ordering::SeqCst);
+        let charge = Charge {
+            bytes,
+            pool: self.queued.clone(),
+        };
+        let over = earlier > 0 && earlier + bytes > self.queue_bytes;
         self.request(move |reply| {
+            if over {
+                return Err(ContextError::Busy);
+            }
             let record = Record {
                 v: RECORD_VERSION,
                 seq: 0,
@@ -187,6 +244,7 @@ impl ContextStore {
                 record,
                 worktree: out.worktree.map(|w| w.to_string_lossy().into_owned()),
                 reply,
+                _charge: charge,
             })))
         })
     }
@@ -235,6 +293,11 @@ pub struct ContextHandle {
 }
 
 impl ContextHandle {
+    /// B as unavailable from the start, for a daemon whose open of B itself failed.
+    pub fn unavailable(reason: String) -> Self {
+        ContextHandle { store: Err(reason) }
+    }
+
     /// Opens B, keeping the failure instead of returning it.
     pub fn open(dir: &Path, config: ContextConfig) -> Self {
         let store = ContextStore::open_with(dir, config).map_err(|e| {

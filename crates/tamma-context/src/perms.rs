@@ -35,14 +35,22 @@ impl Owner {
     }
 }
 
-/// Options that create a file owner-only.
+/// Options that create a file owner-only and never follow a link at the last path step: a
+/// link swapped in for a segment, the index or a blob fails to open instead of redirecting the
+/// write (`O_NOFOLLOW`; on Windows, `FILE_FLAG_OPEN_REPARSE_POINT` opens the link itself).
 pub(crate) fn private_options() -> OpenOptions {
-    #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts
 }

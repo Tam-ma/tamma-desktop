@@ -282,3 +282,241 @@ async fn a_frame_with_a_malformed_blob_reference_reindexes_without_it() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM records"), 2);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM blobs"), 0);
 }
+
+/// Copies a closed project's index (SQLite has folded its WAL in on close).
+fn snapshot_index(dir: &tempfile::TempDir) -> Vec<u8> {
+    std::fs::read(project_path(&ctx(dir), "p").join("index.sqlite")).unwrap()
+}
+
+fn restore_index(dir: &tempfile::TempDir, bytes: &[u8]) {
+    let project = project_path(&ctx(dir), "p");
+    for name in ["index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    std::fs::write(project.join("index.sqlite"), bytes).unwrap();
+}
+
+fn sealing() -> ContextConfig {
+    ContextConfig {
+        idle_seal: std::time::Duration::from_millis(1),
+        ..quick()
+    }
+}
+
+#[tokio::test]
+async fn an_index_that_lost_a_seal_points_back_at_the_sealed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 3).await
+    };
+    let before_seal = snapshot_index(&dir);
+    {
+        // Opening with a 1 ms idle limit seals the idle segment at once.
+        let store = ContextStore::open_with(&ctx(&dir), sealing()).unwrap();
+        settle(&store).await;
+    }
+    assert_eq!(sealed(&ctx(&dir), "p", "t").len(), 1);
+    assert!(files(&thread_path(&ctx(&dir), "p", "live", "t")).is_empty());
+    // The unlink survived a power loss; the index update did not.
+    restore_index(&dir, &before_seal);
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    for (i, r) in refs.iter().enumerate() {
+        let rec = store.read(&r.context_ref()).await.unwrap();
+        assert_eq!(rec.data["text"], format!("entry {i}"));
+    }
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 4);
+}
+
+#[tokio::test]
+async fn a_live_row_with_no_bytes_anywhere_is_dropped_not_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    std::fs::remove_file(live_seg(&ctx(&dir), "p", "t")).unwrap();
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.read(&refs[0].context_ref()).await,
+        Err(ContextError::NotFound)
+    ));
+    // The committed counter still stands: seqs 1 and 2 are never handed out again.
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 3);
+}
+
+/// Seqs 1-3 of `p/t` sealed into one file.
+async fn sealed_three(dir: &tempfile::TempDir) -> Vec<Receipt> {
+    let refs = {
+        let store = ContextStore::open_with(&ctx(dir), quick()).unwrap();
+        write_n(&store, "p", "t", 3).await
+    };
+    let store = ContextStore::open_with(&ctx(dir), sealing()).unwrap();
+    settle(&store).await;
+    drop(store);
+    let files = sealed(&ctx(dir), "p", "t");
+    assert_eq!(files.len(), 1);
+    assert!(files[0]
+        .to_string_lossy()
+        .ends_with(&format!("{:020}-{:020}.zst", 1, 3)));
+    refs
+}
+
+#[tokio::test]
+async fn a_lost_index_never_hands_out_a_sealed_seq_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = sealed_three(&dir).await;
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 4);
+    // The sealed records were indexed again from the file, so their refs still resolve.
+    let rec = store.read(&refs[1].context_ref()).await.unwrap();
+    assert_eq!(rec.data["text"], "entry 1");
+}
+
+#[tokio::test]
+async fn a_sealed_file_that_does_not_decode_still_sets_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = sealed_three(&dir).await;
+    let zst = sealed(&ctx(&dir), "p", "t").remove(0);
+    std::fs::write(&zst, b"no longer zstd").unwrap();
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.read(&refs[0].context_ref()).await,
+        Err(ContextError::NotFound)
+    ));
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        next.seq, 4,
+        "the name 1-3 of the unreadable file still counts"
+    );
+    assert!(zst.exists(), "an unreadable sealed file is kept");
+}
+
+#[tokio::test]
+async fn damage_in_the_middle_quarantines_and_keeps_the_intact_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 5).await
+    };
+    let seg = live_seg(&ctx(&dir), "p", "t");
+    let mut bytes = std::fs::read(&seg).unwrap();
+    let original = bytes.clone();
+    // Flip one byte inside record 1's body (just past the header and its frame head).
+    bytes[16 + 8 + 4] ^= 0x20;
+    std::fs::write(&seg, &bytes).unwrap();
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.read(&refs[0].context_ref()).await,
+        Err(ContextError::NotFound)
+    ));
+    for (i, r) in refs.iter().enumerate().skip(1) {
+        let rec = store.read(&r.context_ref()).await.unwrap();
+        assert_eq!(rec.data["text"], format!("entry {i}"));
+    }
+    let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read(&copies[0]).unwrap().len(), original.len());
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 6);
+}
+
+#[tokio::test]
+async fn a_segment_with_a_foreign_header_is_kept_aside_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    let seg = live_seg(&ctx(&dir), "p", "t");
+    let mut bytes = std::fs::read(&seg).unwrap();
+    bytes[0] = b'X';
+    std::fs::write(&seg, &bytes).unwrap();
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(!seg.exists());
+    let copies = files(&thread_path(&ctx(&dir), "p", "quarantine", "t"));
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+    assert!(matches!(
+        store.read(&refs[1].context_ref()).await,
+        Err(ContextError::NotFound)
+    ));
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 3);
+}
+
+#[tokio::test]
+async fn a_damaged_project_index_leaves_the_others_working() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 1).await;
+        write_n(&store, "q", "t", 1).await;
+    }
+    let project = project_path(&ctx(&dir), "p");
+    for name in ["index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = std::fs::remove_file(project.join(name));
+    }
+    std::fs::write(project.join("index.sqlite"), vec![0x5a; 8192]).unwrap();
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    let fine = store
+        .submit_turn_output(out("q", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(fine.seq, 2);
+    assert!(store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_read_checks_the_record_is_the_one_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    // Point seq 2's row at seq 1's bytes: the CRC holds, the identity does not.
+    index(&ctx(&dir), "p")
+        .execute_batch(
+            "UPDATE records SET (offset, len) =
+               (SELECT offset, len FROM records WHERE seq = 1) WHERE seq = 2",
+        )
+        .unwrap();
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.read(&refs[1].context_ref()).await,
+        Err(ContextError::Corrupt(_))
+    ));
+}

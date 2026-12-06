@@ -410,3 +410,32 @@ fn setup_events_for_legacy_worktrees_without_a_dependency_record_have_closed_val
         serde_json::json!({"worktree_id":"old-tree","status":"no-script","deps":"none","ecosystem":"none","outcome":"not_needed"})
     );
 }
+
+#[tokio::test]
+async fn a_panic_while_opening_the_context_store_leaves_it_unavailable() {
+    let handle = open_context(|| panic!("context open blew up")).await;
+    let warning = handle.warning().unwrap();
+    assert!(
+        warning.contains("opening the context store failed"),
+        "{warning}"
+    );
+    assert!(matches!(
+        handle.store(),
+        Err(tamma_context::ContextError::Unavailable(_))
+    ));
+    // Health reports it like any other failure to open.
+    let dir = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let inputs = crate::telemetry::HealthInputs {
+        store: &store,
+        native: None,
+        context: Some(&handle),
+    };
+    let findings = HealthEngine::new(HealthConfig::default())
+        .check(&inputs, false)
+        .unwrap();
+    assert!(findings
+        .iter()
+        .any(|f| f.code == "CONTEXT_STORE_UNAVAILABLE"));
+}

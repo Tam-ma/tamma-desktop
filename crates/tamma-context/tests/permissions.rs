@@ -107,6 +107,27 @@ mod unix {
         let err = ContextStore::open_with(&ctx(&dir), quick()).unwrap_err();
         assert!(matches!(err, ContextError::Unsafe(p) if p == link));
     }
+
+    #[tokio::test]
+    async fn a_segment_swapped_for_a_link_after_open_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        store
+            .submit_turn_output(out("p", "t", json!({ "text": "one" })))
+            .await
+            .unwrap();
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::remove_file(&seg).unwrap();
+        std::os::unix::fs::symlink(&target, &seg).unwrap();
+        let err = store
+            .submit_turn_output(out("p", "t", json!({ "text": "two" })))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ContextError::Io(_)), "{err:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
 }
 
 /// Windows: `context/` sits in the state root inside the user's profile and inherits its

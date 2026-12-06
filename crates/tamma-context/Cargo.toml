@@ -24,7 +24,7 @@ zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The daemon's effective uid, for the owner check on open.
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

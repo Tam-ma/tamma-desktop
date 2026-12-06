@@ -86,9 +86,10 @@ async fn a_project_that_cannot_open_fails_its_drafts_only() {
     assert_eq!(fine.await.unwrap().seq, 1);
 }
 
-/// Makes `sealed/` a file, so every seal of project `p` fails.
+/// Makes thread `t`'s sealed folder a file, so every seal of it fails.
 fn block_seals(dir: &tempfile::TempDir) -> std::path::PathBuf {
-    let sealed = project_path(&ctx(dir), "p").join("sealed");
+    let sealed = thread_path(&ctx(dir), "p", "sealed", "t");
+    std::fs::create_dir_all(sealed.parent().unwrap()).unwrap();
     std::fs::write(&sealed, b"x").unwrap();
     sealed
 }

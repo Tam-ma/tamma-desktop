@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{ContextError, Result};
-use crate::frame::{self, HEADER_LEN, MAX_BODY};
+use crate::frame::{self, FRAME_HEAD, HEADER_LEN, MAX_BODY};
 use crate::names::{pad, thread_dir_name, ThreadKey};
 use crate::perms::{self, Owner};
 use crate::record::{redact_record, Receipt, Record};
@@ -103,7 +103,10 @@ fn blob_refs(data: &Value) -> BTreeMap<String, u64> {
         .filter_map(|k| {
             let stub = data.get(*k)?;
             let hash = blob_hash(stub.get("$blob")?.as_str()?)?;
-            Some((hash.to_owned(), stub["bytes"].as_u64().unwrap_or(0)))
+            // The blob holds the kept bytes: the original length less what the cap cut.
+            let bytes = stub["bytes"].as_u64().unwrap_or(0);
+            let cut = stub["truncated_bytes"].as_u64().unwrap_or(0);
+            Some((hash.to_owned(), bytes.saturating_sub(cut)))
         })
         .collect()
 }
@@ -118,7 +121,9 @@ fn open_index(dir: &Path) -> Result<Connection> {
         .open(&path)?;
     let conn = Connection::open(&path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // FULL: a commit is on disk before it returns, so a seal's index update is durable before
+    // its `.seg` is unlinked, and a receipt never outlives its index row.
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
 }
@@ -226,6 +231,9 @@ pub(crate) struct Project {
     owner: Owner,
     threads: HashMap<ThreadKey, ThreadState>,
     tmp_seq: u64,
+    /// The highest seq each thread folder's sealed files name, so a seq is never handed out
+    /// twice even when the index has lost the thread.
+    floors: HashMap<String, u64>,
 }
 
 impl Project {
@@ -263,6 +271,7 @@ impl Project {
             owner,
             threads: HashMap::new(),
             tmp_seq: 0,
+            floors: HashMap::new(),
         };
         project.recover()?;
         project.load()?;
@@ -306,9 +315,15 @@ impl Project {
             _ => {}
         }
         perms::ensure_dir(&tmp, self.owner)?;
-        for (dir, first, path) in list_live(&self.dir.join("live"))? {
+        for (dir, first, path) in list_named(&self.dir.join("live"), parse_live)? {
             self.recover_segment(&dir, first, &path)?;
         }
+        for (dir, (first, last), path) in list_named(&self.dir.join("sealed"), parse_sealed)? {
+            let floor = self.floors.entry(dir.clone()).or_insert(0);
+            *floor = (*floor).max(last);
+            self.recover_sealed(&dir, first, last, &path)?;
+        }
+        self.recover_missing_live()?;
         // Never reuse a seq a receipt may already have handed out: keep the committed counter
         // when it is ahead (rows lost past a truncation), take the indexed maximum when it is
         // behind (frames synced but never committed).
@@ -335,24 +350,108 @@ impl Project {
         }
         let bytes = std::fs::read(seg)?;
         let scan = frame::scan(&bytes);
-        if scan.valid_end < bytes.len() as u64 {
+        let whole = scan.valid_end == bytes.len() as u64;
+        if !whole && !frame::torn_tail(&bytes, scan.valid_end) {
+            // Damage in the middle, not a write that never finished: keep everything.
+            return self.quarantine(dir, first, seg, &bytes);
+        }
+        if !whole {
             let file = perms::private_options().write(true).open(seg)?;
             file.set_len(scan.valid_end)?;
             file.sync_all()?;
         }
         if scan.frames.is_empty() {
-            let tx = self.conn.transaction()?;
-            delete_from(&tx, dir, first, 0)?;
-            tx.execute(
-                "DELETE FROM segments WHERE first_seq = ?2
-                 AND thread_key = (SELECT thread_key FROM threads WHERE dir = ?1)",
-                params![dir, first],
-            )?;
-            tx.commit()?;
+            // Only a header, or a first frame that never finished: nothing was acknowledged.
+            self.drop_segment_rows(dir, first)?;
             std::fs::remove_file(seg)?;
             return Ok(());
         }
         self.index_frames(dir, first, &bytes[..scan.valid_end as usize], None)
+    }
+
+    /// Drops every index row of segment `first` of the thread in folder `dir`.
+    fn drop_segment_rows(&mut self, dir: &str, first: u64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        delete_from(&tx, dir, first, 0)?;
+        tx.execute(
+            "DELETE FROM segments WHERE first_seq = ?2
+             AND thread_key = (SELECT thread_key FROM threads WHERE dir = ?1)",
+            params![dir, first],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A live segment damaged in the middle: a copy goes to `quarantine/<dir>/`, and the live
+    /// file is rebuilt from every frame that is still whole, so intact records stay readable.
+    fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
+        let qdir = self.ensure_sub("quarantine", dir)?;
+        let tmp = self.tmp_path();
+        let name = format!("{}-{}.seg", pad(first), now_ms());
+        perms::write_atomic(&tmp, &qdir, &name, bytes)?;
+        tracing::warn!(segment = %seg.display(), copy = %qdir.join(&name).display(), "context: damaged segment quarantined");
+        let frames = frame::salvage(bytes);
+        let mut rebuilt = frame::header().to_vec();
+        for f in &frames {
+            let start = f.offset as usize;
+            rebuilt.extend_from_slice(&bytes[start..start + (FRAME_HEAD + f.len as u64) as usize]);
+        }
+        // Offsets move: drop the old rows first, so a crash here leaves the damaged file to
+        // quarantine again rather than rows pointing into the rebuilt one.
+        self.drop_segment_rows(dir, first)?;
+        if frames.is_empty() {
+            std::fs::remove_file(seg)?;
+            return Ok(());
+        }
+        let live_dir = self.ensure_sub("live", dir)?;
+        let tmp = self.tmp_path();
+        perms::write_atomic(&tmp, &live_dir, &format!("{}.seg", pad(first)), &rebuilt)?;
+        self.index_frames(dir, first, &rebuilt, None)
+    }
+
+    /// A sealed file the index does not know (an index rolled back or lost): index it, so its
+    /// records read again. A file that does not decode is left for its floor to guard.
+    fn recover_sealed(&mut self, dir: &str, first: u64, last: u64, zst: &Path) -> Result<()> {
+        let known: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM segments s JOIN threads t ON t.thread_key = s.thread_key
+                 WHERE t.dir = ?1 AND s.first_seq = ?2 AND s.state = 'sealed'",
+                params![dir, first],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if known.is_some() {
+            return Ok(());
+        }
+        let stored = std::fs::read(zst)?;
+        let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
+        if frame::scan(&raw).frames.is_empty() {
+            tracing::warn!(file = %zst.display(), "context: a sealed file does not decode");
+            return Ok(());
+        }
+        self.index_frames(dir, first, &raw, Some((last, stored.len() as u64)))
+    }
+
+    /// Index rows that say `live` for a `.seg` that is gone. When its seal's unlink survived a
+    /// power loss its index update did not, `recover_sealed` has already pointed the rows at
+    /// the sealed file, so what is left here has no bytes anywhere: drop it.
+    fn recover_missing_live(&mut self) -> Result<()> {
+        let rows: Vec<(String, u64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.dir, s.first_seq FROM segments s JOIN threads t
+                   ON t.thread_key = s.thread_key WHERE s.state = 'live'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (dir, first) in rows {
+            if !self.live_path(&dir, first).exists() {
+                tracing::warn!(thread_dir = %dir, first, "context: a live segment is missing; dropping its rows");
+                self.drop_segment_rows(&dir, first)?;
+            }
+        }
+        Ok(())
     }
 
     /// Brings the index in line with one segment's whole frames. `sealed` is `(last_seq,
@@ -479,6 +578,10 @@ impl Project {
             ))
         })?;
         self.threads = rows.collect::<rusqlite::Result<_>>()?;
+        for t in self.threads.values_mut() {
+            let floor = self.floors.get(&t.dir).copied().unwrap_or(0);
+            t.next_seq = t.next_seq.max(floor + 1);
+        }
         Ok(())
     }
 
@@ -547,6 +650,7 @@ impl Project {
             hashes.insert(hash);
         }
         let key = record.thread_key.clone();
+        let floors = &self.floors;
         let thread = self
             .threads
             .entry(key.clone())
@@ -555,7 +659,7 @@ impl Project {
                 workflow_id: record.workflow_id.clone(),
                 thread_id: record.thread_id.clone(),
                 stage_id: record.stage_id.clone(),
-                next_seq: 1,
+                next_seq: floors.get(&thread_dir_name(&key)).copied().unwrap_or(0) + 1,
                 created_ms: record.at_ms,
                 last_ms: record.at_ms,
                 live: None,
@@ -812,7 +916,15 @@ impl Project {
             }
         };
         let body = frame::body_at(&bytes, offset, len)?;
-        Ok(serde_json::from_slice(body)?)
+        let rec: Record = serde_json::from_slice(body)?;
+        // The CRC proves the bytes; this proves they are the record the index asked for.
+        if rec.seq != seq || rec.thread_key != *key {
+            return Err(ContextError::Corrupt(format!(
+                "the index points {key}:{seq} at {}:{}",
+                rec.thread_key, rec.seq
+            )));
+        }
+        Ok(rec)
     }
 
     /// A blob's bytes by `sha256:<hex>`, checked against the hash. Never wrong bytes.
@@ -836,18 +948,32 @@ impl Project {
     }
 }
 
-/// Every `live/<thread_dir>/<first_seq>.seg`. Other files and folders are left alone.
-fn list_live(live: &Path) -> Result<Vec<(String, u64, PathBuf)>> {
+/// `<first_seq>.seg`.
+fn parse_live(name: &str) -> Option<u64> {
+    name.strip_suffix(".seg")?.parse().ok()
+}
+
+/// `<first_seq>-<last_seq>.zst`.
+fn parse_sealed(name: &str) -> Option<(u64, u64)> {
+    let (first, last) = name.strip_suffix(".zst")?.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+/// Every `<root>/<thread_dir>/<file>` whose name `parse` accepts. Other files and folders are
+/// left alone.
+fn list_named<T: Ord>(
+    root: &Path,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Vec<(String, T, PathBuf)>> {
     let mut out = Vec::new();
-    for thread in read_dir_or_empty(live)? {
+    for thread in read_dir_or_empty(root)? {
         if !thread.file_type()?.is_dir() {
             continue;
         }
         let dir = thread.file_name().to_string_lossy().into_owned();
-        for seg in read_dir_or_empty(&thread.path())? {
-            let name = seg.file_name().to_string_lossy().into_owned();
-            if let Some(first) = name.strip_suffix(".seg").and_then(|n| n.parse().ok()) {
-                out.push((dir.clone(), first, seg.path()));
+        for file in read_dir_or_empty(&thread.path())? {
+            if let Some(parsed) = parse(&file.file_name().to_string_lossy()) {
+                out.push((dir.clone(), parsed, file.path()));
             }
         }
     }

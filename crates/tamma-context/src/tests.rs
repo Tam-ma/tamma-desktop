@@ -46,6 +46,27 @@ async fn a_full_queue_answers_busy_at_once() {
 }
 
 #[tokio::test]
+async fn a_queue_over_its_byte_budget_answers_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ContextConfig {
+        queue_bytes: 64 << 10,
+        ..Default::default()
+    };
+    let store = ContextStore::open_with(&dir.path().join("context"), config).unwrap();
+    let release = hold(&store);
+    let big = "x".repeat(40 << 10);
+    // The first output always goes in, even alone over the budget.
+    let first = store.submit_turn_output(out(&"y".repeat(100 << 10)));
+    let second = store.submit_turn_output(out(&big));
+    assert!(matches!(second.await, Err(ContextError::Busy)));
+    drop(release);
+    assert_eq!(first.await.unwrap().seq, 1);
+    // Its bytes were given back once written, so the budget is free again.
+    assert_eq!(store.queued.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.submit_turn_output(out(&big)).await.unwrap().seq, 2);
+}
+
+#[tokio::test]
 async fn a_stopped_writer_answers_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let store = ContextStore::open(&dir.path().join("context")).unwrap();

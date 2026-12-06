@@ -25,6 +25,8 @@ pub(crate) struct Draft {
     pub(crate) record: Record,
     pub(crate) worktree: Option<String>,
     pub(crate) reply: Reply<Receipt>,
+    /// Its share of the queue's byte budget, given back once the writer has taken it.
+    pub(crate) _charge: crate::Charge,
 }
 
 #[derive(Debug)]
