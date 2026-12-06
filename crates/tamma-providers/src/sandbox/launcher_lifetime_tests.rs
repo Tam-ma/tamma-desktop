@@ -134,9 +134,10 @@ fn a_ticket_is_redeemed_once_only_when_fresh_written_by_tamma_and_for_its_comman
         write_ticket(&files.tickets_dir.join(&nonce), &command_digest(command)).unwrap();
         nonce
     };
-    // Claude Code's shape: the approved command in `eval '…'`, each `'` written as `'\''`.
+    // Claude Code's shape (2.1.x): the approved command in `eval '…'`, each `'` written as
+    // `'"'"'`.
     let shaped = |inner: &str| {
-        let inner = inner.replace('\'', r"'\''");
+        let inner = inner.replace('\'', r#"'"'"'"#);
         vec![OsString::from(format!(
             "source snap 2>/dev/null || true && eval '{inner}' < /dev/null && pwd -P >| cwd"
         ))]
@@ -193,13 +194,15 @@ fn a_ticket_is_redeemed_once_only_when_fresh_written_by_tamma_and_for_its_comman
         &files,
         &[OsString::from(with_local_server_ticket("npm test", &nonce))]
     ));
-    // A command with quotes round-trips through Claude Code's quoting.
+    // A command with a quote is read only up to it, so even a ticket minted for it fails its
+    // digest (a confirmed test command never has one) and is spent.
     let quoted = "npm test -- --grep 'it works'";
     let nonce = mint(quoted);
-    assert!(redeem_ticket(
+    assert!(!redeem_ticket(
         &files,
         &shaped(&with_local_server_ticket(quoted, &nonce))
     ));
+    assert!(!files.tickets_dir.join(&nonce).exists());
     // An old ticket is spent but not honoured.
     let stale = mint("npm test");
     let path = files.tickets_dir.join(&stale);
@@ -223,6 +226,52 @@ fn a_ticket_is_redeemed_once_only_when_fresh_written_by_tamma_and_for_its_comman
         &files,
         &shaped(&with_local_server_ticket("npm test", &linked))
     ));
+    // Nor is a link to a file that would pass as one: fresh, this user's, the right digest.
+    let target = dir.path().join("looks-like-a-ticket");
+    write_ticket(&target, &command_digest("npm test")).unwrap();
+    let linked = random_hex(16).unwrap();
+    std::os::unix::fs::symlink(&target, files.tickets_dir.join(&linked)).unwrap();
+    assert!(!redeem_ticket(
+        &files,
+        &shaped(&with_local_server_ticket("npm test", &linked))
+    ));
+    assert!(target.exists(), "only the link is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn of_two_commands_racing_for_one_ticket_exactly_one_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = LocalServerFiles {
+        tickets_dir: dir.path().join("tickets"),
+        refused_marker: dir.path().join("listen-refused"),
+    };
+    std::fs::create_dir(&files.tickets_dir).unwrap();
+    for _ in 0..20 {
+        let nonce = random_hex(16).unwrap();
+        write_ticket(&files.tickets_dir.join(&nonce), &command_digest("npm test")).unwrap();
+        let args = vec![OsString::from(format!(
+            "eval '{}' < /dev/null",
+            with_local_server_ticket("npm test", &nonce)
+        ))];
+        let start = std::sync::Barrier::new(2);
+        let won = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        redeem_ticket(&files, &args)
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|r| r.join().unwrap())
+                .filter(|&w| w)
+                .count()
+        });
+        assert_eq!(won, 1);
+    }
 }
 
 #[cfg(unix)]
@@ -295,16 +344,16 @@ fn tickets_are_minted_only_for_an_armed_turn_and_destroyed_when_refused() {
     );
     assert_eq!(ctl.take_local_server_ticket("r1", true), None);
     // Not redeemed yet, then redeemed: asked once.
-    assert_eq!(ctl.local_server_ticket_redeemed("r1"), Some(false));
-    assert_eq!(ctl.local_server_ticket_redeemed("r1"), None);
+    assert_eq!(ctl.local_server_ticket_spent("r1"), Some(false));
+    assert_eq!(ctl.local_server_ticket_spent("r1"), None);
     assert!(ctl.mint_local_server_ticket("r2", "npm test"));
     assert_eq!(ctl.take_local_server_ticket("r2", false), None);
     assert_eq!(std::fs::read_dir(&files.tickets_dir).unwrap().count(), 1);
-    assert_eq!(ctl.local_server_ticket_redeemed("r2"), None);
+    assert_eq!(ctl.local_server_ticket_spent("r2"), None);
     assert!(ctl.mint_local_server_ticket("r4", "npm test"));
     ctl.take_local_server_ticket("r4", true).unwrap();
     std::fs::remove_dir_all(&files.tickets_dir).unwrap();
-    assert_eq!(ctl.local_server_ticket_redeemed("r4"), Some(true));
+    assert_eq!(ctl.local_server_ticket_spent("r4"), Some(true));
     // A reset forgets the files.
     ctl.reset_for_attempt();
     assert!(!ctl.mint_local_server_ticket("r3", "npm test"));

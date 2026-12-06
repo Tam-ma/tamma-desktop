@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 391 | 381 |
+| fs_write | 392 | 382 |
 | network | 101 | 101 |
 | durable_state | 596 | 235 |
-| **all** | **1091** | **717** |
+| **all** | **1092** | **718** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -82,7 +82,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `sandbox.rs` | `drop`: 8 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 14 fs_write; `redeem_ticket`: 1 fs_write; `take_local_server_ticket`: 1 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_ticket`: 1 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+| `sandbox.rs` | `drop`: 8 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 14 fs_write; `redeem_ticket`: 2 fs_write; `take_local_server_ticket`: 1 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_ticket`: 1 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 

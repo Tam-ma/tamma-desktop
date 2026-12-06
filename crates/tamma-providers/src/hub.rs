@@ -5985,6 +5985,13 @@ impl ProviderHub {
         json!({"enabled": self.local_test_server_enabled(), "reach": reach})
     }
 
+    /// Whether a turn whose sandbox reaches `reach` may give the confirmed test command a local
+    /// test server: the setting is on, and only where the allowance needs the person (in a
+    /// private network, bwrap, a test server already works confined).
+    fn turn_local_server(&self, reach: tamma_sandbox::LocalServerReach) -> bool {
+        self.local_test_server_enabled() && reach == tamma_sandbox::LocalServerReach::HostLoopback
+    }
+
     fn local_test_server_enabled(&self) -> bool {
         !self
             .local_test_server_off
@@ -7069,11 +7076,7 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
-                                // Only where the allowance needs the person: in a private
-                                // network (bwrap) a test server already works confined.
-                                let local_server = self.local_test_server_enabled()
-                                    && sb.local_server()
-                                        == tamma_sandbox::LocalServerReach::HostLoopback;
+                                let local_server = self.turn_local_server(sb.local_server());
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
@@ -9433,6 +9436,20 @@ mod account_reuse_tests {
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
         hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    #[test]
+    fn a_turn_gets_a_local_test_server_only_with_the_setting_on_and_a_shared_network() {
+        use tamma_sandbox::LocalServerReach::{HostLoopback, Private, Unsupported};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        assert!(hub.turn_local_server(HostLoopback));
+        assert!(!hub.turn_local_server(Private) && !hub.turn_local_server(Unsupported));
+        // The off switch: no turn is prepared with the files, so nothing changes from today.
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.turn_local_server(HostLoopback));
+        hub.set_local_test_server(true).unwrap();
+        assert!(hub.turn_local_server(HostLoopback));
     }
 
     #[test]

@@ -29,6 +29,19 @@ use tamma_sandbox::{
 /// the verified OS sandbox.
 pub const EXEC_MARKER: &str = "tamma-sandbox-exec";
 
+/// `<launcher> tamma-sandbox-exec --forward-stderr <refused marker>`: copies stdin (a watched
+/// command's stderr) to stderr, and at its end records a refused listen. A process, not a thread,
+/// so a background child that outlives the command keeps its stderr after the launcher returns.
+const FORWARD_STDERR_FLAG: &str = "--forward-stderr";
+
+/// The stderr forwarder's exit code when it saw (and recorded) a refused listen.
+const FORWARD_SAW_REFUSAL: i32 = 10;
+
+/// How long the launcher waits, after its command ended, for the stderr forwarder to finish. A
+/// background child that still holds the command's stderr keeps the forwarder going after that.
+#[cfg(unix)]
+const FORWARD_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Environment variable Claude Code uses to wrap every spawned shell command.
 pub const CLAUDE_SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 
@@ -547,7 +560,7 @@ struct ControllerInner {
     /// command to send back (with the ticket in front) and the ticket's file.
     tickets: std::collections::HashMap<String, (String, PathBuf)>,
     /// Tickets the driver put in an approved command, by request id, until the call's act event
-    /// asks whether the launcher redeemed it ([`TurnSandboxController::local_server_ticket_redeemed`]).
+    /// asks whether the launcher spent it ([`TurnSandboxController::local_server_ticket_spent`]).
     handed: std::collections::HashMap<String, PathBuf>,
 }
 
@@ -829,10 +842,10 @@ impl TurnSandboxController {
         None
     }
 
-    /// Whether the launcher redeemed the ticket handed out for `request_id` (its file is gone),
-    /// once: `None` when no ticket went out with that request. A redeemed ticket gave the
-    /// command the allowance only when it ran from the run root. Reads only.
-    pub fn local_server_ticket_redeemed(&self, request_id: &str) -> Option<bool> {
+    /// Whether the launcher spent the ticket handed out for `request_id` (its file is gone),
+    /// once: `None` when no ticket went out with that request. A spent ticket gave the command
+    /// the allowance only when it was the ticket's command, run from the run root. Reads only.
+    pub fn local_server_ticket_spent(&self, request_id: &str) -> Option<bool> {
         let path = self.lock().handed.remove(request_id)?;
         Some(std::fs::symlink_metadata(path).is_err())
     }
@@ -902,25 +915,16 @@ fn write_ticket(path: &Path, digest: &str) -> std::io::Result<()> {
     opts.open(path)?.write_all(digest.as_bytes())
 }
 
-/// The text of the first `eval '…'` in a command line, unquoted. Claude Code runs the approved
-/// command as `eval '<command>'` and writes each `'` in it as `'\''`, so the agent's own text
-/// can never hold a raw `eval '`: the first one is Claude Code's.
+/// The text of the first `eval '…'` in a command line, up to its first `'`. Claude Code runs the
+/// approved command as `eval '<command>'` and writes each `'` in it as `'"'"'`, so the agent's
+/// own text can never hold a raw `eval '`: the first one is Claude Code's. A confirmed test
+/// command has no quote ([`crate::approvals::ReadPolicy::confirmed_test_command`]), so a command
+/// cut short at an embedded one simply fails its ticket's digest.
 #[cfg(unix)]
-fn evaluated(line: &str) -> Option<String> {
+fn evaluated(line: &str) -> Option<&str> {
     const OPEN: &str = "eval '";
-    let mut rest = &line[line.find(OPEN)? + OPEN.len()..];
-    let mut text = String::new();
-    loop {
-        let quote = rest.find('\'')?;
-        text.push_str(&rest[..quote]);
-        match rest[quote..].strip_prefix("'\\''") {
-            Some(after) => {
-                text.push('\'');
-                rest = after;
-            }
-            None => return Some(text),
-        }
-    }
+    let rest = &line[line.find(OPEN)? + OPEN.len()..];
+    rest.split('\'').next()
 }
 
 /// The ticket a command carries and the command it carries it for: Claude Code's evaluated
@@ -939,15 +943,27 @@ fn ticket_in(cmd_args: &[OsString]) -> Option<(String, String)> {
 }
 
 /// Redeems the command's ticket: `true` once, for a fresh ticket Tamma wrote in this turn's
-/// tickets folder for exactly this command. The file is removed whatever it holds, so a ticket
-/// never works twice.
+/// tickets folder for exactly this command. The file is claimed and removed whatever it holds,
+/// so a ticket never works twice.
 #[cfg(unix)]
 fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
+    static CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some((nonce, command)) = ticket_in(cmd_args) else {
         return false;
     };
-    let path = files.tickets_dir.join(nonce);
-    let fresh = std::fs::symlink_metadata(&path).is_ok_and(|m| {
+    // Claiming is renaming the ticket to a name only this launcher uses: of two commands with
+    // the same ticket, one rename wins. Not removing it: APFS lets two `unlink`s of one file
+    // both succeed. Every check below reads the claimed file, which no one else can reach.
+    // Tamma's own sandbox ticket file, not an agent act.
+    let claimed = files.tickets_dir.join(format!(
+        "{nonce}.{}.{}.spent",
+        std::process::id(),
+        CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::rename(files.tickets_dir.join(nonce), &claimed).is_err() {
+        return false;
+    }
+    let fresh = std::fs::symlink_metadata(&claimed).is_ok_and(|m| {
         m.is_file()
             && owned_by_current_user(&m)
             && m.modified()
@@ -955,11 +971,42 @@ fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age <= LOCAL_SERVER_TICKET_TTL)
     });
-    let for_this_command =
-        fresh && std::fs::read(&path).is_ok_and(|held| held == command_digest(&command).as_bytes());
-    // Tamma's own sandbox ticket file, not an agent act. Removing it is the redemption: of two
-    // commands with the same ticket, one wins.
-    std::fs::remove_file(&path).is_ok() && for_this_command
+    let for_this_command = fresh
+        && std::fs::read(&claimed).is_ok_and(|held| held == command_digest(&command).as_bytes());
+    // Tamma's own sandbox ticket file, not an agent act: the spent ticket, gone with the
+    // turn's tickets folder if this fails.
+    let _ = std::fs::remove_file(&claimed);
+    for_this_command
+}
+
+/// The stderr forwarder ([`FORWARD_STDERR_FLAG`]): stdin to stderr unchanged; at the end, a
+/// refused listen seen in it is recorded for Tamma (`refused_marker`) and told to the agent.
+#[cfg(unix)]
+fn forward_stderr(refused_marker: &Path) -> i32 {
+    use std::io::{Read, Write};
+    let mut refusal = ListenRefusal::default();
+    let mut input = std::io::stdin().lock();
+    let mut sink = std::io::stderr().lock();
+    let mut buf = [0u8; 4096];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                refusal.feed(&buf[..n]);
+                let _ = sink.write_all(&buf[..n]);
+                let _ = sink.flush();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !refusal.finish() {
+        return 0;
+    }
+    // Tamma asks the person on the next run of the confirmed test command.
+    let _ = write_private_file_atomic(refused_marker, b"1", 0o600);
+    let _ = writeln!(sink, "{LOCAL_SERVER_REFUSED_NOTE}");
+    FORWARD_SAW_REFUSAL
 }
 
 /// Spots a listen or bind the sandbox refused, in a command's output, one line at a time.
@@ -1196,6 +1243,12 @@ pub fn exec_main() -> i32 {
 
 /// Testable entry point taking `argv[1..]`.
 pub fn exec_main_with(args: &[OsString]) -> i32 {
+    #[cfg(unix)]
+    if let [marker, flag, refused_marker] = args {
+        if marker == EXEC_MARKER && flag == FORWARD_STDERR_FLAG {
+            return forward_stderr(Path::new(refused_marker));
+        }
+    }
     let parsed = match parse_exec_args(args) {
         Ok(p) => p,
         Err((maybe_marker, maybe_id)) => {
@@ -1561,11 +1614,19 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
         cmd.stdin(Stdio::inherit());
-        cmd.stderr(if watch.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::inherit()
-        });
+        // A watched command's stderr goes through the forwarder (spawned below, in this
+        // launcher's process group); otherwise it is the launcher's own.
+        let forward = match watch {
+            Some(files) => {
+                let (reader, writer) = std::io::pipe().map_err(|_| Unavailable::SpawnFailed)?;
+                cmd.stderr(writer.into());
+                Some((reader, files))
+            }
+            None => {
+                cmd.stderr(Stdio::inherit());
+                None
+            }
+        };
 
         if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
             let clean = tamma_core::tool_path::sanitize(&raw_path);
@@ -1597,6 +1658,23 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid)?;
         cmd.inherit_process_group(true);
 
+        let forwarder = match forward {
+            Some((reader, files)) => Some(
+                // Tamma's own stderr forwarder: the command it forwards for is the agent's act.
+                tamma_core::process::Cmd::new(&cfg.probe)
+                    .arg(EXEC_MARKER)
+                    .arg(FORWARD_STDERR_FLAG)
+                    .arg(&files.refused_marker)
+                    .stdin(reader)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .map_err(|_| Unavailable::SpawnFailed)?,
+            ),
+            None => None,
+        };
+        // The pipe's write end went into `cmd`, which spawning consumes: once the command and
+        // anything it left running close their stderr, the forwarder sees its end.
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
@@ -1609,27 +1687,6 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             let _ = verified.child().wait();
             return Err(e);
         }
-        // stderr passes through unchanged; with a watch it is read here to spot a refused listen.
-        let stderr_watch = verified.child().stderr.take().map(|mut err| {
-            std::thread::spawn(move || {
-                let mut refusal = ListenRefusal::default();
-                let mut buf = [0u8; 4096];
-                let mut sink = std::io::stderr();
-                loop {
-                    match err.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            refusal.feed(&buf[..n]);
-                            let _ = sink.write_all(&buf[..n]);
-                            let _ = sink.flush();
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                refusal.finish()
-            })
-        });
         let mut stdout_refusal = ListenRefusal::default();
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
@@ -1652,9 +1709,22 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed)?;
-        let stderr_refused = stderr_watch.is_some_and(|h| h.join().unwrap_or(false));
+        // A short wait for the forwarder; never for a background child that outlives the
+        // command and still holds its stderr.
+        let forwarder_saw = forwarder.and_then(|mut f| {
+            let until = std::time::Instant::now() + FORWARD_DRAIN;
+            loop {
+                match f.try_wait() {
+                    Ok(Some(status)) => return Some(status.code() == Some(FORWARD_SAW_REFUSAL)),
+                    Ok(None) if std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    _ => return None,
+                }
+            }
+        });
         if let Some(files) = watch {
-            if stdout_refusal.finish() || stderr_refused {
+            if stdout_refusal.finish() && forwarder_saw != Some(true) {
                 // Tamma asks the person on the next run of the confirmed test command.
                 let _ = write_private_file_atomic(&files.refused_marker, b"1", 0o600);
                 eprintln!("{LOCAL_SERVER_REFUSED_NOTE}");

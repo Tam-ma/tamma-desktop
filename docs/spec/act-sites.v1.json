@@ -3922,7 +3922,15 @@
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "redeem_ticket",
       "kind": "fs_write",
-      "site": "std::fs::remove_file(&path).is_ok() && for_this_command"
+      "site": "if std::fs::rename(files.tickets_dir.join(nonce), &claimed).is_err() {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "redeem_ticket",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&claimed);"
     },
     {
       "count": 1,

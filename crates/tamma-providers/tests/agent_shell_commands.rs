@@ -17,6 +17,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tamma_providers::sandbox::{
     CommandSandbox, LauncherGuard, CLAUDE_SHELL_PREFIX_ENV, CLAUDE_TMPDIR_ENV,
@@ -43,6 +44,7 @@ fn main() {
             return;
         };
         only_a_ticketed_command_runs_a_local_test_server(&open);
+        a_background_child_never_holds_up_a_watched_command(&open);
     } else {
         assert!(
             !(required() && cfg!(target_os = "macos")),
@@ -142,8 +144,8 @@ impl Turn {
             .outside
             .join(".claude/shell-snapshots/snapshot-zsh-1-test.sh");
         std::fs::write(&snapshot, "alias ll='ls -l'\nsetopt NO_BEEP\n").unwrap();
-        // Claude Code quotes the command for `eval '...'`.
-        let inner = inner.replace('\'', r"'\''");
+        // Claude Code (2.1.x) quotes the command for `eval '...'`, writing each `'` as `'"'"'`.
+        let inner = inner.replace('\'', r#"'"'"'"#);
         format!(
             "source {} 2>/dev/null || true && {{ \\builtin shopt -u extglob || \\builtin setopt \
              NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES \
@@ -196,10 +198,23 @@ fn a_failing_command_still_reports_its_own_exit_code(turn: &Turn) {
 }
 
 /// A test that runs a server on a port the kernel picks, the way the roombook and gridcalc
-/// tests do (`server.listen(0)`), with python3 standing in for Node.
-const SERVER_TEST: &str = "python3 -c \"import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2); print('served')\"";
+/// tests do (`server.listen(0)`), with python3 standing in for Node. One plain command with no
+/// quote, like a confirmed test command; [`write_server`] puts the script in the run folder.
+const SERVER_TEST: &str = "python3 serve.py";
+
+fn write_server(turn: &Turn) {
+    std::fs::write(
+        turn.run.join("serve.py"),
+        "import socket\n\
+         s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
+         c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2)\n\
+         print('served')\n",
+    )
+    .unwrap();
+}
 
 fn a_turn_without_the_local_server_setting_changes_nothing(turn: &Turn) {
+    write_server(turn);
     let cwd_file = turn.launcher.scratch().join("claude-off-cwd");
     let command = turn.claude_command(SERVER_TEST, &cwd_file);
     let (code, stdout, stderr) = turn.shell(Some("/bin/zsh"), &command);
@@ -220,6 +235,7 @@ fn write_ticket(dir: &Path, nonce: &str, command: &str) {
 }
 
 fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
+    write_server(turn);
     let files = turn.launcher.local_server().unwrap().clone();
     let cwd_file = turn.launcher.scratch().join("claude-ls-cwd");
     // 1. No ticket: the listen is refused, the agent hears why, and Tamma records it.
@@ -305,6 +321,40 @@ fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
     );
     assert_ne!(code, 0);
     assert!(std::fs::symlink_metadata(turn.run.join("l")).is_err());
+}
+
+/// A watched command (its turn could get a local test server, it has no ticket) returns as soon as
+/// it ends, even when it leaves a child running that holds its stderr; that child's later stderr
+/// still arrives.
+fn a_background_child_never_holds_up_a_watched_command(turn: &Turn) {
+    let cwd_file = turn.launcher.scratch().join("claude-bg-cwd");
+    let out = turn.outside.join("bg-stdout");
+    let err = turn.outside.join("bg-stderr");
+    let started = std::time::Instant::now();
+    let status = Command::new(turn.launcher.script_path())
+        .arg(turn.claude_command(
+            "(sleep 3; echo late >&2) >/dev/null & echo started",
+            &cwd_file,
+        ))
+        .current_dir(&turn.run)
+        .env("SHELL", "/bin/zsh")
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .status()
+        .unwrap();
+    let took = started.elapsed();
+    assert!(status.success());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "started\n");
+    assert!(took < Duration::from_secs(2), "held up for {took:?}");
+    // The child's stderr outlives the launcher.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&err).unwrap().contains("late") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child's stderr was lost"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {

@@ -681,12 +681,12 @@ impl LiveTurn {
             );
         }
         let loosened = id.and_then(|id| self.lock().act.loosened.remove(id));
-        if let Some(redeemed) = loosened.and_then(|r| self.sandbox.local_server_ticket_redeemed(&r))
-        {
+        if let Some(spent) = loosened.and_then(|r| self.sandbox.local_server_ticket_spent(&r)) {
             let mut body = Map::new();
             body.insert("allowance".into(), json!("local_server"));
-            // The launcher spent the ticket; it gave the allowance only from the run root.
-            body.insert("redeemed".into(), json!(redeemed));
+            // The launcher spent the ticket: not that it gave the allowance, which it does only
+            // for exactly the ticket's command from the run root.
+            body.insert("ticketSpent".into(), json!(spent));
             let (local_level, _) = crate::approvals::local_server_action();
             self.act_emit(
                 act::SANDBOX_LOOSENED,

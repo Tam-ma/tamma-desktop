@@ -3187,7 +3187,7 @@ mod tests {
         let (_, other, _) = run(&exec2, "a3", "npm test; node server.js");
         assert_eq!(other, None);
         // Each call that went out with a ticket records ACT.SANDBOX.LOOSENED when it completes:
-        // the person's answer for the first, the run's for the next; `redeemed` once the launcher
+        // the person's answer for the first, the run's for the next; `ticketSpent` once the launcher
         // spent the ticket (here: its file is gone).
         std::fs::remove_file(ticket_file(&files2, &again, "npm run test")).unwrap();
         let call = |exec: &TurnExecutionContext, id: &str, command: &str| {
@@ -3228,7 +3228,7 @@ mod tests {
                 p["level"].clone(),
                 p["decision"].clone(),
                 p["allowance"].clone(),
-                p["redeemed"].clone(),
+                p["ticketSpent"].clone(),
             )
         };
         let listen_level = crate::approvals::local_server_action().0;

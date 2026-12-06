@@ -1146,7 +1146,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         ],
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
-        SANDBOX_LOOSENED => &["allowance", "redeemed"],
+        SANDBOX_LOOSENED => &["allowance", "ticketSpent"],
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],

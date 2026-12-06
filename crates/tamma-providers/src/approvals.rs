@@ -8389,3 +8389,75 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+
+#[cfg(test)]
+mod local_server_command_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bash(command: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": command}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        }
+    }
+
+    /// A run root with an npm test script and a `pyproject.toml`, and a policy that confirmed
+    /// `commands`.
+    fn confirmed(commands: &[&[&str]]) -> (tempfile::TempDir, PathBuf, ReadPolicy) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            json!({"scripts": {"test": "node --test"}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+        let policy = ReadPolicy {
+            dial: 50,
+            worktree_edits: true,
+            commands: commands
+                .iter()
+                .map(|c| c.iter().map(|w| (*w).to_owned()).collect())
+                .collect(),
+            ..Default::default()
+        };
+        (tmp, root, policy)
+    }
+
+    #[test]
+    fn the_ticket_is_for_the_full_command_text() {
+        let (_tmp, root, policy) = confirmed(&[&["npm", "test"]]);
+        let long = format!("npm test{}", " ".repeat(20_000));
+        assert_eq!(
+            policy
+                .confirmed_test_command(Some(&root), &bash(&long))
+                .as_deref(),
+            Some(long.as_str()),
+            "the text a ticket is minted for is the whole command, never a shortened one"
+        );
+    }
+
+    #[test]
+    fn only_one_plain_command_gets_a_ticket() {
+        let (_tmp, root, policy) = confirmed(&[&["npm", "test"], &["pytest", "-k", "a or b"]]);
+        // The guard is what refuses these: each still splits into the confirmed words.
+        assert_eq!(
+            policy
+                .confirmed_test_command(Some(&root), &bash("npm test"))
+                .as_deref(),
+            Some("npm test")
+        );
+        for command in ["npm test # hi", "npm test\n", "pytest -k 'a or b'"] {
+            assert_eq!(
+                policy.confirmed_test_command(Some(&root), &bash(command)),
+                None,
+                "{command:?} is not one plain command"
+            );
+        }
+    }
+}
