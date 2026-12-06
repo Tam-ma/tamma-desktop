@@ -624,11 +624,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn update_runs_only_the_update_command() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let agy = dir.path().join("agy");
         let seen = dir.path().join("seen");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &agy,
             format!(
                 "#!/bin/sh\necho \"$@ auto-update-off=${{AGY_CLI_DISABLE_AUTO_UPDATE:-unset}}\" > '{}'\n\
@@ -637,7 +636,6 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
         run_update(
             &agy.to_string_lossy(),
             &[(

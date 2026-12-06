@@ -17,6 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde_json::json;
 use tamma_core::StateRoot;
@@ -283,6 +284,8 @@ async fn bootstrap_with_auth_timeout(
     if Instant::now() >= deadline {
         return Err(bootstrap_timed_out(root, timeout));
     }
+    // Blocks this task: only while the daemon binary is busy being replaced, for at most a
+    // second, and the command has nothing else to run until the daemon is up.
     spawn_daemon(root)?;
     let mut session = wait_for_daemon_until(root, deadline, timeout, auth).await?;
     session.bootstrapped = true;
@@ -294,7 +297,7 @@ async fn bootstrap_with_auth_timeout(
 pub fn spawn_daemon(root: &StateRoot) -> Result<(), CliError> {
     let mut cmd = daemon_command(root)?;
     detach(&mut cmd);
-    cmd.spawn().map(drop).map_err(|e| {
+    cmd.spawn_retrying().map(drop).map_err(|e| {
         CliError::unavailable(format!(
             "failed to start tammad: {e} (daemon log: {})",
             root.log_path().display()

@@ -741,7 +741,6 @@ fn missing_binary_is_unavailable_and_legacy_drivers_get_streaming_for_free() {
 #[cfg(unix)]
 #[test]
 fn real_spawn_smoke_with_isolated_env_and_mcp_config() {
-    use std::os::unix::fs::PermissionsExt;
     let scripts = tempfile::tempdir().unwrap();
     let record = scripts.path().join("argv.txt");
     let script = scripts.path().join("claude");
@@ -759,8 +758,7 @@ cat > /dev/null
 "#,
         rec = record.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&script, body).unwrap();
 
     let (_tmp, mut ctx) = context(json!({"binary": script.to_string_lossy()}));
     ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
@@ -1111,7 +1109,6 @@ fn session_gate_denies_tools_outside_the_allowlist_without_asking() {
 #[cfg(unix)]
 #[test]
 fn usage_probe_sends_only_a_usage_control_request() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("claude");
     let response: Value =
@@ -1130,8 +1127,7 @@ esac
 echo 'FIXTURE'
 "#
     .replace("FIXTURE", &response.to_string());
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_core::spawn_retry::write_executable(&binary, script).unwrap();
     let (_dir, ctx) = context(json!({"binary":binary}));
     let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
     assert_eq!(result.windows.len(), 2);

@@ -4,6 +4,7 @@ use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use std::sync::Arc;
 use tamma_decide::{
@@ -3544,7 +3545,7 @@ fn build_git_preflight_command(
 /// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
 fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
     let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
-    let out = cmd.output().ok()?;
+    let out = cmd.output_retrying().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
@@ -3607,7 +3608,7 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let out = cmd.output().ok()?;
+    let out = cmd.output_retrying().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
