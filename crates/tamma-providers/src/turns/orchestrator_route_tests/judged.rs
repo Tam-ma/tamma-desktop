@@ -582,3 +582,23 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
         "the model was shown a value it cannot see"
     );
 }
+
+/// The engine's own evaluation of a literal comes first: a command whose literal the engine
+/// reads itself (`eval '…'`, `bash -c '…'`) is decided by the rules, and the judge is never
+/// asked. #585 adds literal `printf`/`echo` and pure filters to that evaluation.
+#[test]
+fn a_literal_the_engine_reads_itself_never_reaches_the_judge() {
+    let run = Run::new();
+    let (judge, _release) = FakeJudge::held(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    for (i, command) in ["eval 'cat src/cli.js'", "bash -c 'cat src/cli.js'"]
+        .into_iter()
+        .enumerate()
+    {
+        let (turn, exec) = run.step(&format!("wf-literal-{i}"), "implement", true);
+        let req = bash(&format!("literal-{i}"), command);
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce, "{command}");
+        assert!(!carded(&turn, &req.request_id));
+    }
+    assert_eq!(judge.calls(), 0);
+}

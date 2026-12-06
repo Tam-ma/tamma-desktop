@@ -622,8 +622,21 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
         );
     }
     let words = |c: &str| targets_in(&json!({ "command": c }), true);
-    assert!(!words("echo $((1 + 1))").contains(&Target::Unresolvable));
-    assert!(words("echo $(ls)").contains(&Target::Unresolvable));
+    assert!(!words("echo $((1 + 1))")
+        .targets
+        .contains(&Target::Unresolvable));
+    for c in [
+        "echo $X",
+        "echo ${X}",
+        "echo $(ls $(pwd))",
+        "echo $(ls",
+        "echo `ls",
+    ] {
+        assert!(words(c).targets.contains(&Target::Unresolvable), "{c}");
+    }
+    // A substitution is set apart for the engine to classify, not scanned as words.
+    assert_eq!(words("cat $(ls src) `ls lib`").inner, ["ls src", "ls lib"]);
+    assert!(words("cat $(ls src)").targets.is_empty());
     let mapped = f.map(&bash("frobnicate 'src/a.txt'"), &list(&[&[READ_A]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
@@ -771,4 +784,59 @@ fn a_secret_in_a_named_target_is_redacted_in_the_record() {
     let recorded = serde_json::to_string(&mapped.actions).unwrap();
     assert!(recorded.contains("src/a.txt"), "{recorded}");
     assert!(!recorded.contains("hunter2"), "{recorded}");
+}
+
+/// A command substitution goes to the judge only when its outcome can be bounded: the engine
+/// itself classes the inner command a read inside the project within the dial, and the model
+/// maps the outer action to a project glob the engine checks. Otherwise the person answers,
+/// and the model is not asked.
+#[test]
+fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
+    let f = Fixture::new();
+    let glob = |g: &str| list(&[&[("fs.read", &[g], &[])]]);
+    for command in ["cat $(ls src)", "cat `ls src`"] {
+        let mapped = f.map(&bash(command), &glob("src/**"));
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::Allowed,
+            "{command}: {mapped:?}"
+        );
+    }
+    // "Inside the project", with no glob, is unbounded; a glob out of the project is checked.
+    let req = bash("cat $(ls src)");
+    assert_eq!(f.map(&req, &glob("src")).outcome, JudgeOutcome::Unmapped);
+    assert_eq!(f.map(&req, &glob("../**")).outcome, JudgeOutcome::Unmapped);
+    assert_eq!(
+        f.map(&req, &glob("/etc/**")).outcome,
+        JudgeOutcome::Escalated
+    );
+    // An inner command that is not a plain read inside the project: the model is not asked.
+    for command in [
+        "cat $(cat /etc/list)",
+        "cat $(rm -rf src)",
+        "cat $(ls $(pwd))",
+    ] {
+        let req = bash(command);
+        assert_eq!(
+            f.map(&req, &glob("src/**")).outcome,
+            JudgeOutcome::Unmapped,
+            "{command}"
+        );
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let ask = Ask::from_rules(
+            &f.policy,
+            Some(f.root.path()),
+            &req,
+            &audit,
+            AskedBy::default(),
+        );
+        let judge = FakeJudge::answering(&glob("src/**"));
+        let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+        assert_eq!(
+            record.outcome,
+            JudgeOutcome::Unmapped,
+            "{command}: {record:?}"
+        );
+        assert!(judge.seen.lock().unwrap().is_empty(), "{command}");
+    }
 }

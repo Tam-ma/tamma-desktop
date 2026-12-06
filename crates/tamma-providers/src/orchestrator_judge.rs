@@ -302,7 +302,21 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                 .to_ascii_lowercase()
         })
         .collect::<BTreeSet<_>>();
-    let named_in_call = targets_in(&ask.req.input, crate::orchestrator_route::is_shell(ask.req));
+    let words = targets_in(&ask.req.input, crate::orchestrator_route::is_shell(ask.req));
+    if words.inner.iter().any(|inner| !inner_bounded(ask, inner)) {
+        return Mapped::new(
+            JudgeOutcome::Unmapped,
+            "a substitution is not a read inside the project",
+        );
+    }
+    // A substitution's output is bounded only by a glob the engine checks.
+    if !words.inner.is_empty() && !paths.iter().any(|p| is_glob(p)) {
+        return Mapped::new(
+            JudgeOutcome::Unmapped,
+            "a substitution's output needs a project glob",
+        );
+    }
+    let named_in_call = words.targets;
     // A dotted name the list gives only as a host is classed as a path too.
     let host_only = named_in_call
         .iter()
@@ -442,9 +456,10 @@ fn trim_slash(p: &str) -> &str {
 
 /// Every path and host the tool input names: each word of each string in it, split at shell
 /// punctuation and quotes. A shell call's own top-level `description` is not part of what runs;
-/// any other string, at any depth, is.
-fn targets_in(input: &serde_json::Value, shell: bool) -> Vec<Target> {
-    fn walk(v: &serde_json::Value, skip_description: bool, out: &mut Vec<Target>) {
+/// any other string, at any depth, is. The inner commands of `$(…)` and backtick substitutions
+/// are set apart for the engine to classify ([`inner_bounded`]).
+fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
+    fn walk(v: &serde_json::Value, skip_description: bool, out: &mut Words) {
         match v {
             serde_json::Value::String(s) => words(s, out),
             serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, false, out)),
@@ -455,48 +470,117 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Vec<Target> {
             _ => {}
         }
     }
-    fn words(s: &str, out: &mut Vec<Target>) {
-        // A substitution or expansion is a value the model cannot see; `$((…))` arithmetic is
-        // not. A backslash, or a quote inside a word (`c''d`), hides what the word is.
-        let expands = s.contains('`')
-            || s.contains('\\')
-            || s.char_indices()
-                .any(|(i, c)| c == '$' && !s[i + 1..].starts_with("(("));
-        let quoted_inside = s.split_whitespace().any(|raw| {
+    fn words(s: &str, out: &mut Words) {
+        let Some((outer, inner)) = substitutions(s) else {
+            out.targets.push(Target::Unresolvable);
+            return;
+        };
+        out.inner.extend(inner);
+        // Any other expansion is a value the model cannot see; `$((…))` arithmetic is not. A
+        // backslash, or a quote inside a word (`c''d`), hides what the word is.
+        let expands = s.contains('\\')
+            || outer
+                .char_indices()
+                .any(|(i, c)| c == '$' && !outer[i + 1..].starts_with("(("));
+        let quoted_inside = outer.split_whitespace().any(|raw| {
             let edge = |c: char| ";|&<>()'\"".contains(c);
             raw.trim_matches(edge).contains(['\'', '"'])
         });
         if expands || quoted_inside {
-            out.push(Target::Unresolvable);
+            out.targets.push(Target::Unresolvable);
         }
         let split = |c: char| c.is_whitespace() || ";|&<>()'\"`$=,{}[]".contains(c);
-        for w in s.split(split).filter(|w| !w.is_empty()) {
+        for w in outer.split(split).filter(|w| !w.is_empty()) {
             if changes_folder(w) {
-                out.push(Target::Unresolvable);
+                out.targets.push(Target::Unresolvable);
                 continue;
             }
             if let Some((_, rest)) = w.split_once("://") {
                 let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
                 let host = authority.rsplit('@').next().unwrap_or("");
                 let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-                out.push(Target::Host(host));
+                out.targets.push(Target::Host(host));
             } else if w.starts_with('-') {
                 if w.contains('/') {
-                    out.push(Target::Path(w.to_owned()));
+                    out.targets.push(Target::Path(w.to_owned()));
                 }
             } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-                out.push(Target::Path(w.to_owned()));
+                out.targets.push(Target::Path(w.to_owned()));
             } else if w
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
             {
-                out.push(Target::Either(w.to_owned()));
+                out.targets.push(Target::Either(w.to_owned()));
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = Words::default();
     walk(input, shell, &mut out);
     out
+}
+
+/// `s` with each `$(…)` and backtick substitution cut out, and their inner commands. `$((…))`
+/// arithmetic stays. `None` when a substitution is not closed or holds another (`$(ls $(pwd))`),
+/// whose outcome the engine cannot bound.
+fn substitutions(s: &str) -> Option<(String, Vec<String>)> {
+    let mut outer = String::with_capacity(s.len());
+    let mut inner = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(['$', '`']) {
+        outer.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let (body, after) = if let Some(arith) = tail.strip_prefix("$((") {
+            let end = arith.find("))")?;
+            outer.push_str(&tail[..3 + end + 2]);
+            rest = &arith[end + 2..];
+            continue;
+        } else if let Some(sub) = tail.strip_prefix("$(") {
+            let end = sub.find(')')?;
+            (&sub[..end], &sub[end + 1..])
+        } else if let Some(sub) = tail.strip_prefix('`') {
+            let end = sub.find('`')?;
+            (&sub[..end], &sub[end + 1..])
+        } else {
+            // A `$` that opens no substitution: left for the expansion check.
+            outer.push('$');
+            rest = &tail[1..];
+            continue;
+        };
+        if body.contains(['$', '`', '(']) {
+            return None;
+        }
+        inner.push(body.trim().to_owned());
+        outer.push(' ');
+        rest = after;
+    }
+    outer.push_str(rest);
+    Some((outer, inner))
+}
+
+/// What the call names: its paths and hosts, and the inner commands of its substitutions.
+#[derive(Debug, Default)]
+struct Words {
+    targets: Vec<Target>,
+    inner: Vec<String>,
+}
+
+/// Whether the engine itself classes substitution `inner` a plain read inside the project
+/// within the dial: every part `fs.read`, and the rules run it at the turn's dial and step.
+fn inner_bounded(ask: &Ask<'_>, inner: &str) -> bool {
+    let call = synthetic("Bash", serde_json::json!({ "command": inner }));
+    let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
+    let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
+    let reads = parts.peek().is_some() && parts.all(|p| p.action_id == "fs.read");
+    reads
+        && audit.level <= ask.rules.dial
+        && audit.outcome == DecisionOutcome::Proceed
+        && audit.choice == Some(ChoiceId::allow_once())
+}
+
+/// Whether a path names a glob (`src/**`): a set of paths the engine bounds by its fixed
+/// folder.
+fn is_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
 }
 
 /// Whether word `w` moves the folder relative paths after it resolve against: `cd`, `pushd`,
@@ -511,11 +595,14 @@ fn changes_folder(w: &str) -> bool {
             .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
 }
 
-/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]): the model
-/// could not map a value it cannot see, so it is not asked.
+/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]), or a
+/// substitution it cannot bound: the model could not map a value it cannot see, so it is not
+/// asked.
 fn cannot_place(ask: &Ask<'_>) -> bool {
     let shell = crate::orchestrator_route::is_shell(ask.req);
-    targets_in(&ask.req.input, shell).contains(&Target::Unresolvable)
+    let words = targets_in(&ask.req.input, shell);
+    words.targets.contains(&Target::Unresolvable)
+        || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
 }
 
 /// The call the engine classifies for `path` under an action with `verbs`: a delete as `rm`,
@@ -532,7 +619,26 @@ fn path_call(verbs: &[ActionVerb], path: &str) -> Option<ApprovalRequest> {
     {
         return None;
     }
-    Some(if verbs.contains(&ActionVerb::Delete) {
+    // A glob is classed by its fixed folder: the part before the first wildcard.
+    if is_glob(path) {
+        let fixed = path
+            .split('/')
+            .take_while(|c| !is_glob(c))
+            .collect::<Vec<_>>()
+            .join("/");
+        let fixed = match fixed.as_str() {
+            "" if path.starts_with('/') => "/".to_owned(),
+            "" => ".".to_owned(),
+            _ => fixed,
+        };
+        return Some(fixed_path_call(verbs, &fixed));
+    }
+    Some(fixed_path_call(verbs, path))
+}
+
+/// The call the engine classifies for a path with no wildcard.
+fn fixed_path_call(verbs: &[ActionVerb], path: &str) -> ApprovalRequest {
+    if verbs.contains(&ActionVerb::Delete) {
         let quoted = format!("'{}'", path.replace('\'', r"'\''"));
         synthetic(
             "Bash",
@@ -545,7 +651,7 @@ fn path_call(verbs: &[ActionVerb], path: &str) -> Option<ApprovalRequest> {
         )
     } else {
         synthetic("Read", serde_json::json!({"file_path": path}))
-    })
+    }
 }
 
 /// The call the engine classifies for `host`: a fetch of its root. `None` unless `host` is a

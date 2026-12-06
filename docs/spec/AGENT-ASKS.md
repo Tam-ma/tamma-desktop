@@ -114,7 +114,18 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   map has, and name every path, dotted file name and URL host in the call (`unmapped`
   otherwise). The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
-  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$…` expansion or `$(…)`/backtick substitution (`$((…))` arithmetic aside), a backslash or a quote inside a word, or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`. Every one within the dial and allowed in the step: it runs
+  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
+- **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
+  substitution may reach the model only when the engine itself classes its inner command a plain
+  read inside the project within the dial (every part `fs.read`, run by the rules), and the
+  model maps the outer action to a project glob the engine checks (`fs.read src/**` for
+  `cat $(ls src)`). A glob is classed by its fixed folder (`src`). "Inside the project" with no
+  glob is unbounded. An inner command that is not such a read, a nested or unclosed
+  substitution: `unmapped`, with no model call. `$((…))` arithmetic is not a substitution.
+- **The engine's literal evaluation comes first.** A literal the engine reads itself
+  (`eval '…'`, `bash -c '…'`) is decided by the rules and never reaches the judge. #585 adds
+  literal `printf`/`echo` and pure filters to that evaluation, so the six `$(printf …)` replay
+  asks (609, 623, 654, 692, 809, 863) become known words before any judge call. Every one within the dial and allowed in the step: it runs
   (`allowed`). Any action above the dial or always-ask, or any target the rules would not run
   (outside the project, a secret, a write in a read-only step): the person (`escalated`). So text
   in the command (an injected allow, or a list) cannot widen anything past what the engine
