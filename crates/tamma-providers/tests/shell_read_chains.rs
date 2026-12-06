@@ -1,11 +1,12 @@
 //! Read-only shell chains at the default dial (75), through the whole approval policy: the
 //! command map's parts, #315's read scope and the environment floor.
 //!
-//! The benchmark rows are the command lines the nine v0.1.42–v0.1.44 benchmark runs asked
-//! about. The event store keeps only a command's byte count, so each row is the line as the
-//! approval card showed it where a UI capture kept it, and otherwise a line that gives the same
-//! audited parts (`DECISION.AUDIT.MADE` `shape.parts`): the hash loop below, for one, is the
-//! shape of 58 of the 79 `fs.read.outside` asks. Every row runs in a read-only turn (a
+//! The benchmark rows are the command lines the benchmark runs asked about: the eight runs
+//! (v0.1.39–v0.1.44) with an event export, 119 tool-approval asks in all. The event store keeps
+//! only a command's byte count, so each row is the line as the approval card showed it where a
+//! UI capture kept it, and otherwise a line that gives the same audited parts
+//! (`DECISION.AUDIT.MADE` `shape.parts`): the hash loop below, for one, is the shape of 13 of
+//! the 26 `fs.read.outside` asks. Every row runs in a read-only turn (a
 //! research, review or Orchestrator turn: `worktree_edits` off), the strictest turn a read
 //! chain meets, with the project's test and lint commands confirmed on the check-command card.
 
@@ -36,6 +37,8 @@ struct Run {
     project: PathBuf,
     worktree: PathBuf,
     scratch: PathBuf,
+    /// The run's first commit and its head (`HEAD`).
+    first: String,
     base: String,
 }
 
@@ -78,6 +81,7 @@ impl Run {
         git(&project, &["init", "-q", "-b", "main"]);
         git(&project, &["add", "-A"]);
         git(&project, &["commit", "-qm", "base"]);
+        let first = git(&project, &["rev-parse", "HEAD"]).trim().to_owned();
         std::fs::write(project.join("src/ops.js"), "y\n").unwrap();
         git(&project, &["commit", "-qam", "second"]);
         let base = git(&project, &["rev-parse", "HEAD"]).trim().to_owned();
@@ -102,6 +106,7 @@ impl Run {
             project,
             worktree,
             scratch,
+            first,
             base,
         }
     }
@@ -118,7 +123,7 @@ impl Run {
             scratch_dir: Some(self.scratch.clone()),
             project_root: Some(self.project.clone()),
             read_roots: vec![self.project.clone()],
-            revisions: vec![self.base.clone()],
+            revisions: vec![self.first.clone(), self.base.clone()],
             ..Default::default()
         }
     }
@@ -127,6 +132,7 @@ impl Run {
         line.replace("{WT}", self.worktree.to_str().unwrap())
             .replace("{PROJ}", self.project.to_str().unwrap())
             .replace("{TMP}", self.scratch.to_str().unwrap())
+            .replace("{FIRST}", &self.first)
             .replace("{SHA}", &self.base)
     }
 
@@ -225,7 +231,7 @@ fn benchmark_read_chains_run_without_asking() {
                 "fs.read",
                 false,
             ),
-            // The test-file hash the agents take to show tests were kept (58 of 79
+            // The test-file hash the agents take to show tests were kept (13 of 26
             // `fs.read.outside` asks): `printf` in the loop body dropped the loop's binding,
             // so `cat "$f"` read as a path Tamma could not place.
             (
@@ -352,6 +358,14 @@ fn adversarial_lines_still_ask() {
                 "fs.read.outside",
                 true,
             ),
+            // `printf -v` itself has no map form.
+            ("printf -v x '%s' a", "shell.run", true),
+            // A background job's assignment stays in its subshell: `$x` is still /etc/passwd.
+            (
+                "x=/etc/passwd; x=package.json & cat $x",
+                "fs.read.outside",
+                true,
+            ),
             // Arithmetic is not parsed: opaque.
             ("echo $((1+2))", "shell.opaque", true),
             // A branch other than HEAD's history, and a check with extra arguments.
@@ -365,6 +379,73 @@ fn adversarial_lines_still_ask() {
             ),
         ],
     );
+}
+
+/// Where the flattened reading of a line is not what the shell runs, the floor keeps its ask:
+/// a `cd` inside a subshell does not move the commands after it, and a heredoc a program reads
+/// is code (#353).
+#[test]
+fn the_flat_reading_keeps_the_ask_where_it_differs() {
+    let run = &*RUN;
+    let policy = run.policy(CHECKS);
+    for line in [
+        // Flattened, this reads `src/../package.json`; the shell reads `../package.json`.
+        "(cd src); cat ../package.json",
+        "(cd src) && cat ../package.json",
+        "sh <<'EOF'\necho hi\nEOF",
+        "{ cat package.json; sh; } <<'EOF'\necho hi\nEOF",
+    ] {
+        let (action, asks) = run.decide(&policy, &bash(line));
+        assert!(asks, "{line}: {action}");
+    }
+    // The floor itself is not fooled either (a Tamma AI step checks it on its own): the shell
+    // reads `../package.json` in Tamma's data folder, not the worktree's `package.json`. The
+    // flattened text reads the latter; the original text's path is what holds.
+    for line in [
+        "(cd src) && cat ../package.json",
+        "{ cd src; } && cat ../package.json",
+        "(cd src) && ls ..",
+    ] {
+        assert!(
+            policy.floor_holds(Some(&run.worktree), &bash(line)),
+            "{line}"
+        );
+    }
+}
+
+/// A diff of the run's commits needs no flags while git here starts no program, and asks when
+/// the same line, or the environment, sets one up first. Checked in a turn that may edit the
+/// worktree, so only the diff program makes it ask.
+#[test]
+fn a_diff_program_set_up_in_the_same_line_asks() {
+    let run = Run::new("planted");
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..run.policy(CHECKS)
+    };
+    table(
+        &run,
+        &edits,
+        &[
+            ("git diff {FIRST} {SHA}", "fs.read", false),
+            ("git log --oneline {FIRST}..{SHA}", "fs.read", false),
+        ],
+    );
+    for line in [
+        "git config diff.external /bin/false; git diff {FIRST} {SHA}",
+        "git config diff.external /bin/false && git diff --stat {FIRST} {SHA}",
+        "echo '*.js diff=js' > .gitattributes; git config diff.js.textconv cat; git diff {FIRST} {SHA}",
+        "git -c diff.external=/bin/false diff {FIRST} {SHA}",
+        "git diff --ext-diff {FIRST} {SHA}",
+        "git diff --textconv {FIRST} {SHA}",
+        "git diff --output=out.txt {FIRST} {SHA}",
+        "GIT_EXTERNAL_DIFF=/bin/false git diff {FIRST} {SHA}",
+        "export GIT_EXTERNAL_DIFF=/bin/false; git diff {FIRST} {SHA}",
+    ] {
+        let line = run.fill(line);
+        let (action, asks) = run.decide(&edits, &bash(&line));
+        assert!(asks, "{line}: {action}");
+    }
 }
 
 /// A check command nobody confirmed still asks.

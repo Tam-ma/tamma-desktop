@@ -5499,21 +5499,15 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// The command as the part-by-part pass reads it, for a check that reads plain commands only:
 /// its parts joined back with their operators (`for` loops run once per listed word, `( … )`
 /// and `{ …; }` brackets removed, data heredoc bodies dropped, known substitutions replaced).
-/// `None` when the text cannot be split into parts, or when a part changes folder (`cd`,
-/// `pushd`, `popd`): with the brackets gone, a `cd` inside a subshell would look as if it
-/// moved the commands after it.
+/// `None` when the text cannot be split into parts. With the brackets gone a `cd` inside a
+/// subshell reads as if it moved the commands after it; the part-by-part pass places each part
+/// in its real folder, and a path into Tamma's data is refused from the original text, so that
+/// reading never lets a command through.
 pub fn shell_flat_text(command: &str) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    let flat = super::normalize::flatten(command, None, None)?;
-    let moves = flat.parts.iter().any(|p| {
-        parse_segment_redirects(&p.text)
-            .argv
-            .iter()
-            .any(|w| matches!(w.rsplit('/').next(), Some("cd" | "pushd" | "popd")))
-    });
-    (!moves).then(|| flat.joined())
+    Some(super::normalize::flatten(command, None, None)?.joined())
 }
 
 /// Result of stripping transparent and elevating shell wrappers from one command argv using the

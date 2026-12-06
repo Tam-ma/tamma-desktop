@@ -1402,9 +1402,11 @@ impl State {
                     if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
                         return None;
                     }
-                    // A part joined by `&&`, `||` or `|` may not run.
+                    // A part joined by `&&`, `||` or `|` may not run. A pipeline stage and a
+                    // background job (`… &`) run in a subshell: what they set, the commands
+                    // after them never see.
                     let chained = matches!(sep, "&&" | "||" | "|")
-                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&")));
+                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&" | "&")));
                     if self.cd_chain && sep != "&&" {
                         self.cd_chain = false;
                         self.cwd = None;
