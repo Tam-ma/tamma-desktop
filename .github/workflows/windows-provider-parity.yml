@@ -1,7 +1,22 @@
 name: Provider parity (Windows)
 # Each provider program installed the official Windows way, then found, version-checked and
-# asked for its models by Tamma from a Start-menu-style environment: the install folder is not on
-# the job's PATH, so it has to come from the registry or Tamma's install folders. No prompts.
+# asked for its models by the built tammad started with a Start-menu environment (a cleared
+# environment whose PATH holds only the system folders). No prompts are sent.
+#
+# What each leg proves: the program is found through an install folder Tamma knows
+# (windows_tool_dirs) and nothing else. Its folder is taken out of the user Path in the
+# registry first (Kimi Code's installer adds it there), and the test checks that neither the
+# registry's Path nor tammad's environment names it. That the registry's Path is read is proven
+# by the Claude Code legs in windows-provider-detection.yml whose folder only the registry names.
+# Nothing runs the program before Tamma does, so its version is read on its first start, while
+# the antivirus scan of the fresh download runs (a person who opens Tamma right after installing).
+#
+# The Codex and OpenCode legs differ from windows-provider-detection.yml's: those find the npm
+# shims through the job's own PATH and npm prefix and start a sign-in; these find them in npm's
+# default folder (%APPDATA%\npm) from a Start-menu environment and list their models live.
+#
+# agy and Kimi Code are fetched live from their publishers, and can change without a change
+# here: the job also runs weekly and by hand.
 on:
   pull_request:
     paths:
@@ -9,6 +24,9 @@ on:
       - 'crates/tamma-core/**'
       - 'crates/tammad/**'
       - '.github/workflows/windows-provider-parity.yml'
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -17,7 +35,7 @@ concurrency:
 jobs:
   parity:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -44,8 +62,8 @@ jobs:
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@v2
-      - name: Build the parity test
-        run: cargo test -p tammad --test windows_provider_parity --no-run
+      - name: Build tammad and the parity test
+        run: cargo test --locked -p tammad --test windows_provider_parity --no-run
       - name: Install Antigravity CLI (official PowerShell installer)
         if: matrix.install == 'agy'
         shell: pwsh
@@ -64,27 +82,32 @@ jobs:
         env:
           CLI_PACKAGE: ${{ matrix.package }}
         run: |
-          # npm shims run `node` from PATH; use a per-user copy, as a person's Node install in
-          # Program Files or their profile would be (the tool cache is open to other accounts).
+          # npm shims run `node` from PATH. setup-node's is only on this job's PATH, never
+          # tammad's; a per-user copy in %LOCALAPPDATA%\Programs\nodejs (a folder Tamma knows)
+          # stands in for a person's Node install. The test checks tammad's PATH lacks the job's.
+          $jobNode = Split-Path (Get-Command node).Source
           $node = Join-Path $env:LOCALAPPDATA 'Programs\nodejs'
-          Copy-Item (Split-Path (Get-Command node).Source) $node -Recurse
+          Copy-Item $jobNode $node -Recurse
           $prefix = Join-Path $env:APPDATA 'npm'
           & (Join-Path $node 'npm.cmd') install --global --prefix "$prefix" $env:CLI_PACKAGE
           "PARITY_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
-      - name: Show where the installer put it, and run it once
+          "PARITY_JOB_NODE_DIR=$jobNode" >> $env:GITHUB_ENV
+      - name: Leave only the install folders Tamma knows to find it
         shell: pwsh
-        env:
-          PROGRAM: ${{ matrix.install == 'npm' && matrix.driver || matrix.install }}
         run: |
+          # Without running the program: Tamma's check is its first start.
           Get-ChildItem $env:PARITY_INSTALL_DIR | Select-Object Name, Length
-          "User PATH: " + [Environment]::GetEnvironmentVariable('Path', 'User')
-          # A freshly downloaded program's first start waits for the antivirus scan, longer
-          # than a version check allows; a person has run it once by the time Tamma looks.
-          $exe = Get-ChildItem $env:PARITY_INSTALL_DIR -Filter "$env:PROGRAM.*" |
-            Where-Object Extension -in '.exe', '.cmd' | Select-Object -First 1
-          & $exe.FullName --version
+          $key = { param($p) $p.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLowerInvariant() }
+          $dir = & $key $env:PARITY_INSTALL_DIR
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          "User Path before: $user"
+          $kept = $user -split ';' | Where-Object {
+            $_ -and (& $key ([Environment]::ExpandEnvironmentVariables($_))) -ne $dir
+          }
+          [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+          "User Path now: " + [Environment]::GetEnvironmentVariable('Path', 'User')
       - name: Find it, read its version and list its models
         env:
           PARITY_DRIVER: ${{ matrix.driver }}
           PARITY_MODELS: ${{ matrix.models }}
-        run: cargo test -p tammad --test windows_provider_parity -- --ignored --nocapture
+        run: cargo test --locked -p tammad --test windows_provider_parity -- --ignored --nocapture
