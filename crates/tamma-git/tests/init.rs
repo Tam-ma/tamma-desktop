@@ -1,5 +1,6 @@
 //! `git init` for a folder the person asked to make a repository: only that folder, never one
 //! inside a repository or one with a `.git`, and never with a template or hook.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

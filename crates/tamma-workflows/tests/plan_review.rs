@@ -1,6 +1,7 @@
 //! The plan review converges: every stage sees the person's request and their clarity-check
 //! answers, the reviewer judges the plan against that scope with its earlier issues in hand,
 //! and a person's "request revision" after the rounds ran out keeps the open issues.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

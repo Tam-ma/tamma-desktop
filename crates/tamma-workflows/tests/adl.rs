@@ -1,5 +1,6 @@
 //! D4-3 ADL catalog: dry run, isolated worktree TDD with a bounded CI/debug loop, diff review,
 //! governed push / PR / merge with an idempotent effect ledger.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

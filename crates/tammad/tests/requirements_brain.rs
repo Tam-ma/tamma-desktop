@@ -3,6 +3,7 @@
 //! approved work starts `desktop-issue-cycle` with the same run context, a restart while
 //! Tamma waits picks the run up from the server, cancel ends it there too, and the request,
 //! the answers and the document never reach the server.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,4 +1,5 @@
 //! D10-4: all 17 typed document publishers and the workflow gate resume-once contract.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

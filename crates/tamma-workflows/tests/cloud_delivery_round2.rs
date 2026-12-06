@@ -1,4 +1,5 @@
 //! Exercise the persisted handoff between cloud verification, Git and delivery.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

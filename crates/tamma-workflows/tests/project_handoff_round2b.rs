@@ -1,4 +1,5 @@
 //! The chat tool result and the receiving thread must agree about work handed off.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

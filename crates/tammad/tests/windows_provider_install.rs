@@ -3,6 +3,7 @@
 //! the provider's official install command through `provider.cli.install` (fetched from the
 //! provider's own site at that moment), and afterwards finds the tool by itself. Run explicitly
 //! by the "Provider install (Windows)" job, one provider per run (`INSTALL_DRIVER`).
+#![allow(clippy::disallowed_types)]
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

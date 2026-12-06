@@ -1,5 +1,6 @@
 //! Local landing never writes in the person's own checkout, except for the one fast-forward
 //! [`Workspace::land_local_into_root`] allows (#217), tested at the end of this file.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

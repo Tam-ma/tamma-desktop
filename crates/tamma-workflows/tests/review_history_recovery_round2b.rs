@@ -1,4 +1,5 @@
 //! Status and recovery read reviews written before all operation metadata was available.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use rusqlite::{params, Connection};

@@ -2,6 +2,7 @@
 //! Orchestrator's last reply said the run was going. Before the fix nothing woke it, so the
 //! project sat silent until the person wrote "Continue". Now the failure records a wake-up
 //! that tells it to start the run again or ask the person a real question.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

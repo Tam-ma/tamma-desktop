@@ -1,6 +1,7 @@
 //! Tamma's built-in tools: issues, watchers and wake-ups. Every tool is governed by its own
 //! action id through the shared decision module; watchers are durable and per project; a
 //! fired watcher wakes only its own project's Tamma, and an idle project runs no model.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -20,6 +20,7 @@
 //! * [`service`] — the daemon-facing facade.
 //! * [`github`] / [`github_app`] — the Tamma Desktop GitHub App: install, repo bindings and
 //!   the ids-only event long-poll.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod auth_flow;
 pub mod client;

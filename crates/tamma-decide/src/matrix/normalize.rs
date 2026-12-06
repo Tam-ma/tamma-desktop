@@ -1402,9 +1402,11 @@ impl State {
                     if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
                         return None;
                     }
-                    // A part joined by `&&`, `||` or `|` may not run.
+                    // A part joined by `&&`, `||` or `|` may not run. A pipeline stage and a
+                    // background job (`… &`) run in a subshell: what they set, the commands
+                    // after them never see.
                     let chained = matches!(sep, "&&" | "||" | "|")
-                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&")));
+                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&" | "&")));
                     if self.cd_chain && sep != "&&" {
                         self.cd_chain = false;
                         self.cwd = None;
@@ -1821,8 +1823,21 @@ impl State {
             }
             return;
         }
-        // Every name these may set stops holding a known value (an option word or a printf
-        // format unbinds nothing that was bound).
+        // `printf` sets a variable only through `-v NAME` (`-vNAME`), its one option, given
+        // first. Its format and arguments are text it prints, never names, so `printf '%s\n'
+        // "$f"` in a loop body keeps `f` bound for the next command. With `-v`, or a first word
+        // that is not plain text, nothing bound is kept (a `printf -v` line asks anyway).
+        if base == "printf" {
+            if words
+                .get(idx + 1)
+                .is_some_and(|w| literal(w).is_none_or(|l| l.starts_with("-v")))
+            {
+                self.forget_all();
+            }
+            return;
+        }
+        // Every name these may set stops holding a known value (an option word unbinds
+        // nothing that was bound).
         for w in &words[idx + 1..] {
             let Some(l) = literal(w) else {
                 self.forget_all();

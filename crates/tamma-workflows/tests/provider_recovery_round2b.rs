@@ -1,4 +1,5 @@
 //! The provider records the owner of a stopped turn and the session used to repair a report.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

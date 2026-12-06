@@ -1,4 +1,5 @@
 //! A request arriving at the merge gate first affects verification on the landed commit.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

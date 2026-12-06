@@ -12,6 +12,7 @@
 //!
 //! Every mutation commits with its DCB events through a transactional outbox that drains to
 //! `tamma-store` ([`events::store_sink`]).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod catalog;
 pub mod config;

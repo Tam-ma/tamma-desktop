@@ -1,5 +1,6 @@
 //! D10-3: decision revision lifecycle, compare-and-swap answers, agreement / Inbox and
 //! section-anchored comments.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

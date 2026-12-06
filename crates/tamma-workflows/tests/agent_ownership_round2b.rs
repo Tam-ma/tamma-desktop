@@ -1,4 +1,5 @@
 //! An unbound agent cannot enqueue work or read another turn's reply.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

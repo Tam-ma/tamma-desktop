@@ -1,5 +1,6 @@
 //! `tracker.issue.*`: one issue shape over GitHub and the Linear cache, governed and
 //! idempotent updates, and metadata-only search for alert watchers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,4 +1,5 @@
 //! Process-wide registries are isolated in this integration-test executable.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use std::{sync::Arc, time::Duration};
 use tamma_core::tool_path::*;

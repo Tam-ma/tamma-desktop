@@ -2,6 +2,7 @@
 //! data home (the checks Tamma ran, the reports, the done evidence), and for reviewers the
 //! diff against the base. Nothing else outside the worktree: not another run's folder, not
 //! Tamma's store, and never a write into the evidence folder.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -138,9 +139,32 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
         shell(format!("git diff {G} {base} {head}")),
         shell(format!("git diff {G} --stat {base}..{head}")),
         shell(format!("git log {G} --oneline {base}..{head}")),
+        // With no diff program configured the flags turn nothing off.
+        shell(format!("git diff {base} {head}")),
+        shell(format!("git log {base}..{head}")),
     ] {
         assert!(reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
     }
+    // Where git would start a diff program, the diff must turn it off.
+    let git_config = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("config")
+            .args(args)
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git_config(&["diff.external", "false"]);
+    for c in [
+        format!("git diff {base} {head}"),
+        format!("git diff --no-ext-diff {base} {head}"),
+        format!("git diff --no-textconv {base} {head}"),
+    ] {
+        assert!(!reviewer_at_75.allows(Some(&wt), &shell(c.clone())), "{c}");
+    }
+    assert!(reviewer_at_75.allows(Some(&wt), &shell(format!("git diff {G} {base} {head}"))));
+    git_config(&["--unset", "diff.external"]);
     let other = workflows_dir.join("runs").join("wf-other").join("evidence");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("README.txt"), "another run").unwrap();
@@ -158,9 +182,6 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
         shell(format!(
             "git diff {G} 1234567890abcdef1234567890abcdef12345678"
         )),
-        // Without the flags that keep git from running other programs.
-        shell(format!("git diff {base} {head}")),
-        shell(format!("git log {base}..{head}")),
     ] {
         assert!(!reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
         assert!(

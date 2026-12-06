@@ -1,5 +1,6 @@
 //! The designer's Juice tools against the fake Juice: who may call, how each action is gated,
 //! every typed outcome, where a finished page lands, and the design step stopping to ask.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,4 +1,5 @@
 //! Completion repair follows the persisted graph even when its original deliverable is absent.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use rusqlite::{params, Connection};

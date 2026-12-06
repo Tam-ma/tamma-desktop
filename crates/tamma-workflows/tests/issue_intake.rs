@@ -1,5 +1,6 @@
 //! Work on an issue: intake, the up-front automation verdict, progress on the issue, closing
 //! only after the completion check says "done", and start-work triggers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

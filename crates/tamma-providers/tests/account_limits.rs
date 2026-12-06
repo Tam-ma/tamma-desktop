@@ -2,6 +2,7 @@
 //! account and says why, avoids a nearly-used-up account for long work, re-checks stale or
 //! expired readings (and detects early and on-schedule resets), waits when the only account is
 //! out, and posts each "out" / "back" notice once.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -635,28 +636,59 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
     }
 }
 
-/// The log lines written while `f` runs on this thread.
+/// The log lines written while `f` runs on this thread. A line logged from another thread (a
+/// spawned thread, a tokio worker) is not captured.
+///
+/// One process-wide subscriber writes the lines of a thread that is capturing into that
+/// thread's buffer, and skips every other thread's. A scoped subscriber (`with_default`) is
+/// not enough here: while it is the only one registered, `tracing` works out a log line's
+/// interest from whichever thread reaches that line first. A parallel test reaching it first,
+/// with no subscriber of its own, marks the line "never", and it is then skipped on this
+/// thread too.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buffer {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static CAPTURED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    /// Appends to this thread's capture buffer.
+    struct ThreadBuffer;
+    impl std::io::Write for ThreadBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(bytes));
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        use tracing_subscriber::Layer as _;
+        // Decided per event, never cached per line (as `filter_fn` would, again from whichever
+        // thread reaches the line first): only a capturing thread formats anything. A line
+        // logged while this thread's locals are torn down is skipped, not a panic.
+        let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| {
+            CAPTURING.try_with(Cell::get).unwrap_or(false)
+        });
+        // `init` registers this subscriber a moment before it becomes the global default; a
+        // line first reached in that window (microseconds, once per process) is cached as
+        // "never". The first capture happens long after, once a rig is open.
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadBuffer)
+                    .with_filter(capturing),
+            )
+            .init();
+    });
+    CAPTURING.set(true);
+    let out = f();
+    CAPTURING.set(false);
+    let text = String::from_utf8(CAPTURED.take()).unwrap();
     (out, text)
 }
 

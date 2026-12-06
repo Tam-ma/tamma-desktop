@@ -2,6 +2,7 @@
 //! priced by the reported model (else the resolved one, its source saying which), unknown
 //! counts kept as "not reported", and the price-table version and unit prices stored with the
 //! cost.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

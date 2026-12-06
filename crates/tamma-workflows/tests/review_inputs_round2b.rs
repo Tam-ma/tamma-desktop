@@ -1,4 +1,5 @@
 //! Read saved design checks and document repair instructions at their consuming boundary.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

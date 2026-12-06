@@ -1,6 +1,6 @@
 //! Repo-hygiene PR 5: an agent's raw `git commit` / `git push` asks at 101 in every form git
 //! can be reached by, and the escalations that were there keep their own actions.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

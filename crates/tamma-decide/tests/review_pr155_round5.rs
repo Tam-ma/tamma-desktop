@@ -1,5 +1,6 @@
 //! Round-5 security regression tests, performance stress test, nested link-following tree walks,
 //! macOS symlink-root robustness, and low-risk baseline carve-outs for the action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -446,12 +447,16 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
         &["git switch main", "git switch existing-branch"],
     );
     table(
-        "git switch -c / -C / --create creates branch (20)",
+        "git switch -c / --create creates branch (20)",
         &[
             ("git switch -c fix/x", "git.branch.create", 20),
-            ("git switch -C fix/x", "git.branch.create", 20),
             ("git switch --create fix/x", "git.branch.create", 20),
         ],
+    );
+    floor(
+        "git switch -C / --force-create resets a branch that may exist, like checkout -B (85)",
+        85,
+        &["git switch -C fix/x", "git switch --force-create fix/x"],
     );
     table(
         "echo, printf, true, :, read-only sed stay low; a heredoc is its command (dial-75 A5)",

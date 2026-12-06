@@ -3,6 +3,7 @@
 //!
 //! Each gate has a passing and a failing case; the Tamma chat model in these tests always
 //! claims everything asked for is done.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

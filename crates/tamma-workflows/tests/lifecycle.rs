@@ -1,4 +1,5 @@
 //! D4-2 lifecycle engine + bookmarks, D4-5 Task View CAS.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

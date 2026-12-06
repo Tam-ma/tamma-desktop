@@ -1,6 +1,7 @@
 //! Every stage gets the inputs it needs (see `tamma_workflows::inputs::needs`), and says so in
 //! `WORKFLOW.INPUTS.RECORDED` with ids, kinds and counts only. One test per stage: each fails
 //! when that stage ran without a needed input the run had.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

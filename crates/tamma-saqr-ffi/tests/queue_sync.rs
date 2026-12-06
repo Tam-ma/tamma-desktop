@@ -1,4 +1,5 @@
 //! The six-state offline queue and the `after_seq` reconciler.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tamma_saqr_ffi::*;
