@@ -1279,6 +1279,11 @@ pub enum RouteRule {
     /// names its actions, and the engine decides by their levels. Anything it cannot clear
     /// goes to the person.
     Unclear,
+    /// The agent's own question to the person (`agent.ask.person`: Claude's AskUserQuestion).
+    /// Not a risk the rules weigh: the person answers it, and the model is not asked
+    /// (supervisor's ruling). The Orchestrator is to take it first, in the main chat, and decide
+    /// whether it needs the person; until that lands it is shown to the person.
+    AgentQuestion,
 }
 
 /// Who answers an agent's ask.
@@ -1302,8 +1307,8 @@ pub enum JudgeOutcome {
     /// every path and host it touches, within the dial: the act runs.
     Allowed,
     /// The engine classed a named action, path or host above the dial, always-ask, or out of
-    /// the step's scope, or read a command in the call above the dial itself before asking the
-    /// model: the person answers.
+    /// the step's scope: the person answers. (A command in the call the engine reads above the
+    /// dial itself never reaches the model: the router sends it to the person as always-ask.)
     Escalated,
     /// The model could not map the call to named actions, or its list did not cover the call
     /// (a part or a path or host left out, an action the map does not have): the person answers.
@@ -1427,6 +1432,9 @@ pub enum RouteKind {
     /// A value nobody can see before it runs (`bash -c $X`): the person answers, with no model
     /// call.
     UnseeableValue,
+    /// The agent's own question to the person ([`RouteRule::AgentQuestion`]): neither unclear
+    /// nor always-ask.
+    AgentQuestion,
 }
 
 /// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of

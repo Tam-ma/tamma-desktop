@@ -2084,6 +2084,30 @@ impl tamma_providers::orchestrator_judge::ApprovalJudge for ChatJudge {
     fn judge(
         &self,
         request: &tamma_providers::orchestrator_judge::JudgeRequest,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<tamma_providers::orchestrator_judge::JudgeReply, String> {
+        // The key's drive first: a turn started on it takes the drive's control, so a cancel
+        // sent from here on reaches the turn even before it registers. A cancel sent before
+        // is seen by the check below.
+        self.turns.begin_drive(&request.key);
+        let reply = if stopped() {
+            Err("the asking turn ended before the judge turn started".to_owned())
+        } else {
+            self.reply(request)
+        };
+        self.turns.end_drive(&request.key);
+        reply
+    }
+
+    fn cancel(&self, key: &str) {
+        self.turns.cancel_workflow(key);
+    }
+}
+
+impl ChatJudge {
+    fn reply(
+        &self,
+        request: &tamma_providers::orchestrator_judge::JudgeRequest,
     ) -> Result<tamma_providers::orchestrator_judge::JudgeReply, String> {
         let reply = self
             .chat
@@ -2106,10 +2130,6 @@ impl tamma_providers::orchestrator_judge::ApprovalJudge for ChatJudge {
             model: reply.models.reported,
             text: reply.text,
         })
-    }
-
-    fn cancel(&self, key: &str) {
-        self.turns.cancel_workflow(key);
     }
 }
 

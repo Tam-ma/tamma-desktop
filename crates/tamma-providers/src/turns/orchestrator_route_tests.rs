@@ -502,11 +502,11 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
 }
 
 /// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
-/// unclear to the rules, not always-ask: the Orchestrator's model is to judge it (follow-up),
-/// and the person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes
-/// shown).
+/// its own kind, neither unclear nor always-ask (supervisor's ruling): the Orchestrator is to
+/// take it first, in the main chat (follow-up), and the person answers it until then (tabby
+/// 104, its card shortened: 330 of 1805 bytes shown).
 #[test]
-fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
+fn the_agents_question_to_the_person_is_its_own_kind_and_goes_to_the_person() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-always", "verify", false);
     let req = ApprovalRequest {
@@ -530,7 +530,15 @@ fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
     assert_eq!(a["actionId"], "agent.ask.person", "{a}");
     assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
-    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["routing"]["rule"], "agent_question", "{a}");
+    assert_eq!(a["routing"]["kind"], "agent_question", "{a}");
+    // The person's answer records why it was asked too (shepherd's call on #578 round 3).
+    run.registry
+        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None)
+        .unwrap();
+    let answer = run.audits().pop().unwrap();
+    assert_eq!(answer["decider"], "user", "{answer}");
+    assert_eq!(answer["routing"]["kind"], "agent_question", "{answer}");
 }
 
 /// An always-ask action goes to the person.

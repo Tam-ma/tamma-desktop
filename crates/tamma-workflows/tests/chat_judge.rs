@@ -103,7 +103,7 @@ fn a_judge_turn_runs_on_its_own_key_with_no_tools() {
     let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
     let judge = ChatJudge::new(chat.clone(), turns);
     let key = judge_key();
-    let reply = judge.judge(&judge_request(&key)).unwrap();
+    let reply = judge.judge(&judge_request(&key), &|| false).unwrap();
     assert_eq!(reply.text, r#"{"cannot_map":"Not sure."}"#);
     let seen = chat.0.lock().unwrap();
     assert_eq!(seen.len(), 1);
@@ -135,7 +135,7 @@ fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
     let key = judge_key();
     let judge = ChatJudge::new(Arc::new(chat.clone()), turns.clone());
     let request = judge_request(&key);
-    let running = std::thread::spawn(move || judge.judge(&request));
+    let running = std::thread::spawn(move || judge.judge(&request, &|| false));
     started.recv_timeout(Duration::from_secs(60)).unwrap();
     let switched = switch_orchestrator(&hub);
     release.send(()).unwrap();
@@ -194,7 +194,7 @@ fn a_judge_turn_is_cancelled_by_its_key() {
     let request = judge_request(&key);
     let running = {
         let judge = judge.clone();
-        std::thread::spawn(move || judge.judge(&request))
+        std::thread::spawn(move || judge.judge(&request, &|| false))
     };
     // The scripted turn waits 20 s for a steer unless it is cancelled.
     let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -208,4 +208,37 @@ fn a_judge_turn_is_cancelled_by_its_key() {
     }
     let reply = running.join().unwrap();
     assert!(reply.is_err(), "{reply:?}");
+}
+
+/// The asking turn gives up after the judge checked it was still wanted but before its turn
+/// started: the cancel still reaches the turn, which ends at once instead of running on.
+#[test]
+fn a_judge_turn_cancelled_before_it_starts_does_not_run_on() {
+    let (_dir, factory, _hub, chat, turns) = hub();
+    factory.account("first").next_interactive_turn(
+        tamma_providers::drivers::scripted::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        },
+    );
+    let judge = ChatJudge::new(Arc::new(chat), turns.clone());
+    let key = judge_key();
+    let started = std::time::Instant::now();
+    // The cancel lands between the check and the turn's start.
+    let reply = judge.judge(&judge_request(&key), &|| {
+        judge.cancel(&key);
+        false
+    });
+    assert!(reply.is_err(), "{reply:?}");
+    // The scripted turn waits 20 s for a steer unless it is cancelled.
+    assert!(started.elapsed() < Duration::from_secs(10), "it ran on");
+    // The key's drive ends with the judge turn.
+    assert!(!turns.is_driving(&key));
+    // A stop seen at the check never starts a turn at all.
+    let recorded = Arc::new(Recorded::default());
+    let judge = ChatJudge::new(recorded.clone(), turns.clone());
+    let key = judge_key();
+    assert!(judge.judge(&judge_request(&key), &|| true).is_err());
+    assert!(recorded.0.lock().unwrap().is_empty());
+    assert!(!turns.is_driving(&key));
 }

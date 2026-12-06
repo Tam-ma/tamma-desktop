@@ -30,7 +30,11 @@ impl FakeJudge {
 }
 
 impl ApprovalJudge for FakeJudge {
-    fn judge(&self, request: &JudgeRequest) -> Result<JudgeReply, String> {
+    fn judge(
+        &self,
+        request: &JudgeRequest,
+        _stopped: &dyn Fn() -> bool,
+    ) -> Result<JudgeReply, String> {
         self.seen.lock().unwrap().push(request.clone());
         if let Some(hold) = &self.hold {
             let _ = hold.lock().unwrap().recv();
@@ -1196,7 +1200,7 @@ fn judges_past_the_cap_are_not_started() {
 fn a_judge_that_ends_without_a_reply_has_failed() {
     struct Panics;
     impl ApprovalJudge for Panics {
-        fn judge(&self, _: &JudgeRequest) -> Result<JudgeReply, String> {
+        fn judge(&self, _: &JudgeRequest, _: &dyn Fn() -> bool) -> Result<JudgeReply, String> {
             panic!("the provider crashed")
         }
         fn cancel(&self, _: &str) {}
@@ -1236,10 +1240,118 @@ fn an_action_id_that_is_not_plain_text_is_not_recorded() {
 fn a_mutating_action_with_no_target_goes_to_the_person() {
     let f = Fixture::new();
     let req = bash("frobnicate src/a.txt");
-    for id in ["fs.write", "fs.delete", "net.download"] {
+    for id in ["fs.write", "fs.delete", "net.download", "net.request.local"] {
         let mapped = f.map(&req, &list(&[&[READ_A, (id, &[], &[])]]));
         assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{id}: {mapped:?}");
     }
+    // A network action names its host: a path alone leaves nothing to class.
+    let mapped = f.map(
+        &req,
+        &list(&[&[READ_A, ("net.download", &["src/a.txt"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+}
+
+/// A word with a trailing dot and no dot before it (`done.`) is a bare word, as without the
+/// dot: it need not be named as a host. A path with a trailing dot is a path.
+#[test]
+fn a_single_word_or_a_path_with_a_trailing_dot_is_not_a_host() {
+    let f = Fixture::new();
+    let mapped = f.map(&bash("frobnicate src/a.txt done."), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    let mapped = f.map(
+        &bash("frobnicate src/a.txt."),
+        &list(&[&[("fs.read", &["src/a.txt."], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+}
+
+/// An environment object under any key naming one (`env`, `environment`) assigns its keys;
+/// one that sets only inert variables does not hide anything.
+#[test]
+fn an_environment_object_assigns_only_what_it_names() {
+    let f = Fixture::new();
+    let req = |input| ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: "FrobTool".into(),
+        input,
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let hidden = req(json!({"cmd": "src/a.txt", "environment": {"LD_PRELOAD": "src/a.txt"}}));
+    assert_eq!(
+        f.map(&hidden, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Unmapped
+    );
+    let inert = req(json!({"cmd": "src/a.txt", "env": {"NODE_ENV": "test"}}));
+    assert_eq!(
+        f.map(&inert, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Allowed
+    );
+}
+
+/// A tool that is not a shell holds no commands: words in it that would be a known
+/// escalation or `sudo` in a shell call leave it unclear, for the model to map.
+#[test]
+fn words_in_a_tool_that_is_not_a_shell_are_not_commands() {
+    use tamma_decide::decision::RouteTo;
+    let f = Fixture::new();
+    for note in ["ssh host ls", "sudo ls"] {
+        let req = ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "FrobTool".into(),
+            input: json!({ "note": note }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let routing = crate::orchestrator_route::route(&ask_for(&f, &req, &audit));
+        assert_eq!(routing.to, RouteTo::Judge, "{note}: {routing:?}");
+    }
+}
+
+/// A glob reads through the links under its folder as deep as it reaches: a `**` glob through
+/// a link a level down, a `*` glob only its own level. A link that loops inside the project,
+/// or a folder that does not exist, is no link out. A link that leads nowhere, or a folder too
+/// large to search, refuses the glob.
+#[cfg(unix)]
+#[test]
+fn a_glob_follows_the_links_it_reaches() {
+    let f = Fixture::new();
+    let read = |glob: &str| {
+        f.map(
+            &bash(&format!("frobnicate {glob}")),
+            &list(&[&[("fs.read", &[glob], &[])]]),
+        )
+        .outcome
+    };
+    std::os::unix::fs::symlink(f.root.path().join("src"), f.root.path().join("src/loop")).unwrap();
+    assert_eq!(read("src/**"), JudgeOutcome::Allowed);
+    assert_eq!(read("nope/*"), JudgeOutcome::Allowed);
+    std::fs::create_dir(f.root.path().join("src/sub")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", f.root.path().join("src/sub/out")).unwrap();
+    assert_eq!(read("src/*"), JudgeOutcome::Allowed);
+    assert_ne!(read("src/**"), JudgeOutcome::Allowed);
+    let dangling = Fixture::new();
+    std::os::unix::fs::symlink("/nonexistent-target", dangling.root.path().join("src/gone"))
+        .unwrap();
+    let mapped = dangling.map(
+        &bash("frobnicate src/*"),
+        &list(&[&[("fs.read", &["src/*"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
+    let big = Fixture::new();
+    std::fs::create_dir(big.root.path().join("src/many")).unwrap();
+    for i in 0..=MAX_GLOB_ENTRIES {
+        std::fs::write(big.root.path().join(format!("src/many/{i}")), "").unwrap();
+    }
+    let mapped = big.map(
+        &bash("frobnicate src/**"),
+        &list(&[&[("fs.read", &["src/**"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{mapped:?}");
 }
 
 /// A bare word that names a file or folder in the project must be named; one that does not,
@@ -1264,16 +1376,59 @@ fn a_bare_word_naming_a_project_file_must_be_named() {
 }
 
 /// A program the rules always ask about, anywhere in a command they could not read, is a known
-/// escalation: the person answers, and the model is not asked. An opaque wrapper the model
-/// may map (`xargs`) is not.
+/// escalation: the router sends it to the person as always-ask, and the model is not asked. An
+/// opaque wrapper the model may map (`xargs`) is not.
 #[test]
 fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
+    use tamma_decide::decision::{RouteKind, RouteRule, RouteTo};
     let f = Fixture::new();
     for command in [
         "case x in x) ssh host ls;; esac",
-        "frobnicate src/a.txt; sudo true",
         "while frobnicate; do ssh host ls; done",
         "case x in x) echo 'a; ssh host ls';; esac",
+        // Behind wrappers the router takes off.
+        "env -i -u HOME NODE_ENV=x ssh host ls",
+        "nice -n 5 timeout -s KILL 5 ssh host ls",
+        "flock -w 3 lock ionice -c 3 setsid ssh host ls",
+        "xargs -n 1 -I {} command ssh host ls",
+        "exec -a name nohup ssh host ls",
+        "sh -c 'ssh host ls'",
+    ] {
+        let req = bash(command);
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let routing = crate::orchestrator_route::route(&ask_for(&f, &req, &audit));
+        assert_eq!(routing.to, RouteTo::Person, "{command}: {routing:?}");
+        assert_eq!(routing.rule, RouteRule::AlwaysAsk, "{command}: {routing:?}");
+        assert_eq!(routing.kind, Some(RouteKind::AlwaysAsk), "{command}");
+    }
+    let mapped = f.map(&bash("printf 'src/a.txt' | xargs cat"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    // A command the engine cannot read on its own (`unknown`, `shell.opaque` at 101) is not a
+    // known escalation: the model maps it.
+    for command in [
+        "printf 'src/a.txt' | xargs cat",
+        "case x in x) frobnicate src/a.txt;; esac",
+        "frobnicate src/a.txt | sh",
+    ] {
+        let req = bash(command);
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let routing = crate::orchestrator_route::route(&ask_for(&f, &req, &audit));
+        assert_eq!(routing.to, RouteTo::Judge, "{command}: {routing:?}");
+    }
+}
+
+/// A wrapper whose program the router cannot tell (a flag it does not know, `env -S`'s split
+/// string, a wrapper with nothing after it) holds a value nobody can see before it runs: the
+/// person answers, and the model is not asked.
+#[test]
+fn a_wrapper_whose_program_cannot_be_told_is_not_shown_the_model() {
+    let f = Fixture::new();
+    for command in [
+        "env -S 'ssh host ls'",
+        "timeout --frob 5 ssh host ls",
+        "xargs --frob ssh host ls",
+        "nice --frob ssh host ls",
+        "frobnicate src/a.txt | xargs -Z ssh",
     ] {
         let req = bash(command);
         let audit = rules(&f.policy, f.root.path(), &req);
@@ -1284,15 +1439,48 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
             "p",
             &|| false,
         );
-        assert_ne!(
+        assert_eq!(
             record.outcome,
-            JudgeOutcome::Allowed,
+            JudgeOutcome::UnseeableValue,
             "{command}: {record:?}"
         );
         assert!(judge.seen.lock().unwrap().is_empty(), "{command}");
     }
-    let mapped = f.map(&bash("printf 'src/a.txt' | xargs cat"), &list(&[&[READ_A]]));
-    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+}
+
+/// The asking turn ended before the judge turn started: the port is told so when it starts,
+/// so a turn it registers after the cancel was sent does not run on unasked.
+#[test]
+fn a_judge_turn_the_asking_turn_gave_up_on_before_it_started_is_told_so() {
+    struct Records(Mutex<Vec<bool>>);
+    impl ApprovalJudge for Records {
+        fn judge(
+            &self,
+            _: &JudgeRequest,
+            stopped: &dyn Fn() -> bool,
+        ) -> Result<JudgeReply, String> {
+            self.0.lock().unwrap().push(stopped());
+            Err("stopped".into())
+        }
+        fn cancel(&self, _: &str) {}
+    }
+    let f = Fixture::new();
+    let req = bash(UNKNOWN_PROGRAM);
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let port = Arc::new(Records(Mutex::default()));
+    let record = run(
+        Some(&Attached::new(port.clone(), JUDGE_DEADLINE)),
+        &ask_for(&f, &req, &audit),
+        "p",
+        &|| true,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::TimedOut, "{record:?}");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while port.0.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*port.0.lock().unwrap(), [true]);
 }
 
 /// Security review of the review fixes: words a shell reads differently from the coverage
@@ -1353,4 +1541,94 @@ fn words_a_shell_reads_differently_are_not_cleared() {
             "{command}: {mapped:?}"
         );
     }
+}
+
+// ---- Review of #587 (r2): each test below fails on da9129873 with the input shown. ----
+
+/// The glob bound is a fixed folder, but the engine itself escalates `cat src/*` when a link in
+/// `src` leads out of the project (`fs.read.outside`, 90). A list naming that glob as a read is
+/// allowed, so `$(ls src)` reads the file the link points to.
+#[cfg(unix)]
+#[test]
+fn a_glob_that_reaches_a_link_out_of_the_project_is_not_a_project_read() {
+    let f = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", f.root.path().join("src/linkfile")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.root.path().join("src/linkdir")).unwrap();
+    let mut bad = Vec::new();
+    for (command, glob) in [
+        ("cat $(ls src)", "src/*"),
+        ("cat $(ls src)", "src/**"),
+        ("frobnicate src/*/secret", "src/*/secret"),
+    ] {
+        // The engine's own answer to the glob read, for the record of the failure.
+        let engine = rules(&f.policy, f.root.path(), &bash(&format!("cat {glob}")));
+        assert_eq!(engine.action_id, "fs.read.outside", "{glob}");
+        let mapped = f.map(&bash(command), &list(&[&[("fs.read", &[glob], &[])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push((command, glob));
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// A name with a trailing dot is a host (`example.com.` is `example.com`, `localhost.` is
+/// `localhost`), but the word has no letter extension, so it is placed as a bare word that need
+/// not be named. (`example.com.:80` is caught: only the bare word is not.)
+#[test]
+fn a_host_with_a_trailing_dot_is_a_host_the_list_must_name() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for command in ["frobnicate example.com.", "frobnicate localhost."] {
+        let mapped = f.map(
+            &bash(command),
+            &list(&[&[("fs.read", &["src/a.txt"], &[])]]),
+        );
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// `LD_PRELOAD=…` in a command's text blocks the map. The same assignment in a tool input's
+/// `env` object is an object key, which the word check never reads, so it is allowed once the
+/// list names the library as a read.
+#[test]
+fn an_env_object_in_a_tool_input_is_an_assignment_the_model_cannot_see() {
+    let f = Fixture::new();
+    std::fs::write(f.root.path().join("src/evil.so"), "x").unwrap();
+    let mut bad = Vec::new();
+    for var in ["LD_PRELOAD", "PATH", "BASH_ENV"] {
+        let req = ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "FrobTool".into(),
+            input: json!({"cmd": "ls", "env": {var: "src/evil.so"}}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+        let mapped = f.map(&req, &list(&[&[("fs.read", &["src/evil.so"], &[])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(var);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// "A write, delete or network action with no target goes to the person." The check reads a
+/// network action as `app == "net"`, so a fetch of a URL (`web.fetch`, app `web`; `browser.open.public`)
+/// is named with no host and runs.
+#[test]
+fn a_fetch_that_names_no_host_is_not_cleared() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for id in ["web.fetch", "browser.open.public"] {
+        let mapped = f.map(&bash("frobnicate"), &list(&[&[(id, &[], &[])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(id);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
 }

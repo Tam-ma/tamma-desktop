@@ -20,7 +20,8 @@
 use crate::driver::ApprovalRequest;
 use crate::orchestrator_route::Ask;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,9 +67,17 @@ pub struct JudgeReply {
 ///
 /// Implementations run one turn with no tools on `request.key` and block until it ends. The
 /// caller runs them on a background thread and bounds the wait, so they need no deadline of
-/// their own.
+/// their own. `stopped` says the asking turn gave up before the turn started: a [`cancel`]
+/// sent then found no turn to stop, so an implementation registers the key first, then checks
+/// `stopped`, so the cancel reaches either the check or the registered turn.
+///
+/// [`cancel`]: ApprovalJudge::cancel
 pub trait ApprovalJudge: Send + Sync {
-    fn judge(&self, request: &JudgeRequest) -> Result<JudgeReply, String>;
+    fn judge(
+        &self,
+        request: &JudgeRequest,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<JudgeReply, String>;
     /// Stops the judge turn on `key`: the asking turn stopped waiting for it.
     fn cancel(&self, key: &str);
 }
@@ -403,14 +412,18 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                     format!("{} is not in the action map", printable_id(&named.action)),
                 );
             };
-            // A write, delete or network action with no target leaves nothing for the rules to
-            // class (a read-only step's scope included).
-            let mutates = entry.app == "net"
-                || entry.verb.iter().zip(&entry.where_).any(|(verb, place)| {
-                    matches!(verb, ActionVerb::Write | ActionVerb::Delete)
-                        && *place != ActionWhere::Tamma
-                });
-            if mutates && named.paths.is_empty() && named.hosts.is_empty() {
+            // A write or delete with no target, or a network action with no host, leaves
+            // nothing for the rules to class (a read-only step's scope included). A network
+            // action is the `net` app's, or one the map places remote whatever its app
+            // (`web.fetch`, `browser.open.public`).
+            let network = entry.app == "net" || entry.where_.contains(&ActionWhere::Remote);
+            let mutates = entry.verb.iter().zip(&entry.where_).any(|(verb, place)| {
+                matches!(verb, ActionVerb::Write | ActionVerb::Delete)
+                    && *place != ActionWhere::Tamma
+            });
+            if (network && named.hosts.is_empty())
+                || (mutates && named.paths.is_empty() && named.hosts.is_empty())
+            {
                 return Mapped::new(
                     JudgeOutcome::Unmapped,
                     format!("{} names no path or host", entry.id),
@@ -421,7 +434,7 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             }
             let mut targets = Vec::new();
             for path in &named.paths {
-                let Some(call) = path_call(entry.verb.as_slice(), path) else {
+                let Some(call) = path_call(entry.verb.as_slice(), path, ask.root) else {
                     return Mapped::new(JudgeOutcome::Unmapped, "a path the engine cannot read");
                 };
                 targets.push(classify_target(ask, "path", path, &call));
@@ -520,17 +533,31 @@ fn trim_slash(p: &str) -> &str {
 
 /// Every path and host the tool input names: each word of each string in it, split at shell
 /// punctuation and quotes. A shell call's own top-level `description` is not part of what runs;
-/// any other string, at any depth, is. The inner commands of `$(…)` and backtick substitutions
+/// any other string, at any depth, is. An environment object's keys are assignments, checked
+/// as [`loads_code`] checks one in a command. The inner commands of `$(…)` and backtick substitutions
 /// are set apart for the engine to classify ([`inner_bounded`]).
 fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
     fn walk(v: &serde_json::Value, skip_description: bool, out: &mut Words) {
         match v {
             serde_json::Value::String(s) => words(s, out),
             serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, false, out)),
-            serde_json::Value::Object(map) => map
-                .iter()
-                .filter(|(k, _)| !(skip_description && k.as_str() == "description"))
-                .for_each(|(_, x)| walk(x, false, out)),
+            serde_json::Value::Object(map) => {
+                for (k, x) in map {
+                    if skip_description && k.as_str() == "description" {
+                        continue;
+                    }
+                    // An environment object (`"env": {"LD_PRELOAD": …}`) assigns its keys.
+                    if let Some(vars) = x
+                        .as_object()
+                        .filter(|_| k.to_ascii_lowercase().contains("env"))
+                    {
+                        if vars.keys().any(|name| !INERT_VARS.contains(&name.as_str())) {
+                            out.targets.push(Target::Unresolvable);
+                        }
+                    }
+                    walk(x, false, out);
+                }
+            }
             _ => {}
         }
     }
@@ -678,6 +705,8 @@ fn place(w: &str, out: &mut Vec<Target>) {
         out.push(Target::Host(w.to_ascii_lowercase()));
     } else if numeric_address(w) == Numeric::Malformed {
         out.push(Target::Unresolvable);
+    } else if let Some(host) = trailing_dot_host(w) {
+        out.push(Target::Host(host));
     } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
         out.push(Target::Path(w.to_owned()));
     } else if w
@@ -688,6 +717,15 @@ fn place(w: &str, out: &mut Vec<Target>) {
     } else {
         out.push(Target::Bare(w.to_owned()));
     }
+}
+
+/// The host a word with a trailing dot names, read as a resolver reads it: `example.com.` is
+/// `example.com`, and `localhost.` is `localhost`. A word with no dot before its last (`done.`)
+/// is a bare word, as it is without the dot.
+fn trailing_dot_host(w: &str) -> Option<String> {
+    let host = w.strip_suffix('.')?;
+    let named = host.eq_ignore_ascii_case("localhost") || host.contains('.');
+    (named && host_like(host)).then(|| host.to_ascii_lowercase())
 }
 
 /// What a short flag (`flag` without its `-`) names, pushed onto `out`. A path glued to one
@@ -801,76 +839,24 @@ fn loads_code(s: &str) -> bool {
         })
 }
 
-/// A known escalation in a shell call the engine could not read whole: a command between
-/// shell separators that the engine reads itself, above the dial (`ssh host ls` inside a
-/// `case`, `sudo` after a command it could not read). The person answers, and the model is not
-/// asked.
-fn known_escalation(ask: &Ask<'_>) -> Option<String> {
-    if !crate::orchestrator_route::is_shell(ask.req) {
-        return None;
-    }
-    const KEYWORDS: &[&str] = &[
-        "if", "then", "elif", "else", "do", "while", "until", "time", "!", "{",
-    ];
-    let mut strings = Vec::new();
-    collect_strings(&ask.req.input, &mut strings);
-    let segments = strings
-        .iter()
-        .flat_map(|s| s.split(|c: char| ";|&()\n{}".contains(c)))
-        .map(|seg| {
-            let seg = seg.replace(['\'', '"', '`'], " ");
-            let mut words = seg.split_whitespace().peekable();
-            while words.next_if(|w| KEYWORDS.contains(w)).is_some() {}
-            words.collect::<Vec<_>>().join(" ")
-        })
-        .filter(|seg| !seg.is_empty())
-        .collect::<BTreeSet<_>>();
-    segments.iter().find_map(|seg| {
-        let call = synthetic("Bash", serde_json::json!({ "command": seg }));
-        let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
-        let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
-        // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`).
-        let whole = parts.peek().is_none()
-            && !matches!(audit.action_id.as_str(), "unknown" | "shell.opaque")
-            && audit.level > ask.rules.dial;
-        let (action, level) = if whole {
-            (audit.action_id.clone(), audit.level)
-        } else {
-            let p = parts
-                .find(|p| !crate::orchestrator_route::unread(p) && p.level > ask.rules.dial)?;
-            (p.action_id.clone(), p.level)
-        };
-        Some(format!(
-            "part of it the rules read as {action} {level}, above the dial {}",
-            ask.rules.dial
-        ))
-    })
-}
-
-/// Every string in a tool input, at any depth.
-fn collect_strings<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
-    match v {
-        serde_json::Value::String(s) => out.push(s),
-        serde_json::Value::Array(items) => items.iter().for_each(|x| collect_strings(x, out)),
-        serde_json::Value::Object(map) => map.values().for_each(|x| collect_strings(x, out)),
-        _ => {}
-    }
-}
-
-/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]), or a
-/// substitution it cannot bound: the model could not map a value it cannot see, so it is not
-/// asked.
+/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]), a
+/// substitution it cannot bound, or a wrapper whose program the router cannot tell (`env -S`):
+/// the model could not map a value it cannot see, so it is not asked.
 fn cannot_place(ask: &Ask<'_>) -> bool {
     let shell = crate::orchestrator_route::is_shell(ask.req);
     let words = targets_in(&ask.req.input, shell);
     words.targets.contains(&Target::Unresolvable)
         || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
+        || (shell
+            && crate::orchestrator_route::segments(ask.req)
+                .contains(&crate::orchestrator_route::Segment::Hidden))
 }
 
 /// The call the engine classifies for `path` under an action with `verbs`: a delete as `rm`,
 /// a write as `Write`, anything else as `Read`. `None` for a path the engine must not be
-/// handed (empty, too long, or with control or direction characters).
-fn path_call(verbs: &[ActionVerb], path: &str) -> Option<ApprovalRequest> {
+/// handed (empty, too long, or with control or direction characters), or a glob whose links
+/// cannot all be followed ([`glob_link_out`]).
+fn path_call(verbs: &[ActionVerb], path: &str, root: Option<&Path>) -> Option<ApprovalRequest> {
     let path = path.trim();
     // A home path (`~`) or a parent step (`..`) the engine would not place as written.
     let unplaced = path.starts_with('~') || path.split('/').any(|c| c == "..");
@@ -893,9 +879,58 @@ fn path_call(verbs: &[ActionVerb], path: &str) -> Option<ApprovalRequest> {
             "" => ".".to_owned(),
             _ => fixed,
         };
+        // A link under the fixed folder that leads out of the project is what the glob reads
+        // there, as the engine finds when it expands the glob itself.
+        let depth = if path.contains("**") {
+            MAX_GLOB_DEPTH
+        } else {
+            path.split('/').skip_while(|c| !is_glob(c)).count()
+        };
+        if let Some(root) = root {
+            if let Some(out) = glob_link_out(root, &root.join(&fixed), depth).ok()? {
+                return Some(fixed_path_call(verbs, &out.to_string_lossy()));
+            }
+        }
         return Some(fixed_path_call(verbs, &fixed));
     }
     Some(fixed_path_call(verbs, path))
+}
+
+/// How deep a `**` glob's folder is searched for links out of the project.
+const MAX_GLOB_DEPTH: usize = 16;
+/// How many entries a glob's folder is searched before the glob is refused.
+const MAX_GLOB_ENTRIES: usize = 10_000;
+
+/// The first link under `dir`, within `depth` levels, that leads out of `root` (followed
+/// through links that stay inside). `Err` when a link leads nowhere, a folder cannot be read,
+/// or the search passes [`MAX_GLOB_ENTRIES`]: the glob is refused.
+fn glob_link_out(root: &Path, dir: &Path, depth: usize) -> Result<Option<PathBuf>, ()> {
+    let root = root.canonicalize().map_err(|_| ())?;
+    let mut entries = 0usize;
+    let mut todo = vec![(dir.to_path_buf(), depth)];
+    while let Some((dir, depth)) = todo.pop() {
+        let Ok(real) = dir.canonicalize() else {
+            // A fixed folder that does not exist holds no link.
+            continue;
+        };
+        // A link loop inside the project ends at the depth bound.
+        if depth == 0 || !real.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&real).map_err(|_| ())? {
+            entries += 1;
+            if entries > MAX_GLOB_ENTRIES {
+                return Err(());
+            }
+            let path = entry.map_err(|_| ())?.path();
+            let target = path.canonicalize().map_err(|_| ())?;
+            if !target.starts_with(&root) {
+                return Ok(Some(target));
+            }
+            todo.push((target, depth - 1));
+        }
+    }
+    Ok(None)
 }
 
 /// The call the engine classifies for a path with no wildcard.
@@ -1028,9 +1063,6 @@ pub fn run(
             "the call holds a value nobody can see before it runs",
         );
     }
-    if let Some(why) = known_escalation(ask) {
-        return record(JudgeOutcome::Escalated, None, &why);
-    }
     // A place among the running judge turns, held until the turn itself ends.
     let running = attached.running.clone();
     if running.fetch_add(1, Ordering::SeqCst) >= attached.cap {
@@ -1049,6 +1081,10 @@ pub fn run(
         prompt,
     };
     let judge = attached.port.clone();
+    // Set before the turn is cancelled, so a judge turn that starts after the cancel was sent
+    // is told to stop when it registers.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop_seen = stopped.clone();
     let (tx, rx) = mpsc::channel();
     // A thread that could not start drops `tx` (and the place), and the wait below reads that
     // as a failure.
@@ -1057,7 +1093,7 @@ pub fn run(
         .spawn(move || {
             let _place = place;
             // The asking turn may have stopped waiting: nobody reads a late reply.
-            let _ = tx.send(judge.judge(&request));
+            let _ = tx.send(judge.judge(&request, &|| stop_seen.load(Ordering::SeqCst)));
         });
     let until = started + attached.deadline;
     loop {
@@ -1072,6 +1108,7 @@ pub fn run(
             None
         };
         if let Some(why) = gave_up {
+            stopped.store(true, Ordering::SeqCst);
             attached.port.cancel(&key);
             return record(JudgeOutcome::TimedOut, None, why);
         }

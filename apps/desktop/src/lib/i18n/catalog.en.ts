@@ -934,6 +934,7 @@ export const en = {
   "approval.askedBy": "{agent} asked in the {step} step",
   "approval.askedBy.agent": "An agent",
   "approval.askedBy.currentStep": "{agent} asked in the current step",
+  "approval.route.agent_question": "the agent has a question for you",
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
   "approval.route.guard_needs_person": "a safety check needs you",

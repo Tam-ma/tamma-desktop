@@ -49,7 +49,11 @@ impl FakeJudge {
 }
 
 impl ApprovalJudge for FakeJudge {
-    fn judge(&self, request: &JudgeRequest) -> Result<JudgeReply, String> {
+    fn judge(
+        &self,
+        request: &JudgeRequest,
+        _stopped: &dyn Fn() -> bool,
+    ) -> Result<JudgeReply, String> {
         self.seen.lock().unwrap().push(request.clone());
         let held = self.hold.lock().unwrap().take();
         if let Some(held) = held {
@@ -155,8 +159,8 @@ fn a_policy_escalation_never_calls_the_judge() {
     let (judge, _release) = FakeJudge::held(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
-        // The agent's question to the person (101): unclear to the rules, yet the person
-        // answers it, never the model, and it has no routing kind.
+        // The agent's question to the person (101): its own kind, which the person answers,
+        // never the model (supervisor's ruling).
         (
             ApprovalRequest {
                 request_id: "ask-person".into(),
@@ -166,7 +170,7 @@ fn a_policy_escalation_never_calls_the_judge() {
                 suggestions: None,
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             },
-            "unclear",
+            "agent_question",
         ),
         // Turning the sandbox off, on a command that is otherwise unclear.
         (
@@ -203,8 +207,9 @@ fn a_policy_escalation_never_calls_the_judge() {
         assert_eq!(a["routing"]["to"], "person", "{}: {a}", req.request_id);
         assert_eq!(a["routing"]["rule"], rule, "{}: {a}", req.request_id);
         assert_eq!(a["routing"].get("judge"), None, "{}: {a}", req.request_id);
-        // The routing kind (supervisor's ruling on opaque values): a known always-ask action.
-        let kind = (rule == "always_ask").then_some("always_ask");
+        // The routing kind (supervisor's rulings): a known always-ask action, or the agent's
+        // question.
+        let kind = matches!(rule, "always_ask" | "agent_question").then_some(rule);
         assert_eq!(
             a["routing"]["kind"].as_str(),
             kind,
@@ -349,6 +354,12 @@ fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
     assert_eq!(card["routing"]["to"], "person", "{card}");
     assert_eq!(card["routing"]["rule"], "unclear", "{card}");
     assert_eq!(card["routing"]["judge"]["outcome"], "timed_out", "{card}");
+    // The person's answer says why it was asked, without the judge's record: run timing adds
+    // up the judge's delay once, from the ask.
+    let answer = run.audits().pop().unwrap();
+    assert_eq!(answer["decider"], "user", "{answer}");
+    assert_eq!(answer["routing"]["kind"], "unclear", "{answer}");
+    assert_eq!(answer["routing"].get("judge"), None, "{answer}");
 }
 
 /// Anything but a list the engine classes within the dial goes to the person: prose, a bare
@@ -621,15 +632,23 @@ fn a_literal_the_engine_reads_itself_never_reaches_the_judge() {
 const READ_CLI: &str =
     r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["src/cli.js"]}]}]}"#;
 
-/// `shell.run.elevated` (95) is above the dial (75): policy, so the person answers and the
-/// model is never asked. On this head the model's one-line `fs.read` list runs `sudo`.
+/// `sudo`, `doas` and `su` are always-ask wherever they appear: alone, behind a wrapper, in a
+/// script, in a function, after a command the engine could not read (supervisor's ruling). The
+/// person answers, and the model is never asked.
 #[test]
-fn an_elevated_command_is_above_the_dial_and_never_judged() {
-    let mut allowed = Vec::new();
+fn sudo_doas_and_su_are_always_ask_wherever_they_appear() {
+    let mut wrong = Vec::new();
     for (i, command) in [
         "sudo ls src",
         "doas ls src",
+        "su -c 'ls src'",
+        "/usr/bin/sudo ls src",
         "if true; then sudo ls src; fi",
+        "xargs sudo ls",
+        "eval sudo ls",
+        "bash -c 'sudo ls'",
+        "f() { sudo ls; }; f",
+        "frobnicate; sudo true",
     ]
     .into_iter()
     .enumerate()
@@ -639,11 +658,15 @@ fn an_elevated_command_is_above_the_dial_and_never_judged() {
         run.judged_by(judge.clone(), Duration::from_secs(60));
         let req = bash(&format!("sudo-{i}"), command);
         let (_, decision, a) = ask_in(&run, &format!("wf-sudo-{i}"), "implement", true, &req);
-        if decision.is_allow() || judge.calls() != 0 || a["routing"]["rule"] != "above_dial" {
-            allowed.push((command, a["decider"].clone(), a["routing"]["rule"].clone()));
+        if decision.is_allow()
+            || judge.calls() != 0
+            || a["routing"]["rule"] != "always_ask"
+            || a["routing"]["kind"] != "always_ask"
+        {
+            wrong.push((command, a["decider"].clone(), a["routing"].clone()));
         }
     }
-    assert!(allowed.is_empty(), "{allowed:?}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// `$(…)`'s output names the files `cat` reads (`fs.read.outside`, 90). The model cannot know
@@ -691,4 +714,243 @@ fn a_known_always_ask_program_in_a_command_the_engine_cannot_read_goes_to_the_pe
     let req = bash("case-ssh", "case x in x) ssh host ls;; esac");
     let (_, decision, a) = ask_in(&run, "wf-case-ssh", "implement", true, &req);
     assert!(!decision.is_allow(), "{a}");
+}
+
+// ---- Review of #587 (r2): each test below fails on da9129873 with the input shown. ----
+
+/// `ssh host ls` and `sudo ls` are always-ask and above the dial when the engine reads them.
+/// Behind a wrapper it does not peel (`env`, `command`, `exec`, `nohup`, `xargs`, `eval`,
+/// `bash -c`, `setsid`, `flock`, `ionice`, `env -i`, a safe variable) the command is unread, the
+/// segment check classes `env ssh host ls` as unread too, and the model's one-line `fs.read`
+/// list runs it. Standalone, each of them goes to the person.
+#[test]
+fn an_escalating_program_behind_a_wrapper_goes_to_the_person_never_to_the_judge() {
+    let mut allowed = Vec::new();
+    for (i, command) in [
+        "env ssh host ls",
+        "command ssh host ls",
+        "exec ssh host ls",
+        "nohup ssh host ls",
+        "xargs ssh host ls",
+        "eval ssh host ls",
+        "bash -c 'ssh host ls'",
+        "NODE_ENV=x ssh host ls",
+        "echo x | xargs sudo ls",
+        "xargs sudo ls",
+        "setsid sudo ls",
+        "ionice sudo ls",
+        "flock lock sudo ls",
+        "env -i sudo ls",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        run.judged_by(FakeJudge::new(READ_CLI), Duration::from_secs(60));
+        let req = bash(&format!("wrap-{i}"), command);
+        let (_, decision, _) = ask_in(&run, &format!("wf-wrap-{i}"), "implement", true, &req);
+        if decision.is_allow() {
+            allowed.push(command);
+        }
+    }
+    assert!(allowed.is_empty(), "allowed: {allowed:?}");
+}
+
+/// Supervisor's ruling: `unclear` is only for model-judged asks, and a known always-ask action
+/// goes to the person with no judge, recorded as `always_ask`. The agent's question to the
+/// person is recorded as `unclear` with no judge at all, and `ssh host ls` read inside a `case`
+/// is recorded `unclear` (kind and rule) after the engine itself escalated it, with 0 model calls.
+#[test]
+fn unclear_is_recorded_only_for_an_ask_the_model_was_asked() {
+    let mut wrong = Vec::new();
+    // The agent's question to the person.
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let question = ApprovalRequest {
+        request_id: "q".into(),
+        tool_name: "AskUserQuestion".into(),
+        input: json!({"questions": [{"header": "h", "multiSelect": false,
+            "options": [{"description": "d", "label": "l"}]}]}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let (_, _, a) = ask_in(&run, "wf-question", "implement", true, &question);
+    if a["routing"]["rule"] == "unclear" {
+        wrong.push(("agent question", a["routing"].clone()));
+    }
+    assert_eq!(judge.calls(), 0);
+    // A known always-ask command the engine itself found inside a command it could not read.
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash("case-ssh", "case x in x) ssh host ls;; esac");
+    let (_, decision, a) = ask_in(&run, "wf-case-ssh", "implement", true, &req);
+    assert!(!decision.is_allow(), "{a}");
+    assert_eq!(judge.calls(), 0, "{a}");
+    if a["routing"]["rule"] == "unclear" || a["routing"]["kind"] != "always_ask" {
+        wrong.push(("case ssh", a["routing"].clone()));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A wrapper whose program cannot be told (`env -S`'s split string, a flag the router does not
+/// know) is a value nobody can see before it runs: the person answers, unasked.
+#[test]
+fn a_wrapper_whose_program_cannot_be_told_goes_to_the_person_unasked() {
+    let mut wrong = Vec::new();
+    for (i, command) in ["env -S 'ssh host ls'", "timeout --frob 5 ssh host ls"]
+        .into_iter()
+        .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(READ_CLI);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let req = bash(&format!("wrap-unknown-{i}"), command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-wrap-u-{i}"), "implement", true, &req);
+        if decision.is_allow() || judge.calls() != 0 || a["routing"]["kind"].is_null() {
+            wrong.push((command, a["routing"].clone()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One ask path for [`every_ask_records_one_reason_it_asked`].
+struct AskPath {
+    what: &'static str,
+    /// The request, given the run (a project write needs the run's folder).
+    req: fn(&Run) -> ApprovalRequest,
+    stage: &'static str,
+    edits: bool,
+    /// The judge's reply, or none attached.
+    reply: Option<&'static str>,
+    /// The path's kind or ask reason.
+    want: &'static str,
+}
+
+/// The owner's rule: record every approval and why it asked. Every ask records exactly one of
+/// a routing kind (`always_ask`, `unclear`, `unseeable_value`, `agent_question`) or its ask
+/// reason (`above_dial`, `guard_needs_person`, `read_only_step`), never both and never neither
+/// (shepherd's condition, kinds as the supervisor ruled). Walks every ask path.
+#[test]
+fn every_ask_records_one_reason_it_asked() {
+    const KINDS: &[&str] = &["always_ask", "unclear", "unseeable_value", "agent_question"];
+    const REASONS: &[&str] = &["above_dial", "guard_needs_person", "read_only_step"];
+    const ESCALATING: &str =
+        r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["/etc/hosts"]}]}]}"#;
+    let path = |what, req, stage, edits, reply, want| AskPath {
+        what,
+        req,
+        stage,
+        edits,
+        reply,
+        want,
+    };
+    let implement = |what, req, want| path(what, req, "implement", true, Some(ALLOW), want);
+    let paths = [
+        implement(
+            "agent question",
+            |_| ApprovalRequest {
+                request_id: "q".into(),
+                tool_name: "AskUserQuestion".into(),
+                input: json!({"questions": [{"question": "Which?", "options": []}]}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            },
+            "agent_question",
+        ),
+        implement(
+            "always-ask",
+            |_| ApprovalRequest {
+                input: json!({"command": DISQUALIFIED, "dangerouslyDisableSandbox": true}),
+                ..bash("unsandboxed", DISQUALIFIED)
+            },
+            "always_ask",
+        ),
+        implement("sudo", |_| bash("sudo", "sudo ls src"), "always_ask"),
+        implement(
+            "engine escalation",
+            |_| bash("case", "case x in x) ssh host ls;; esac"),
+            "always_ask",
+        ),
+        implement(
+            "above the dial",
+            |_| outside_read("read", Path::new("/etc/hosts")),
+            "above_dial",
+        ),
+        path(
+            "read-only step",
+            |run| write("w", &run.root_path().join("src/cli.js"), "x\n"),
+            "verify",
+            false,
+            Some(ALLOW),
+            "read_only_step",
+        ),
+        path(
+            "another guard",
+            |_| bash("two-guards", r"mkdir -p $TMPDIR/a\b"),
+            "verify",
+            false,
+            Some(ALLOW),
+            "guard_needs_person",
+        ),
+        implement(
+            "judged, allowed",
+            |_| bash("frob-ok", UNKNOWN_PROGRAM),
+            "unclear",
+        ),
+        path(
+            "judged, escalated",
+            |_| bash("frob-esc", UNKNOWN_PROGRAM),
+            "implement",
+            true,
+            Some(ESCALATING),
+            "unclear",
+        ),
+        path(
+            "judged, unreadable",
+            |_| bash("frob-bad", UNKNOWN_PROGRAM),
+            "implement",
+            true,
+            Some("no"),
+            "unclear",
+        ),
+        path(
+            "no judge",
+            |_| bash("frob-none", UNKNOWN_PROGRAM),
+            "implement",
+            true,
+            None,
+            "unclear",
+        ),
+        implement(
+            "unseeable",
+            |_| bash("unseen", "bash -c \"$X\""),
+            "unseeable_value",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        let run = Run::new();
+        if let Some(reply) = p.reply {
+            run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
+        }
+        let (_, _, a) = ask_in(
+            &run,
+            &format!("wf-every-{i}"),
+            p.stage,
+            p.edits,
+            &(p.req)(&run),
+        );
+        let kind = a["routing"]["kind"].as_str();
+        let rule = a["routing"]["rule"].as_str().unwrap_or_default();
+        let one = kind.is_some_and(|k| KINDS.contains(&k)) != REASONS.contains(&rule);
+        let named = kind == Some(p.want) || (kind.is_none() && rule == p.want);
+        if !one || !named {
+            wrong.push((p.what, a["routing"].clone()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

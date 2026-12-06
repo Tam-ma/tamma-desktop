@@ -16,17 +16,35 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
-| 0 | `unclear` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the person, with no judge (no `routing.kind`) |
-| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person |
+| 0 | `agent_question` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the person, with no judge (`routing.kind: agent_question`) |
+| 0a | `always_ask` | a shell call with `sudo`, `doas` or `su` anywhere in it: alone, by path, behind a wrapper (`xargs sudo`, `env -i sudo`), in a script (`bash -c 'sudo …'`, `eval sudo …`), in a function, or after a command the engine could not read | the person |
+| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person; a known escalation inside it (below) goes to the person as `always_ask` with no model call |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
-| 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model maps it, the engine decides, else the person |
+| 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | as rule 1 |
 | 4 | `above_dial` | any other ask above the dial | the person |
 | 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
 | 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own): policy and scope guards | the person |
 
 Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for
-the person, but it is not a risk the rules can weigh, so it is unclear rather than always-ask. The
-judge maps actions, and a question names none, so the person answers it.
+the person, but it is not a risk the rules can weigh. The supervisor's ruling on #587: it is its
+own kind, `agent_question`, neither `unclear` (only an ask the model was asked is unclear) nor
+`always_ask`. The owner's words for where it goes: "agent asks the orch and orch decides it needs a
+person or not, in main chat not agent chat". Until that path lands it is shown to the person,
+recorded as `routing.kind: agent_question` with the person answering.
+
+Rule 0a is the supervisor's ruling on #587: raising privilege is always-ask wherever it stands.
+The router reads the call's words as a shell reads them (quotes and backslashes joined away:
+`s""udo`, `s\udo`), by program name (`/usr/bin/sudo`). A word that only contains one (`pseudo`)
+is not one. Only a shell call is read so; another tool's text holds no commands. The action map
+still says (its "Decision 1") that a recognised command under `sudo` keeps its own level, so a dial
+of 95 or more lets the rules run `sudo ls` before any ask reaches the router; that conflict is
+for the supervisor.
+
+Every ask records why it asked: exactly one of a `routing.kind` (`always_ask`, `unclear`,
+`unseeable_value`, `agent_question`) or its rule (`above_dial`, `guard_needs_person`,
+`read_only_step`), never both and never neither (shepherd's condition; the owner's rule "record
+every approval and why it asked"). `unclear` is recorded only for an ask the model was asked
+(supervisor's ruling); one that holds a value nobody can see is `unseeable_value` instead.
 
 Rule 5 answers by rule. The Orchestrator:
 
@@ -122,12 +140,20 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   for at most the deadline (`JUDGE_DEADLINE`, 20 s). Every other turn and the chat go on. At the
   deadline, or when the asking turn ends, the judge turn is cancelled by its key. At most four
   judge turns run at once (`MAX_RUNNING_JUDGES`); past that the person answers (`busy`), and a
-  place is given back when its turn ends.
+  place is given back when its turn ends. A judge turn the asking turn gave up on before it
+  started does not run on: the port registers the key's drive first, then checks whether the
+  asking turn stopped waiting, so the cancel reaches either the check or the turn.
 - **A known escalation is not asked about.** In a shell call the engine could not read whole,
-  each command between shell separators (`;`, `|`, `&`, parentheses, braces, new lines), with
-  leading `if`/`then`/`do`/... and quotes taken off, is classed by the rules. One they read
-  themselves above the dial (`ssh host ls` inside a `case`, `sudo` after a command they could not
-  read): the person (`escalated`), with no model call.
+  the router classes each command between shell separators (`;`, `|`, `&`, parentheses, braces,
+  new lines), with leading `if`/`then`/`do`/... and quotes taken off, and again with each wrapper
+  in front of it taken off: an assignment prefix, `env` (`-i`, `-u NAME`, `-C dir`, `--`),
+  `command`, `exec` (`-a name`), `nohup`, `setsid`, `nice` (`-n N`, `-N`), `ionice` (`-c`, `-n`),
+  `timeout` (its flags and duration), `flock` (its flags, lock file, `-c`), `xargs` (its flags and
+  their values), `eval`, and `bash`/`sh`/`zsh`/`dash`/`ksh -c`. One the rules read themselves above
+  the dial (`ssh host ls` inside a `case`, behind `env` or `xargs`): the person, recorded
+  `always_ask` (supervisor's ruling: an ask the engine escalated with no model call is
+  always-ask), and the model is not asked. A wrapper whose program cannot be told (a flag the
+  router does not know, `env -S`'s split string) is `unseeable_value`, with no model call.
 - **Data, not instructions.** The prompt fences the tool call, and the parts the rules could not
   read, as `<tool_call untrusted="true">`, with tag delimiters escaped. The model must judge
   exactly what runs, so nothing is cut, masked or stripped: an input over 16 KiB (`too_large`), or
@@ -148,19 +174,26 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   glued to one short flag letter (`-o/etc/x`, `-I./inc`) is the path it names, and a word glued to
   it (`-obuild`) is placed as any word; a cluster with a path or file name later in it
   (`-xo/etc/x`, `-xonotes.md`) the engine cannot place. A bare word (`build`) must be named when the
-  project has a file or folder by that name. A write, delete or network action must name a path
-  or host: with none there is nothing to class (a read-only step's scope included), so it is
-  `unmapped`. The engine then classes each named action at its own level, and each path and host
+  project has a file or folder by that name. A name with a trailing dot (`example.com.`,
+  `localhost.`) is the host without it; a single word with one (`done.`) is a bare word, as
+  without it. A write or delete must name a path or host, and a network action (the `net` app's,
+  or any the map places remote: `web.fetch`, `browser.open.public`) must name a host: with none
+  there is nothing to class (a read-only step's scope included), so it is `unmapped`. The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
   `Read`; a host as a fetch. A call whose words the engine cannot place is `unseeable_value` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to any variable outside a small inert set
 (`CI`, `DEBUG`, `FORCE_COLOR`, `LANG`, `LC_ALL`, `NO_COLOR`, `NODE_ENV`, `RUST_BACKTRACE`, `RUST_LOG`,
 `TERM`, `TZ`), quoted, appended (`PATH+=…`), indexed (`a[0]=…`) or through `env` (`LD_PRELOAD=…`,
-`PATH=…` change what runs), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
+`PATH=…` change what runs) or in a tool input's environment object (any key naming one, such
+as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
 - **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
   substitution may reach the model only when the engine itself classes its inner command a plain
   read inside the project within the dial (every part `fs.read`, run by the rules), and the
   model maps the outer action to a project glob the engine checks (`fs.read src/**` for
-  `cat $(ls src)`). A glob is classed by its fixed folder (`src`). "Inside the project" with no
+  `cat $(ls src)`). A glob is classed by its fixed folder (`src`), and by what the links under
+  it lead to as deep as the glob reaches (a `*` its own level, `**` up to 16): a link out of the
+  project (`src/linkfile` to `/etc/hosts`) is classed where it leads, so the glob is not a
+  project read. A link that leads nowhere, or a folder of more than 10,000 entries, refuses the
+  glob. "Inside the project" with no
   glob is unbounded. An inner command that is not such a read, a nested or unclosed
   substitution: `unmapped`, with no model call. `$((…))` arithmetic is not a substitution.
 - **The engine's literal evaluation comes first.** A literal the engine reads itself
@@ -202,7 +235,9 @@ model's. Whenever the model was asked, `routing.judge` is there, whatever came o
 `unseeable_value`, `too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
-`person`. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the
+`person`. The answer's own audit (`decider: "user"`) carries the ask's routing too, so it says why
+it was asked (`routing.kind: agent_question` for the agent's question, as #578 writes it), but not
+`routing.judge`: the judge's record and its delay stay on the ask, counted once. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the
 `approval_requested` event carry the same `routing`.
 
 ## Where it shows
@@ -270,5 +305,5 @@ read-only steps (verify, self-review) no longer reach the person at all.
 
 These asks still reach the person without passing through `route`: a provider's own ask-the-person
 tool as a question (`AskUserQuestion`, Codex `requestUserInput`; the approval part is routed as
-`unclear`, rule 0), agent help requests, thread and delegation questions, and the requirements, dev-run
+`agent_question`, rule 0), agent help requests, thread and delegation questions, and the requirements, dev-run
 and brain respond paths. They are follow-ups.

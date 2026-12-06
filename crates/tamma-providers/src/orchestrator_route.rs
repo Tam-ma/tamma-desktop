@@ -19,18 +19,32 @@
 //!   sandbox off (`shell.run.unsandboxed`, level 101), a known always-human action (level
 //!   101), an always-ask rule, or a part whose own action is above the dial.
 //!   [`crate::orchestrator_judge`] runs the judge.
-//! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//!   A shell call the engine could not read whole is first read command by command, with the
+//!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine
+//!   reads above the dial itself (`ssh host ls` inside a `case`, behind `env`) is a known
+//!   escalation, and goes to the person as always-ask, with no model call.
+//! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]), and so
+//!   does any shell call with `sudo`, `doas` or `su` in it, wherever it stands (supervisor's
+//!   ruling).
 //! - The agent's question to the person (`agent.ask.person`: Claude's AskUserQuestion) is not
-//!   a risk the rules can weigh; it goes to the person as unclear ([`RouteRule::Unclear`]), with
-//!   no judge, though its level is 101 (tabby 104).
+//!   a risk the rules can weigh; it is its own kind ([`RouteRule::AgentQuestion`]), neither
+//!   unclear nor always-ask, and the person answers it with no judge (supervisor's ruling). The
+//!   Orchestrator is to take it first, in the main chat; until then the person is shown it.
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
 //!   a revision or folder the run does not own) is a policy or scope guard: the person
 //!   answers, and the model is not asked ([`RouteRule::GuardNeedsPerson`]).
 //!
+//! Every ask records why it asked: a routing kind (`always_ask`, `unclear`, `unseeable_value`,
+//! `agent_question`) or its rule (`above_dial`, `guard_needs_person`, `read_only_step`).
+//!
 //! Every case but the unclear one is settled here, by the rules, with no model call.
 //! Remembered decisions are not consulted yet. When they are, they come after the guard
 //! rules, so a remembered decision never answers an always-ask action or an unclear ask.
+mod shell;
+
+pub(crate) use shell::{segments, Segment};
+
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
@@ -78,11 +92,11 @@ impl<'a> Ask<'a> {
     }
 }
 
-/// The agent asking the person a question ([`route`] calls it unclear).
+/// The agent asking the person a question ([`RouteRule::AgentQuestion`]).
 pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
-/// Pure and synchronous: a clear ask is decided here, with no model call.
+/// Synchronous: a clear ask is decided here by the rules, with no model call.
 pub fn route(ask: &Ask<'_>) -> Routing {
     let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
@@ -92,17 +106,31 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
         judge: None,
-        // Unclear is the kind the judge maps; the agent's question to the person is not one.
-        kind: match (rule, to) {
-            (RouteRule::AlwaysAsk, _) => Some(RouteKind::AlwaysAsk),
-            (RouteRule::Unclear, RouteTo::Judge) => Some(RouteKind::Unclear),
-            _ => None,
+        // The kinds the router tells apart by what an ask is; the other rules are the reason.
+        kind: match rule {
+            RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
+            RouteRule::Unclear => Some(RouteKind::Unclear),
+            RouteRule::AgentQuestion => Some(RouteKind::AgentQuestion),
+            RouteRule::AboveDial | RouteRule::GuardNeedsPerson | RouteRule::ReadOnlyStep => None,
         },
     };
     // The agent's question to the person: the person answers it, and the model is not asked.
     if ask.rules.action_id == ASK_PERSON_ACTION {
-        return routing(RouteTo::Person, RouteRule::Unclear, None);
+        return routing(RouteTo::Person, RouteRule::AgentQuestion, None);
     }
+    // Raising privilege is always-ask wherever it stands.
+    if is_shell(ask.req) && shell::elevates(ask.req) {
+        return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
+    }
+    // Unclear to the rules: the model maps it, unless the engine reads a command in it above
+    // the dial itself.
+    let unclear = || {
+        if known_escalation(ask) {
+            routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
+        } else {
+            routing(RouteTo::Judge, RouteRule::Unclear, None)
+        }
+    };
     // A tool the harness does not have, a command the engine could not take apart, or a
     // program the command map does not know, whose other parts are all within the dial: the
     // rules cannot read it either way.
@@ -112,7 +140,7 @@ pub fn route(ask: &Ask<'_>) -> Routing {
             && read_parts_within_dial(ask))
         || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
-        return routing(RouteTo::Judge, RouteRule::Unclear, None);
+        return unclear();
     }
     let always_ask = ask.level >= ALWAYS_HUMAN
         || matches!(guard, ReasonCode::AlwaysHuman | ReasonCode::ActionMissing);
@@ -123,7 +151,7 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         // Above the dial only because of parts the rules could not read. Out of scope too, a
         // guard of its own holds it, and the person answers.
         if guard == ReasonCode::ExceedsDial && only_unread_parts_reach(ask) {
-            return routing(RouteTo::Judge, RouteRule::Unclear, None);
+            return unclear();
         }
         return routing(RouteTo::Person, RouteRule::AboveDial, None);
     }
@@ -189,4 +217,39 @@ fn read_parts_within_dial(ask: &Ask<'_>) -> bool {
 fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
     let mut parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
     parts.any(|p| unread(p) && p.level >= ask.level) && read_parts_within_dial(ask)
+}
+
+/// Whether a shell call the engine could not read whole has a command in it, between its
+/// separators and with its wrappers off, that the engine reads above the dial itself (`ssh
+/// host ls` inside a `case` or behind `env`). The person answers, and the model is not asked.
+fn known_escalation(ask: &Ask<'_>) -> bool {
+    if !is_shell(ask.req) {
+        return false;
+    }
+    let commands = segments(ask.req).into_iter().flat_map(|seg| match seg {
+        Segment::Runs(commands) => commands,
+        Segment::Hidden => Vec::new(),
+    });
+    commands
+        .collect::<std::collections::BTreeSet<_>>()
+        .iter()
+        .any(|command| {
+            let call = ApprovalRequest {
+                request_id: "route-segment".into(),
+                tool_name: "Bash".into(),
+                input: serde_json::json!({ "command": command }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            };
+            let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
+            let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
+            // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`).
+            // (The engine gives `unknown` and `shell.opaque` a part, so they are never here.)
+            if parts.peek().is_none() {
+                audit.level > ask.rules.dial
+            } else {
+                parts.any(|p| !unread(p) && p.level > ask.rules.dial)
+            }
+        })
 }

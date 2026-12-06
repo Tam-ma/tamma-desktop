@@ -979,6 +979,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.askedBy": "طلب {agent} ذلك في خطوة {step}",
   "approval.askedBy.agent": "وكيل",
   "approval.askedBy.currentStep": "طلب {agent} ذلك في الخطوة الحالية",
+  "approval.route.agent_question": "لدى الوكيل سؤال لك",
   "approval.route.above_dial": "أعلى من مستوى الاستقلالية لديك، لذا يسألك Tamma",
   "approval.route.always_ask": "هذا الإجراء يسألك دائمًا",
   "approval.route.guard_needs_person": "فحص أمان يحتاج إليك",

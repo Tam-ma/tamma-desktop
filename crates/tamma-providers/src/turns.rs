@@ -2377,6 +2377,13 @@ impl ActiveTurnRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .remove(workflow);
     }
+    /// Whether a drive for `workflow` is begun and not yet ended.
+    pub fn is_driving(&self, workflow: &str) -> bool {
+        self.drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(workflow)
+    }
     pub fn cancel_workflow(&self, workflow: &str) {
         if let Some(control) = self
             .drives
@@ -2520,19 +2527,20 @@ impl ActiveTurnRegistry {
                 ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
                 ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
             };
-            let (action_id, action_label, level, parts) = meta
-                .map(|m| (m.action_id, m.action_label, m.level, m.parts))
+            let (action_id, action_label, level, parts, routing) = meta
+                .map(|m| (m.action_id, m.action_label, m.level, m.parts, m.routing))
                 .unwrap_or_else(|| {
                     (
                         "tool:unknown".to_owned(),
                         "Run tool".to_owned(),
                         ALWAYS_HUMAN,
                         Vec::new(),
+                        None,
                     )
                 });
             // The request's shape, so an answered row groups with the request it answers.
             let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
-            let audit = AuditEvent::human_resolution(
+            let mut audit = AuditEvent::human_resolution(
                 turn.project_id.as_deref().unwrap_or(""),
                 &turn.workflow_id,
                 DecisionKind::ToolApproval,
@@ -2544,6 +2552,9 @@ impl ActiveTurnRegistry {
                 choice_id,
             )
             .with_shape(shape);
+            // The answer to an agent's ask records why it was asked (its routing kind or rule).
+            // The judge's record stays on the ask alone, so its delay is counted once.
+            audit.routing = routing.map(|r| Routing { judge: None, ..r });
             turn.emit_decision_audit(&audit, Some(request_id), None);
         }
         let mut resolved = json!({
