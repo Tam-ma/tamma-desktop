@@ -410,6 +410,18 @@ impl HubAgent {
     }
 }
 
+/// A workflow step's turn. Its prompt carries every input the step needs (the request, the
+/// person's answers, the approved requirements and the accepted documents), so it starts a
+/// fresh session: resuming the run's session piled every earlier step's prompt into one
+/// context until the agent compacted it and lost the inputs it was just given.
+fn step_turn_spec(fields: Value) -> tamma_providers::hub::TurnSpec {
+    let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(fields)
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
+    spec.fresh_session = true;
+    spec
+}
+
 /// Report shutdown consistently so stage drivers can park an interrupted turn.
 fn run_provider_turn(
     hub: &tamma_providers::ProviderHub,
@@ -485,7 +497,7 @@ impl Agent for HubAgent {
                 "Cannot select an independent reviewer because the author account is unknown.",
             ));
         }
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": req.workflow_id,
             "input": req.render_prompt(),
             "project_id": req.project_id,
@@ -498,9 +510,7 @@ impl Agent for HubAgent {
             "max_output_tokens": 8192,
             // A workflow step is long work: avoid an account that is nearly used up.
             "long_task": true,
-        }))
-        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
-        .expect("a turn spec built from typed fields deserializes");
+        }));
         spec.stage_id = req.stage_id.clone().or_else(|| {
             req.sub_thread_id
                 .strip_prefix(&format!("{}:", req.workflow_id))
@@ -576,7 +586,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         &self,
         turn: &crate::requirements::stages::RequirementsTurn,
     ) -> Result<String, PortError> {
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": turn.workflow_id,
             "input": turn.prompt,
             "project_id": turn.project_id,
@@ -585,9 +595,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "phase": turn.action,
             "task": format!("requirements: {}", turn.action),
             "max_output_tokens": 4096,
-        }))
-        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
-        .expect("a turn spec built from typed fields deserializes");
+        }));
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
         spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
         spec.cwd = turn.cwd.clone();
@@ -628,7 +636,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         &self,
         turn: &crate::devruns::stages::DevTurn,
     ) -> Result<crate::devruns::stages::DevReply, PortError> {
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": turn.workflow_id,
             "input": turn.prompt,
             "project_id": turn.project_id,
@@ -637,9 +645,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "task": format!("{}: {}", turn.kind.as_str(), turn.stage),
             "max_output_tokens": 8192,
             "long_task": true,
-        }))
-        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
-        .expect("a turn spec built from typed fields deserializes");
+        }));
         spec.stage_id.clone_from(&turn.work_stage);
         spec.place.step_id = step_of(&turn.op_id, &turn.stage);
         spec.place.step_role = Some(turn.role.clone()).filter(|r| !r.is_empty());
@@ -1069,13 +1075,11 @@ pub trait Implementer: Send + Sync + Debug {
 impl Implementer for HubAgent {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         let instruction = req.instruction();
-        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        let mut spec = step_turn_spec(json!({
             "workflow_id": req.workflow_id, "project_id": req.project_id,
             "role": "implementer", "phase": req.phase, "task": instruction,
             "input": req.render_prompt(), "long_task": true,
-        }))
-        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
-        .expect("a turn spec built from typed fields deserializes");
+        }));
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let stage = req.stage_id.as_deref().unwrap_or("implement");
@@ -1090,6 +1094,8 @@ impl Implementer for HubAgent {
             Some(report) => report,
             None => {
                 spec.input = r#"Return ONLY the JSON report for your preceding edits: {"changed_files":["relative/path"],"summary":"short description"}. Do not edit files."#.into();
+                // The report is about the edits just made: it resumes their session.
+                spec.fresh_session = false;
                 spec.required_session = result["selected"]["instance_id"]
                     .as_str()
                     .zip(result["native_thread_id"].as_str())

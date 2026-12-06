@@ -360,6 +360,7 @@ Return a JSON object with:
             },
             start_at: None,
             ephemeral: true,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),

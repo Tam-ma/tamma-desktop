@@ -673,8 +673,9 @@ fn invisible(c: char) -> bool {
         )
 }
 
-/// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
-/// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
+/// What a web fetch reached: its scheme, host and path, the path shown as a command line shows
+/// it ([`url_path`]). No credentials, query or fragment. `None` when the URL doesn't parse or
+/// has no host.
 pub fn url_target(raw: &str) -> Option<(String, String, String)> {
     // Blanks around the URL are dropped; a control or BiDi character inside it isn't read past.
     let raw = raw.trim_matches(|c: char| c.is_ascii_whitespace());
@@ -687,8 +688,17 @@ pub fn url_target(raw: &str) -> Option<(String, String, String)> {
         .host_str()
         .filter(|h| !h.is_empty())?
         .to_ascii_lowercase();
-    let path = clip(&crate::redact::redact(url.path()), MAX_NAME_CHARS);
-    Some((url.scheme().to_owned(), host, path))
+    Some((url.scheme().to_owned(), host, url_path(&url).to_owned()))
+}
+
+/// A URL's path as stored: `/` when it has none, else `/<arg>`. A path can be a secret (a
+/// webhook's, a signed link's, a token in a REST path), and no redaction pattern knows them all.
+fn url_path(url: &url::Url) -> &'static str {
+    if matches!(url.path(), "" | "/") {
+        "/"
+    } else {
+        "/<arg>"
+    }
 }
 
 /// Whether a word runs a command, reads one's output or expands a parameter when the shell
@@ -707,9 +717,8 @@ fn plain(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./@:+~^".contains(c))
 }
 
-/// A URL in a command line: its scheme and host (and port), its path as `/<arg>` (a path can be
-/// a secret: a webhook's, a signed link's). No credentials, query or fragment. `None` when it
-/// doesn't parse as a URL with a host.
+/// A URL in a command line: its scheme and host (and port), its path as [`url_path`]. No
+/// credentials, query or fragment. `None` when it doesn't parse as a URL with a host.
 fn url_host(raw: &str) -> Option<String> {
     if raw.chars().any(invisible) {
         return None;
@@ -717,12 +726,7 @@ fn url_host(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw.trim()).ok()?;
     let host = url.host_str().filter(|h| !h.is_empty())?;
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let path = if matches!(url.path(), "" | "/") {
-        "/"
-    } else {
-        "/<arg>"
-    };
-    Some(format!("{}://{host}{port}{path}", url.scheme()))
+    Some(format!("{}://{host}{port}{}", url.scheme(), url_path(&url)))
 }
 
 /// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login
@@ -2500,7 +2504,7 @@ mod tests {
         let cred = ["us", "er:p", "w"].concat();
         assert_eq!(
             url_target(&format!("https://{cred}@Example.com:8443/a/b?token=x#f")),
-            Some(("https".into(), "example.com".into(), "/a/b".into()))
+            Some(("https".into(), "example.com".into(), "/<arg>".into()))
         );
         assert_eq!(
             url_host(&format!("https://{cred}@Example.com:8443/a/b?token=x#f")).as_deref(),
@@ -2545,10 +2549,21 @@ mod tests {
             url_target(&format!("https://{}/ss@evil.example/x", cred)),
             None
         );
-        // A secret in the path is redacted like any other string.
+        // A path is never kept, whether or not a redaction pattern knows its secret: a webhook's
+        // or a signed link's path has none.
         let token = ["gh", "p_", &"Ab3".repeat(12)].concat();
-        let (_, _, path) = url_target(&format!("https://api.example/v1/{token}/x")).unwrap();
-        assert!(!path.contains(&token), "{path}");
+        let hook = ["T0", "1/B0", "2/", &"x9".repeat(12)].concat();
+        for (i, path) in [format!("/v1/{token}/x"), format!("/services/{hook}")]
+            .iter()
+            .enumerate()
+        {
+            let url = format!("https://api.example{path}");
+            let shown = url_target(&url).map(|(_, _, p)| p);
+            assert_eq!(shown.as_deref(), Some("/<arg>"), "path #{i}");
+        }
+        for bare in ["https://api.example", "https://api.example/"] {
+            assert_eq!(url_target(bare).map(|(_, _, p)| p).as_deref(), Some("/"));
+        }
     }
 
     #[test]
