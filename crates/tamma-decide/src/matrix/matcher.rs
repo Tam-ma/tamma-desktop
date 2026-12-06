@@ -12351,12 +12351,19 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
             }
-            FormGuard::RequiresLinkedWorktree => self
-                .eff_ctx
-                .run_root
-                .as_deref()
-                .and_then(|root| resolve_git_repo_for_dir(root, self.eff_ctx))
-                .is_some_and(|repo| repo.git_dir != repo.common_dir),
+            FormGuard::RequiresLinkedWorktree => {
+                let Some(root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                // The person's own checkout may itself be a linked worktree (tools that keep
+                // one per task): the run's folder must not be the project's.
+                let own = self.eff_ctx.project_root.as_deref().is_some_and(|p| {
+                    canonicalize_if_exists(p.to_path_buf())
+                        == canonicalize_if_exists(root.to_path_buf())
+                });
+                !own && resolve_git_repo_for_dir(root, self.eff_ctx)
+                    .is_some_and(|repo| repo.git_dir != repo.common_dir)
+            }
         }
     }
 

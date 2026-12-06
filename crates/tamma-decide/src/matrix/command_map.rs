@@ -136,11 +136,9 @@ pub enum ArgKind {
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
     BranchName,
-    /// What `git checkout`/`git switch` moves `HEAD` to: `-` (where it was before), or a branch
-    /// name or commit id ([`ArgKind::BranchName`], with no part that starts with `.`, so never
-    /// `.`). The host check
-    /// also refuses a name that is a file or folder where the command runs: `git checkout`
-    /// would restore it instead.
+    /// What `git switch` or `git checkout --detach` moves `HEAD` to: `-` (where it was before),
+    /// or a branch name or commit id ([`ArgKind::BranchName`], with no part that starts with
+    /// `.`, so never `.`). Judged by spelling alone: neither command reads the word as a path.
     CheckoutTarget,
     /// Configured git remote with safe effective URL (after repo/global/system/env `insteadOf`)
     /// and no shadowing local file/dir in cwd.

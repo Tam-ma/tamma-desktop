@@ -6205,7 +6205,12 @@ impl Workflows {
                 .run_allow_fail()
                 .map_err(git_err)?
                 .text();
-            if head.trim() != branch {
+            if head.is_empty() {
+                return Err(WorkflowError::conflict(
+                    "implementation worktree is on a detached HEAD, not the run's branch",
+                ));
+            }
+            if head != branch {
                 return Err(WorkflowError::conflict(
                     "implementation worktree switched branches",
                 ));

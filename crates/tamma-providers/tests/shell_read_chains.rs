@@ -637,6 +637,33 @@ fn a_move_in_the_persons_own_checkout_asks() {
         let (action, asks) = run.decide(&edits, &req);
         assert_eq!((action.as_str(), asks), ("git.switch.ref", false), "{line}");
     }
+    // The person's checkout may itself be a linked worktree (tools that keep one per task).
+    // Run there, with it as the project, every move still asks.
+    let own_dir = tempfile::tempdir().unwrap();
+    let own = tamma_core::paths::canonicalize(own_dir.path())
+        .unwrap()
+        .join("own");
+    git(
+        &run.project,
+        &["worktree", "add", "-q", "-b", "own", own.to_str().unwrap()],
+    );
+    let own = tamma_core::paths::canonicalize(&own).unwrap();
+    let in_own = ReadPolicy {
+        project_root: Some(own.clone()),
+        ..edits.clone()
+    };
+    for line in [
+        "git switch main",
+        "git switch -",
+        "git checkout -",
+        "git checkout --detach {FIRST}",
+        "git switch --detach {FIRST}",
+    ] {
+        let line = run.fill(line);
+        let d = in_own.classify_decision("", "", Some(&own), &bash(&line));
+        let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
+        assert!(asks, "{line}: {}", d.action.primary.action_id);
+    }
 }
 
 /// A check command nobody confirmed still asks.

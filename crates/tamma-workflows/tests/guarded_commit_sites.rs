@@ -298,6 +298,12 @@ fn brain_commit_refuses_a_worktree_moved_off_the_runs_branch() {
     let run = common::status(&wf, &row.workflow_id);
     assert!(run["outputs"]["implement"]["head"].is_null(), "{run}");
 
+    // A detached HEAD is named as such.
+    common::git(wt, &["checkout", "-q", "--detach", "other"]);
+    let err = wf.cloud_commit(&row, "turn-1").unwrap_err();
+    assert!(format!("{err}").contains("detached HEAD"), "{err}");
+    assert_eq!(common::git(&repo, &["rev-parse", "other"]), other);
+
     // Back on the run's branch, the commit goes ahead.
     let branch = rec.branch.clone().unwrap();
     common::git(
