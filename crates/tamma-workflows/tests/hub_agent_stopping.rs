@@ -239,3 +239,31 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
     assert_eq!(r.factory.account("a").counters().turns, 0);
     assert_eq!(r.factory.account("b").counters().turns, 0);
 }
+
+/// A review turn reports whether its reviewer ran on a model Tamma suggests, read from the
+/// hub's turn result, so the review's title and run history can say so.
+#[test]
+fn a_review_turn_says_whether_its_model_is_one_tamma_suggests() {
+    let r = rig();
+    let mut req = request();
+    req.sub_thread_id = "wf-1:plan:review:1".into();
+    req.role = "reviewer".into();
+    req.document_type = K::Review;
+    req.review_authors.push("a".into());
+    req.review_author_models.push("m".into());
+    let output = r.agent.run(&req).unwrap();
+    assert_eq!(output.provider_instance_id.as_deref(), Some("b"));
+    assert_eq!(output.reviewer_model_listed, Some(false), "{output:?}");
+
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"},
+            "entries": [{"instance_id": "b", "model": "gpt-6.2-sol"}],
+        }})))
+        .unwrap();
+    req.workflow_id = "wf-2".into();
+    req.sub_thread_id = "wf-2:plan:review:1".into();
+    let output = r.agent.run(&req).unwrap();
+    assert_eq!(output.model.as_deref(), Some("gpt-6.2-sol"), "{output:?}");
+    assert_eq!(output.reviewer_model_listed, Some(true), "{output:?}");
+}
