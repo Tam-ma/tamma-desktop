@@ -708,10 +708,9 @@
             {#if lintOffered}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span class="text-xs text-fg">{i18n.t(lintOnly ? "decision.testCommandLintOnlyAsk" : "decision.testCommandLintAsk")}</span>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field w-full font-mono text-xs"
-                  spellcheck="false"
                   autocomplete="off"
                   value={lintValue}
                   oninput={(e) => (lintCommand = e.currentTarget.value)}
