@@ -567,6 +567,14 @@ const STEP_ARGS: &str = r#"{"prompt": "A settings screen with two panes", "count
 
 /// The design step's turn asks Juice for a create; then the step's answer is read.
 fn design_step(budget: Option<f64>, spent_before: u64) -> (Fx, Value, Value) {
+    design_step_asking(
+        budget,
+        spent_before,
+        serde_json::from_str(STEP_ARGS).unwrap(),
+    )
+}
+
+fn design_step_asking(budget: Option<f64>, spent_before: u64, args: Value) -> (Fx, Value, Value) {
     let (h, repo) = Harness::new().with_git();
     ui_project(&repo);
     let f = fx_on(h);
@@ -580,13 +588,8 @@ fn design_step(budget: Option<f64>, spent_before: u64) -> (Fx, Value, Value) {
     f.h.agent.push_body(K::UxSpec, design_brief());
     let (caller, access) = designer(Some(&workflow_id));
     let out =
-        f.wf.design_tool_call(
-            &caller,
-            &access,
-            CREATE,
-            serde_json::from_str(STEP_ARGS).unwrap(),
-        )
-        .unwrap();
+        f.wf.design_tool_call(&caller, &access, CREATE, args)
+            .unwrap();
     let after = respond(&f.wf, &approval, "accept", json!({}));
     let run = status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
     (f, out, run)
@@ -612,15 +615,28 @@ fn with_no_budget_the_design_step_asks_and_points_at_the_budget_setting() {
     let budget = &task["subject"]["evidence"]["designBudget"];
     assert_eq!(budget["state"], "none", "{task}");
     assert_eq!(budget["settings"], "agents/design-budget");
-    // The card names the create it would allow: its ask, how many designs, and the prompt.
+    // The card names the create it would allow: its ask, how many designs, and the prompt,
+    // which stays out of Tamma's question (the designer wrote it).
     assert_eq!(budget["decision_id"], out["decision_id"], "{task}");
-    assert!(
-        task["summary"]
-            .as_str()
-            .unwrap()
-            .contains("The designer asked for 2 designs: \"A settings screen with two panes\"."),
+    assert_eq!(
+        (
+            &budget["prompt"],
+            &budget["prompt_cut"],
+            &budget["designs_asked"]
+        ),
+        (
+            &json!("A settings screen with two panes"),
+            &json!(false),
+            &json!(2)
+        ),
         "{task}"
     );
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("The designer asked for 2 designs;"),
+        "{summary}"
+    );
+    assert!(!summary.contains("two panes"), "{summary}");
     assert!(run["accepted"]["ux_design"].is_null());
     // The card's first choice is Allow for this one design.
     let card =
@@ -737,6 +753,26 @@ fn allow_on_the_card_runs_exactly_that_create_once() {
     f.wf.workflow_resume(json!({"workflow_id": workflow_id}), "local:test")
         .ok();
     assert_eq!(f.fake.count("create_generation"), 1);
+}
+
+#[test]
+fn a_long_prompt_is_cut_on_the_card_and_says_so() {
+    let prompt = format!("A dashboard. {}", "Make it calm. ".repeat(30));
+    let (f, out, run) = design_step_asking(None, 0, json!({"prompt": prompt, "count": 1}));
+    held(&out);
+    let task = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    let budget = &task["subject"]["evidence"]["designBudget"];
+    let shown = budget["prompt"].as_str().unwrap();
+    assert_eq!(
+        (shown.len(), &budget["prompt_cut"]),
+        (300, &json!(true)),
+        "{task}"
+    );
+    assert!(prompt.starts_with(shown));
+    assert!(task["summary"]
+        .as_str()
+        .unwrap()
+        .contains("asked for 1 design;"));
 }
 
 #[test]

@@ -1881,6 +1881,8 @@ export const ar: Record<MessageKey, string> = {
   "designBudget.card.usedUp": "نفدت ميزانية Juice لهذا الشهر. ارفعها في الإعدادات حتى لا يُطلب منك ذلك كل مرة.",
   "designBudget.card.link": "فتح ميزانية Juice",
   "designBudget.card.allow": "السماح بهذا التصميم",
+  "designBudget.card.prompt": "ما طلبه المصمم من Juice، بكلماته هو:",
+  "designBudget.card.promptCut": "(مختصر)",
   "designBudget.price": "يكلّف التصميم الواحد نحو {price}.",
   "netHosts.page.label": "المواقع والأسرار",
   "netHosts.page.summary": "المواقع المسموح لها باستلام الأسرار، والمواقع التي سألت عن هوية المتصل.",

@@ -1880,6 +1880,8 @@ export const en = {
   "designBudget.card.usedUp": "This month's Juice budget is used up. Raise it in Settings to stop being asked.",
   "designBudget.card.link": "Open the Juice budget",
   "designBudget.card.allow": "Allow this design",
+  "designBudget.card.prompt": "What the designer asked Juice for, in its own words:",
+  "designBudget.card.promptCut": "(shortened)",
   "designBudget.price": "One design costs about {price}.",
   "netHosts.page.label": "Sites and secrets",
   "netHosts.page.summary": "Sites approved to receive secrets, and sites that asked who is calling.",

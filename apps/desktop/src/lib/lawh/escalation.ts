@@ -27,6 +27,8 @@ export interface EscalationContext {
   designBudget?: DesignBudgetAsk | null;
   /** The ask is before one Juice design: its accept runs exactly that design, once. */
   designAllow?: boolean;
+  /** That design's prompt, as the designer wrote it (shown apart, never as Tamma's words). */
+  designPrompt?: { text: string; cut: boolean } | null;
 }
 
 export type DesignBudgetAsk = "none" | "used_up";
@@ -38,6 +40,12 @@ function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | 
   const budget = obj(evidence["designBudget"]);
   const linked = budget["settings"] === `${DESIGN_BUDGET_SETTING.section}/${DESIGN_BUDGET_SETTING.page}`;
   return linked && (budget["state"] === "none" || budget["state"] === "used_up") ? budget["state"] : null;
+}
+
+function readDesignPrompt(evidence: Record<string, unknown>): { text: string; cut: boolean } | null {
+  const budget = obj(evidence["designBudget"]);
+  const prompt = text(budget["prompt"]);
+  return prompt ? { text: prompt, cut: budget["prompt_cut"] === true } : null;
 }
 
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
@@ -88,6 +96,7 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
     designAllow: evidence["designBudget"] !== null && typeof evidence["designBudget"] === "object"
       ? true
       : previous?.designAllow ?? false,
+    designPrompt: readDesignPrompt(evidence) ?? previous?.designPrompt ?? null,
   };
 }
 

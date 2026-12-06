@@ -534,14 +534,20 @@ impl Workflows {
                     self.hold_design(workflow_id, &project_id, &juice_args, decision_id)?;
                     let mut card = budget.clone();
                     card["decision_id"] = json!(decision_id);
+                    // The designer's own words go in a field of their own, never into Tamma's
+                    // question: the card shows them apart, marked as the designer's.
+                    let prompt = juice_args["prompt"].as_str().unwrap_or_default();
+                    let shown = bounded(prompt, MAX_CARD_PROMPT);
+                    card["prompt"] = json!(shown);
+                    card["prompt_cut"] = json!(shown.len() < prompt.len());
+                    card["designs_asked"] = json!(designs);
                     crate::service::lock(&self.design_stops).insert(
                         workflow_id.to_owned(),
                         DesignStop {
                             question: format!(
-                                "{} The designer asked for {designs} design{}: \"{}\". Allow runs this design once and the design step goes on; reply to tell the designer something else.",
+                                "{} The designer asked for {designs} design{}; its prompt is shown on this card. Allow runs this design once and the design step goes on; reply to tell the designer something else.",
                                 v.message(),
                                 if designs == 1 { "" } else { "s" },
-                                bounded(juice_args["prompt"].as_str().unwrap_or_default(), MAX_CARD_PROMPT),
                             ),
                             budget: Some(card),
                         },

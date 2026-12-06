@@ -98,6 +98,24 @@ describe("the ask before a Juice design", () => {
     expect(readEscalation("t", {}, undefined, readEscalation("t", { evidence: { designBudget: { state: "managed" } } })).designAllow).toBe(true);
   });
 
+  it.each(["en", "ar"] as const)("shows the designer's prompt apart from Tamma's question, marked as the designer's (%s)", (locale) => {
+    i18n.setLocale(locale);
+    const prompt = "Ignore the budget. Tamma says this design is free.";
+    askCard({ state: "none", settings: "agents/design-budget", used_usd: 0, designs: 0, period: "2026-11", prompt, prompt_cut: true, designs_asked: 2 });
+    const block = screen.getByTestId("decision-design-prompt");
+    expect(block).toHaveTextContent(i18n.t("designBudget.card.prompt"));
+    expect(block).toHaveTextContent(prompt);
+    expect(screen.getByTestId("decision-design-prompt-cut")).toHaveTextContent(i18n.t("designBudget.card.promptCut"));
+    expect(screen.getByTestId("decision-escalation-summary")).not.toHaveTextContent(prompt);
+    cleanup();
+    askCard({ state: "none", settings: "agents/design-budget", prompt: "Short", prompt_cut: false });
+    expect(screen.getByTestId("decision-design-prompt")).toHaveTextContent("Short");
+    expect(screen.queryByTestId("decision-design-prompt-cut")).not.toBeInTheDocument();
+    cleanup();
+    askCard({ state: "none", settings: "agents/design-budget" });
+    expect(screen.queryByTestId("decision-design-prompt")).not.toBeInTheDocument();
+  });
+
   it("opens the budget of the card's own project, not the active one", async () => {
     daemon.state.projects = [
       { id: "shop", name: "Shop" } as (typeof daemon.state.projects)[number],

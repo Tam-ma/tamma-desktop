@@ -421,6 +421,13 @@
     {#if question && displaySummary !== question}
       <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
     {/if}
+    {#if escalation.designPrompt}
+      <!-- The designer's words, apart from Tamma's: never read as Tamma's question. -->
+      <figure class="mt-2" data-testid="decision-design-prompt">
+        <figcaption class="text-muted">{i18n.t("designBudget.card.prompt")}</figcaption>
+        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto">{escalation.designPrompt.text}{#if escalation.designPrompt.cut}<span data-testid="decision-design-prompt-cut">… {i18n.t("designBudget.card.promptCut")}</span>{/if}</blockquote>
+      </figure>
+    {/if}
     {#if escalation.issues.length}
       <h4 class="mt-2 font-semibold">{i18n.t("decision.escalation.openIssues")}</h4>
       <ul class="mt-1 list-disc space-y-1 ps-4 text-muted" data-testid="decision-escalation-issues">

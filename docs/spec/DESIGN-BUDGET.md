@@ -42,7 +42,9 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `unpriced` or `managed`), the held create (its exact arguments) is kept in `design_held` and
   the step stops and asks. The escalation task's `subject.evidence` carries `question` and
   `designBudget` (the tool answer's `budget`, plus `decision_id`: the ask that held this
-  create). The question names how many designs and the prompt (its first 300 bytes). The options are `accept`
+  create; `designs_asked`; `prompt`, its first 300 bytes; and `prompt_cut`). The question names
+  how many designs but never quotes the prompt: the designer wrote it, so Desktop shows it in a
+  block of its own, labelled as the designer's words. The options are `accept`
   ("Allow this design"), `request_revision` ("Reply in your own words") and `reject`. Desktop
   shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
