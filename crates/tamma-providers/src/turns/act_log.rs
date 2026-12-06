@@ -446,6 +446,25 @@ impl LiveTurn {
         if let Some(role) = &self.role {
             body.insert("role".into(), json!(act::name_of(role)));
         }
+        let cli = self.cli.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(cli) = cli {
+            // The program's place with the home folder as `~`: where it was installed matters.
+            let path = cli.path.map(|p| {
+                let shown = tamma_core::homes::Homes::local()
+                    .scrub(&p.to_string_lossy(), tamma_core::homes::Rules::Request)
+                    .into_owned();
+                act::clip(&shown, act::MAX_NAME_CHARS)
+            });
+            body.insert(
+                "cli".into(),
+                json!({
+                    "name": act::name_of(&cli.name),
+                    "version": act::name_of(&cli.version)
+                        .unwrap_or_else(|| crate::detect::UNKNOWN_CLI_VERSION.to_owned()),
+                    "path": path,
+                }),
+            );
+        }
         self.act_fact(act::SESSION_STARTED, body);
     }
 

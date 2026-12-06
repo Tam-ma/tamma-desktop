@@ -48,7 +48,8 @@ const timing = {
     {
       index: 13, turn_id: "t13", phase: "plan", step: null, sub_thread: "Review", agent: "reviewer", role: "reviewer", work_role: "reviewer", routing_role: "reviewer_cross",
       inputs_role: "reviewer", role_flag: null, account: "claude", provider: "claude", requested_model: "sonnet", actual_model: "claude-sonnet-5-5",
-      model_source: "reported", resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
+      model_source: "reported", cli: { name: "claude", version: "2.1.337", path: "~/.local/bin/claude" },
+      resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
       cost_usd: "0.141507", started_at_ms: 0, ms: 51_000, repair: null,
     },
     {
@@ -239,6 +240,27 @@ describe("how the time went", () => {
       expect(within(row).getByTestId("run-timing-requested").textContent!.trim()).toBe(requested ?? "–");
     });
     expect(screen.getByTestId("run-timing-person-overlap").textContent).toContain("Waits can overlap");
+  });
+
+  it("names the CLI each turn ran, and unknown for a turn recorded without one", async () => {
+    const parsed = parseRunTiming(timing);
+    expect(parsed.turns[0]!.cli).toEqual({ name: "claude", version: "2.1.337", path: "~/.local/bin/claude" });
+    expect(parsed.turns[1]!.cli).toBeNull();
+    const turns = [
+      timing.turns[0],
+      { ...timing.turns[0], index: 2, turn_id: "u2", cli: { name: "codex", version: "unknown", path: null } },
+      { ...timing.turns[1], index: 3 },
+    ];
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...timing, turns } as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("How the time went"));
+    const table = await screen.findByTestId("run-timing-turns");
+    const cli = (i: number) => within(table.querySelector(`[data-turn="${i}"]`) as HTMLElement).getByTestId("run-timing-cli");
+    expect(cli(13).textContent!.trim()).toBe("claude 2.1.337");
+    expect(cli(13).getAttribute("title")).toBe("~/.local/bin/claude");
+    expect(cli(2).textContent!.trim()).toBe("codex unknown");
+    // An older run's turn has no CLI on record.
+    expect(cli(3).textContent!.trim()).toBe("unknown");
   });
 
   it("says so when the timing can't be read", async () => {

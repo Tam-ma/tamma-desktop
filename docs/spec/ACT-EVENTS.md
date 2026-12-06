@@ -338,7 +338,7 @@ These carry `toolCallId: null` and no gate fields.
 
 | type | fields |
 |---|---|
-| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role` |
+| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role`, `cli`: `{name, version, path}`, the provider CLI the turn runs, found as its driver finds it (the account's chosen program, else the driver's own on its PATH). `version` is what `--version` printed, read once per build of the program (detection's reading is reused), or `unknown` when it couldn't be read, never empty. `path` is where it was found, the home folder shown as `~`, or `null` when it wasn't found. Absent for an account that runs no CLI (an API account) and on events written before it |
 | `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below), `checkout` when the turn's first read had nothing to compare with: `none` (no checkout at the turn's folder) or `unreadable` (git couldn't read it; see "Who emits them") |
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |

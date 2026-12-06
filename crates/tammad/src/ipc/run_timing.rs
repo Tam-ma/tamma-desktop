@@ -203,10 +203,53 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
             events.extend(window(before(lead), Some(before(first)))?);
         }
     }
+    events.extend(acts_of_threads(store, wf, first, &events)?);
     events.sort_by_key(|e| e.seq);
     events.dedup_by_key(|e| e.seq);
     let timing = build(wf, &events).ok_or_else(not_found)?;
     serde_json::to_value(timing).map_err(internal)
+}
+
+/// The act events of the threads the read events name (the run itself, its turns' threads
+/// and sub-threads), over the same span: act events are tagged with their thread only.
+/// `seed` is one of the events' seqs.
+fn acts_of_threads(
+    store: &Store,
+    wf: &str,
+    seed: Seq,
+    events: &[StoredEvent],
+) -> Result<Vec<StoredEvent>, RpcError> {
+    let (first, last) = events
+        .iter()
+        .fold((seed, seed), |(lo, hi), e| (lo.min(e.seq), hi.max(e.seq)));
+    let acts: Vec<&str> = TYPES
+        .iter()
+        .copied()
+        .filter(|t| t.starts_with("ACT."))
+        .collect();
+    let threads: BTreeSet<&str> = events
+        .iter()
+        .flat_map(|e| {
+            ["agent_id", "sub_thread_id", "subThreadId"]
+                .map(|k| e.payload.get(k).and_then(Value::as_str))
+        })
+        .flatten()
+        .chain([wf])
+        .collect();
+    let mut out = Vec::new();
+    let from = Seq::new(first.get().saturating_sub(1)).unwrap_or(Seq::ZERO);
+    for thread in threads {
+        // A record naming no thread (an empty id) has nothing to read.
+        let Ok(tag) = Tag::new("threadId", thread) else {
+            continue;
+        };
+        let filter = EventFilter {
+            types: types(&acts),
+            tags: vec![tag],
+        };
+        out.extend(read_all(store, &filter, from, Some(last))?);
+    }
+    Ok(out)
 }
 
 /// The run's last end event with no resume after it, or `None` while it runs.

@@ -7104,6 +7104,9 @@ impl ProviderHub {
             if let Some(e) = exec {
                 e.reset_tool_activity();
                 e.sandbox_controller().reset_for_attempt();
+                // The CLI this attempt runs, for its session start (outside the hub's lock: a
+                // program not read yet answers `--version` once).
+                e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
                     match sb.build_policy(&run_root, &scratch) {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
@@ -9087,6 +9090,18 @@ impl ProviderHub {
         let result =
             crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
+    }
+
+    /// The provider CLI a turn on `ctx`'s account runs, found as its driver finds it: the
+    /// account's chosen absolute `binary`, else the driver's own program on its PATH.
+    fn turn_cli(ctx: &crate::driver::DriverContext) -> Option<crate::detect::CliIdentity> {
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        crate::detect::cli_identity(
+            &ctx.instance.driver,
+            crate::drivers::codex::absolute_config_path(&ctx.instance, "binary").as_deref(),
+            &env,
+            &ctx.agent_pids.for_quiet_checks(),
+        )
     }
 
     /// `provider.cli.install.plan`: the reviewed install command for `driver` on this computer,

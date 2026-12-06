@@ -1354,7 +1354,12 @@ pub struct TurnExecutionContext {
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
     /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
     xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
+    /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
+    cli: CliSlot,
 }
+
+/// Where the hub leaves the CLI a turn's dispatch runs, shared with the turn's act recorder.
+pub type CliSlot = Arc<Mutex<Option<crate::detect::CliIdentity>>>;
 
 impl Debug for TurnExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1450,7 +1455,18 @@ impl TurnExecutionContext {
             sandbox: Arc::default(),
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
             xdg_config_home: Arc::default(),
+            cli: Arc::default(),
         }
+    }
+
+    pub fn with_cli_slot(mut self, slot: CliSlot) -> Self {
+        self.cli = slot;
+        self
+    }
+
+    /// Records the provider CLI this dispatch runs (`None`: it runs none), before running it.
+    pub fn record_cli(&self, cli: Option<crate::detect::CliIdentity>) {
+        *self.cli.lock().unwrap_or_else(|p| p.into_inner()) = cli;
     }
 
     pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {

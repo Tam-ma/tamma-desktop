@@ -235,3 +235,60 @@ fn remote_devices_cannot_ask_for_a_run_s_timing() {
     assert!(tamma_saqr::allowlist::check_live(METHOD).is_err());
     assert!(tamma_saqr::allowlist::check_offline(METHOD).is_err());
 }
+
+/// Act events carry only their thread's tag: the read finds a turn's session start by the
+/// turn's thread, and the turn names the CLI it recorded.
+#[test]
+fn the_read_finds_a_turn_s_session_start_by_its_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = "01a24a4f-7631-70ce-ba70-6b337cf505a9";
+    let start = NewEvent::new(
+        EventType::parse("ACT.SESSION.STARTED").unwrap(),
+        json!({"turnId": turn, "harnessSessionId": "s-1",
+               "cli": {"name": "claude", "version": "2.1.337", "path": "~/.local/bin/claude"}}),
+    )
+    .with_tag("threadId", WF)
+    .unwrap();
+    // Stored next to the turn's record (noise goes after every tenth stored event), padded
+    // with another run's events.
+    let stored: Vec<StoredEvent> = serde_json::from_str(GRIDCALC).unwrap();
+    let at = stored
+        .iter()
+        .filter(|e| !e.event_type.as_str().starts_with("DOCUMENT."))
+        .position(|e| e.payload.get("turn_id").and_then(Value::as_str) == Some(turn))
+        .unwrap();
+    let pad = NewEvent::new(
+        EventType::parse("WORKFLOW.RUN.STARTED").unwrap(),
+        json!({"workflow_id": "wf-pad"}),
+    )
+    .with_tag("workflowId", "wf-pad")
+    .unwrap();
+    let mut noise = vec![pad; at / 10];
+    noise.push(start);
+    let store = store_with(dir.path(), GRIDCALC, noise);
+    let v = call(&store, WF).unwrap();
+    let turns = v["turns"].as_array().unwrap();
+    let ran = turns.iter().find(|t| t["turn_id"] == turn).unwrap();
+    assert_eq!(
+        ran["cli"],
+        json!({"name": "claude", "version": "2.1.337", "path": "~/.local/bin/claude"})
+    );
+    // The run's other turns have none on record.
+    assert!(turns
+        .iter()
+        .filter(|t| t["turn_id"] != turn)
+        .all(|t| t["cli"].is_null()));
+}
+
+/// A turn record naming no thread is skipped, never a failed read.
+#[test]
+fn a_record_with_an_empty_thread_id_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_fixture(dir.path());
+    let mut events: Vec<StoredEvent> = serde_json::from_str(GRIDCALC).unwrap();
+    let seed = events[0].seq;
+    events[0].payload = json!({"agent_id": "", "sub_thread_id": "x".repeat(4096)});
+    assert!(acts_of_threads(&store, WF, seed, &events)
+        .unwrap()
+        .is_empty());
+}

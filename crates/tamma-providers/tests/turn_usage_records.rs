@@ -700,3 +700,51 @@ fn per_role_totals_sum_to_the_run_total() {
     );
     assert!(s.total.equivalent_cost_micros > 0);
 }
+
+/// Each dispatch tells the turn which CLI it runs: the account's chosen program, its version
+/// read once, and where it is; an API account runs none.
+#[cfg(unix)]
+#[test]
+fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let hub = Fixture::open(dir.path(), &factory, &Arc::default());
+    let bin_dir = tempfile::tempdir().unwrap();
+    let bin = bin_dir.path().join("claude");
+    tamma_core::spawn_retry::write_executable(
+        &bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.1.337 (Claude Code)\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    hub.register(spec(json!({
+        "instance_id": "claude-cli", "driver": "claude", "account": "cli",
+        "models": ["claude-haiku-4-5"], "billing": Billing::Api,
+        "config": {"binary": bin},
+    })))
+    .unwrap();
+    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "claude-cli", "model": "claude-haiku-4-5"}]}))
+        .collect();
+    hub.set_roles(spec(json!({"roles": roles}))).unwrap();
+    let slot = tamma_providers::driver::CliSlot::default();
+    let exec =
+        TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {}))).with_cli_slot(slot.clone());
+    let mut turn = Fixture::claude_turn_spec("wf-cli");
+    turn.model = Some(spec(
+        json!({"instance_id": "claude-cli", "model": "claude-haiku-4-5"}),
+    ));
+    factory.account("claude-cli").next_turn(outcome(
+        Some("claude-haiku-4-5"),
+        TokenUsage::default(),
+        None,
+    ));
+    let done = hub.run_turn_streaming(turn, &exec).unwrap();
+    assert_eq!(done["status"], "completed", "{done}");
+    let cli = slot.lock().unwrap().clone().expect("the CLI is recorded");
+    assert_eq!(
+        (cli.name.as_str(), cli.version.as_str()),
+        ("claude", "2.1.337")
+    );
+    assert_eq!(cli.path, Some(bin));
+}

@@ -1,7 +1,7 @@
 //! `tamma timing <workflow>`: where a run's time went, read from the daemon's event store
 //! (`workflow.timing`). `--json` prints the daemon's object as is; the plain form is a set of
-//! tables: buckets, phases and steps, delays and blockers, turns with their models, answers,
-//! and what the events could not tell.
+//! tables: buckets, phases and steps, delays and blockers, turns with their CLIs and models,
+//! answers, and what the events could not tell.
 
 use std::fmt::Write as _;
 
@@ -318,6 +318,14 @@ pub fn human(v: &Value) -> String {
                 Some(false) => "no".into(),
                 None => "?".into(),
             };
+            // The CLI the turn ran; a turn recorded before session starts named it: unknown.
+            let cli = match (t["cli"]["name"].as_str(), t["cli"]["version"].as_str()) {
+                (Some(name), Some(version)) => {
+                    format!("{} {}", format::clean(name), format::clean(version))
+                }
+                (Some(name), None) => format!("{} unknown", format::clean(name)),
+                (None, _) => "unknown".into(),
+            };
             let tk = &t["tokens"];
             vec![
                 t["index"].to_string(),
@@ -326,6 +334,7 @@ pub fn human(v: &Value) -> String {
                 role,
                 text(t, "account"),
                 text(t, "provider"),
+                cli,
                 requested,
                 actual,
                 session.into(),
@@ -356,6 +365,7 @@ pub fn human(v: &Value) -> String {
                     "ROLE/WORK ROLE",
                     "ACCOUNT",
                     "PROVIDER",
+                    "CLI",
                     "REQUESTED",
                     "ACTUAL",
                     "SESSION",
@@ -528,7 +538,7 @@ mod tests {
              "model_source": "account_default"},
             {"index": 2, "requested_model": null, "actual_model": null},
             {"index": 3, "requested_model": null, "actual_model": "model-real",
-             "model_source": "reported"},
+             "model_source": "reported", "cli": {"name": "claude", "version": "2.1.337"}},
             {"index": 4, "requested_model": "model-asked", "actual_model": null,
              "model_source": "selected"},
             {"index": 5, "requested_model": null, "actual_model": null,
@@ -545,6 +555,30 @@ mod tests {
         assert!(row("4 ").contains("model-asked") && row("4 ").contains("unknown (selected)"));
         assert!(row("5 ").contains("unknown (catalog)"));
         assert!(row("6 ").contains("unknown (unresolved)"));
+    }
+
+    #[test]
+    fn each_turn_names_its_cli_and_a_turn_recorded_without_one_shows_unknown() {
+        let v = json!({"turns": [
+            {"index": 1, "provider": "claudeAgent", "actual_model": "model-real",
+             "cli": {"name": "claude", "version": "2.1.337", "path": "~/.local/bin/claude"}},
+            {"index": 2, "provider": "codex", "actual_model": "model-real", "cli": null},
+            {"index": 3, "provider": "codex", "actual_model": "model-real",
+             "cli": {"name": "codex", "version": null, "path": null}},
+        ]});
+        let out = human(&v);
+        assert!(out.contains(" CLI "), "{out}");
+        let row = |i: &str| out.lines().find(|l| l.starts_with(i)).unwrap().to_owned();
+        assert!(row("1 ").contains("claude 2.1.337"), "{}", row("1 "));
+        assert!(row("2 ").contains(" unknown "), "{}", row("2 "));
+        assert!(row("3 ").contains("codex unknown"), "{}", row("3 "));
+        // A run recorded before the field: its turns load and show the CLI as unknown.
+        let old = human(&gridcalc());
+        let review = old
+            .lines()
+            .find(|l| l.contains("claude-sonnet-5-5"))
+            .unwrap();
+        assert!(review.contains(" unknown "), "{review}");
     }
 
     #[test]

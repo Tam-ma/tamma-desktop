@@ -96,6 +96,7 @@ pub(crate) const TYPES: &[&str] = &[
     "ACT.TOOL.COMPLETED",
     "PROVIDER_RUN.TURN.STREAMED",
     "ACT.SESSION.ENDED",
+    "ACT.SESSION.STARTED",
 ];
 
 /// A Tamma gap or an unexplained gap shorter than this stays in the buckets but gets no delay
@@ -292,6 +293,9 @@ pub struct Turn {
     /// The turn record's `model_source` (`reported`, `selected`, `account_default`, `catalog`,
     /// `unresolved`), when it has one.
     pub model_source: Option<String>,
+    /// The provider CLI the turn ran, from its `ACT.SESSION.STARTED`. `None` for a turn
+    /// recorded before session starts named it, or one that ran no CLI.
+    pub cli: Option<TurnCli>,
     pub resumed: Option<bool>,
     pub fell_back: Option<bool>,
     pub fallback_reason: Option<String>,
@@ -301,6 +305,16 @@ pub struct Turn {
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
     pub repair: Option<String>,
+}
+
+/// A turn's provider CLI as its session start recorded it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TurnCli {
+    pub name: Option<String>,
+    /// `unknown` when the CLI's version couldn't be read.
+    pub version: Option<String>,
+    /// Where it was found, the home folder shown as `~`.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -894,6 +908,17 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("workflow_id")) || is_ours(e.s("run_id")))
         .collect();
     let mut inputs_used = vec![false; inputs.len()];
+    // The first session start of each turn: the CLI it ran.
+    let mut clis: HashMap<&str, TurnCli> = HashMap::new();
+    for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.STARTED") {
+        if let (Some(turn), Some(cli)) = (e.s("turnId"), e.p.get("cli")) {
+            clis.entry(turn).or_insert_with(|| TurnCli {
+                name: str_at(cli, "name"),
+                version: str_at(cli, "version"),
+                path: str_at(cli, "path"),
+            });
+        }
+    }
     let session_ms: HashMap<&str, i64> = evs
         .iter()
         .filter(|e| e.ty == "ACT.SESSION.ENDED")
@@ -1046,6 +1071,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let step = str_at(e.p, "step_id")
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
+        let cli = clis.get(turn_id.as_str()).cloned();
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,
@@ -1080,6 +1106,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 .then(|| str_at(e.p, "model"))
                 .flatten(),
             model_source,
+            cli,
             resumed: if traced {
                 Some(e.p.get("resumed").and_then(Value::as_bool) == Some(true))
             } else {

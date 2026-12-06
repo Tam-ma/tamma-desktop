@@ -2,8 +2,8 @@
  * Run timing (`workflow.timing`): where one run's wall time went, read by tammad
  * from its event store. Every millisecond of the run is in exactly one bucket
  * (agent, tools, person, repair, Tamma's own steps, unexplained), per phase and
- * step; delays name their cause, and each turn names its agent, account and
- * model. Untrusted JSON: every field is checked.
+ * step; delays name their cause, and each turn names its agent, account, CLI
+ * and model. Untrusted JSON: every field is checked.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 import type { MessageKey } from "../i18n/catalog.en";
@@ -65,6 +65,8 @@ export interface TimingTurn {
   /** The model the tool reported running, or `null` (unknown); never a guess. */
   actualModel: string | null;
   modelSource: string | null;
+  /** The provider CLI the turn ran; `null` for a turn recorded before session starts named it. */
+  cli: TimingCli | null;
   resumed: boolean | null;
   fellBack: boolean | null;
   fallbackReason: string | null;
@@ -72,6 +74,14 @@ export interface TimingTurn {
   costUsd: string | null;
   ms: number;
   repair: string | null;
+}
+
+export interface TimingCli {
+  name: string | null;
+  /** `unknown` when the CLI's version couldn't be read. */
+  version: string | null;
+  /** Where it was found, the home folder shown as `~`. */
+  path: string | null;
 }
 
 export interface TimingAnswer {
@@ -126,6 +136,12 @@ function buckets(raw: unknown): TimingBuckets {
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
 /** Parses a `workflow.timing` result. */
+function cli(raw: unknown): TimingCli | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const c = obj(raw);
+  return { name: sOrNull(c["name"]), version: sOrNull(c["version"]), path: sOrNull(c["path"]) };
+}
+
 export function parseRunTiming(raw: unknown): RunTiming {
   const o = obj(raw);
   const p = obj(o["person"]);
@@ -194,6 +210,7 @@ export function parseRunTiming(raw: unknown): RunTiming {
         requestedModel: sOrNull(t["requested_model"]),
         actualModel: sOrNull(t["actual_model"]),
         modelSource: sOrNull(t["model_source"]),
+        cli: cli(t["cli"]),
         resumed: boolOrNull(t["resumed"]),
         fellBack: boolOrNull(t["fell_back"]),
         fallbackReason: sOrNull(t["fallback_reason"]),

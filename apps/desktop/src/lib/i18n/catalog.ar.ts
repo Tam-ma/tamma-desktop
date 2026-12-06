@@ -1471,6 +1471,8 @@ export const ar: Record<MessageKey, string> = {
   "runTiming.col.requested": "النموذج المطلوب",
   "runTiming.col.actual": "النموذج الفعلي",
   "runTiming.modelUnknown": "غير معروف",
+  "runTiming.col.cli": "أداة سطر الأوامر",
+  "runTiming.cliUnknown": "غير معروف",
   "runTiming.answers": "من أجاب",
   "runTiming.col.asked": "وقت السؤال",
   "runTiming.col.subject": "ما سُئل",

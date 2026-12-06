@@ -1470,6 +1470,8 @@ export const en = {
   "runTiming.col.requested": "Requested model",
   "runTiming.col.actual": "Actual model",
   "runTiming.modelUnknown": "unknown",
+  "runTiming.col.cli": "CLI",
+  "runTiming.cliUnknown": "unknown",
   "runTiming.answers": "Who answered",
   "runTiming.col.asked": "Asked at",
   "runTiming.col.subject": "What was asked",
