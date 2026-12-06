@@ -1357,3 +1357,25 @@ fn a_turn_that_asks_for_a_fresh_session_never_resumes_the_routes_session() {
         Some(built_session.as_str())
     );
 }
+
+#[test]
+fn the_local_test_server_off_switch_is_kept_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, hub, _) = open(dir.path());
+    // On by default; a hub without a verified sandbox has nothing to give.
+    assert_eq!(
+        hub.local_test_server(),
+        json!({"enabled": true, "reach": "none"})
+    );
+    assert_eq!(
+        hub.set_local_test_server(false).unwrap(),
+        json!({"enabled": false, "reach": "none"})
+    );
+    drop(hub);
+    let (_, hub, _) = open(dir.path());
+    assert_eq!(hub.local_test_server()["enabled"], json!(false));
+    hub.set_local_test_server(true).unwrap();
+    drop(hub);
+    let (_, hub, _) = open(dir.path());
+    assert_eq!(hub.local_test_server()["enabled"], json!(true));
+}
