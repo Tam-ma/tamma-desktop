@@ -1,12 +1,15 @@
 //! A command line as a handoff record keeps it: default deny. A copy of #532's
-//! `tamma_core::act_events::shown_command`, so a command an attempt ran reads the same in the
-//! handoff record as in its act events; #547 keeps one copy once both are on main.
+//! `tamma_core::act_events::shown_command` as of 6aedd56d, so a command an attempt ran reads the
+//! same in the handoff record as in its act events; #547 keeps one copy once both are on main.
+//! One addition here: a word holding a backslash is never parsed as a URL ([`shown_word`]).
 //!
 //! Shown: each program, operators and redirections, option names, an environment variable's
 //! name, URLs without their credentials, path, query and fragment, and the few argument
 //! positions [`Shows`] names, when they are plain names. Everything else is `<arg>`: every
 //! option value, every other argument, environment values, a shell's `-c` script and any word
-//! that expands a command (`$(…)`). Heredoc bodies and comments are left out.
+//! that expands a command (`$(…)`, `${…}`). Heredoc bodies and comments are left out. A
+//! backslash stays in its word (it may be a Windows path's separator: `C:\Users\<name>`), and a
+//! word holding one is never shown.
 
 use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
 
@@ -21,7 +24,9 @@ enum Token {
 
 /// Splits a command into words and operators as a POSIX shell reads it: a quoted word may span
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
-/// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out.
+/// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
+/// its word (except a line continuation): it may be a Windows path's separator rather than an
+/// escape (`C:\Users\<name>`), and a word holding one is never shown.
 fn tokens(command: &str) -> Vec<Token> {
     struct Words {
         out: Vec<Token>,
@@ -38,7 +43,8 @@ fn tokens(command: &str) -> Vec<Token> {
             if self.in_word {
                 let text = std::mem::take(&mut self.word);
                 if std::mem::take(&mut self.want_delim) {
-                    self.heredocs.push(text.clone());
+                    // `<<\EOF` ends at a line `EOF`.
+                    self.heredocs.push(text.replace('\\', ""));
                 }
                 self.out.push(Token::Word {
                     text,
@@ -77,8 +83,6 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.quoted = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
-                    // The backslash stays in the word (see below); the next character is
-                    // literal.
                     if chars[i] == '\\' && i + 1 < chars.len() {
                         w.word.push('\\');
                         i += 1;
@@ -90,20 +94,13 @@ fn tokens(command: &str) -> Vec<Token> {
             '\\' => match chars.get(i + 1) {
                 // A line continuation joins the lines.
                 Some('\n') => i += 1,
-                // The next character is literal, as the shell reads it, but the backslash
-                // stays in the word: in a Windows path it is a separator, and dropping it would
-                // join `C:\Users\<name>` into a word no home scrub knows. A word holding one is
-                // never plain, so it is `<arg>`.
                 Some(n) => {
                     w.in_word = true;
                     w.word.push('\\');
                     w.word.push(*n);
                     i += 1;
                 }
-                None => {
-                    w.in_word = true;
-                    w.word.push('\\');
-                }
+                None => {}
             },
             '#' if !w.in_word => {
                 while i + 1 < chars.len() && chars[i + 1] != '\n' {
@@ -131,8 +128,8 @@ fn tokens(command: &str) -> Vec<Token> {
                 i = pos - 1;
             }
             c if c.is_whitespace() => w.flush(),
-            // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) is one word, kept with
-            // its delimiters so that it is never shown.
+            // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) or a parameter
+            // expansion (`${…}`) is one word, kept with its delimiters so that it is never shown.
             '`' => {
                 w.in_word = true;
                 // Up to the next unescaped backtick.
@@ -147,14 +144,21 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.word.extend(&chars[i..=end]);
                 i = end;
             }
-            '$' | '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+            '$' | '<' | '>'
+                if chars.get(i + 1) == Some(&'(') || c == '$' && chars.get(i + 1) == Some(&'{') =>
+            {
                 if c != '$' {
                     w.flush();
                 }
                 w.in_word = true;
-                // Up to the matching `)`. Quotes or backticks inside may hold a `)` or another
-                // substitution of their own, so where it ends can't be shown: then it runs to
-                // the end of the input (fail closed).
+                let (open, close) = if chars[i + 1] == '{' {
+                    ('{', '}')
+                } else {
+                    ('(', ')')
+                };
+                // Up to the matching close. Quotes or backticks inside may hold a close or
+                // another substitution of their own, so where it ends can't be shown: then it
+                // runs to the end of the input (fail closed).
                 let mut depth = 0usize;
                 let mut end = i + 1;
                 while end < chars.len() {
@@ -164,8 +168,8 @@ fn tokens(command: &str) -> Vec<Token> {
                             end = chars.len();
                             break;
                         }
-                        '(' => depth += 1,
-                        ')' => {
+                        x if x == open => depth += 1,
+                        x if x == close => {
                             depth -= 1;
                             if depth == 0 {
                                 break;
@@ -343,24 +347,12 @@ const FIND_PRIMARIES: &[&str] = &[
     "exec", "execdir", "ok", "okdir",
 ];
 
-/// A word as a shell would read it back: single-quoted when it holds anything a shell treats
-/// specially.
-fn shell_quoted(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,~^$".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
-/// Whether a word runs a command or reads one's output when the shell expands it: `$(…)`,
-/// backticks, `<(…)`, `>(…)`. Such a word is never shown.
+/// Whether a word runs a command, reads one's output or expands a parameter when the shell
+/// reads it: `$(…)`, backticks, `<(…)`, `>(…)`, `${…}`. Such a word is never shown.
 fn substitutes(text: &str) -> bool {
-    text.contains("$(") || text.contains('`') || text.contains("<(") || text.contains(">(")
+    ["$(", "`", "<(", ">(", "${"]
+        .iter()
+        .any(|s| text.contains(s))
 }
 
 /// A plain name, path, ref or `user@host`: letters, digits and `-_./@:+~^`, no `=`.
@@ -386,26 +378,29 @@ fn url_host(raw: &str) -> Option<String> {
     Some(format!("{}://{host}{port}{path}", url.scheme()))
 }
 
-/// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login's
-/// credentials (`name:password@host`) removed; anything else `<arg>`.
+/// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login
+/// (`name@host`, `name:password@host`) and an scp-style path (`host:path`) hidden; anything else
+/// `<arg>`, including another user's home (`~name/…`).
 fn shown_word(text: &str) -> String {
-    // A backslash is a shell escape here, but a URL parser reads it as a path separator
-    // (`https://u:1234\@h` would show `u:1234` as a host and port): never shown.
+    // Not in #532's copy yet: a backslash is a shell escape here, but a URL parser reads it as
+    // a path separator (`https://u:1234\@h` would show `u:1234` as a host and port).
     if substitutes(text) || text.contains('\\') {
         return "<arg>".into();
     }
     if text.contains("://") {
         return url_host(text).unwrap_or_else(|| "<arg>".into());
     }
-    if !plain(text) {
+    if !plain(text) || text.starts_with('~') && !(text == "~" || text.starts_with("~/")) {
         return "<arg>".into();
     }
     if let Some(at) = text.find('@') {
-        if text[..at].contains(':') {
-            return format!("<arg>@{}", shell_quoted(&text[at + 1..]));
-        }
+        let host = &text[at + 1..];
+        return match host.split_once(':') {
+            Some((host, _)) => format!("<arg>@{host}:<arg>"),
+            None => format!("<arg>@{host}"),
+        };
     }
-    shell_quoted(text)
+    text.to_owned()
 }
 
 /// An option as shown: its name, and `<arg>` for a value in the same word (`--token=<arg>`,
@@ -426,9 +421,10 @@ fn option_name(text: &str, flags: &str) -> String {
         };
     }
     let letters = &text[1..];
-    if letters
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
+    if numeric(text)
+        || letters
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
     {
         return text.to_owned();
     }
@@ -441,12 +437,9 @@ fn option_name(text: &str, flags: &str) -> String {
     }
 }
 
-/// A command line as a handoff record keeps it (see the module docs): control characters
-/// stripped, home folders as `~`, the line through the shared scrubs, at most `max` characters.
-pub(crate) fn shown_command(command: &str, max: usize) -> String {
-    let line = rendered(&strip_control_and_bidi(command.trim()));
-    let line = tamma_core::homes::scrub_with_homes(&line, &[]);
-    clip_chars(&redact_personal(&redact(&line)), max)
+/// A count given as a short option (`head -20`): shown, and it takes no value.
+fn numeric(text: &str) -> bool {
+    text.len() > 1 && text[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// Where the current simple command is.
@@ -466,7 +459,9 @@ struct Simple {
     closed: bool,
     /// Arguments seen.
     args: usize,
-    /// Git's subcommand.
+    /// The next word is a name an option takes (`cargo test -p <crate>`): shown when plain.
+    name_next: bool,
+    /// Git's subcommand, or the subcommand of a program that [`Shows::Subcommand`].
     subcommand: Option<String>,
 }
 
@@ -519,14 +514,9 @@ fn before_program(cmd: &mut Simple, text: String, quoted: bool) -> String {
         // A prefix's value: a user, folder or duration when plain.
         return if plain(&text) { text } else { "<arg>".into() };
     }
-    if text.contains('=') && !text.starts_with('-') {
-        // Quoted or not, a name and a value: the value is never shown.
-        let name = text.split('=').next().unwrap_or_default();
-        return if plain(name) {
-            format!("{name}=<arg>")
-        } else {
-            "<arg>".into()
-        };
+    if let Some((name, _)) = text.split_once('=').filter(|(n, _)| identifier(n)) {
+        // Quoted or not, a variable and its value: the value is never shown.
+        return format!("{name}=<arg>");
     }
     if !quoted && PREFIXES.contains(&text.as_str()) {
         cmd.prefix = Some(text.clone());
@@ -548,7 +538,7 @@ fn before_program(cmd: &mut Simple, text: String, quoted: bool) -> String {
         cmd.closed = true;
         return "<arg>".into();
     }
-    let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+    let name = text.rsplit('/').next().unwrap_or(&text);
     cmd.program = Some(name.to_ascii_lowercase());
     cmd.args = 0;
     shown_word(&text)
@@ -556,6 +546,13 @@ fn before_program(cmd: &mut Simple, text: String, quoted: bool) -> String {
 
 /// A word after the program.
 fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
+    if std::mem::take(&mut cmd.name_next) {
+        return if subcommand_name(text) {
+            text.to_owned()
+        } else {
+            "<arg>".into()
+        };
+    }
     if std::mem::take(&mut cmd.value_next) || cmd.closed && !text.starts_with('-') {
         return "<arg>".into();
     }
@@ -578,12 +575,7 @@ fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
     if let Some((name, _)) = text.split_once('=') {
         // `make NAME=value`: a name and a value, not an argument. Only where an argument would
         // be shown, and only when the name is an identifier.
-        let identifier = name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        return if identifier && !cmd.unsure && shows(program) != Shows::Nothing {
+        return if identifier(name) && !cmd.unsure && shows(program) != Shows::Nothing {
             format!("{name}=<arg>")
         } else {
             "<arg>".into()
@@ -596,7 +588,19 @@ fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
     match shows(program) {
         Shows::Nothing => "<arg>".into(),
         Shows::Paths => shown_word(text),
-        Shows::Subcommand if cmd.args == 1 && subcommand_name(text) => text.to_owned(),
+        Shows::Subcommand if cmd.args == 1 && subcommand_name(text) => {
+            cmd.subcommand = Some(text.to_owned());
+            text.to_owned()
+        }
+        // The script `npm run` runs.
+        Shows::Subcommand
+            if cmd.args == 2
+                && matches!(program, "npm" | "pnpm" | "yarn")
+                && matches!(cmd.subcommand.as_deref(), Some("run" | "run-script"))
+                && subcommand_name(text) =>
+        {
+            text.to_owned()
+        }
         Shows::Subcommand => "<arg>".into(),
         Shows::Leading => {
             cmd.closed = true;
@@ -627,6 +631,11 @@ fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
 
 /// An option after the program: its name, its value hidden.
 fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
+    if program == "cargo" && matches!(text, "-p" | "--package") {
+        // The crate it works on.
+        cmd.name_next = true;
+        return text.to_owned();
+    }
     if program == "find" {
         let name = &text[1..];
         if FIND_PRIMARIES.contains(&name) {
@@ -654,12 +663,21 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             }
         }
     }
-    let flags_only = !text.starts_with("--") && text[1..].chars().all(|c| flags.contains(c));
+    let flags_only =
+        !text.starts_with("--") && (numeric(text) || text[1..].chars().all(|c| flags.contains(c)));
     if !(flags_only || text.starts_with("--") && text.contains('=')) {
         // It may take the next word as its value.
         cmd.unsure = true;
     }
     option_name(text, flags)
+}
+
+/// A shell variable's name: letters, digits and `_`, not starting with a digit.
+fn identifier(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// A subcommand: lower-case letters, digits, `-`, `_` and `:`, starting with a letter.
@@ -719,6 +737,14 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
     )
 }
 
+/// A command line as a handoff record keeps it (see the module docs): control characters
+/// stripped, home folders as `~`, the line through the shared scrubs, at most `max` characters.
+pub(crate) fn shown_command(command: &str, max: usize) -> String {
+    let line = rendered(&strip_control_and_bidi(command.trim()));
+    let line = tamma_core::homes::scrub_with_homes(&line, &[]);
+    clip_chars(&redact_personal(&redact(&line)), max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +759,11 @@ mod tests {
         // A password with no recognisable shape, built at run time.
         let pw = ["qu", "ietm", "oss7"].concat();
         let login = ["a", ":", &pw].concat();
+        // A user name and Windows paths under it, joined at run time.
+        let name = ["al", "ice"].concat();
+        let win = ["C:", "Users", &name, "bin", "x.exe"].join("\\");
+        let win_file = ["C:", "Users", &name, "f"].join("\\");
+        let pin = ["12", "34"].concat();
         let cases: Vec<(String, &str)> = vec![
             // Shown: programs, operators, option names, variable names, URLs without their
             // credentials, query and fragment.
@@ -786,14 +817,13 @@ mod tests {
                 format!("git clone https://{cred}@github.com/o/r.git"),
                 "git clone https://github.com/<arg>",
             ),
-            ("cargo test -p core --lib".into(), "cargo test -p <arg> --lib"),
+            ("cargo test -p core --lib".into(), "cargo test -p core --lib"),
             ("sudo -u root ./deploy.sh".into(), "sudo -u root ./deploy.sh"),
             ("echo $SECRET_VALUE # a comment".into(), "echo <arg>"),
-            // A login shows its destination; a script its path; nothing after either.
+            // A login shows its destination's host; a script its path; nothing after either.
             (
                 format!("ssh -vi ~/.ssh/k -o 'ProxyCommand=x' deploy@build.vendor.io 'echo {pw}'"),
-                // The handoff record also drops contacts: a login reads as one.
-                "ssh -vi <arg> -o <arg> [EMAIL] <arg>",
+                "ssh -vi <arg> -o <arg> <arg>@build.vendor.io <arg>",
             ),
             (
                 format!("python app.py --prompt 'write a poem' {pw}"),
@@ -922,17 +952,58 @@ mod tests {
                 format!("git grep {pw} && git log -S{pw}"),
                 "git grep <arg> && git log -S<arg>",
             ),
+            // A quoted assignment is still a name and a value.
+            (format!("'GH_PAT={pw}' gh pr list"), "GH_PAT=<arg> gh pr <arg>"),
+            (
+                format!("make DEPLOY_REGION={pw} deploy"),
+                "make DEPLOY_REGION=<arg> deploy",
+            ),
+            // A backslash may be a Windows separator: a word holding one is never shown.
+            (format!("{win} -v"), "<arg> -v"),
+            (format!("\"{win}\" -v"), "<arg> -v"),
+            (
+                format!("cat {win_file} && cat \"{win_file}\" && cat '{win_file}'"),
+                "cat <arg> && cat <arg> && cat <arg>",
+            ),
+            (
+                format!("cat <<\\EOF\n{pw}\nEOF\nls"),
+                "cat << <arg> ; ls",
+            ),
+            // A parameter expansion is one word.
+            (format!("ls ${{a:-x {pw} y}} z"), "ls <arg> z"),
+            // An assignment needs a variable's name.
+            (
+                format!("http://u:{pw}@h.example/p=1 curl"),
+                "<arg> <arg>",
+            ),
+            // Logins, another user's home and scp-style paths are hidden.
+            (format!("ls ~{name}/x ~/y ~"), "ls <arg> ~/y ~"),
+            (
+                format!("git clone git@github.com:{name}/repo.git && ssh {name}@host.example"),
+                "git clone <arg>@github.com:<arg> && ssh <arg>@host.example",
+            ),
+            // Names that are safe and say what ran.
+            (
+                format!("npm run build -- --x {pw} && pnpm run lint && yarn run Test"),
+                "npm run build -- --x <arg> && pnpm run lint && yarn run <arg>",
+            ),
+            (
+                "cargo test -p tamma-core act_events && make build".into(),
+                "cargo test -p tamma-core <arg> && make build",
+            ),
+            ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
+            ("cargo build -p ../x".into(), "cargo build -p <arg>"),
+            // Only in this copy so far.
             // Values sent as form data, and a password piped into `sudo -S`.
             (
                 format!("curl --data-urlencode 'pw={pw}' -d k={pw} https://x.example"),
                 "curl --data-urlencode <arg> -d <arg> https://x.example/",
             ),
             (format!("echo {pw} | sudo -S ls"), "echo <arg> | sudo -S ls"),
-            // A quoted assignment is still a name and a value.
-            (format!("'GH_PAT={pw}' gh pr list"), "GH_PAT=<arg> gh pr <arg>"),
+            // A URL holding a backslash is never parsed: one would end its authority early.
             (
-                format!("make DEPLOY_REGION={pw} deploy"),
-                "make DEPLOY_REGION=<arg> deploy",
+                format!("curl https://bot:{pin}\\@h.example/x"),
+                "curl <arg>",
             ),
         ];
         // A failure names the case by its place and what was wanted, never the input or the
@@ -944,32 +1015,25 @@ mod tests {
             .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // A Windows home's user name is nowhere in the record, quoted or not.
+        for command in [
+            format!("{win} -v"),
+            format!("\"{win}\" -v"),
+            format!("cat {win_file}"),
+            format!("cat \"{win_file}\""),
+            format!("cat '{win_file}'"),
+        ] {
+            assert!(
+                !shown_command(&command, MAX).contains(&name),
+                "a Windows home's user name is still there"
+            );
+        }
         let long = "a ".repeat(1000);
         assert_eq!(
             shown_command(&format!("x {long}"), MAX).chars().count(),
             MAX
         );
         assert_eq!(shown_command("a\nb", MAX), "a ; b");
-        // A Windows path keeps its separators, so it is never joined into a readable word.
-        let user = ["al", "ice"].concat();
-        for command in [
-            format!("C:\\Users\\{user}\\x.exe --help"),
-            format!("ls \"C:\\Users\\{user}\\notes\""),
-            format!("cat C:\\Users\\{user}\\a.txt > C:\\Users\\{user}\\b.txt"),
-        ] {
-            assert!(
-                !shown_command(&command, MAX).contains(&user),
-                "a Windows home's user name is still there"
-            );
-        }
-        // A URL holding a backslash is never parsed: one would end its authority early.
-        let pin = ["12", "34"].concat();
-        assert_eq!(
-            shown_command(&format!("curl https://bot:{pin}\\@h.example/x"), MAX),
-            "curl <arg>"
-        );
-        // A backslash at the very end stays too.
-        assert_eq!(shown_command("ls src a\\", MAX), "ls src <arg>");
         // An assignment is a whole word whose name is an identifier.
         assert_eq!(
             shown_command("FOO=1 BAR_2=x env", MAX),
