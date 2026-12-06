@@ -962,16 +962,20 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     // A secret folder and anything in it (`\.ssh\b`), or a dot-folder and a file the shared
     // lists hold secret only in it, or a glob that can name them, matched as Windows matches
     // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`, `\.config\gh\*`. Any part may
-    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`). A
+    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`), and
+    // so does a secret file name under a dot-part (`\w+\.cache\id_rsa`, `\w+\.a\.env`). A
     // dot-part with nothing after it is judged below, since after a regex part it is an
-    // escaped extension (`\w+\.pem`), and so is a file name after a later dot-part: only the
-    // folder rules apply from the second part on (`\bcert\.prod\.pem` is a regex). Each tail
-    // is read only as far as the longest rule, so a long run of dot-parts is judged in linear
-    // time.
+    // escaped extension (`\w+\.pem`), and so is a bare secret suffix that ends a tail
+    // (`\bcert\.prod\.pem`). Each tail is read no further than the longest folder rule
+    // (`.config/gh/hosts.yml`), so a long run of dot-parts is judged in linear time.
     let parts: Vec<&str> = rest
         .split(['\\', '/'])
         .map(|part| part.trim_end_matches(['.', ' ']))
         .collect();
+    let span = tamma_sensitive_paths::SECRET_DIR_FILES
+        .iter()
+        .map(|file| file.len())
+        .fold(0, usize::max);
     let in_a_dot_folder = |tail: &[&str]| {
         // A glob that names the folder on the way to the file counts too (`\.config\gh`), and
         // an entry's trailing `*` is anything in its folder (`\.c*\gcloud\x`).
@@ -980,12 +984,21 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
                 *name == "*" || crate::shell_reach::glob_match(part, name, true)
             })
         };
+        let head = &tail[..tail.len().min(span)];
+        let secret_file = || {
+            let file = head[head.len() - 1];
+            let escaped_extension =
+                bare_secret_suffix(file) && !secret_names().any(|n| file.eq_ignore_ascii_case(n));
+            !escaped_extension
+                && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&head.join("/")))
+        };
         tail.len() >= 2
             && tail[0].starts_with('.')
             && (tamma_sensitive_paths::SECRET_DIRS
                 .iter()
                 .any(|dir| tail[0].eq_ignore_ascii_case(dir))
-                || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names))
+                || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names)
+                || secret_file())
     };
     // A dot-led pattern is judged whole as a path too, file names included (`\.test\.key`).
     let dot_led_secret = first.starts_with('.')

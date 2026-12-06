@@ -2024,3 +2024,66 @@ fn a_folder_rule_opens_only_at_a_dot_part_with_a_part_after_it() {
     let wrong = disagreements(&run, &[r"\w+\*\config", r"\w+\.ssh"], true);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// After a regex part, a secret file name under a dot-part is a file in a folder, as it is
+/// after a plain root; only a bare secret suffix that ends the tail is an escaped extension.
+#[test]
+fn a_secret_file_name_under_a_dot_part_after_a_regex_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.cache\id_rsa",
+            r"\w+\.x\credentials.json",
+            r"\w+\.a\.env",
+            r"\w+\.a\.ENV",
+            r"\w+\.a\.env.local",
+            r"\w+\.a\.npmrc",
+            r"\w+\.a\.git-credentials",
+            r"\w+\.a\secrets.yml",
+            r"\w+\.a\service-account-ci.json",
+            r"\w+\.cache\server.pem",
+            r"\w+\.cache\ID_RSA",
+            r"\w+\.cache\id_rsa.",
+            r"\w+\.cache\id_rsa ",
+            r"\w+\.cache\id_rsa.old",
+            r"\w+\.cache/id_rsa",
+            r"\w+\.cache.\id_rsa",
+            // The file one part further down, within the longest folder rule.
+            r"\w+\.a\b\id_ed25519",
+            // A bare suffix in a secret folder is a file in it.
+            r"\w+\.ssh\.key",
+            // After a regex word and after an escape-like first part too.
+            r"\bcert\.cache\id_rsa",
+            r"\d\.x\credentials.json",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A bare secret suffix that ends a tail stays an escaped extension in any case, and a file
+/// further down than the longest folder rule is not read (an accepted gap).
+#[test]
+fn an_escaped_extension_after_a_dot_part_runs() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.prod\.KEY",
+            r"\bcert\.prod\.pem.",
+            r"\w+\.a\.b\.p12",
+            // A word boundary after the extension, the usual regex shape.
+            r"\w+\.prod\.key\b",
+            r"\bcert\.prod\.pem\b",
+            // After an escape-like first part too.
+            r"\d\.prod\.key",
+            // A public key and an `.env` template are no secrets.
+            r"\w+\.cache\id_rsa.pub",
+            r"\w+\.a\.env.example",
+            r"\w+\.a\b\c\id_rsa",
+        ],
+        true,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
