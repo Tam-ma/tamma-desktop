@@ -10,11 +10,13 @@
 //!   know go to the person ([`RouteRule::AlwaysAsk`]).
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
-//!   a revision or folder the run does not own) goes to the person
-//!   ([`RouteRule::GuardNeedsPerson`]).
+//!   a revision or folder the run does not own) is not clear to the rules
+//!   ([`RouteRule::Unclear`]). The Orchestrator's model is to judge these; until that lands
+//!   they go to the person, recorded as unclear.
 //!
-//! Remembered decisions are not consulted yet. When they are, they come after the guard rules,
-//! so a remembered decision never answers an ask a guard sends to the person.
+//! The clear cases above are settled here, by the rules, with no model call. Remembered
+//! decisions are not consulted yet. When they are, they come after the guard rules, so a
+//! remembered decision never answers an always-ask action or an unclear ask.
 use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
@@ -88,5 +90,5 @@ pub fn route(ask: &Ask<'_>) -> Routing {
             return routing(RouteTo::Orchestrator, RouteRule::ReadOnlyStep, Some(answer));
         }
     }
-    routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+    routing(RouteTo::Person, RouteRule::Unclear, None)
 }

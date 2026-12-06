@@ -569,7 +569,7 @@ fn a_step_that_may_edit_runs_the_same_writes_without_routing() {
 /// A guard other than the read-only step below the dial (here a changed project check would
 /// be one; a cwd outside the run is the simplest) goes to the person.
 #[test]
-fn another_guard_below_the_dial_goes_to_the_person() {
+fn another_guard_below_the_dial_is_unclear_and_goes_to_the_person_for_now() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-guard", "verify", false);
     let outside = tempfile::tempdir().unwrap();
@@ -585,14 +585,17 @@ fn another_guard_below_the_dial_goes_to_the_person() {
     assert!(carded(&turn, "cwd-out"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["routing"]["to"], "person", "{a}");
-    assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+    // Not clear to the rules: the Orchestrator's model will judge it (follow-up). Until then
+    // the person answers, and the audit says the ask was unclear, not that it needs a person.
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["guard"], "out_of_scope", "{a}");
 }
 
 /// A below-dial ask the read-only step is not the only guard on (an ambiguous backslash keeps
 /// it out of scope for a step that may edit, too) goes to the person, even when it writes only
 /// into the temp folder.
 #[test]
-fn a_below_dial_ask_with_another_guard_besides_read_only_goes_to_the_person() {
+fn a_below_dial_ask_with_another_guard_besides_read_only_is_unclear() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-two-guards", "verify", false);
     let req = bash("two-guards", r"mkdir -p $TMPDIR/a\b");
@@ -601,7 +604,7 @@ fn a_below_dial_ask_with_another_guard_besides_read_only_goes_to_the_person() {
     let a = run.audits().pop().unwrap();
     assert_eq!(a["guard"], "out_of_scope", "{a}");
     assert!(a["level"].as_u64().is_some_and(|l| l <= 75), "{a}");
-    assert_eq!(a["routing"]["rule"], "guard_needs_person", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
 }
 
 /// Without the Orchestrator, the rules alone sent each recorded ask to the person as the

@@ -142,6 +142,17 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
   });
 
+  it("an unclear ask says Tamma could not settle it, in English and Arabic", () => {
+    daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not settle this by its rules, so it asks you");
+    cleanup();
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يستطع Tamma حسم هذا بقواعده، لذا يسألك");
+  });
+
   it("an always-ask card names its rule in Arabic too", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");

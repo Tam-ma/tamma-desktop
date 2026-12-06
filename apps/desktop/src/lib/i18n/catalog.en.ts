@@ -936,7 +936,7 @@ export const en = {
   "approval.askedBy.currentStep": "{agent} asked in the current step",
   "approval.route.above_dial": "above your autonomy level, so Tamma asks you",
   "approval.route.always_ask": "this action always asks you",
-  "approval.route.guard_needs_person": "a safety check needs you",
+  "approval.route.unclear": "Tamma could not settle this by its rules, so it asks you",
   "dock.waitingOnOrchestrator": "{agent} is waiting on Tamma ({tool})",
   "dock.waitingOnOrchestrator.open": "Open the card in the chat",
   "approval.title": "{tool} wants to run",

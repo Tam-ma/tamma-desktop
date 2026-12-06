@@ -1243,8 +1243,9 @@ pub enum RouteRule {
     AlwaysAsk,
     /// At or below the dial, a guard other than the read-only step fired (a changed project
     /// check, a policy that names the person, a revision or folder the run does not own): the
-    /// person answers.
-    GuardNeedsPerson,
+    /// rules cannot settle it. The Orchestrator's model is to judge these (a follow-up); until
+    /// it does, the person answers.
+    Unclear,
 }
 
 /// Who answers an agent's ask.

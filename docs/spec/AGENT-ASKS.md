@@ -19,7 +19,7 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 | 1 | `always_ask` | level 101, or the guard is `always_human`, `unknown_action` or `action_missing` | the person |
 | 2 | `above_dial` | the action's level is above the dial | the person |
 | 3 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 4 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the person |
+| 4 | `unclear` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the Orchestrator's model (follow-up); the person until then |
 
 Rule 3 is the only rule that answers today. The Orchestrator:
 
@@ -42,11 +42,15 @@ answer no longer holds (a scratch file became a link out of the run), the ask is
 the new decision recorded: a refusal, or a card to the person.
 
 Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
-remembered decision may answer an ask above the dial, but never an always-ask action or an ask a
-guard sends to the person (`guard_needs_person`).
+remembered decision may answer an ask above the dial, but never an always-ask action or an ask
+the rules cannot settle (`unclear`).
 
-Rule 4 keeps the person on the hook for guards that are not about the step being read-only. Whether
-the Orchestrator should answer some of those too is an open owner decision.
+Rules 1 to 3 are the clear cases: the decision engine settles them, with no model call, within the
+100 ms budget. Rule 4 is the unclear case: a guard fired that is not about the step being
+read-only, and the rules cannot tell whether it matters. The owner's rule (2026-12-06) is that the
+Orchestrator's model judges these, as automation: it answers, or decides a person is needed and
+asks in the main chat. That path is a follow-up. Until it lands, an unclear ask goes to the person,
+and its audit says `rule: unclear`, so every one is on record as the model path's.
 
 ## What is recorded
 
