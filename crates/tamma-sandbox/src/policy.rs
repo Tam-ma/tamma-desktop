@@ -13,6 +13,9 @@
 //! 5. [`Policy::write_files`] are writable (single files, such as a hook's message file).
 //! 6. [`Policy::deny_write`] is not writable, even inside the run folder (its `.git`).
 //! 7. Network: outbound only to loopback on [`Network::loopback_ports`] and the proxy port.
+//!    With [`Network::local_server`] (a granted `net.listen.local`, for the project's confirmed
+//!    test command only) the command may also run a local test server: see
+//!    [`crate::LocalServerReach`] for what that reaches on each backend.
 //!
 //! A backend that cannot express a rule must refuse the policy
 //! ([`crate::Unavailable::PolicyNotExpressible`]), never drop the rule.
@@ -89,6 +92,11 @@ pub struct Network {
     pub loopback_ports: Vec<u16>,
     /// The proxy, if the command may use one.
     pub proxy: Option<Proxy>,
+    /// The command may run a local test server: listen on a port the kernel picks (`listen(0)`)
+    /// and connect to it. Only for the project's confirmed test command, once the person
+    /// allowed `net.listen.local` for the run. What it reaches depends on the backend
+    /// ([`crate::Backend::local_server`]).
+    pub local_server: bool,
 }
 
 impl Network {
@@ -269,6 +277,12 @@ impl PolicyBuilder {
     /// Loopback ports the run owns. Snapshot at spawn time.
     pub fn loopback_ports(mut self, ports: Vec<u16>) -> Self {
         self.network.loopback_ports = ports;
+        self
+    }
+
+    /// Lets the command run a local test server ([`Network::local_server`]).
+    pub fn local_test_server(mut self) -> Self {
+        self.network.local_server = true;
         self
     }
 
