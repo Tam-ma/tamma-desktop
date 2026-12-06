@@ -1332,8 +1332,10 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
-    /// The turn's tokens so far: the last `UsageUpdated` (every driver reports a running total),
-    /// so a turn that fails or is cancelled still has its spent tokens recorded.
+    /// The turn's tokens so far: the last `UsageUpdated` (no driver emits deltas, only running
+    /// totals), so a turn that fails or is cancelled still has its spent tokens recorded. Cursor,
+    /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
+    /// theirs records none.
     usage: Arc<Mutex<Option<TokenUsage>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,

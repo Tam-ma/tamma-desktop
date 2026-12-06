@@ -538,6 +538,62 @@ fn empty_output_never_replays_unrestricted_tool_using_turn() {
     );
 }
 
+/// A turn that spends tokens on one account and then falls back records each account's spend
+/// once: the used-up account's last running total, and the fallback's own usage.
+#[test]
+fn a_used_up_attempt_and_its_fallback_each_record_their_own_tokens() {
+    use tamma_providers::driver::{CollectingSink, ErrorKind, TokenUsage, TurnExecutionContext};
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory.account("b").next_turn(
+        serde_json::from_value(json!({
+            "output": "done", "usage": {"input_tokens": 20, "output_tokens": 4},
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-spent", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spent,
+        [("a", json!(9), json!(3)), ("b", json!(20), json!(4))],
+        "{records:?}"
+    );
+    assert_ne!(records[0]["turn_id"], records[1]["turn_id"], "{records:?}");
+}
+
 #[test]
 fn error_after_tool_activity_never_rotates_to_fallback_account() {
     use std::sync::Arc;
