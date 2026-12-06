@@ -173,7 +173,7 @@ impl ChatModel for CompletionChat {
             "local_merge"
         };
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({"landing_goal": goal, "sources": groups, "tasks": tasks}).to_string(),
             tool_calls: vec![],
             provider_instance_id: Some("tamma-chat".into()),
@@ -390,7 +390,7 @@ fn a_start_after_tamma_asked_takes_every_message_of_the_request() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Before I start: how should recurring meetings move?".into(),
         tool_calls: vec![],
         provider_instance_id: Some("scripted".into()),
@@ -399,7 +399,7 @@ fn a_start_after_tamma_asked_takes_every_message_of_the_request() {
     wf.orc_chat(json!({"text": REQUEST, "project_id": "proj"}), "local:test")
         .unwrap();
     let start = |issue: &str| ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -879,7 +879,7 @@ fn a_reply_on_the_plans_card_adds_to_the_request_and_the_requirements_and_all_th
         .unwrap()
     };
     let reply = |text: &str, calls: Vec<ToolCall>| ChatReply {
-        model: None,
+        models: Default::default(),
         text: text.into(),
         tool_calls: calls,
         provider_instance_id: Some("scripted".into()),
