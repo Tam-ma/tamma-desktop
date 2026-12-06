@@ -69,7 +69,8 @@ model maps are rules 1 and 3; see below.
 ## No delay under the threshold
 
 Under automation the accepted delay for an approval is 100 ms, and once an action is known to be
-under the threshold nothing may delay it (owner, 2026-12-06). So:
+under the threshold nothing may delay it (owner, 2026-12-06). Taking the model off that path, as
+below, is the supervisor's option-A ruling on #578, not the owner's. So:
 
 1. The decision engine classifies the action.
 2. A known action under the dial that the rules allow runs at once. So does an ask the

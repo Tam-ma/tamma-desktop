@@ -38,6 +38,11 @@ jobs:
           cargo test --locked --release -p tamma-providers --lib \
             release_an_approval_the_rules_run_is_answered_within_100ms_p95 \
             -- --ignored --nocapture 2>&1 | tee p95.log
+          # A renamed test would match nothing and pass with 0 tests run: the check must run.
+          grep -q 'test result: ok\. 1 passed' p95.log || {
+            echo "::error::the p95 check did not run (no test matched the filter)"
+            exit 1
+          }
       - name: Keep the measurement
         if: always()
         run: grep -E 'g46-2|p95|panicked' p95.log | tail -20 > p95-summary.txt || true

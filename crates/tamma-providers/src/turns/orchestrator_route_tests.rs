@@ -502,11 +502,11 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
 }
 
 /// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
-/// its own kind, neither unclear nor always-ask (supervisor's ruling): the Orchestrator is to
-/// take it first, in the main chat (follow-up), and the person answers it until then (tabby
-/// 104, its card shortened: 330 of 1805 bytes shown).
+/// its own kind, `agent_question`: not always-ask, and not unclear, which is only for asks a
+/// model judged. The Orchestrator is to decide whether a person is needed (follow-up); the
+/// person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes shown).
 #[test]
-fn the_agents_question_to_the_person_is_its_own_kind_and_goes_to_the_person() {
+fn the_agents_question_to_the_person_is_an_agent_question_the_person_answers() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-always", "verify", false);
     let req = ApprovalRequest {
@@ -949,3 +949,85 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
 }
 
 mod judged;
+
+/// REVIEW (#578 r2): roombook 888's shape (dropped from this PR because #579 "answers it"),
+/// built as the removed replay built it, now on this head with #579 merged: a verify step's
+/// checks that save the test output to the temp folder. Nobody should be asked.
+#[test]
+fn roombook_888_shape_is_answered_without_a_person() {
+    let run = Run::new();
+    // The project's confirmed checks (the benchmark's run had them), as #579's relaxation needs.
+    let confirmed = vec![
+        vec!["npm".to_owned(), "run".to_owned(), "test".to_owned()],
+        vec!["npm".to_owned(), "run".to_owned(), "lint".to_owned()],
+    ];
+    let (turn, exec) = run.step_with("wf-rb888", "verify", false, confirmed);
+    let root = run.root_path();
+    let command = format!(
+        "cd '{}' && grep -E \"^ℹ (tests|pass|fail)|^✖\" .run-output/cod-01a24b18-396d-770c-8551-97907fa4550f-refactor-s7-test-output.txt | head; ls -l .run-output/*s7*; git diff --stat; npm run lint 2>&1 | tail -1; npm run test > \"$TMPDIR/v.txt\" 2>&1; echo exit=$?",
+        root.display()
+    );
+    let decision = exec.decide(&bash("rb-888", &command));
+    let a = run.audits().pop().unwrap();
+    assert!(!carded(&turn, "rb-888"), "a person card: {a}");
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
+}
+
+// ---- Review round 3 of #578 -------------------------------------------------------------------
+
+fn ask_person_request() -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: "ask-person".into(),
+        tool_name: "AskUserQuestion".into(),
+        input: json!({"questions": [{
+            "header": "Rate", "multiSelect": false,
+            "options": [{"description": "dollars per unit", "label": "Dollars"}]
+        }]}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    }
+}
+
+/// F11. The supervisor's ruling records the routing kind on each decision, and #587 (stacked on
+/// this branch) writes it as `routing.kind` (`always_ask`, `unclear`, `unseeable_value`). This
+/// PR records the agent's question as `routing.rule = agent_question` and has no `kind` field,
+/// so a reader of `routing.kind` never sees `agent_question`. (#587 at da912987 still maps the
+/// question to `rule: unclear` with no kind: the two PRs disagree on the field and the value.)
+#[test]
+fn f11_the_agents_question_is_recorded_with_routing_kind_agent_question() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-ask-kind", "verify", false);
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(ask_person_request()));
+    assert!(carded(&turn, "ask-person"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["kind"], "agent_question", "{a}");
+}
+
+/// F12. The person's answer to the agent's question is its own `DECISION.AUDIT.MADE` record
+/// (`decider: user`). It carries no routing at all, so the record that says what the person
+/// answered does not say it was the agent's question or who was asked.
+#[test]
+fn f12_the_persons_answer_to_an_agent_question_carries_its_routing() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-ask-answer", "verify", false);
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(ask_person_request()));
+    assert!(carded(&turn, "ask-person"));
+    run.registry
+        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None)
+        .unwrap();
+    let answers: Vec<Value> = run
+        .audits()
+        .into_iter()
+        .filter(|a| a["decider"] == "user")
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(
+        answers[0]["routing"]["rule"], "agent_question",
+        "{}",
+        answers[0]
+    );
+}

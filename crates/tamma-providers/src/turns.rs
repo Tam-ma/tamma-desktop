@@ -590,6 +590,10 @@ fn turn_servers<'a>(
     out
 }
 
+/// A turn's live event when the store keeps refusing records: they are kept and tried again.
+/// Live only: the store is what failed.
+pub const STORE_WRITE_FAILED: &str = "store_write_failed";
+
 /// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
 /// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
 /// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
@@ -599,7 +603,8 @@ fn turn_servers<'a>(
 /// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
 /// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
 /// the order of statuses within a turn have no other record.
-pub const LIVE_ONLY: [&str; 6] = [
+pub const LIVE_ONLY: [&str; 7] = [
+    STORE_WRITE_FAILED,
     "text_delta",
     "thinking_delta",
     "session_started",
@@ -627,6 +632,17 @@ impl LiveTurn {
         request_id: Option<&str>,
         answered_in: Option<u64>,
     ) {
+        (self.store)(self.decision_event(audit, request_id, answered_in));
+        self.tell_agent(audit, request_id);
+    }
+
+    /// The `DECISION.AUDIT.MADE` event for `audit`.
+    fn decision_event(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) -> ProviderEvent {
         let mut payload = audit.to_payload();
         if let Some(delay_ms) = answered_in.filter(|_| audit.decider != DeciderKind::LlmJudged) {
             payload["delayMs"] = json!(delay_ms);
@@ -653,7 +669,51 @@ impl LiveTurn {
         if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
             event = event.tag(ev::TAG_PROJECT, pid);
         }
-        (self.store)(event);
+        event
+    }
+
+    /// The read-only summary of `key` with `summed` (level, count, slowest) so far.
+    fn readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) -> ProviderEvent {
+        let (action_id, action_label, decider) = key;
+        let (level, count, slowest) = summed;
+        let audit = AuditEvent::read_only_summary(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            action_id.clone(),
+            action_label.clone(),
+            level,
+            self.policy.dial,
+            count,
+        )
+        .with_decider(*decider);
+        self.decision_event(&audit, None, Some(slowest))
+    }
+
+    /// The journal's key for this turn's running read-only summary of `key`.
+    fn readonly_key(&self, key: &(String, String, DeciderKind)) -> String {
+        format!(
+            "{}\u{0}{}\u{0}{}\u{0}{:?}",
+            self.turn_id, key.0, key.1, key.2
+        )
+    }
+
+    /// Journals the running read-only summary of `key` (it replaces the one before).
+    fn journal_readonly_summary(
+        &self,
+        key: &(String, String, DeciderKind),
+        summed: (u8, u32, u64),
+    ) {
+        if let Some(writer) = &self.store_writer {
+            writer.provisional(&self.readonly_key(key), self.readonly_summary(key, summed));
+        }
+    }
+
+    /// The project's Tamma records the decision in its `agent` channel, when attached.
+    fn tell_agent(&self, audit: &AuditEvent, request_id: Option<&str>) {
         if let Some(agent) = &self.agent {
             agent.tool_approval(AgentToolApproval {
                 project_id: self.project_id.clone().unwrap_or_default(),
@@ -1045,9 +1105,10 @@ impl LiveTurn {
                     Err(to_person) => routed = Some(*to_person),
                 }
             }
-            // A known action under the dial that the rules allow runs at once: no model (the
-            // fast-decisions point or its acting decider) is asked, and nothing delays it
-            // (owner, 2026-12-06). The model may still tighten what the rules do not allow.
+            // A known action under the dial that the rules allow runs at once: nothing delays it
+            // (owner's rule, 2026-12-06). So no model (the fast-decisions point or its acting
+            // decider) is asked (supervisor's option-A ruling on #578). The model may still
+            // tighten what the rules do not allow.
             let review = if baseline == Disposition::Run {
                 ApprovalReview {
                     disposition: Disposition::Run,
@@ -1090,17 +1151,24 @@ impl LiveTurn {
                     .contains(&ActionTrait::ReadOnly);
 
             if is_readonly_auto_allowed {
-                let mut st = self.lock();
-                let entry = st
-                    .readonly_auto_allowed
-                    .entry((
-                        meta.action_id.clone(),
-                        meta.action_label.clone(),
-                        DeciderKind::Rules,
-                    ))
-                    .or_insert((meta.level, 0, 0));
-                entry.1 = entry.1.saturating_add(1);
-                entry.2 = entry.2.max(elapsed_ms(asked_at));
+                let key = (
+                    meta.action_id.clone(),
+                    meta.action_label.clone(),
+                    DeciderKind::Rules,
+                );
+                let summed = {
+                    let mut st = self.lock();
+                    let entry = st
+                        .readonly_auto_allowed
+                        .entry(key.clone())
+                        .or_insert((meta.level, 0, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.2 = entry.2.max(elapsed_ms(asked_at));
+                    *entry
+                };
+                // Journaled before the answer, as every other answer is: the summary so far,
+                // stored only if the process ends before the turn writes the final one.
+                self.journal_readonly_summary(&key, summed);
             } else {
                 let audit = if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
@@ -1798,9 +1866,11 @@ impl ApprovalHandler for RegistryApprovals {
 pub struct ActiveTurnRegistry {
     // One control spans the short gaps between turns of an in-progress workflow drive.
     drives: Mutex<HashMap<String, TurnControl>>,
-    turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
+    turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>>,
     store: EventSink,
     store_writer: Option<Arc<store_writer::StoreWriter>>,
+    /// Why the approval journal could not be opened, when it could not.
+    journal_unopened: Option<String>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
@@ -1826,9 +1896,10 @@ impl ActiveTurnRegistry {
     pub fn new(store: EventSink) -> Self {
         ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::default(),
             store,
             store_writer: None,
+            journal_unopened: None,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
@@ -1852,16 +1923,79 @@ impl ActiveTurnRegistry {
         ));
     }
 
-    /// [`Self::new`], with `store` written on a thread of its own, in order: an automatic
-    /// approval is answered before its record is written, so a slow store never delays it.
-    /// A turn waits for its records once it finishes.
-    pub fn recording_after_answers(store: EventSink) -> Self {
-        let writer = Arc::new(store_writer::StoreWriter::spawn(store));
+    /// [`Self::new`], with each record journaled at `journal` and then written to the store
+    /// by `append` on a thread of its own ([`store_writer`]): an automatic approval is answered
+    /// before its record reaches the store, and a process kill loses nothing. Records a previous
+    /// run journaled and never stored are written first. When an append keeps failing, each
+    /// running turn's live stream says so (`store_write_failed`) and [`Self::store_pending`]
+    /// counts what waits. A journal that cannot be opened or written is logged and reported
+    /// ([`Self::journal_trouble`]): records then live only in memory until stored.
+    pub fn recording_after_answers(
+        append: store_writer::StoreAppend,
+        journal: Option<&std::path::Path>,
+        retry: store_writer::Retry,
+    ) -> Self {
+        let (journal, journal_unopened) = match journal.map(store_writer::Journal::open) {
+            Some(Ok((journal, left))) => {
+                if !left.is_empty() {
+                    tracing::info!(
+                        records = left.len(),
+                        "storing the records a previous run journaled and never stored"
+                    );
+                }
+                (Some(journal), None)
+            }
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "the approval journal could not be opened; answered approvals are kept in memory until stored, and a process kill could lose one");
+                (None, Some(e.to_string()))
+            }
+            None => (None, None),
+        };
+        let turns: Arc<Mutex<HashMap<String, Arc<LiveTurn>>>> = Arc::default();
+        let live = Arc::downgrade(&turns);
+        let on_failure: store_writer::StoreFailure = Arc::new(move |error: &str, waiting| {
+            let Some(turns) = live.upgrade() else {
+                return;
+            };
+            let running: Vec<_> = turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for turn in running {
+                turn.push(json!({"type": STORE_WRITE_FAILED, "waiting": waiting, "error": error}));
+            }
+        });
+        let writer = Arc::new(store_writer::StoreWriter::spawn(
+            append, journal, retry, on_failure,
+        ));
         let queued = writer.clone();
         ActiveTurnRegistry {
             store_writer: Some(writer),
+            journal_unopened,
+            turns,
             ..Self::new(Arc::new(move |event| queued.send(event)))
         }
+    }
+
+    /// Waits until every record sent to the store has been tried (the daemon calls it before
+    /// it closes the store); how many still wait.
+    pub fn flush_store(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.flush())
+    }
+
+    /// Why answered approvals are not journaled (the journal could not be opened, or its last
+    /// write failed): a process kill could lose a record until it is written again.
+    pub fn journal_trouble(&self) -> Option<String> {
+        self.journal_unopened
+            .clone()
+            .or_else(|| self.store_writer.as_ref()?.journal_trouble())
+    }
+
+    /// How many records failed to reach the store and wait to be tried again.
+    pub fn store_pending(&self) -> usize {
+        self.store_writer.as_ref().map_or(0, |w| w.pending())
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved
@@ -2301,8 +2435,9 @@ impl ActiveTurnRegistry {
             std::mem::take(&mut st.readonly_auto_allowed)
         };
         let project_id = turn.project_id.as_deref().unwrap_or("");
-        for ((action_id, action_label, decider), (level, count, slowest)) in readonly_summary {
+        for (key, (level, count, slowest)) in readonly_summary {
             if count > 0 {
+                let (action_id, action_label, decider) = key.clone();
                 let audit = AuditEvent::read_only_summary(
                     project_id,
                     &turn.workflow_id,
@@ -2314,6 +2449,10 @@ impl ActiveTurnRegistry {
                 )
                 .with_decider(decider);
                 turn.emit_decision_audit(&audit, None, Some(slowest));
+            }
+            // The final summary is journaled: the running one is no longer needed.
+            if let Some(writer) = &turn.store_writer {
+                writer.settle(&turn.readonly_key(&key));
             }
         }
         turn.act_finish(status);
@@ -2521,42 +2660,42 @@ impl ActiveTurnRegistry {
                 "no pending approval with that request_id (it may have timed out)",
             ));
         };
+        // Recorded (journaled) before the tool call gets the answer: a kill between the two
+        // never leaves an answer the agent acted on without its record.
+        let (choice_id, outcome) = match choice {
+            ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
+            ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
+        };
+        let (action_id, action_label, level, parts, routing) = meta
+            .map(|m| (m.action_id, m.action_label, m.level, m.parts, m.routing))
+            .unwrap_or_else(|| {
+                (
+                    "tool:unknown".to_owned(),
+                    "Run tool".to_owned(),
+                    ALWAYS_HUMAN,
+                    Vec::new(),
+                    None,
+                )
+            });
+        // The request's shape, so an answered row groups with the request it answers.
+        let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
+        let mut audit = AuditEvent::human_resolution(
+            turn.project_id.as_deref().unwrap_or(""),
+            &turn.workflow_id,
+            DecisionKind::ToolApproval,
+            action_id,
+            action_label,
+            level,
+            turn.policy.dial,
+            outcome,
+            choice_id,
+        )
+        .with_shape(shape);
+        // How the ask reached the person (the agent's question, above the dial, ...). The
+        // judge's record stays on the ask alone, so its delay is counted once.
+        audit.routing = routing.map(|r| Routing { judge: None, ..r });
+        turn.emit_decision_audit(&audit, Some(request_id), None);
         let delivered = tx.send(decision.clone()).is_ok();
-        if delivered {
-            let (choice_id, outcome) = match choice {
-                ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
-                ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
-            };
-            let (action_id, action_label, level, parts, routing) = meta
-                .map(|m| (m.action_id, m.action_label, m.level, m.parts, m.routing))
-                .unwrap_or_else(|| {
-                    (
-                        "tool:unknown".to_owned(),
-                        "Run tool".to_owned(),
-                        ALWAYS_HUMAN,
-                        Vec::new(),
-                        None,
-                    )
-                });
-            // The request's shape, so an answered row groups with the request it answers.
-            let shape = tamma_decide::decision::ActionShape::for_action(&action_id, &parts);
-            let mut audit = AuditEvent::human_resolution(
-                turn.project_id.as_deref().unwrap_or(""),
-                &turn.workflow_id,
-                DecisionKind::ToolApproval,
-                action_id,
-                action_label,
-                level,
-                turn.policy.dial,
-                outcome,
-                choice_id,
-            )
-            .with_shape(shape);
-            // The answer to an agent's ask records why it was asked (its routing kind or rule).
-            // The judge's record stays on the ask alone, so its delay is counted once.
-            audit.routing = routing.map(|r| Routing { judge: None, ..r });
-            turn.emit_decision_audit(&audit, Some(request_id), None);
-        }
         let mut resolved = json!({
             "type": "approval_resolved", "request_id": request_id,
             "decision": decision, "cause": if delivered { "operator" } else { "disconnected" },
@@ -3462,8 +3601,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), "hello").unwrap();
 
-        // 1. A known action under the dial that the rules allow runs at once: the model is not
-        //    asked, so it cannot tighten it (owner, 2026-12-06). An ask the rules escalate is
+        // 1. A known action under the dial that the rules allow runs at once (owner's rule,
+        //    2026-12-06): the model is not asked, so it cannot tighten it (supervisor's
+        //    option-A ruling on #578). An ask the rules escalate is
         //    resolved by the person: decider=user, without leaking the person's comment.
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
@@ -4852,4 +4992,4 @@ mod orchestrator_route_tests;
 
 #[cfg(test)]
 mod approval_gate_tests;
-mod store_writer;
+pub mod store_writer;
