@@ -228,8 +228,39 @@ fn a_walk_stops_when_cancelled() {
         walk::usage(&missing, &AtomicBool::new(false)).unwrap(),
         Usage::default()
     );
-    assert_eq!(walk::remove(&missing).unwrap(), Usage::default());
-    assert_eq!(walk::empty(&missing).unwrap(), Usage::default());
+    assert_eq!(
+        walk::remove(dir.path(), &missing).unwrap(),
+        Usage::default()
+    );
+    assert_eq!(walk::empty(dir.path(), &missing).unwrap(), Usage::default());
+    // Nothing outside the root, or the root itself, is ever cleared.
+    for outside in [
+        PathBuf::from("/etc"),
+        dir.path().to_path_buf(),
+        dir.path().join("a/../../b"),
+    ] {
+        assert!(
+            walk::check_inside(dir.path(), &outside, false).is_err(),
+            "{}",
+            outside.display()
+        );
+    }
+    // A file where a folder should be refuses; so does a folder that can't be read.
+    std::fs::write(dir.path().join("file"), b"x").unwrap();
+    assert!(walk::check_inside(dir.path(), &dir.path().join("file/x"), false).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(locked.join("in")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = walk::check_inside(dir.path(), &locked.join("in/x"), false);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            err.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 }
 
 /// A section that counts its measurements and honours cancellation.
@@ -485,6 +516,56 @@ fn each_clear_removes_only_its_target_and_records_it() {
             "storage.clear.provider_cache",
         ])
     );
+}
+
+/// An agent writes inside its tool's cache and its run's temp folder, so it could swap a folder
+/// for a link to somewhere else. Clearing refuses to reach through any link.
+#[cfg(unix)]
+#[test]
+fn a_clear_never_reaches_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    fx.finish("run-done");
+    let outside = fx._dir.path().join("outside");
+    std::fs::create_dir_all(outside.join("run-done/tmp")).unwrap();
+    let precious = outside.join("precious");
+    std::fs::write(&precious, b"keep").unwrap();
+    let run_file = outside.join("run-done/tmp/precious");
+    std::fs::write(&run_file, b"keep").unwrap();
+
+    // The tool's cache folder is a link out of Tamma's folder.
+    std::fs::create_dir_all(fx.path("providers/acct/xdg")).unwrap();
+    symlink(&outside, fx.path("providers/acct/xdg/cache")).unwrap();
+    // The runs folder is a link, so a finished run's `tmp` lands outside.
+    std::fs::create_dir_all(fx.path("workflows")).unwrap();
+    symlink(&outside, fx.path("workflows/runs")).unwrap();
+    // The service log is a link to a file outside.
+    std::fs::create_dir_all(fx.path("logs")).unwrap();
+    symlink(&precious, fx.path("logs/tammad.jsonl")).unwrap();
+
+    let storage = fx.storage();
+    for (sec, r) in [
+        ("provider_tools", "cache:acct"),
+        ("scratch", "run_temp"),
+        ("logs", "daemon_log"),
+    ] {
+        let err = storage
+            .clear_and_record(&fx.store, sec, r, "person", |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ClearError::Failed(_)), "{sec}/{r}: {err:?}");
+    }
+    assert_eq!(std::fs::read(&precious).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&run_file).unwrap(), b"keep");
+    assert!(
+        fx.cleared_events().is_empty(),
+        "a refused clear records nothing"
+    );
+
+    // A link that is itself an entry is never listed, so nothing goes through it.
+    std::fs::remove_file(fx.path("logs/tammad.jsonl")).unwrap();
+    symlink(&outside, fx.path("logs/old-link")).unwrap();
+    assert!(storage.plan("logs", "old_logs").unwrap().paths.is_empty());
+    assert!(std::fs::symlink_metadata(fx.path("logs/old-link")).is_ok());
 }
 
 #[test]

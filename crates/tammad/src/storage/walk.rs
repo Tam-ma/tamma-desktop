@@ -108,9 +108,52 @@ pub(crate) fn usage_all(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Usage,
     Ok(total)
 }
 
-/// Removes `path` (a file or a folder) and returns what it took. Never follows a symlink: a
-/// link is removed as a link.
-pub(crate) fn remove(path: &Path) -> std::io::Result<Usage> {
+/// Refuses `path` unless it lies under `root` and every folder between them is a real folder,
+/// not a symlink. Agents write inside some of these folders (a tool's cache, a run's temp
+/// folder), so one could swap a folder for a link to somewhere else; clearing must never reach
+/// through it. With `whole`, `path` itself must be a real folder too (it gets emptied, not
+/// removed). A missing segment is fine: there is nothing below it to reach.
+pub(crate) fn check_inside(root: &Path, path: &Path, whole: bool) -> std::io::Result<()> {
+    let refuse = |why: &str| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{}: {why}", path.display()),
+        ))
+    };
+    let Ok(rest) = path.strip_prefix(root) else {
+        return refuse("not inside Tamma's folder");
+    };
+    let parts: Vec<_> = rest.components().collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return refuse("not inside Tamma's folder");
+    }
+    let checked = if whole { parts.len() } else { parts.len() - 1 };
+    let mut at = root.to_path_buf();
+    for part in &parts[..checked] {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            // `is_dir` on a link's own metadata is false, so this refuses links too.
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return refuse("a folder on the way is a link or a file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Removes `path` (a file or a folder under `root`) and returns what it took. Never follows a
+/// symlink: a link is removed as a link, and a link among the folders above it refuses.
+pub(crate) fn remove(root: &Path, path: &Path) -> std::io::Result<Usage> {
+    check_inside(root, path, false)?;
+    remove_checked(path)
+}
+
+fn remove_checked(path: &Path) -> std::io::Result<Usage> {
     let size = usage(path, &AtomicBool::new(false)).unwrap_or_default();
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -118,6 +161,7 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<Usage> {
         Err(e) => return Err(e),
     };
     if meta.is_dir() {
+        // `remove_dir_all` removes links inside as links and never follows them.
         std::fs::remove_dir_all(path)?;
     } else {
         std::fs::remove_file(path)?;
@@ -125,8 +169,10 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<Usage> {
     Ok(size)
 }
 
-/// Removes everything inside `dir` (keeping `dir` itself) and returns what it took.
-pub(crate) fn empty(dir: &Path) -> std::io::Result<Usage> {
+/// Removes everything inside `dir` (a real folder under `root`, kept itself) and returns what
+/// it took.
+pub(crate) fn empty(root: &Path, dir: &Path) -> std::io::Result<Usage> {
+    check_inside(root, dir, true)?;
     let mut freed = Usage::default();
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -134,7 +180,23 @@ pub(crate) fn empty(dir: &Path) -> std::io::Result<Usage> {
         Err(e) => return Err(e),
     };
     for entry in entries.flatten() {
-        freed.add(remove(&entry.path())?);
+        freed.add(remove_checked(&entry.path())?);
     }
     Ok(freed)
+}
+
+/// Empties a file under `root` in place (its writer keeps appending) and returns what it took.
+/// The file itself must not be a link either.
+pub(crate) fn truncate(root: &Path, path: &Path) -> std::io::Result<Usage> {
+    check_inside(root, path, false)?;
+    let size = usage(path, &AtomicBool::new(false)).unwrap_or_default();
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW);
+    }
+    open.open(path)?.set_len(0)?;
+    Ok(size)
 }

@@ -805,8 +805,8 @@ impl Section for Folders {
                 continue;
             }
             let gone = match e.rule {
-                Rule::Truncate => truncate(&e.path),
-                _ => walk::remove(&e.path),
+                Rule::Truncate => walk::truncate(&self.loc.root, &e.path),
+                _ => walk::remove(&self.loc.root, &e.path),
             }
             .map_err(|err| ClearError::Failed(format!("{shown}: {err}")))?;
             freed.bytes = freed.bytes.saturating_add(gone.bytes);
@@ -814,16 +814,6 @@ impl Section for Folders {
         }
         Ok(freed)
     }
-}
-
-/// Empties a file in place (the daemon keeps appending to it) and returns what it took.
-fn truncate(path: &Path) -> std::io::Result<Usage> {
-    let size = walk::usage(path, &AtomicBool::new(false)).unwrap_or_default();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_len(0)?;
-    Ok(size)
 }
 
 // ── provider tools ─────────────────────────────────────────────────────────────────────────
@@ -923,7 +913,7 @@ impl Section for ProviderTools {
         let mut freed = Freed::default();
         for dir in &plan.paths {
             // The folders stay (the tool expects them); only what is inside goes.
-            let gone = walk::empty(Path::new(dir))
+            let gone = walk::empty(&self.0.root, Path::new(dir))
                 .map_err(|e| ClearError::Failed(format!("{dir}: {e}")))?;
             freed.bytes = freed.bytes.saturating_add(gone.bytes);
             freed.items = freed.items.saturating_add(gone.files);
