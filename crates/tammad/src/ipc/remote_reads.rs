@@ -141,6 +141,26 @@ impl LocalPaths {
     /// `text` with each project path made relative, each home folder made `~` and each other
     /// absolute path replaced by [`OUTSIDE_PROJECT`].
     pub(crate) fn scrub(&self, text: &str) -> String {
+        // A percent-encoded path (`%2FUsers%2F<name>…`) is read decoded: where the decoded word
+        // has a path to rewrite, the rewritten, decoded word replaces it.
+        let decoded: String = text
+            .split_inclusive(char::is_whitespace)
+            .map(|piece| {
+                let word = piece.trim_end();
+                match percent_decoded(word) {
+                    Some(plain) => {
+                        let scrubbed = self.scrub_plain(&plain);
+                        let word = if scrubbed == plain { word } else { &scrubbed };
+                        format!("{word}{}", &piece[piece.trim_end().len()..])
+                    }
+                    None => piece.to_owned(),
+                }
+            })
+            .collect();
+        self.scrub_plain(&decoded)
+    }
+
+    fn scrub_plain(&self, text: &str) -> String {
         let mut out = text.to_owned();
         for root in &self.roots {
             out = relative_to(&out, root);
@@ -148,6 +168,57 @@ impl LocalPaths {
         let out = self.homes.scrub(&out, Rules::Request).into_owned();
         outside_paths(&out)
     }
+}
+
+/// `word` percent-decoded, when it holds an encoded path separator (`%2F` or `%5C`) and decodes
+/// to UTF-8.
+fn percent_decoded(word: &str) -> Option<String> {
+    let lower = word.to_ascii_lowercase();
+    if !lower.contains("%2f") && !lower.contains("%5c") {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Request methods after which a `/path` is a web route (`GET /health`), not a file.
+const HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+/// Folders under which a path names a person: never read as a route.
+const HOME_ROOTS: &[&str] = &["/Users/", "/home/", "/root/"];
+
+/// Whether the `path` that follows `before` is a web route: `before` ends with a request method
+/// and one space, and the path is not under a home root.
+fn is_route(before: &str, path: &str) -> bool {
+    let Some(before) = before.strip_suffix(' ') else {
+        return false;
+    };
+    let method = HTTP_METHODS.iter().find(|m| before.ends_with(**m));
+    let starts_word = method.is_some_and(|m| {
+        before[..before.len() - m.len()]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+    });
+    starts_word && !HOME_ROOTS.iter().any(|root| path.starts_with(root))
 }
 
 /// Whether `c` ends a path in prose.
@@ -254,7 +325,8 @@ fn absolute_path_len(rest: &str) -> Option<usize> {
 }
 
 /// `text` with every absolute path that starts where a path may start replaced by
-/// [`OUTSIDE_PROJECT`], and every `~name` home shorthand made `~`.
+/// [`OUTSIDE_PROJECT`] (a web route after a request method excepted), and every `~name` home
+/// shorthand made `~`.
 fn outside_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev = None;
@@ -263,7 +335,11 @@ fn outside_paths(text: &str) -> String {
         let rest = &text[i..];
         if may_start_path(prev) {
             if let Some(n) = absolute_path_len(rest) {
-                out.push_str(OUTSIDE_PROJECT);
+                if is_route(&out, &rest[..n]) {
+                    out.push_str(&rest[..n]);
+                } else {
+                    out.push_str(OUTSIDE_PROJECT);
+                }
                 i += n;
                 prev = Some('>');
                 continue;
@@ -1545,18 +1621,21 @@ mod tests {
     }
 
     /// A local reply with the probe in every string leaf `shape` names.
-    fn fill(shape: &Shape) -> Value {
+    ///
+    /// An [`Shape::Either`] is filled by its first shape, or with `second` by its second, so a
+    /// sweep of both passes reaches every branch.
+    fn fill(shape: &Shape, second: bool) -> Value {
         match shape {
             Scalar | Prose => json!(sweep_probe()),
-            List(item) => json!([fill(item)]),
+            List(item) => json!([fill(item, second)]),
             Fields(fields) | NonEmptyFields(fields) => Value::Object(
                 fields
                     .iter()
-                    .map(|(k, s)| ((*k).to_owned(), fill(s)))
+                    .map(|(k, s)| ((*k).to_owned(), fill(s, second)))
                     .collect(),
             ),
-            Keyed(fields) => json!({"key": fill(&Fields(fields))}),
-            Either(first, _) => fill(first),
+            Keyed(fields) => json!({"key": fill(&Fields(fields), second)}),
+            Either(first, other) => fill(if second { other } else { first }, second),
         }
     }
 
@@ -1576,11 +1655,28 @@ mod tests {
         }
     }
 
-    /// The only string leaves of any remote reply that may leave exactly as written: ids, states,
-    /// closed codes, counts, timestamps and flags, an account's own label (`quota.read`), and a
-    /// diff's code rows and hunk headers, which a rewrite would corrupt. Every other string is
-    /// [`Shape::Prose`]. A field added as a raw [`Shape::Scalar`] fails the sweep until it is
-    /// named here or made prose.
+    /// Free text a remote receives as written (credentials still redacted), each with the reason
+    /// it is not [`Shape::Prose`].
+    const RAW_FREE_TEXT: &[(&str, &str)] = &[
+        (
+            "quota.read/accounts/*/projection/account",
+            "the account's own label: it goes only to the person's own paired device, and it is \
+             what the Usage screen shows",
+        ),
+        (
+            "diff.read/files/*/hunks/*/rows/*/text",
+            "the code the diff screen exists to show; rewriting a path in it would corrupt the code",
+        ),
+        (
+            "diff.read/files/*/hunks/*/section",
+            "the hunk header the diff screen shows, code like the rows",
+        ),
+    ];
+
+    /// The other string leaves of any remote reply that may leave exactly as written: ids,
+    /// states, closed codes, counts, timestamps and flags. Every other string is
+    /// [`Shape::Prose`] or in [`RAW_FREE_TEXT`] with its reason. A field added as a raw
+    /// [`Shape::Scalar`] fails the sweep until it is named in one of them or made prose.
     const RAW_LEAVES: &[(&str, &[&str])] = &[
         ("remote.ping", &["/ok"]),
         (
@@ -1738,8 +1834,6 @@ mod tests {
                 "/files/*/hunks/*/rows/*/kind",
                 "/files/*/hunks/*/rows/*/new_line",
                 "/files/*/hunks/*/rows/*/old_line",
-                "/files/*/hunks/*/rows/*/text",
-                "/files/*/hunks/*/section",
                 "/next_cursor/file",
                 "/next_cursor/hunk",
                 "/next_cursor/row",
@@ -1749,7 +1843,6 @@ mod tests {
             "quota.read",
             &[
                 "/accounts/*/instance_id",
-                "/accounts/*/projection/account",
                 "/accounts/*/projection/provider",
                 "/accounts/*/unavailable",
                 "/accounts/*/windows/*/kind",
@@ -1866,11 +1959,17 @@ mod tests {
             .iter()
             .flat_map(|(m, ps)| ps.iter().map(move |p| format!("{m}{p}")))
             .collect();
+        let raw: BTreeSet<String> = raw
+            .into_iter()
+            .chain(RAW_FREE_TEXT.iter().map(|(leaf, _)| (*leaf).to_owned()))
+            .collect();
         let mut kept = BTreeSet::new();
         for (method, _, shape) in REMOTE_REPLIES {
-            let mut out = BTreeSet::new();
-            unchanged(&reply(method, fill(shape)), "", &mut out);
-            kept.extend(out.into_iter().map(|p| format!("{method}{p}")));
+            for second in [false, true] {
+                let mut out = BTreeSet::new();
+                unchanged(&reply(method, fill(shape, second)), "", &mut out);
+                kept.extend(out.into_iter().map(|p| format!("{method}{p}")));
+            }
         }
         let unexpected: Vec<_> = kept.difference(&raw).collect();
         assert!(
@@ -1897,5 +1996,37 @@ mod tests {
         );
         // A tilde that is not a home shorthand stays.
         assert_eq!(paths.scrub("about ~5 files, a~b"), "about ~5 files, a~b");
+    }
+
+    #[test]
+    fn another_users_percent_encoded_home_loses_the_name() {
+        let paths = LocalPaths::new(vec![repo()], &[&home()]);
+        let unix = ["", "Users", "probeuser", "notes.txt"].join("%2F");
+        let windows = ["C%3A", "Users", "probeuser", "a.txt"].join("%5C");
+        let out = paths.scrub(&format!("opened {unix} and {windows}\tthen a%2Fb"));
+        assert!(!out.contains("probeuser"), "{out}");
+        assert_eq!(out, "opened ~/notes.txt and ~\\a.txt\tthen a%2Fb");
+        // This computer's own project, encoded, still becomes relative.
+        let encoded = format!("{}/src/a.rs", repo()).replace('/', "%2F");
+        assert_eq!(paths.scrub(&encoded), "src/a.rs");
+        // Not an encoding: a lone `%` or a bad escape is read as written.
+        assert_eq!(percent_decoded("100%2"), None);
+        assert_eq!(percent_decoded("%2Fa%zz"), Some("/a%zz".to_owned()));
+    }
+
+    #[test]
+    fn a_web_route_after_a_request_method_stays_but_a_home_never_does() {
+        let paths = LocalPaths::new(Vec::new(), &[]);
+        assert_eq!(
+            paths.scrub("GET /health returns 500, POST /api/v1/runs too"),
+            "GET /health returns 500, POST /api/v1/runs too"
+        );
+        let home = ["", "Users", "probeuser", "x"].join("/");
+        assert!(!paths.scrub(&format!("GET {home}")).contains("probeuser"));
+        // A method word inside another word, or without its space, is not a request.
+        assert_eq!(
+            paths.scrub("FORGET /etc/hosts, GET:/etc/hosts and GET  /etc/hosts"),
+            "FORGET <outside project>, GET:<outside project> and GET  <outside project>"
+        );
     }
 }
