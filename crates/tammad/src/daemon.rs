@@ -793,6 +793,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.state_root.path(),
         config.secret_hook_cli.clone(),
     )));
+    // Storage sizes need the workspace and workflows to tell an active run from a finished one.
+    server_state.storage = crate::storage::Storage::for_state(&server_state);
     let state = Arc::new(server_state);
     // Bind and publish only once every subsystem is initialized, right before the accept loop
     // starts, so probing clients never connect into a listen backlog before `serve()` runs.
@@ -1815,6 +1817,8 @@ async fn serve(
     tracker.close();
     // Live provider turns end now: pending approvals deny (fail closed), workers wind down.
     state.turns.cancel_all();
+    // A storage measurement still walking folders stops at its next check.
+    state.storage.cancel();
     if tokio::time::timeout(config.drain_timeout, tracker.wait())
         .await
         .is_err()
