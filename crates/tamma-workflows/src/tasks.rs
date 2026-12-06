@@ -558,7 +558,7 @@ fn event_subject(subject: &Value) -> Value {
         return out;
     }
     if subject["kind"] == crate::done_gates::NOT_DONE {
-        // The open tasks, requests and criteria are named on the card only.
+        // The open tasks, requests and criteria stay on the card; this copy leaves them out.
         let mut out = subject.clone();
         if let Some(o) = out.as_object_mut() {
             o.remove("open");

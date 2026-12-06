@@ -368,8 +368,9 @@ impl StoreExecutor {
 /// What a paired computer's inbox, and the task a `task.respond` reply returns, leave out: a test
 /// command card's suggested test and lint commands (the card is answered here), and a not-done
 /// question's `open` list (the plan tasks, the requests in their words and each acceptance
-/// criterion with its wording, which only this list names). The ids, closed codes and the
-/// question's own title and summary remain.
+/// criterion with its wording, which nothing else in the inbox reply names). The ids, closed codes
+/// and the question's own title and summary remain. The requirements document itself still holds
+/// the criteria, for a paired computer that can read documents.
 fn without_local_task_details(reply: &mut Value) {
     let strip = |task: &mut Value| {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
