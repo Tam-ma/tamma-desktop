@@ -368,3 +368,71 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
         "tamma/* branch must be deleted after reconciled PR merge"
     );
 }
+
+/// A pending `adl.plan` gate for the note tests below.
+fn note_gate(issue: &str) -> (Harness, tamma_workflows::Workflows, Value) {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "issue_id": issue}),
+            "local:test",
+        )
+        .unwrap();
+    let task = pending_task(&wf, started["workflow_id"].as_str().unwrap());
+    (h, wf, task)
+}
+
+fn revise_params(task: &Value) -> Value {
+    json!({
+        "task_id": task["task_id"],
+        "expected_revision": task["revision"],
+        "command_id": format!("cmd-{}-revise", task["task_id"].as_str().unwrap()),
+        "response": "request_revision",
+        "feedback": "Revision requested in Lawh",
+        "wait": false,
+    })
+}
+
+/// A note on an answer given in Lawh (which carries no text) is stored as Tamma's, so Desktop
+/// never shows it as the person's reply. The same words from any other principal are theirs.
+#[test]
+fn task_respond_marks_the_note_as_tammas_only_for_lawh() {
+    for (principal, marked, issue) in [
+        (
+            tamma_workflows::tasks::LAWH_PRINCIPAL,
+            true,
+            "ISSUE-NOTE-SYS",
+        ),
+        ("local:test", false, "ISSUE-NOTE-OWN"),
+    ] {
+        let (_h, wf, task) = note_gate(issue);
+        let resp = wf.task_respond(revise_params(&task), principal).unwrap();
+        let response = &resp["task"]["response"];
+        assert_eq!(response["feedback"], "Revision requested in Lawh");
+        assert_eq!(
+            response.get("system_note"),
+            marked.then_some(json!(true)).as_ref(),
+            "{principal}: {response}"
+        );
+    }
+}
+
+/// The marker is not a wire field: a caller sending `system_note` is refused, so it cannot
+/// get a person's real feedback stored as Tamma's and hidden. The task stays pending.
+#[test]
+fn task_respond_refuses_a_system_note_from_the_caller() {
+    let (_h, wf, task) = note_gate("ISSUE-NOTE-WIRE");
+    let mut params = revise_params(&task);
+    params["feedback"] = json!("Please split the migration into two steps");
+    params["system_note"] = json!(true);
+    let err = wf
+        .task_respond(params, "local:test")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("system_note"), "{err}");
+    let again = pending_task(&wf, task["workflow_id"].as_str().unwrap());
+    assert_eq!(again["task_id"], task["task_id"]);
+}
