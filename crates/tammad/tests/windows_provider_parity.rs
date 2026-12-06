@@ -1,85 +1,155 @@
-//! Real provider programs installed the official Windows way, found the way the daemon finds
-//! them when started from the Start menu: the install folder is not on the `PATH` this process
-//! inherited, so it must come from the registry's `PATH` or Tamma's install folders. Run
-//! explicitly by the Windows provider parity job; nothing here sends a prompt.
+//! Real provider programs installed the official Windows way, found by the built `tammad`
+//! started the way Desktop starts it from the Start menu ([`start_menu`]: a cleared environment
+//! whose `PATH` holds only the system folders). Run explicitly by the "Provider parity
+//! (Windows)" job after it installs one program (`PARITY_INSTALL_DIR` names its folder);
+//! nothing here sends a prompt.
+//!
+//! What it proves: the program is found through the install folders Tamma knows
+//! (`windows_tool_dirs`), with its version read on the program's first start, and (`listed`)
+//! its live model list. The job takes the install folder out of the person's `Path` in the
+//! registry first, and this test checks that neither the registry's `Path` nor the daemon's
+//! environment names it, so no other route can find it. That the registry's `Path` is read is
+//! proven by the Claude Code legs that install into a folder only the registry names
+//! (`windows_claude_start_menu`, #524).
 #![cfg(windows)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use serde_json::json;
-use std::path::Path;
-use std::sync::Arc;
-use tamma_providers::{HubConfig, ProviderHub};
+mod start_menu;
 
-fn same_folder(a: &str, b: &Path) -> bool {
-    let a = a.trim().trim_matches('"').trim_end_matches('\\');
-    Path::new(a)
-        .to_string_lossy()
-        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+use start_menu::{is_under, same_folder};
+
+/// The `Path` value under `key` in the registry, its `%VARIABLE%`s expanded, as entries.
+fn registry_path(key: &str) -> Vec<String> {
+    let reg = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\reg.exe");
+    let out = Command::new(reg)
+        .args(["query", key, "/v", "Path"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(value) = text
+        .lines()
+        .find_map(|l| {
+            l.split_once("REG_EXPAND_SZ")
+                .or_else(|| l.split_once("REG_SZ"))
+        })
+        .map(|(_, v)| v.trim().to_owned())
+    else {
+        return Vec::new();
+    };
+    value.split(';').map(expand).collect()
 }
 
-#[test]
+/// `%NAME%` replaced by the variable's value (left as it is when there is none).
+fn expand(entry: &str) -> String {
+    let mut parts = entry.split('%');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    let mut rest: Vec<&str> = parts.collect();
+    while !rest.is_empty() {
+        let name = rest.remove(0);
+        match (rest.is_empty(), std::env::var(name)) {
+            (false, Ok(v)) => {
+                out.push_str(&v);
+                out.push_str(rest.remove(0));
+            }
+            _ => {
+                out.push('%');
+                out.push_str(name);
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the Windows CI provider installation"]
-fn an_officially_installed_provider_is_found_versioned_and_lists_models() {
+async fn an_officially_installed_provider_is_found_versioned_and_lists_models() {
     let driver = std::env::var("PARITY_DRIVER").unwrap();
-    // `listed`: models without signing in; `signed-out`: the tool needs a sign-in to list;
-    // `not-checked`: the model list is checked elsewhere (printed only).
+    // `listed`: models without signing in; `not-checked`: the model list is checked elsewhere
+    // (#526 for agy and Kimi Code), printed only.
     let models_expected = std::env::var("PARITY_MODELS").unwrap();
-    let install_dir = std::path::PathBuf::from(std::env::var("PARITY_INSTALL_DIR").unwrap());
-    let inherited = std::env::var("PATH").unwrap();
-    assert!(
-        !inherited.split(';').any(|e| same_folder(e, &install_dir)),
-        "the install folder must not be on the inherited PATH: {inherited}"
-    );
+    let install_dir = PathBuf::from(std::env::var("PARITY_INSTALL_DIR").unwrap());
 
-    let root = tempfile::tempdir().unwrap();
-    // As the daemon does at start: the live PATH (registry) and the install folders.
-    tammad::tool_path::init(root.path()).expect("the Windows tool PATH");
-    let hub = Arc::new(
-        ProviderHub::open(
-            HubConfig::new(root.path().join("providers")),
-            Arc::new(|_| {}),
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        )
-        .unwrap(),
-    );
+    // Only the install folders Tamma knows can find it: not the registry's `Path`...
+    for key in [
+        r"HKCU\Environment",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ] {
+        let entries = registry_path(key);
+        assert!(
+            !entries.iter().any(|e| same_folder(e, &install_dir)),
+            "{key} names the install folder: {entries:?}"
+        );
+    }
+    // ...nor the daemon's own environment.
+    let env = start_menu::start_menu_env(&install_dir);
+    let (daemon, mut c) = start_menu::start(&env).await;
 
-    let detection = hub
-        .detect(serde_json::from_value(json!({ "driver": driver })).unwrap())
+    let detection = c
+        .call("provider.detect", json!({ "driver": driver }))
+        .await
         .unwrap();
     println!("{driver}: detection {detection:#}");
     assert_eq!(detection["installed"], true, "{detection:#}");
     let version = detection["version"]
         .as_str()
-        .expect("a version from --version");
+        .unwrap_or_else(|| panic!("no version from --version on a first start: {detection:#}"));
     let path = detection["binary_path"].as_str().unwrap();
     assert!(
-        Path::new(path).starts_with(&install_dir),
+        is_under(Path::new(path), &install_dir),
         "{path} is not in {}",
         install_dir.display()
     );
     println!("{driver}: found {path}, version {version}");
 
-    hub.register(
-        serde_json::from_value(json!({
-            "instance_id": "parity", "driver": driver, "account_home": "system",
-        }))
-        .unwrap(),
+    // npm's shims run `node` from the daemon's `PATH`: never the job's own (setup-node's).
+    if let Ok(job_node) = std::env::var("PARITY_JOB_NODE_DIR") {
+        let resolved = daemon.log_entries("tool PATH resolved");
+        let entry = resolved.last().expect("the daemon logs its tool PATH");
+        let entries = entry["fields"]["path"].as_str().unwrap();
+        assert!(
+            !entries
+                .split(';')
+                .any(|e| same_folder(e, Path::new(&job_node))),
+            "the daemon's PATH has the job's node ({job_node}): {entries}"
+        );
+    }
+
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "parity", "driver": driver, "account_home": "system"}),
     )
+    .await
     .unwrap();
-    hub.models_refresh("parity").unwrap();
-    let list = hub.list(false);
-    let account = &list["accounts"][0];
+    c.call(
+        "provider.account.models.refresh",
+        json!({"instance_id": "parity"}),
+    )
+    .await
+    .unwrap();
+    let list = c
+        .call("provider.account.list", json!({"include_removed": false}))
+        .await
+        .unwrap();
+    let account: &Value = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["instance_id"] == "parity")
+        .expect("the parity account");
     println!(
         "{driver}: models {} (built-in: {}), error {}",
         account["models"], account["catalog_builtin"], account["discovery_error"]
     );
     match models_expected.as_str() {
         "listed" => {
-            assert_eq!(account["discovery_error"], serde_json::Value::Null);
-            assert_eq!(account["catalog_builtin"], false);
+            assert_eq!(account["discovery_error"], Value::Null, "{account:#}");
+            assert_eq!(account["catalog_builtin"], false, "{account:#}");
             assert!(!account["models"].as_array().unwrap().is_empty());
         }
-        "signed-out" => assert_eq!(account["discovery_error"], "not signed in"),
         "not-checked" => {}
         other => panic!("unknown PARITY_MODELS {other}"),
     }

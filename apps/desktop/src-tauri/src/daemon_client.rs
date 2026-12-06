@@ -54,9 +54,13 @@ pub fn call_timeout(method: &str) -> Duration {
         "provider.quota.probe" | "provider.limits.try_again" => Duration::from_secs(75),
         // `agy update` may run for 5 minutes, then agy is asked its version.
         "provider.account.agy.update" => Duration::from_secs(6 * 60),
-        // agy is asked its version (8 s at most), then the updater service and, when it doesn't
-        // answer, the public changelog are read (10 s at most each).
-        "provider.account.agy.hint" => Duration::from_secs(45),
+        // agy is asked its version (8 s, and 30 s more on a first start that waits for the
+        // antivirus scan), then the updater service and, when it doesn't answer, the public
+        // changelog are read (10 s at most each).
+        "provider.account.agy.hint" => Duration::from_secs(75),
+        // A check runs the program's `--version` (as above) and then its sign-in check (10 s).
+        "provider.detect" => Duration::from_secs(60),
+        "provider.account.agy.version" => Duration::from_secs(45),
         // A chat turn (and a held message routed as a new request, which runs one) runs a
         // model and may start a workflow: it can take minutes.
         "orc.chat" | "requirements.route" => CHAT_TURN_TIMEOUT,
@@ -871,11 +875,13 @@ pub(crate) mod tests {
         use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};
         // Longer than tammad's own limit, so its answer (or its own timeout) arrives.
         assert!(call_timeout("provider.account.agy.update") > UPDATE_TIMEOUT);
-        assert!(
-            call_timeout("provider.account.agy.hint")
-                > tamma_providers::detect::VERSION_PROBE_TIMEOUT + HINT_TIMEOUT * 2
-        );
-        assert_eq!(call_timeout("provider.account.agy.version"), CALL_TIMEOUT);
+        use tamma_core::first_start::FIRST_START_TIMEOUT;
+        use tamma_providers::detect::{AUTH_PROBE_TIMEOUT, VERSION_PROBE_TIMEOUT};
+        // A version check, tried again once on a program's first start.
+        let version = VERSION_PROBE_TIMEOUT + FIRST_START_TIMEOUT;
+        assert!(call_timeout("provider.account.agy.hint") > version + HINT_TIMEOUT * 2);
+        assert!(call_timeout("provider.account.agy.version") > version);
+        assert!(call_timeout("provider.detect") > version + AUTH_PROBE_TIMEOUT);
         assert_eq!(
             call_timeout("provider.quota.probe"),
             Duration::from_secs(75)

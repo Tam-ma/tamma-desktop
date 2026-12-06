@@ -8271,15 +8271,7 @@ impl ProviderHub {
     ) -> Option<String> {
         let mut env = env.to_vec();
         crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
-        let out = crate::detect::run_probe_command(
-            program,
-            &["--version".to_owned()],
-            &env,
-            None,
-            crate::detect::VERSION_PROBE_TIMEOUT,
-            pids,
-        )
-        .ok()?;
+        let out = crate::detect::run_version_probe(program, &env, None, pids).ok()?;
         crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
     }
 
