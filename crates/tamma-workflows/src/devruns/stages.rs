@@ -799,18 +799,23 @@ fn shown_command(argv: &[String]) -> String {
     // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
     // Both run before clipping, since a clipped secret no longer matches.
     let joined = USERINFO.replace_all(&joined, "$1").into_owned();
-    let joined = USERINFO_SPLIT
-        .replace_all(&joined, |m: &regex::Captures<'_>| {
-            let port = m[3].split_once('/').is_some_and(|(digits, _)| {
-                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-            });
-            if port || m[2].starts_with('[') {
-                m[0].to_owned()
-            } else {
-                m[1].to_owned()
-            }
-        })
-        .into_owned();
+    // A kept address keeps only its own `host:` and scans the rest of the match again, so a
+    // later URL in the same word (`https://h:8443/x,https://u:pa/ss@h2`) is still stripped.
+    fn strip_split(line: &str) -> String {
+        USERINFO_SPLIT
+            .replace_all(line, |m: &regex::Captures<'_>| {
+                let port = m[3].split_once('/').is_some_and(|(digits, _)| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                });
+                if port || m[2].starts_with('[') {
+                    format!("{}{}:{}", &m[1], &m[2], strip_split(&format!("{}@", &m[3])))
+                } else {
+                    m[1].to_owned()
+                }
+            })
+            .into_owned()
+    }
+    let joined = strip_split(&joined);
     let unlinked = URL
         .replace_all(&joined, |m: &regex::Captures<'_>| {
             tamma_computer_use::redact::strip_url_credentials(&m[0])
@@ -1350,6 +1355,15 @@ mod tests {
         let mixed = format!("https://u:8a/{secret}@h/r.git");
         let shown = shown_command(&argv(&["git", "clone", mixed.as_str()]));
         assert!(!shown.contains(&secret), "{shown}");
+        // A kept port or IPv6 address never hides a later URL's password in the same word.
+        for word in [
+            format!("--repos=https://h:8443/x,https://u:a/{secret}@h2/b"),
+            format!("--repos=http://[::1]:8080/x,https://u:a/{secret}@h2/b"),
+        ] {
+            let shown = shown_command(&argv(&["fetch", word.as_str()]));
+            assert!(!shown.contains(&secret), "{word} → {shown}");
+            assert!(shown.contains("@h2/b") || shown.contains("h2/b"), "{shown}");
+        }
     }
 
     /// A coding run shows the last verify's lint run to green, red review and self-review:
