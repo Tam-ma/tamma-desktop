@@ -366,6 +366,10 @@ struct LiveTurn {
     sandbox: Arc<crate::sandbox::TurnSandboxController>,
     project_id: Option<String>,
     role: Option<String>,
+    /// The workflow stage and the step within it (`TurnSpec::stage_id`, `phase`), for the
+    /// act events' timing ids.
+    stage_id: Option<String>,
+    phase: Option<String>,
     agent: Option<Arc<dyn AgentChannel>>,
     sub_thread_id: Option<String>,
     turn_id: String,
@@ -1033,10 +1037,11 @@ pub fn replay_turns(
     for index in 0..turns {
         let mut spec: TurnSpec = serde_json::from_value(json!({
             "workflow_id": "wf-replay", "project_id": "project-replay", "role": "developer",
-            "input": "replay",
+            "input": "replay", "phase": "implement",
         }))
         .expect("a fixed turn spec deserializes");
         spec.cwd.clone_from(&cwd);
+        spec.stage_id = Some("implement".into());
         let registered = registry.register_with_ask(
             Arc::new(tamma_decide::RulesEngine),
             &spec,
@@ -1597,6 +1602,8 @@ impl ActiveTurnRegistry {
             workflow_id: spec.workflow_id.clone(),
             project_id,
             role: spec.role.clone(),
+            stage_id: spec.stage_id.clone(),
+            phase: spec.phase.clone(),
             agent,
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
@@ -3216,6 +3223,11 @@ mod tests {
             (last["decision"].as_str(), last["status"].as_str()),
             (Some("denied"), Some("denied"))
         );
+        // A turn outside a workflow stage names none.
+        assert!(stored.lock().unwrap().iter().all(|e| {
+            e["event_type"] != tamma_core::act_events::TOOL_STARTED
+                || e["payload"].get("stageId").is_none() && e["payload"].get("phase").is_none()
+        }));
         // Answers whose calls never complete age out oldest first.
         for i in 0..many {
             assert_eq!(

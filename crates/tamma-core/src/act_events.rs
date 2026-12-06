@@ -208,24 +208,26 @@ fn tokens(command: &str) -> Vec<Token> {
         word: String,
         quoted: bool,
         in_word: bool,
-        /// The next word is a heredoc's delimiter.
-        want_delim: bool,
-        /// Delimiters whose bodies start after the current line.
-        heredocs: Vec<String>,
+        /// The next word is a heredoc's delimiter; `Some(true)` for `<<-`, whose lines lose
+        /// their leading tabs before they are compared.
+        want_delim: Option<bool>,
+        /// Delimiters whose bodies start after the current line, and whether tabs are dropped.
+        heredocs: Vec<(String, bool)>,
     }
     impl Words {
         fn flush(&mut self) {
             if self.in_word {
                 let text = std::mem::take(&mut self.word);
-                if std::mem::take(&mut self.want_delim) {
+                if let Some(tabs) = self.want_delim.take() {
                     // A delimiter holding a backslash ends at a line the shell decides by
                     // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
                     // told here, so the body runs to the end of the input (fail closed).
-                    self.heredocs.push(if text.contains('\\') {
+                    let delim = if text.contains('\\') {
                         UNMATCHED_DELIMITER.into()
                     } else {
                         text.clone()
-                    });
+                    };
+                    self.heredocs.push((delim, tabs));
                 }
                 self.out.push(Token::Word {
                     text,
@@ -242,7 +244,7 @@ fn tokens(command: &str) -> Vec<Token> {
         word: String::new(),
         quoted: false,
         in_word: false,
-        want_delim: false,
+        want_delim: None,
         heredocs: Vec::new(),
     };
     let mut i = 0;
@@ -317,7 +319,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.out.push(Token::Op(";".into()));
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
-                for delim in std::mem::take(&mut w.heredocs) {
+                for (delim, tabs) in std::mem::take(&mut w.heredocs) {
                     while pos < chars.len() {
                         let end = chars[pos..]
                             .iter()
@@ -325,7 +327,14 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
-                        if line.trim() == delim {
+                        // The shell ends the body only at the delimiter exactly (after leading
+                        // tabs for `<<-`): an indented or padded one is still body.
+                        let line = if tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        if line == delim {
                             break;
                         }
                     }
@@ -374,7 +383,7 @@ fn tokens(command: &str) -> Vec<Token> {
                         break;
                     }
                 }
-                w.want_delim = op.starts_with("<<") && op != "<<<";
+                w.want_delim = (op.starts_with("<<") && op != "<<<").then_some(op == "<<-");
                 w.out.push(Token::Op(op));
             }
             c => {
@@ -407,7 +416,10 @@ fn expansion_end(chars: &[char], at: usize) -> usize {
             depth -= 1;
             if depth == 0 {
                 let content: String = chars[start..end].iter().collect();
-                if content.split_whitespace().any(|word| word == "case") {
+                if content
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .any(|word| word == "case")
+                {
                     return last;
                 }
                 return end;
@@ -597,7 +609,7 @@ fn url_host(raw: &str) -> Option<String> {
 
 /// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login
 /// (`name@host`, `name:password@host`) and an scp-style path (`host:path`) hidden; anything else
-/// `<arg>`, including another user's home (`~name/…`).
+/// `<arg>`, including a word with more than one `@` and another user's home (`~name/…`).
 fn shown_word(text: &str) -> String {
     if substitutes(text) {
         return "<arg>".into();
@@ -608,15 +620,26 @@ fn shown_word(text: &str) -> String {
     if !plain(text) || text.starts_with('~') && !(text == "~" || text.starts_with("~/")) {
         return "<arg>".into();
     }
-    // A password may hold `@`: the host is after the last one.
-    if let Some(at) = text.rfind('@') {
-        let host = &text[at + 1..];
-        return match host.split_once(':') {
-            Some((host, _)) => format!("<arg>@{host}:<arg>"),
-            None => format!("<arg>@{host}"),
-        };
+    // A login shows its host, and an scp-style path (`host:path`) its host only. A word with
+    // more than one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding
+    // `@`), can't be split safely: it is hidden.
+    let host = match text.matches('@').count() {
+        0 => text,
+        1 => match text.split_once('@') {
+            Some((login, host)) if !login.contains(':') => host,
+            _ => return "<arg>".into(),
+        },
+        _ => return "<arg>".into(),
+    };
+    let login = if host.len() < text.len() {
+        "<arg>@"
+    } else {
+        ""
+    };
+    match host.split_once(':') {
+        Some((host, _)) => format!("{login}{host}:<arg>"),
+        None => format!("{login}{host}"),
     }
-    text.to_owned()
 }
 
 /// An option as shown: its name, and `<arg>` for a value in the same word (`--token=<arg>`,
@@ -1042,6 +1065,8 @@ const COMMON_FIELDS: &[&str] = &[
 const TOOL_FIELDS: &[&str] = &[
     "kind",
     "toolName",
+    "stageId",
+    "phase",
     "inputBytes",
     "server",
     "tool",
@@ -1303,7 +1328,7 @@ mod tests {
                 format!("python app.py --prompt 'write a poem' {pw}"),
                 "python app.py --prompt <arg> <arg>",
             ),
-            (format!("ssh '{cred}@h.example'"), "ssh <arg>@h.example"),
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>"),
             // Every other program: option names only.
             (
                 format!("redis-cli -h cache.internal -a {pw} GET k"),
@@ -1463,6 +1488,24 @@ mod tests {
                 format!("cat <<'E\\OF'\nEOF\ncat {pw}\nE\\OF"),
                 "cat << <arg>",
             ),
+            // The body ends only at the delimiter exactly: an indented or padded one is body.
+            (
+                format!("cat <<EOF\n  EOF\ngit push origin {pw}\nEOF\nls"),
+                "cat << EOF ; ls",
+            ),
+            (
+                format!("cat <<EOF\nEOF \ngit push origin {pw}\nEOF\nls"),
+                "cat << EOF ; ls",
+            ),
+            // `<<-` drops leading tabs, and only tabs.
+            (
+                format!("cat <<-EOF\n\t{pw}\n\tEOF\nls"),
+                "cat <<- EOF ; ls",
+            ),
+            (
+                format!("cat <<-EOF\n  EOF\ngit push origin {pw}\nEOF\nls"),
+                "cat <<- EOF ; ls",
+            ),
             // A parameter expansion is one word.
             (format!("ls ${{a:-x {pw} y}} z"), "ls <arg> z"),
             // An expansion inside another may hold its close: it runs to the end.
@@ -1471,6 +1514,8 @@ mod tests {
             (format!("ls $(a <(b) {pw}) && cat {pw}"), "ls <arg>"),
             ("ls $((1 + 2)) src".into(), "ls <arg> src"),
             (format!("ls $(echo ${{a:-)}} {pw}) && cat {pw}"), "ls <arg>"),
+            // `case` anywhere as a run of letters, not only as a blank-separated word.
+            (format!("ls $( (case x in a) esac ) ; cat {pw} )"), "ls <arg>"),
             (format!("ls ${{a:-$(echo }} {pw})}} && cat {pw}"), "ls <arg>"),
             // A parameter expansion in an option's value: the whole word is hidden.
             ("ls --opt=${X} src".into(), "ls <arg> src"),
@@ -1484,10 +1529,24 @@ mod tests {
             ),
             // Logins, another user's home and scp-style paths are hidden.
             (format!("ls ~{name}/x ~/y ~"), "ls <arg> ~/y ~"),
-            // A password may hold `@`: the host is after the last one.
+            // A password may hold `@`: a word with more than one is hidden whole.
             (
                 format!("ls zq:p@{pw}@host.example zq:p@{pw}@host.example:{name}/r.git"),
-                "ls <arg>@host.example <arg>@host.example:<arg>",
+                "ls <arg> <arg>",
+            ),
+            (
+                format!("git clone u@h:/a@{pw} && ssh a@b@{pw} && ls u:{pw}@h:/x@y"),
+                "git clone <arg> && ssh <arg> && ls <arg>",
+            ),
+            // An scp-style path without a login shows its host only.
+            (
+                format!("git clone host:{pw} && ssh host:{pw}"),
+                "git clone host:<arg> && ssh host:<arg>",
+            ),
+            // A `:` before the `@`: a password or a path holding `@`, hidden whole.
+            (
+                format!("git clone h:/repo@{pw} && ls zq:{pw}@host.example"),
+                "git clone <arg> && ls <arg>",
             ),
             // A login or URL is no program: nothing after it is read as its arguments.
             (
@@ -1520,6 +1579,10 @@ mod tests {
             .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn command_lines_are_clipped_split_at_newlines_and_keep_variable_names() {
         let long = "a ".repeat(1000);
         assert_eq!(
             shown_command(&format!("x {long}"), None).chars().count(),
