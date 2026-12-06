@@ -11,6 +11,7 @@ import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
+import { plainNotDoneSummary, plainNotDoneTitle } from "../workflows/not-done";
 import { clarificationQuestions } from "../lawh/clarification";
 import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
@@ -690,7 +691,7 @@ export function plainDecisionSummary(
   summary: string,
   context?: { documentBody?: Record<string, unknown> | null } | null,
 ): string {
-  const rewritten = summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const rewritten = plainNotDoneSummary(summary).replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
   const verdict =
     typeof context?.documentBody?.["verdict"] === "string"
       ? context.documentBody["verdict"].trim().toLowerCase()
@@ -764,6 +765,8 @@ export function plainDecisionTitle(
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
+  const notDone = plainNotDoneTitle(trimmed);
+  if (notDone !== trimmed) return notDone;
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
 
@@ -2139,7 +2142,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             const id = str(c, "id");
             const ok = bool(c, "ok");
             if (!id || ok === null) return [];
-            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "" }];
+            const open = Array.isArray(c["open"])
+              ? (c["open"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+              : [];
+            return [{ id, ok, reason: typeof c["reason"] === "string" ? c["reason"] : "", ...(open.length ? { open } : {}) }];
           })
         : [];
       const askedItems: CompletionAskedItem[] = Array.isArray(p["asked_items"])

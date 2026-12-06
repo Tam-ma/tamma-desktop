@@ -5,6 +5,7 @@
   (fold this model's tokens and cost into another model id).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { usage } from "../../stores/usage.svelte";
   import { fmtPct, fmtTokens, fmtUsd, recordsForModel, resolvePrice, trend, type ModelRow, type UsageRange, type UsageRecord } from "../../usage/model";
@@ -118,13 +119,13 @@
             </div>
             <p class="mb-2 text-2xs text-faint">USD per 1M tokens. Blank cache rates use the input rate; enter 0 for free tokens.</p>
             <div class="grid grid-cols-2 gap-2">
-              <label class="text-2xs text-muted">Input<input class="field mt-0.5" inputmode="decimal" bind:value={input} aria-label="Input USD per 1M" /></label>
-              <label class="text-2xs text-muted">Output<input class="field mt-0.5" inputmode="decimal" bind:value={output} aria-label="Output USD per 1M" /></label>
-              <label class="text-2xs text-muted">Cache read<input class="field mt-0.5" inputmode="decimal" bind:value={cacheRead} placeholder="= input" aria-label="Cache read USD per 1M" /></label>
-              <label class="text-2xs text-muted">Cache write<input class="field mt-0.5" inputmode="decimal" bind:value={cacheWrite} placeholder="= input" aria-label="Cache write USD per 1M" /></label>
+              <label class="text-2xs text-muted">Input<input {...plainText} class="field mt-0.5" inputmode="decimal" bind:value={input} aria-label="Input USD per 1M" /></label>
+              <label class="text-2xs text-muted">Output<input {...plainText} class="field mt-0.5" inputmode="decimal" bind:value={output} aria-label="Output USD per 1M" /></label>
+              <label class="text-2xs text-muted">Cache read<input {...plainText} class="field mt-0.5" inputmode="decimal" bind:value={cacheRead} placeholder="= input" aria-label="Cache read USD per 1M" /></label>
+              <label class="text-2xs text-muted">Cache write<input {...plainText} class="field mt-0.5" inputmode="decimal" bind:value={cacheWrite} placeholder="= input" aria-label="Cache write USD per 1M" /></label>
             </div>
             <label class="mt-2 block text-2xs text-muted">Map to
-              <input class="field mt-0.5 font-mono" bind:value={mapTo} placeholder="target model id (optional)" aria-label="Map to model id" spellcheck="false" />
+              <input {...plainText} class="field mt-0.5 font-mono" bind:value={mapTo} placeholder="target model id (optional)" aria-label="Map to model id" />
             </label>
             <p class="mt-1 text-2xs text-faint">A mapped model leaves the table: its tokens and cost move to the target and use the target's price.</p>
             {#if error}<p class="mt-2 text-xs text-danger" role="alert">{error}</p>{/if}

@@ -24,6 +24,7 @@ pub mod shell;
 pub mod single_instance;
 pub mod system_tools;
 pub mod taskbar_identity;
+pub mod text_substitution;
 mod updates;
 pub mod window_buttons;
 
@@ -47,6 +48,8 @@ fn startup_context() -> (Option<single_instance::Primary>, tauri::Context<tauri:
     let instance = single_instance::claim_or_exit();
     // Before anything looks up a tool (git, gh, a provider's program).
     providers::init_tool_lookup();
+    // Before the first web view: WebKit reads its text substitution settings once.
+    text_substitution::disable();
     let context = tauri::generate_context!();
     // Before any window exists: Windows reads the app ID when a window is first shown.
     taskbar_identity::set_app_user_model_id(&context.config().identifier);
