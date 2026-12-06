@@ -1734,6 +1734,7 @@ impl Workflows {
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
+                na_claims: Vec::new(),
             }
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
@@ -1763,6 +1764,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
+                &parsed.na_claims,
             )?,
             Kind::Debug => self.measure_debug(
                 work.as_ref(),
@@ -1932,7 +1934,26 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
+        na_claims: &[coding::NaClaim],
     ) -> Result<()> {
+        // An n/a on error handling, logging or data holds only with a reason Tamma checked
+        // here; one that does not is recorded as failed, and the note says why.
+        if !na_claims.is_empty() {
+            let diff = (stage != coding::DESIGN).then_some(git).flatten().map(|g| {
+                let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+                trusted::diff_against(g, root, &base)
+            });
+            let mut notes = Vec::new();
+            for claim in na_claims {
+                if let Some(note) = trusted::na_refusal(claim, diff.as_deref(), root) {
+                    stages::set_check(receipt, facts, stage, &claim.id, false, &note);
+                    notes.push(note);
+                }
+            }
+            if !notes.is_empty() {
+                facts.notes = Some(clip(&notes.join("\n"), coding::MAX_NOTES_CHARS));
+            }
+        }
         let red_hash = |facts: &Facts| {
             (!facts.red_files.is_empty()).then(|| trusted::red_tests_sha256(root, &facts.red_files))
         };
