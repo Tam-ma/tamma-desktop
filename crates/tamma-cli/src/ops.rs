@@ -442,7 +442,7 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
             );
             Ok(Outcome::ok("thread.wait", v.clone(), v.to_string()))
         }
-        ThreadsAction::List => unreachable_list(),
+        ThreadsAction::List => unreachable!("`threads list` is served by commands::threads"),
         ThreadsAction::Tree { thread_id } => {
             let v = format::redacted(
                 &s.client
@@ -499,12 +499,6 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
             ))
         }
     }
-}
-
-fn unreachable_list() -> Result<Outcome, CliError> {
-    Err(CliError::internal(
-        "`threads list` is served by commands::threads",
-    ))
 }
 
 // ── inbox respond ───────────────────────────────────────────────────────────────────────────
