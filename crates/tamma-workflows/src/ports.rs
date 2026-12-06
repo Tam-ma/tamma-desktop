@@ -325,17 +325,18 @@ impl AgentRequest {
             out.push_str(&format!("Review note: {n}\n"));
         }
         out.push_str("Reply with only the JSON object.\n");
-        if self.may_ask_person {
-            out.push_str(NEEDS_PERSON_RULE);
-        }
         // A role prompt comes first and may name its own reply format; the contract's shape is
-        // restated here so it is the last shape the model reads before replying.
+        // restated here so it is the last shape the model reads before replying (the stop rule
+        // after it still closes the contract).
         if self
             .role_prompt
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty())
         {
             out.push_str(&reply_shape_reminder(self.document_type));
+        }
+        if self.may_ask_person {
+            out.push_str(NEEDS_PERSON_RULE);
         }
         // The role prompts' shared rules read repair notes from a closing section with this
         // heading, so the violations go last, under it.
