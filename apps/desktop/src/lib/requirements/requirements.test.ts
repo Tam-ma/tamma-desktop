@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../ipc/daemon-ops";
+import { TransportError } from "../ipc/transport";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "../stores/projection";
 import { daemon } from "../stores/daemon.svelte";
@@ -56,7 +57,7 @@ describe("requirements payloads", () => {
       held_messages: [{ message_id: "m-1", text: "a" }, { message_id: "m-1", text: "b" }],
     })!;
     expect(d.wait?.questions).toEqual([{ id: "q-1", text: "Who?", options: ["Admins", "Everyone"] }]);
-    expect(d.heldMessages).toEqual([{ messageId: "m-1", text: "a" }]);
+    expect(d.heldMessages).toEqual([{ messageId: "m-1", text: "a", tammaAsked: false }]);
   });
 
   it("refuses rows without ids and falls back on unknown stages", () => {
@@ -74,12 +75,22 @@ describe("requirements payloads", () => {
       answers: [{ round: 1, answers: [{ question_id: "q-1", answer: "Admins" }], note: null }],
       document: "# Requirements",
       assumption_reason: "round_cap",
-      held_messages: [{ message_id: "m-1", text: "Also a date filter?" }, { message_id: "", text: "dropped" }],
+      held_messages: [
+        { message_id: "m-1", text: "Also a date filter?" },
+        { message_id: "m-2", text: "npm test", tamma_asked: true },
+        { message_id: "m-3", text: "x", tamma_asked: "yes" },
+        { message_id: "", text: "dropped" },
+      ],
     })!;
     expect(d.answers[0]!.answers[0]).toEqual({ questionId: "q-1", answer: "Admins" });
     expect(d.document).toBe("# Requirements");
     expect(d.assumptionReason).toBe("round_cap");
-    expect(d.heldMessages).toEqual([{ messageId: "m-1", text: "Also a date filter?" }]);
+    // Only a real `true` says the message may reply to Tamma's open question.
+    expect(d.heldMessages).toEqual([
+      { messageId: "m-1", text: "Also a date filter?", tammaAsked: false },
+      { messageId: "m-2", text: "npm test", tammaAsked: true },
+      { messageId: "m-3", text: "x", tammaAsked: false },
+    ]);
   });
 });
 
@@ -166,8 +177,25 @@ describe("requirements store", () => {
     await requirements.refresh();
     vi.spyOn(daemon, "request").mockRejectedValue(new Error("These questions were already answered."));
     expect(await requirements.cancel("req-1")).toBe(false);
-    expect(requirements.error).toContain("already answered");
+    expect(requirements.error).toBe("requirements.error.failed");
     expect(requirements.runs).toHaveLength(1);
+  });
+
+  it("says why in the person's words: Tamma moved on, the message was handled, or Tamma cannot be reached", async () => {
+    fake();
+    await requirements.refresh();
+    const request = vi.spyOn(daemon, "request");
+    request.mockRejectedValueOnce(new TransportError("DAEMON.CONFLICT", "Tamma is no longer waiting for this answer."));
+    expect(await requirements.cancel("req-1")).toBe(false);
+    expect(requirements.error).toBe("requirements.error.moved");
+    request.mockRejectedValueOnce(new TransportError("WORKFLOW.HELD_MESSAGE_GONE", "No held message with that id."));
+    expect(await requirements.route("req-1", "m-1", "dismiss")).toBe(false);
+    expect(requirements.error).toBe("requirements.error.handled");
+    for (const code of ["DAEMON.CLOSED", "DAEMON.TIMEOUT", "DAEMON.IO", "DAEMON.NOT_CONNECTED", "DAEMON.EXITING", "DAEMON.RESTART_FAILED", "DAEMON.BAD_ENDPOINT"]) {
+      request.mockRejectedValueOnce(new TransportError(code, "raw"));
+      expect(await requirements.cancel("req-1")).toBe(false);
+      expect(requirements.error).toBe("requirements.error.unreachable");
+    }
   });
 });
 
