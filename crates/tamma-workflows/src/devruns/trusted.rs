@@ -1179,7 +1179,9 @@ fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
         let t = t.trim_start();
         // Any visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
         let t = match t.strip_prefix("pub") {
-            Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
+            Some(rest) if rest.starts_with('(') => {
+                rest.find(')').map_or(rest, |at| &rest[at + 1..])
+            }
             Some(rest) => rest,
             None => t,
         };
