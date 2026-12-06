@@ -5,6 +5,7 @@
   Tamma held, "Answer to the open questions, or a new request?". Answers go to tammad only.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import {
@@ -127,7 +128,7 @@
               {/each}
             </div>
           {/if}
-          <textarea
+          <textarea {...plainText}
             id="{uid}-q{i}"
             class="field mt-1 min-h-10 w-full text-xs"
             aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
@@ -141,7 +142,7 @@
       {/each}
     </ol>
     <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t("requirements.note")}</label>
-    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
+    <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
     <div class="mt-2 flex flex-wrap items-center gap-2">
       <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="requirements-send">{sending === "answer" ? i18n.t("requirements.sending") : i18n.t("requirements.send")}</button>
       {#if offers.has("proceed")}
@@ -166,7 +167,7 @@
     {/if}
     {#if changing}
       <label class="mt-2 block text-2xs text-muted" for="{uid}-change">{i18n.t("requirements.changeLabel")}</label>
-      <textarea id="{uid}-change" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={change} disabled={sending !== null} data-testid="requirements-change-text"></textarea>
+      <textarea {...plainText} id="{uid}-change" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={change} disabled={sending !== null} data-testid="requirements-change-text"></textarea>
     {/if}
     <div class="mt-2 flex flex-wrap items-center gap-2">
       <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !documentReady} onclick={() => void send("approve")} data-testid="requirements-approve">{sending === "approve" ? i18n.t("requirements.sending") : i18n.t("requirements.approve")}</button>

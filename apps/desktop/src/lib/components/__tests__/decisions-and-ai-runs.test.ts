@@ -100,7 +100,7 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
   it("closes More actions with Escape even when focus is outside the menu", async () => {
     const user = userEvent.setup();
     render(DecisionCard, { props: { decision: notDoneDecision } });
-    const more = screen.getByRole("button", { name: /More actions for Not done: ask_completed/ });
+    const more = screen.getByRole("button", { name: /More actions for Not done: Your requests/ });
     const checkAgain = screen.getByRole("button", { name: "Check again" });
     await user.click(more);
     expect(await screen.findByRole("menu", { hidden: true })).toHaveAttribute("data-state", "open");
@@ -119,7 +119,7 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
     const user = userEvent.setup();
     vi.spyOn(daemon, "request").mockResolvedValue(undefined);
     render(DecisionCard, { props: { decision: notDoneDecision } });
-    const more = screen.getByRole("button", { name: /More actions for Not done: ask_completed/ });
+    const more = screen.getByRole("button", { name: /More actions for Not done: Your requests/ });
     await user.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
 

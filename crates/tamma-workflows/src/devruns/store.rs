@@ -439,6 +439,10 @@ pub struct Facts {
     /// The failing tests the run before red names (local: test names from the project).
     #[serde(default)]
     pub baseline_failing: Option<Vec<String>>,
+    /// Every test the run before red names, passing or failing (see
+    /// [`super::trusted::ran_tests`]).
+    #[serde(default)]
+    pub baseline_ran: Option<Vec<String>>,
     #[serde(default)]
     pub baseline_step: u32,
     #[serde(default)]
@@ -451,6 +455,9 @@ pub struct Facts {
     pub tests_written: Option<u32>,
     #[serde(default)]
     pub tests_failed: Option<u32>,
+    /// Why Tamma did not accept red's last measured result, `None` once it is accepted.
+    #[serde(default)]
+    pub red_refused: Option<super::trusted::RedRefusal>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]

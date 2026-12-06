@@ -5,6 +5,7 @@
   daemon, which keeps it in the system keychain. It is never shown again.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { onDestroy } from "svelte";
   import { juiceAuthorizeUrl, normalizeJuiceStatus, type JuiceStatus } from "../../connectors/juice";
   import { sanitizeConnectorError } from "../../connectors/model";
@@ -160,11 +161,10 @@
     </div>
     {#if keyOpen}
       <form class="flex flex-wrap items-center gap-2" onsubmit={(e) => { e.preventDefault(); void saveKey(); }}>
-        <input
+        <input {...plainText}
           class="field !h-7 !w-64 font-mono"
           type="password"
           autocomplete="off"
-          spellcheck="false"
           aria-label={i18n.t("connectors.juice.keyLabel")}
           placeholder="ms_live_…"
           bind:value={key}
