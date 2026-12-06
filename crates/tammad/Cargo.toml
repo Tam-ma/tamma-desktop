@@ -40,6 +40,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 sha2.workspace = true
+time.workspace = true
 hex.workspace = true
 # Watches the tool install folders (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
 # on Windows).
@@ -52,6 +53,8 @@ embed-resource.workspace = true
 # The parent-death pipe Tamma Desktop passes its service (`parent_pipe`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Storage clears delete through held folder handles, never re-walking a path (`storage::walk`).
+rustix = { version = "1", features = ["fs"] }
 # This computer's host name for the secret scan's HMACs (`net_digests`).
 nix = { workspace = true, features = ["hostname"] }
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -86,7 +89,8 @@ rusqlite.workspace = true
 tempfile.workspace = true
 
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
-# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), and the `cfg(unix)` parent-death
+# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), as does the storage walk's file
+# identity (`storage::walk::win`, `GetFileInformationByHandle`), and the `cfg(unix)` parent-death
 # pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
 # enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]

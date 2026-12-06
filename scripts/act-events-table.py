@@ -63,6 +63,7 @@ OWN = [
     ("model.turn", "PROVIDER_RUN.FINISH.* + COST.TURN.RECORDED"),
     ("spend.over_limit", "BUDGET.RESERVE.DENIED"),
     ("deps.", "WORKTREE.SETUP.RESULT"),
+    ("storage.clear.", "ACT.STORAGE.CLEARED per item + STORAGE.CLEAR.COMPLETED"),
 ]
 
 # What the act-event contract adds for an action reached through a tool call.

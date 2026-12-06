@@ -7614,6 +7614,46 @@
       "function": "unpublish_own_pid",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(root.pid_path());"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_dir(&entry)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_dir(&folder)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "remove_item",
+      "kind": "fs_write",
+      "site": "super::first_error(&mut first, gone(std::fs::remove_file(&entry)));"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tammad/src/storage/walk.rs",
+      "function": "truncate_log",
+      "kind": "fs_write",
+      "site": "let file = std::fs::OpenOptions::new()"
     }
   ],
   "version": 2
