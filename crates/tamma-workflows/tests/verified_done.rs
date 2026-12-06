@@ -283,6 +283,14 @@ fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -
         .find(|e| e["workflow_id"] == id.as_str())
         .unwrap();
     assert_eq!(last["failed_checks"], json!(failed));
+    // A not-done run says what started it: the person's request (`input.original_request`).
+    assert_eq!(last["origin"], "orchestrator", "{last}");
+    // Every run here is a person's request, so every completion check says so too. (A run
+    // held by the pre-merge check records no `WORKFLOW.COMPLETION.CHECKED`, only the
+    // not-done event above.)
+    for c in &h.events_of("WORKFLOW.COMPLETION.CHECKED") {
+        assert_eq!(c["origin"], "orchestrator", "{c}");
+    }
     assert!(
         !h.event_types()
             .iter()
@@ -407,6 +415,12 @@ fn a_test_failing_on_the_landed_commit_is_not_done_although_the_model_says_done(
         .iter()
         .all(|i| i["done"] == true));
     not_done(&h, &wf, &s, &["tests_on_base"]);
+    // Checked after the merge: the completion check names what started the run.
+    let checked = h.events_of("WORKFLOW.COMPLETION.CHECKED");
+    assert!(
+        !checked.is_empty() && checked.iter().all(|c| c["origin"] == "orchestrator"),
+        "{checked:?}"
+    );
     let ev = evidence(&h, &id_of(&s));
     assert_eq!(ev["commands"][0]["exit_code"], 1);
     assert!(ev["excerpts"][0]["excerpt"]

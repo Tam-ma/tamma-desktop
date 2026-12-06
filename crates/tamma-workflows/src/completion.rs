@@ -695,7 +695,9 @@ pub(crate) fn record(c: &Connection, wf: &WorkflowRow, value: &Value) -> Result<
         "UPDATE workflows SET outputs = json_set(outputs, '$.completion_check', json(?2)) WHERE workflow_id = ?1",
         params![wf.workflow_id, value.to_string()],
     )?;
-    ev(EVENT, value.clone())
+    let mut payload = value.clone();
+    payload["origin"] = json!(crate::engine::run_origin(wf));
+    ev(EVENT, payload)
         .tag("workflowId", &wf.workflow_id)
         .tag("projectId", project_id_of(wf))
         .emit(c)
@@ -1508,7 +1510,7 @@ impl Workflows {
                 &audit,
                 &now,
             )?;
-            let value = report(
+            let mut value = report(
                 &id,
                 checks.clone(),
                 vec![],
@@ -1517,6 +1519,9 @@ impl Workflows {
                 Some(&audit.audit_id),
                 Some(&tamma),
             );
+            // A standalone Tamma AI run has no workflow row: something called it directly.
+            // The event is its record, so the answer carries the same `origin`.
+            value["origin"] = json!("direct");
             ev(EVENT, value.clone()).tag("workflowId", &id).emit(conn)?;
             if server_completed && verdict != "all_done" {
                 let failed: Vec<String> = value["checks"]
@@ -1530,6 +1535,7 @@ impl Workflows {
                     "WORKFLOW.RUN.NOT_DONE",
                     json!({
                         "workflow_id": id,
+                        "origin": "direct",
                         "run_id": run_id,
                         "project_id": crate::orc::DEFAULT_PROJECT,
                         "status": "not_done",

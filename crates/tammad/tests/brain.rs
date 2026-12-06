@@ -1035,7 +1035,10 @@ async fn terminal(c: &mut Client, query: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_dry_run_never_starts_remote_work() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
     let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    // A dry run whose real start would wait on the person (an unconfirmed check) makes no
+    // card: it says what the real start would need, and nothing reaches Tamma AI.
     let p = propose(
         &mut c,
         &model,
@@ -1043,16 +1046,42 @@ async fn cloud_dry_run_never_starts_remote_work() {
         json!({"definition_id":"adl.triage","dry_run":true}),
     )
     .await;
-    assert!(p.get("proposal").is_none(), "{p}");
-    let details = c
+    assert_eq!(p["status"], "completed", "{p}");
+    assert_eq!(p["dry_run"], true, "{p}");
+    assert!(p.get("proposal_id").is_none(), "{p}");
+    assert_eq!(p["result"]["started"], false, "{p}");
+    assert!(
+        p["result"]["needs_person"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unconfirmed_test_command")),
+        "{p}"
+    );
+    // One that can run on its own is planned as a Tamma AI dry run, still with no remote work.
+    c.call("governance.dial.set", json!({"value":100}))
+        .await
+        .unwrap();
+    model.push(ChatReply {
+        model: None,
+        text: String::new(),
+        provider_instance_id: None,
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id":"adl.triage","dry_run":true}),
+        }],
+    });
+    let out = c
         .call(
-            "orc.start_proposal",
-            json!({"project_id": "shop", "proposal_id": p["proposal_id"]}),
+            "orc.chat",
+            json!({"project_id":"shop","text":"Plan the fix"}),
         )
         .await
         .unwrap();
-    assert_eq!(details["dry_run"], true);
-    let q = approved(&mut c, &p).await;
+    let planned = &out["tool_results"][0];
+    assert_eq!(planned["status"], "completed", "{out}");
+    assert_eq!(planned["dry_run"], true, "{out}");
+    let q = json!({"workflow_id": planned["result"]["workflow_id"]});
     assert_eq!(terminal(&mut c, q).await["status"], "dry_run_completed");
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     d.shutdown().await;

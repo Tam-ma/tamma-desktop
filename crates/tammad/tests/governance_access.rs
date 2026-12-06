@@ -104,6 +104,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         ),
         ("orc.approve_start", json!({"proposal_id": "prop-1"})),
         (
+            "orc.dismiss_start",
+            json!({"project_id": "p1", "proposal_id": "prop-1"}),
+        ),
+        (
             "orc.start_proposal",
             json!({"project_id": "p1", "proposal_id": "prop-1"}),
         ),

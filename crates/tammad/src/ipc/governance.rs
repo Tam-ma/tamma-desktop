@@ -192,6 +192,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
+        "orc.dismiss_start" => Some("dismiss workflow starts"),
         // Local only: the start proposal carries the project folder path and proposed commands.
         "orc.start_proposal" => Some("see a start proposal's commands and folder"),
         "repo.hygiene.run" => Some("run a repository check"),
@@ -923,6 +924,7 @@ mod tests {
             "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
+            "orc.dismiss_start",
             "orc.start_proposal",
             "provider.turn.approval.respond",
             "thread.respond",

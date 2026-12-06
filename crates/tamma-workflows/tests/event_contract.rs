@@ -285,6 +285,44 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         "local:test",
     )
     .unwrap();
+    // A start that fails, with nothing waiting: the work has not started.
+    h.chat.push(ChatReply {
+        model: None,
+        text: "Starting it.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "project_id": "elsewhere"}),
+        }],
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    wf.orc_chat(
+        json!({"text": "build it", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    // A start proposal the person dismisses.
+    h.chat.push(ChatReply {
+        model: None,
+        text: "It waits for your approval.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "test_command": ["npm", "test"]}),
+        }],
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    let proposed = wf
+        .orc_project_chat(
+            json!({"text": "fix it", "project_id": "proj"}),
+            "local:test",
+            Some(("proj".into(), repo.to_string_lossy().into_owned())),
+        )
+        .unwrap();
+    let proposal = &proposed["tool_results"][0];
+    assert_eq!(proposal["status"], "approval_required", "{proposed}");
+    wf.orc_dismiss_start(json!({"project_id": "proj", "proposal_id": proposal["proposal_id"]}))
+        .unwrap();
     wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
         .unwrap();
 
@@ -657,6 +695,10 @@ fn every_emitted_event_appends_to_a_real_store() {
     assert!(m["projectId"].is_string() && m["text"].is_string() && m["author"] == "orc");
     let m = first("ORC.MESSAGE.SUBMITTED");
     assert_eq!(m["author"], "user");
+    let n = first("ORC.WORK.NOT_STARTED");
+    assert!(n["projectId"] == "proj" && n["messageId"].is_string() && n["code"] == "failed");
+    let d = first("ORC.START.DISMISSED");
+    assert!(d["projectId"] == "proj" && d["proposalId"].is_string());
     let st = first("SUBTHREAD.STEER.SUBMITTED");
     assert!(
         st["subThreadId"].is_string()
