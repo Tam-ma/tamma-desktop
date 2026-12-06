@@ -31,9 +31,35 @@ pub struct Ask<'a> {
     /// The turn's run folder.
     pub root: Option<&'a Path>,
     pub req: &'a ApprovalRequest,
-    /// The rules' audit for the request: its action, level, dial, shape and guard.
+    /// The rules' audit for the request: its action, dial and shape.
     pub rules: &'a AuditEvent,
+    /// The level of what the person would be asked. Usually the rules' level; a card that
+    /// asks for something else (a local test server, `net.listen.local`) names its own.
+    pub level: u8,
+    /// Why the ask was escalated: the rules' reason code, or the one the ask carries.
+    pub guard: ReasonCode,
     pub asked_by: AskedBy,
+}
+
+impl<'a> Ask<'a> {
+    /// An ask as the rules escalated it: their level and reason code.
+    pub fn from_rules(
+        policy: &'a ReadPolicy,
+        root: Option<&'a Path>,
+        req: &'a ApprovalRequest,
+        rules: &'a AuditEvent,
+        asked_by: AskedBy,
+    ) -> Self {
+        Self {
+            policy,
+            root,
+            req,
+            rules,
+            level: rules.level,
+            guard: rules.reason.code(),
+            asked_by,
+        }
+    }
 }
 
 /// Decisions remembered for a project, keyed by the normalised shape the matcher produces.
@@ -54,7 +80,7 @@ impl RouteMemory for NoMemory {
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
-    let guard = ask.rules.reason.code();
+    let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
         to,
         rule,
@@ -62,7 +88,7 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
     };
-    let always_ask = ask.rules.level >= ALWAYS_HUMAN
+    let always_ask = ask.level >= ALWAYS_HUMAN
         || matches!(
             guard,
             ReasonCode::AlwaysHuman | ReasonCode::UnknownAction | ReasonCode::ActionMissing
@@ -73,7 +99,7 @@ pub fn route(ask: &Ask<'_>, memory: &dyn RouteMemory) -> Routing {
     if let Some(answer) = memory.recall(ask) {
         return routing(RouteTo::Orchestrator, RouteRule::Remembered, Some(answer));
     }
-    if ask.rules.level > ask.rules.dial {
+    if ask.level > ask.rules.dial {
         return routing(RouteTo::Person, RouteRule::AboveDial, None);
     }
     if guard == ReasonCode::OutOfScope {

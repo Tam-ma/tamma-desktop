@@ -769,14 +769,6 @@ impl TurnSandboxController {
         self.poll_seen_marker()
     }
 
-    /// Arms the controller as a verified, handshaken sandbox, for tests that replay a run
-    /// whose shell ran confined.
-    #[cfg(test)]
-    pub(crate) fn arm_verified_for_test(&self) {
-        self.active.store(true, Ordering::SeqCst);
-        self.wrapper_seen.store(true, Ordering::SeqCst);
-    }
-
     /// Lets the armed turn give the confirmed test command a local test server (`files` from
     /// [`LauncherGuard::local_server`]). Cleared when the turn's sandbox guard drops.
     pub fn arm_local_server(&self, files: LocalServerFiles) {

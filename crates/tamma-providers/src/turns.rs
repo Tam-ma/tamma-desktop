@@ -632,17 +632,21 @@ impl LiveTurn {
         policy: &crate::approvals::ReadPolicy,
         req: &ApprovalRequest,
         mut audit: AuditEvent,
+        local_server_level: Option<u8>,
     ) -> (AuditEvent, Routing) {
-        let routing = crate::orchestrator_route::route(
-            &crate::orchestrator_route::Ask {
-                policy,
-                root: self.cwd.as_deref(),
-                req,
-                rules: &audit,
-                asked_by: self.asked_by(),
-            },
-            &crate::orchestrator_route::NoMemory,
+        let mut ask = crate::orchestrator_route::Ask::from_rules(
+            policy,
+            self.cwd.as_deref(),
+            req,
+            &audit,
+            self.asked_by(),
         );
+        // The card asks for a local test server, above the dial: that is what the person answers.
+        if let Some(level) = local_server_level {
+            ask.level = level;
+            ask.guard = ReasonCode::ExceedsDial;
+        }
+        let routing = crate::orchestrator_route::route(&ask, &crate::orchestrator_route::NoMemory);
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
             let allow = answer != OrchestratorAnswer::ProjectWrite;
             audit.decider = DeciderKind::Orchestrator;
@@ -886,7 +890,12 @@ impl LiveTurn {
                         .1
                 };
                 let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
-                    let (audit, routing) = self.route_to_orchestrator(&policy, req, audit);
+                    let (audit, routing) = self.route_to_orchestrator(
+                        &policy,
+                        req,
+                        audit,
+                        local.asks().then_some(local_level),
+                    );
                     meta.routing = Some(routing);
                     audit
                 } else {

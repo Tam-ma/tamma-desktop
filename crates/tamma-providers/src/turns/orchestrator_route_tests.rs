@@ -16,6 +16,8 @@ use tamma_decide::decision::RouteRule;
 struct Run {
     root: tempfile::TempDir,
     scratch: tempfile::TempDir,
+    /// The turn launcher's own folder (local test server tickets and the refused-listen marker).
+    launchers: tempfile::TempDir,
     stored: Arc<Mutex<Vec<ProviderEvent>>>,
     registry: ActiveTurnRegistry,
 }
@@ -40,6 +42,7 @@ impl Run {
         Self {
             root,
             scratch,
+            launchers: tempfile::tempdir().unwrap(),
             stored,
             registry,
         }
@@ -60,6 +63,25 @@ impl Run {
         stage: &str,
         edits: bool,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        self.step_with(workflow, stage, edits, Vec::new())
+    }
+
+    /// The local test server files of `workflow`'s turn.
+    fn local_server_files(&self, workflow: &str) -> crate::sandbox::LocalServerFiles {
+        crate::sandbox::LocalServerFiles {
+            tickets_dir: self.launchers.path().join(format!("{workflow}-tickets")),
+            refused_marker: self.launchers.path().join(format!("{workflow}-refused")),
+        }
+    }
+
+    /// [`Self::step`] with the project's confirmed test commands.
+    fn step_with(
+        &self,
+        workflow: &str,
+        stage: &str,
+        edits: bool,
+        commands: Vec<Vec<String>>,
+    ) -> (Arc<LiveTurn>, TurnExecutionContext) {
         let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
             "workflow_id": workflow, "project_id": "proj", "input": "step",
         }))
@@ -73,6 +95,7 @@ impl Run {
             dial: 75,
             worktree_edits: edits,
             scratch_dir: Some(self.scratch.path().to_path_buf()),
+            commands,
             ..Default::default()
         };
         let (turn, exec) = self
@@ -88,7 +111,9 @@ impl Run {
             )
             .unwrap();
         // The benchmark's shell ran confined (macOS Seatbelt, verified).
-        turn.sandbox.arm_verified_for_test();
+        let files = self.local_server_files(workflow);
+        std::fs::create_dir_all(&files.tickets_dir).unwrap();
+        turn.sandbox.arm_for_tests(files);
         (turn, exec)
     }
 
@@ -369,6 +394,77 @@ fn above_the_dial_in_the_same_step_still_goes_to_the_person() {
     );
 }
 
+/// A read-only step's confirmed test command, once the sandbox refused it a listen, asks the
+/// person for a local test server (`net.listen.local`, 80): above the dial, so it goes to the
+/// person even though the command itself is a local run the Orchestrator would allow.
+#[test]
+fn a_local_test_server_card_goes_to_the_person_as_above_the_dial() {
+    let run = Run::new();
+    let (turn, exec) = run.step_with(
+        "wf-server",
+        "verify",
+        false,
+        vec![vec!["npm".into(), "test".into()]],
+    );
+    std::fs::write(run.local_server_files("wf-server").refused_marker, b"1").unwrap();
+    let req = bash("server", "npm test");
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    assert!(carded(&turn, "server"));
+    let card = turn
+        .lock()
+        .events
+        .iter()
+        .find(|b| b.event["type"] == "approval_requested")
+        .map(|b| b.event.clone())
+        .unwrap();
+    assert_eq!(card["local_server"], true, "{card}");
+    assert_eq!(card["routing"]["to"], "person", "{card}");
+    assert_eq!(card["routing"]["rule"], "above_dial", "{card}");
+    assert_eq!(card["routing"]["guard"], "exceeds_dial", "{card}");
+}
+
+/// The guard and level an ask carries decide its route, not only the rules' audit: an ask that
+/// names an always-ask reason goes to the person at any level (#552 puts a reason code on
+/// each ask).
+#[test]
+fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
+    let run = Run::new();
+    let root = run.root_path();
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: false,
+        scratch_dir: Some(run.scratch_path()),
+        sandbox_verified: true,
+        ..Default::default()
+    };
+    let req = bash("lint", "npm run lint 2>&1 | tail -3");
+    let (_, rules) = policy.decide_with_audit("p", "r", Some(&root), &req);
+    let mut ask = crate::orchestrator_route::Ask::from_rules(
+        &policy,
+        Some(&root),
+        &req,
+        &rules,
+        AskedBy::default(),
+    );
+    let no = crate::orchestrator_route::NoMemory;
+    assert_eq!(
+        crate::orchestrator_route::route(&ask, &no).rule,
+        RouteRule::ReadOnlyStep
+    );
+    ask.guard = ReasonCode::AlwaysHuman;
+    assert_eq!(
+        crate::orchestrator_route::route(&ask, &no).rule,
+        RouteRule::AlwaysAsk
+    );
+    ask.guard = ReasonCode::OutOfScope;
+    ask.level = 80;
+    assert_eq!(
+        crate::orchestrator_route::route(&ask, &no).rule,
+        RouteRule::AboveDial
+    );
+}
+
 /// An always-ask action goes to the person. A provider's ask-the-person tool (Claude's
 /// AskUserQuestion, `agent.ask.person`, 101) is one: the Orchestrator passes it on.
 #[test]
@@ -468,13 +564,13 @@ fn a_remembered_decision_answers_above_the_dial_but_never_an_always_ask_action()
     let route = |req: &ApprovalRequest, memory: &dyn crate::orchestrator_route::RouteMemory| {
         let (_, rules) = policy.decide_with_audit("p", "r", Some(run.root.path()), req);
         crate::orchestrator_route::route(
-            &crate::orchestrator_route::Ask {
-                policy: &policy,
-                root: Some(run.root.path()),
+            &crate::orchestrator_route::Ask::from_rules(
+                &policy,
+                Some(run.root.path()),
                 req,
-                rules: &rules,
-                asked_by: AskedBy::default(),
-            },
+                &rules,
+                AskedBy::default(),
+            ),
             memory,
         )
     };
