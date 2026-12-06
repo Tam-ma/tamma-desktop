@@ -329,6 +329,14 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
     "`billing`",
     "billing::Invoice",
     "error[E0433]: failed to resolve: could not find `Invoice` in `crate::billing`",
+    // A word after `=` is a query value; a word before `://`, before `.rs` or after `.` is a
+    // scheme, a file name or a hidden name.
+    "GET /items?kind=billing -> 404",
+    "failed to load https://app.example/settings?tab=billing",
+    "GET /items?section=credit&x=1 -> 404",
+    "credit://host/path",
+    "billing.rs",
+    ".billing",
     "?billing=true",
     "C:\\srv\\billing\\ledger.rs",
     "Unknown parameter: 'billing'.",
@@ -336,9 +344,9 @@ pub(crate) const NOT_LIMITS: &[&str] = &[
 
 /// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
 /// word, a path, a file name or an identifier (`_`, `/`, `\\` or `-` on either side, `.`
-/// before it or before more of a name), not code (`::` on either side, or `:\\`, `:/` or `=`
-/// after it), and not quoted as a value (the same quote or backtick on both sides). A colon
-/// and a space after the word ("credit: insufficient") are prose.
+/// before it or before more of a name), not code (`::` or `=` on either side, or a `:/`
+/// scheme after it), and not quoted as a value (the same quote or backtick on both sides). A
+/// colon after the word ("credit: insufficient", a JSON "billing:\\n…") is prose.
 fn names_word(t: &str, word: &str) -> bool {
     let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-');
     t.match_indices(word).any(|(i, _)| {
@@ -349,9 +357,9 @@ fn names_word(t: &str, word: &str) -> bool {
         let mut after = rest.chars();
         let next = after.next();
         let dotted_name = next == Some('.') && after.next().is_some_and(char::is_alphanumeric);
-        let code_after = ["::", ":\\", ":/", "="].iter().any(|p| rest.starts_with(p));
+        let code_after = ["::", ":/", "="].iter().any(|p| rest.starts_with(p));
         let quoted = before.is_some_and(|q| matches!(q, '\'' | '"' | '`') && next == Some(q));
-        !before.is_some_and(|c| name_char(c) || c == '.')
+        !before.is_some_and(|c| name_char(c) || matches!(c, '.' | '='))
             && !head.ends_with("::")
             && !next.is_some_and(name_char)
             && !dotted_name
@@ -1306,4 +1314,40 @@ mod tests {
         let claude = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         assert!(claude.turn_args(&req("m", Some("--continue"))).is_err());
     }
+}
+
+#[cfg(test)]
+mod r11_findings {
+    use super::*;
+
+    // F1: a colon then a JSON escape (`\n`, `\t`) after the word reads as a Windows drive.
+    #[test]
+    fn f1_word_colon_json_newline_is_prose() {
+        for t in [
+            r#"{"error":{"message":"Billing:\nadd a payment method"}}"#,
+            r#"{"error":{"message":"Insufficient credit:\tadd funds"}}"#,
+            r"Your credit:\\ran out",
+        ] {
+            assert_eq!(classify_text(t).kind, ErrorKind::QuotaExhausted, "{t}");
+        }
+    }
+
+    // F2: a query value is data, like the key the PR already rejects (`?billing=true`).
+    #[test]
+    fn f2_word_as_a_query_value_is_not_a_limit() {
+        for t in [
+            "GET /items?kind=billing -> 404",
+            "failed to load https://app.example/settings?tab=billing",
+            "GET /items?section=credit&x=1 -> 404",
+        ] {
+            let k = classify_text(t).kind;
+            assert!(
+                !matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited),
+                "{t}: {k:?}"
+            );
+        }
+    }
+
+    // F3: the `:/`, `.name` and `.word` arms are reached by NOT_LIMITS rows
+    // (`credit://host/path`, `billing.rs`, `.billing`).
 }
