@@ -192,10 +192,23 @@ export type RespondChoice = "answer" | "proceed" | "escalate" | "approve" | "cha
 /** A refusal in plain words: tammad's own wording (or a validation message) is never shown. */
 export type RequirementsError = Extract<MessageKey, `requirements.error.${string}`>;
 
+/** Codes that mean the request may never have reached Tamma, or Tamma is not running. */
+const UNREACHABLE = new Set([
+  "DAEMON.CLOSED",
+  "DAEMON.TIMEOUT",
+  "DAEMON.IO",
+  "DAEMON.NOT_CONNECTED",
+  "DAEMON.EXITING",
+  "DAEMON.RESTART_FAILED",
+  "DAEMON.BAD_ENDPOINT",
+]);
+
 function refusal(e: unknown): RequirementsError {
   const { code } = toTransportError(e);
   if (code === "DAEMON.CONFLICT") return "requirements.error.moved";
-  if (["DAEMON.CLOSED", "DAEMON.TIMEOUT", "DAEMON.IO"].includes(code)) return "requirements.error.unreachable";
+  // A held message already routed or dismissed (another window, an earlier click).
+  if (code === "WORKFLOW.HELD_MESSAGE_GONE") return "requirements.error.handled";
+  if (UNREACHABLE.has(code)) return "requirements.error.unreachable";
   return "requirements.error.failed";
 }
 

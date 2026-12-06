@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 pub use driver::{
     RequirementsConfig, RequirementsGate, RequirementsHandoff, RequirementsOrigin,
-    RequirementsSource,
+    RequirementsSource, ROUTES,
 };
-pub use routing::{asks_person, classify_chat, route_chat, ChatRoute, ChatTarget, TammaAsked};
+pub use routing::{classify_chat, route_chat, ChatRoute, ChatTarget};
 pub use store::RequirementsRunRow;
 
 use crate::error::Result;

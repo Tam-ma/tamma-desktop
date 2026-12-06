@@ -1920,6 +1920,7 @@ export const ar: Record<MessageKey, string> = {
   "requirements.error.moved": "تقدّم Tamma منذ ذلك الحين، لذلك لم يُطبَّق هذا. راجع البطاقة وحاول مرة أخرى.",
   "requirements.error.unreachable": "لا يمكن الوصول إلى Tamma الآن. حاول مرة أخرى بعد قليل.",
   "requirements.error.failed": "تعذّر على Tamma تنفيذ ذلك. حاول مرة أخرى.",
+  "requirements.error.handled": "تمّت معالجة هذه الرسالة من قبل.",
   "requirements.document.loading": "جارٍ تحميل مستند المتطلبات…",
   "requirements.sending": "جارٍ الإرسال…",
   "devruns.name.debug": "تصحيح الخطأ",

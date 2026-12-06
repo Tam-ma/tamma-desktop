@@ -181,14 +181,17 @@ describe("requirements store", () => {
     expect(requirements.runs).toHaveLength(1);
   });
 
-  it("says why in the person's words: Tamma moved on, or cannot be reached", async () => {
+  it("says why in the person's words: Tamma moved on, the message was handled, or Tamma cannot be reached", async () => {
     fake();
     await requirements.refresh();
     const request = vi.spyOn(daemon, "request");
     request.mockRejectedValueOnce(new TransportError("DAEMON.CONFLICT", "Tamma is no longer waiting for this answer."));
     expect(await requirements.cancel("req-1")).toBe(false);
     expect(requirements.error).toBe("requirements.error.moved");
-    for (const code of ["DAEMON.CLOSED", "DAEMON.TIMEOUT", "DAEMON.IO"]) {
+    request.mockRejectedValueOnce(new TransportError("WORKFLOW.HELD_MESSAGE_GONE", "No held message with that id."));
+    expect(await requirements.route("req-1", "m-1", "dismiss")).toBe(false);
+    expect(requirements.error).toBe("requirements.error.handled");
+    for (const code of ["DAEMON.CLOSED", "DAEMON.TIMEOUT", "DAEMON.IO", "DAEMON.NOT_CONNECTED", "DAEMON.EXITING", "DAEMON.RESTART_FAILED", "DAEMON.BAD_ENDPOINT"]) {
       request.mockRejectedValueOnce(new TransportError(code, "raw"));
       expect(await requirements.cancel("req-1")).toBe(false);
       expect(requirements.error).toBe("requirements.error.unreachable");

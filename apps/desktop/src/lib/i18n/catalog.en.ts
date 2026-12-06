@@ -1919,6 +1919,7 @@ export const en = {
   "requirements.error.moved": "Tamma has moved on since, so this was not applied. Check the card and try again.",
   "requirements.error.unreachable": "Tamma can't be reached right now. Try again in a moment.",
   "requirements.error.failed": "Tamma could not do that. Try again.",
+  "requirements.error.handled": "This message was already handled.",
   "requirements.document.loading": "Loading the requirements document…",
   "requirements.sending": "Sending…",
   "devruns.name.debug": "Debugging",
