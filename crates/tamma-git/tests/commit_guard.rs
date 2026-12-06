@@ -1,5 +1,6 @@
 //! The staged-secret guard (`git-commit-push`): the commit set, its fingerprint, the push range,
 //! commit and push, against real system Git. Names only: no staged file is ever opened.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

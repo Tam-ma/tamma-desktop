@@ -1,4 +1,5 @@
 //! Local pre-commit configuration as disclosed on a workflow's confirmation card.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

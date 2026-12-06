@@ -1,5 +1,6 @@
 //! Each stage's turn carries its SaaS role+action prompt ahead of Tamma's contract, bug issues
 //! implement with `implement-fix`, and a prompt that cannot resolve fails the step loudly.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

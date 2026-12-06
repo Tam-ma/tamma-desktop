@@ -11,6 +11,7 @@
 //!   (while `grep -rn foo .` and `rg` with `.rgignore` / `--hidden` stay >= 85).
 //! - Perf: a 12 KB / 2,000-component path fails closed, at a cost linear in its length (it took
 //!   2.5 s in debug).
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

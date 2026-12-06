@@ -25,10 +25,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -232,7 +232,9 @@ impl PeerConnector for ProcessConnector {
         let (resolved, args) =
             crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
                 .map_err(not_started)?;
-        let mut cmd = Command::new(resolved);
+        let mut cmd = Cmd::new(resolved);
+        // The agent CLI for a turn.
+        cmd.act_as("model.turn");
         cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
@@ -432,6 +434,7 @@ impl OpenCodeCodec {
                 call_id: id.clone(),
                 name: s_at(part, "/tool").unwrap_or_default().into(),
                 input: state.get("input").cloned().unwrap_or(Value::Null),
+                tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
             }));
         }
         let status = s_at(state, "/status").unwrap_or_default();
@@ -446,11 +449,14 @@ impl OpenCodeCodec {
                 call_id: id,
                 output: tool_output(output),
                 is_error,
+                exit_code: None,
             }));
         }
     }
 
-    fn step_finish(&mut self, part: &Value) {
+    /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
+    /// step still has what it spent recorded.
+    fn step_finish(&mut self, part: &Value, out: &mut Vec<Inbound>) {
         self.saw_step_finish = true;
         let t = part.get("tokens").unwrap_or(&Value::Null);
         self.usage = add_usage(
@@ -466,6 +472,7 @@ impl OpenCodeCodec {
         if let Some(c) = usd_micros(part.get("cost")) {
             self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
         }
+        out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
     }
 
     fn final_outcome(&self) -> Final {
@@ -542,11 +549,11 @@ impl Codec for OpenCodeCodec {
                     }
                 }
                 Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part),
+                Some("step-finish") => self.step_finish(&part, &mut out),
                 _ => {}
             },
             "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part),
+            "step_finish" => self.step_finish(&part, &mut out),
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();
@@ -738,6 +745,7 @@ impl Codec for PiCodec {
                         call_id: id,
                         name: s_at(&v, "/toolName").unwrap_or("tool").into(),
                         input: v.get("args").cloned().unwrap_or(Value::Null),
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
                     }));
                 }
             }
@@ -745,6 +753,7 @@ impl Codec for PiCodec {
                 call_id: s_at(&v, "/toolCallId").unwrap_or_default().into(),
                 output: tool_output(v.pointer("/result/content").or_else(|| v.get("result"))),
                 is_error: v.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                exit_code: None,
             })),
             "extension_ui_request" => {
                 let id = s_at(&v, "/id").unwrap_or_default().to_owned();
@@ -892,6 +901,10 @@ impl Codec for CursorCodec {
                         call_id: id.clone(),
                         name,
                         input: inner.get("args").cloned().unwrap_or(Value::Null),
+                        // Cursor and Gemini run headless and never ask Tamma, so no tool set
+                        // maps their names (`tool_actions`): their calls are read as the
+                        // gate's own shapes, or as an unknown tool.
+                        tool_set: None,
                     }));
                 }
                 if s_at(&v, "/subtype") == Some("completed") {
@@ -905,6 +918,7 @@ impl Codec for CursorCodec {
                         call_id: id,
                         output: tool_output(payload),
                         is_error,
+                        exit_code: None,
                     }));
                 }
             }
@@ -978,6 +992,8 @@ impl Codec for GeminiCodec {
                 call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                 name: s_at(&v, "/tool_name").unwrap_or("tool").into(),
                 input: v.get("parameters").cloned().unwrap_or(Value::Null),
+                // No tool set, as for Cursor above.
+                tool_set: None,
             })),
             "tool_result" => {
                 let is_error = s_at(&v, "/status") == Some("error");
@@ -990,6 +1006,7 @@ impl Codec for GeminiCodec {
                     call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                     output: tool_output(payload),
                     is_error,
+                    exit_code: None,
                 }));
             }
             "error" => {

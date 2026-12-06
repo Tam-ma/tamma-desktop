@@ -22,11 +22,11 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -984,7 +984,7 @@ impl PreviewProcessGuard {
         #[cfg(windows)]
         {
             let pid_s = self.pid.to_string();
-            let _ = Command::new("taskkill")
+            let _ = Cmd::new("taskkill")
                 .args(["/PID", pid_s.as_str(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2613,7 +2613,8 @@ pub fn start_preview_command_with_timeout(
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| "preview_command is empty".to_owned())?;
-    let mut cmd = Command::new(program);
+    let mut cmd = Cmd::new(program);
+    cmd.act_as("preview.run");
     cmd.args(args)
         .current_dir(tamma_core::paths::simplified(cwd))
         .env_clear()
@@ -2622,7 +2623,6 @@ pub fn start_preview_command_with_timeout(
         .stderr(Stdio::piped());
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
     for key in [

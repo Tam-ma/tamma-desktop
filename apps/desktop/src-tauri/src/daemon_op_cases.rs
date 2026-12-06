@@ -53,7 +53,7 @@ pub(crate) fn run_in_fixture(name: &str) -> bool {
         .prefix("tamma-tools-")
         .tempdir()
         .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = tamma_core::process::Cmd::new(std::env::current_exe().unwrap());
     #[cfg(unix)]
     child.env("PATH", bin.path()).env("HOME", home.path());
     for (key, _) in std::env::vars_os() {
@@ -214,6 +214,10 @@ cases! {
         => r#"{"project_id":"p1","host":"api.vendor.example","port":8443,"source_request_id":"r1","kind":"secret"}"#;
     GovernanceHostsRevoke "governance_hosts_revoke" => "governance.hosts.revoke", r#"{"project_id":"p1","entry_id":"ah-1"}"#;
     GovernanceHostsClear "governance_hosts_clear" => "governance.hosts.clear", r#"{"project_id":"p1","entry_id":"ci-1"}"#;
+    StorageReport "storage_report" => "storage.report", "{}";
+    StorageRefresh "storage_refresh" => "storage.refresh", "{}";
+    StorageClearPreview "storage_clear_preview" => "storage.clear.preview", r#"{"section":"logs","row":"old_logs"}"#;
+    StorageClear "storage_clear" => "storage.clear", r#"{"section":"worktrees","row":"worktree:wt-1","token":"0a1b2c"}"#;
     GovernanceTutorialStatus "governance_tutorial_status" => "governance.tutorial.status", "{}";
     GovernanceTutorialLevels "governance_tutorial_levels" => "governance.tutorial.levels", "{}";
     GovernanceTutorialComplete "governance_tutorial_complete" => "governance.tutorial.complete", r#"{"version":1,"level":50,"ticks":[{"screen":1,"statement":"understood","at":"now"}]}"#;
@@ -377,7 +381,7 @@ pub(crate) fn run_beside_sidecar(test: &str) -> bool {
     std::fs::hard_link(exe, &runner).unwrap();
     let home = bundle.join("home");
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
-    let out = std::process::Command::new(&runner)
+    let out = tamma_core::process::Cmd::new(&runner)
         .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env(CHILD, test)
         .env("TAMMA_HOME", home.join("state"))

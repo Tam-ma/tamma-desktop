@@ -1024,14 +1024,24 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        /// The harness whose tool names `name` is one of, as on its approval requests
+        /// ([`ApprovalRequest::tool_set`]), so the call's act events name the action the gate
+        /// would decide for it. Never sent to clients.
+        #[serde(skip)]
+        tool_set: Option<crate::tool_actions::ToolSet>,
     },
     ToolCallCompleted {
         call_id: String,
         output: String,
         is_error: bool,
+        /// The command's exit status, when the harness reports one (Codex `exitCode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     ApprovalRequested(ApprovalRequest),
     UserQuestionRequested(UserQuestionRequest),
+    /// What the harness reported loaded for its session (names and statuses only).
+    SessionInventory(SessionInventory),
     RateLimitObserved {
         /// Harness status (`allowed`, `allowed_warning`, `rejected`, …).
         status: String,
@@ -1046,6 +1056,36 @@ pub enum TurnEvent {
     UsageUpdated(TokenUsage),
     TurnCompleted(TurnOutcome),
     TurnFailed(ProviderError),
+}
+
+/// What a harness reported loaded for its session: its MCP servers with their status, and its
+/// plugins, skills, slash commands and sub-agents by name. Names only, never their contents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInventory {
+    /// `(server name, status)` as the harness reports it (`connected`, `failed`, `needs-auth`…).
+    #[serde(default)]
+    pub mcp_servers: Vec<(String, String)>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    /// How many tools the harness offers the model.
+    #[serde(default)]
+    pub tools: usize,
+}
+
+impl SessionInventory {
+    /// True when the harness reported any plugin, skill, slash command or sub-agent.
+    pub fn has_extensions(&self) -> bool {
+        !(self.plugins.is_empty()
+            && self.skills.is_empty()
+            && self.slash_commands.is_empty()
+            && self.agents.is_empty())
+    }
 }
 
 /// Receives [`TurnEvent`]s as they happen. Must not block for long: it runs on the turn loop.
@@ -1294,6 +1334,11 @@ pub struct TurnExecutionContext {
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
+    /// The turn's tokens so far: the last `UsageUpdated` (no driver emits deltas, only running
+    /// totals), so a turn that fails or is cancelled still has its spent tokens recorded. Cursor,
+    /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
+    /// theirs records none.
+    usage: Arc<Mutex<Option<TokenUsage>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1337,11 +1382,13 @@ pub struct ObservedRateLimit {
     pub utilization: Option<f64>,
 }
 
-/// Passes every event on and keeps a copy of rate-limit reports for the usage store.
+/// Passes every event on and keeps a copy of rate-limit reports and the turn's latest usage
+/// for the usage store.
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
     tool_activity: Arc<AtomicBool>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 impl TurnEventSink for RateLimitTap {
@@ -1367,6 +1414,11 @@ impl TurnEventSink for RateLimitTap {
             TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
             }
+            TurnEvent::UsageUpdated(u) => {
+                if let Ok(mut usage) = self.usage.lock() {
+                    *usage = Some(*u);
+                }
+            }
             _ => {}
         }
         self.inner.on_event(event);
@@ -1377,14 +1429,17 @@ impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
         let tool_activity = Arc::new(AtomicBool::new(false));
+        let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
             tool_activity: tool_activity.clone(),
+            usage: usage.clone(),
         });
         TurnExecutionContext {
             rate_limits,
             tool_activity,
+            usage,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1465,6 +1520,11 @@ impl TurnExecutionContext {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    /// Takes the tokens the current attempt reported so far (its last running total).
+    pub fn take_usage(&self) -> Option<TokenUsage> {
+        self.usage.lock().ok().and_then(|mut u| u.take())
     }
 
     /// Resets per-attempt tool activity tracking before a dispatch attempt starts.

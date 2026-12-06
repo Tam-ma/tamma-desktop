@@ -1,12 +1,12 @@
 //! Exercise workflow-facing provider ports with the local scripted driver.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 
 use common::Harness;
 use serde_json::json;
 use stages::RequirementsModel;
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use tamma_providers::{
     drivers::ScriptedFactory, turns::ActiveTurnRegistry, AmbientEnv, HubConfig, ProviderHub,
 };
@@ -22,17 +22,10 @@ fn a_ranked_requirements_turn_is_live_only_for_its_workflow_and_yields_the_asses
     cfg.factory = factory.clone();
     cfg.clock = h.clock.clone();
     cfg.ambient = AmbientEnv::Fixed(vec![]);
-    let (refreshed, catalog_ready) = mpsc::channel();
     let hub = Arc::new(
         ProviderHub::open(
             cfg,
-            Arc::new(move |event| {
-                if event.event_type == tamma_providers::events::ACCOUNT_MODELS_REFRESHED
-                    && event.payload["provider_instance_id"] == "fixture"
-                {
-                    let _ = refreshed.send(());
-                }
-            }),
+            Arc::new(|_| {}),
             tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
@@ -45,10 +38,6 @@ fn a_ranked_requirements_turn_is_live_only_for_its_workflow_and_yields_the_asses
             .unwrap(),
     )
     .unwrap();
-    // Registration's background discovery shares the scripted driver's one-shot call hook.
-    catalog_ready
-        .recv_timeout(Duration::from_secs(30))
-        .expect("fixture model discovery should finish before observing the turn");
     let error = agent.ready("shop", &["planner"]).unwrap_err();
     assert_eq!(
         error.stable_code(),
@@ -62,7 +51,7 @@ fn a_ranked_requirements_turn_is_live_only_for_its_workflow_and_yields_the_asses
     let sink = observation.clone();
     let observer = agent.clone();
     let driver = factory.account("fixture");
-    driver.during_next_call(move || {
+    driver.during_next_turn(move || {
         *sink.lock().unwrap() = Some((
             observer.outstanding("work"),
             observer.outstanding("unrelated"),

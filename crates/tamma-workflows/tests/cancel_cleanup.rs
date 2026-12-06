@@ -1,5 +1,6 @@
 //! Cancelling a run cleans up its worktree the way a merge does, keeping a checkpoint to
 //! look at first, and never touching the main checkout or another run's worktree.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -478,7 +478,9 @@ impl AcpTurn {
                             str_at(update, "kind"),
                             str_at(update, "title"),
                         ),
-                        input: update.get("rawInput").cloned().unwrap_or(Value::Null),
+                        // The input the approval request carries, so both name the same action.
+                        input: acp_tool_input(update),
+                        tool_set: Some(crate::tool_actions::ToolSet::Acp),
                     });
                 }
                 let status = str_at(update, "status");
@@ -490,6 +492,7 @@ impl AcpTurn {
                             TOOL_OUTPUT_BUDGET,
                         ),
                         is_error: status == Some("failed"),
+                        exit_code: None,
                     });
                 }
             }

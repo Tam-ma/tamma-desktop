@@ -19,10 +19,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -262,7 +262,9 @@ fn spawn_peer(
     // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
     let (resolved, args) =
         crate::detect::launch_target(program, args, &env, cfg!(windows)).map_err(not_started)?;
-    let mut cmd = Command::new(resolved);
+    let mut cmd = Cmd::new(resolved);
+    // The agent CLI for a turn.
+    cmd.act_as("model.turn");
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -355,6 +357,49 @@ pub(crate) trait Wire: Send + Sync {
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+/// What Claude Code's `system`/`init` message reports loaded: `mcp_servers` (`{name, status}`),
+/// `plugins` (`{name, path}`: the path is left out), `skills`, `slash_commands`, `agents` and
+/// `tools`. Each list may hold names or objects with a `name`.
+fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
+    let names = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().or_else(|| str_at(x, "name")).map(str::to_owned))
+            .collect()
+    };
+    crate::driver::SessionInventory {
+        mcp_servers: v
+            .get("mcp_servers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some((
+                    str_at(s, "name")?.to_owned(),
+                    str_at(s, "status").unwrap_or("unknown").to_owned(),
+                ))
+            })
+            .collect(),
+        plugins: names("plugins"),
+        skills: names("skills"),
+        slash_commands: names("slash_commands"),
+        agents: names("agents"),
+        tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+    }
+}
+
+/// The status a failed Claude `Bash` result starts with (`Exit code 2`).
+fn exit_code_line(text: &str) -> Option<i32> {
+    text.trim_start()
+        .strip_prefix("Exit code ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
@@ -512,7 +557,14 @@ impl Wire for StreamJsonWire {
             return out;
         };
         match kind.as_str() {
-            "system" => st.note_session(&v, &mut out),
+            "system" => {
+                st.note_session(&v, &mut out);
+                if str_at(&v, "subtype") == Some("init") {
+                    out.push(Inbound::Event(TurnEvent::SessionInventory(
+                        claude_inventory(&v),
+                    )));
+                }
+            }
             "stream_event" => {
                 st.note_session(&v, &mut out);
                 let ev = v.get("event").unwrap_or(&Value::Null);
@@ -565,6 +617,7 @@ impl Wire for StreamJsonWire {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
                                     input: b.get("input").cloned().unwrap_or(Value::Null),
+                                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
                         }
@@ -586,10 +639,12 @@ impl Wire for StreamJsonWire {
                     let id = str_at(&b, "tool_use_id").unwrap_or_default().to_owned();
                     if st.completed_tools.insert(id.clone()) {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
+                        let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
+                            exit_code: is_error.then(|| exit_code_line(&text)).flatten(),
                             output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
-                            is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            is_error,
                         }));
                     }
                 }
@@ -914,6 +969,9 @@ fn drive_inner(
     let mut session_allowed: HashSet<String> = HashSet::new();
     let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
     let mut legacy: Option<Value> = None;
+    // Every result's tokens so far, failed ones included: reported as a running total, as
+    // every driver reports usage, so a turn that fails after a result still has them all.
+    let mut spent = crate::driver::TokenUsage::default();
     let mut interrupted_at: Option<Instant> = None;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
@@ -996,11 +1054,13 @@ fn drive_inner(
                         claude_result_after(&v, rejection.is_some()),
                         rejection.as_ref(),
                     );
-                    if let Ok(o) = &parsed {
-                        exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
-                    } else if let Some(usage) = v.get("usage") {
-                        exec.sink
-                            .on_event(TurnEvent::UsageUpdated(claude_usage(usage)));
+                    let used = match &parsed {
+                        Ok(o) => Some(o.usage),
+                        Err(_) => v.get("usage").map(claude_usage),
+                    };
+                    if let Some(used) = used {
+                        spent = super::codex::add_usage(spent, used);
+                        exec.sink.on_event(TurnEvent::UsageUpdated(spent));
                     }
                     outcome = Some(match (outcome.take(), parsed) {
                         (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),

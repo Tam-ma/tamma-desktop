@@ -11,6 +11,7 @@
 //!
 //! Set `TAMMA_E2E_CLAUDE=1` to also run a real Claude Code turn through the launcher, and
 //! `TAMMA_E2E_TAMMAD=<path>` to confine commands with a built `tammad` instead of this binary.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

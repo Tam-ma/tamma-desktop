@@ -1,4 +1,5 @@
 //! Exercise the issuer responses that determine whether Desktop can continue sign-in.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use tamma_brain_client::oidc::{IssuerClient, IssuerEndpoints, OidcClientConfig, RefreshFailure};

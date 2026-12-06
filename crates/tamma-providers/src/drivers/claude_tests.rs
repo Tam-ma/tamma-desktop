@@ -203,11 +203,13 @@ fn stream_json_streams_deltas_tools_rate_limits_and_usage() {
         call_id: "t1".into(),
         name: "Bash".into(),
         input: json!({"command": "ls"}),
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
     }));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "ok".into(),
         is_error: false,
+        exit_code: None,
     }));
     assert!(events.iter().any(|e| matches!(e,
         TurnEvent::RateLimitObserved { window_id: Some(w), resets_at_ms: Some(ms), .. }
@@ -387,6 +389,37 @@ fn stream_json_steer_writes_follow_up_user_frames() {
     assert_eq!(out.output, "built\n\ntests added");
     assert_eq!(out.reported_cost_micros, Some(750_000));
     assert_eq!(out.usage.input_tokens, 11);
+}
+
+/// A turn whose later result fails still reports every result's tokens, as a running total:
+/// the failed result's tokens are added to the earlier ones', so the hub records them all.
+#[test]
+fn stream_json_usage_is_a_running_total_through_a_failed_result() {
+    let (peer, _) = mock(|m| {
+        assert_eq!(user_text(&m.recv()), "build it");
+        m.recv();
+        m.emit(ok_result("built"));
+        m.emit(
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "", "usage": {"input_tokens": 3, "output_tokens": 1}}),
+        );
+        m.wait_eof();
+    });
+    let (sink, mut exec) = collecting();
+    exec.steer_channel().send("also add tests".into()).unwrap();
+    let wire = StreamJsonWire;
+    drive_session(peer, &wire, &[wire.user_frame("build it")], &exec, limits()).unwrap_err();
+    let totals: Vec<(u64, u64)> = sink
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(10, 5), (13, 6)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (13, 6));
 }
 
 fn error_result(text: &str, errors: Value) -> Value {

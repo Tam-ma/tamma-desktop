@@ -7,9 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::process::Command;
-#[cfg(unix)]
 use std::time::Instant;
+#[cfg(unix)]
+use tamma_core::process::Cmd;
 
 /// Fixed absolute system path for `lsof` (never PATH, never `/usr/bin/lsof`).
 #[cfg(unix)]
@@ -84,7 +84,7 @@ pub fn parse_lsof_listeners(text: &str) -> Vec<(u32, IpAddr, u16)> {
 /// Runs `cmd` with a cleared environment and returns its standard output, or `None` when it fails
 /// to start or is still running at `deadline` (in which case it is killed and reaped off-thread).
 #[cfg(unix)]
-pub(super) fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
+pub(super) fn output_by(mut cmd: Cmd, deadline: Instant) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = cmd
@@ -119,7 +119,7 @@ pub(super) fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> 
 
 #[cfg(unix)]
 fn cwd_of_lsof(pid: u32, deadline: Instant) -> Option<PathBuf> {
-    let mut cmd = Command::new(LSOF_PATH);
+    let mut cmd = Cmd::new(LSOF_PATH);
     cmd.args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]);
     let out = output_by(cmd, deadline)?;
     String::from_utf8_lossy(&out)
@@ -131,7 +131,7 @@ fn cwd_of_lsof(pid: u32, deadline: Instant) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn exe_of_lsof(pid: u32, deadline: Instant) -> Option<PathBuf> {
-    let mut cmd = Command::new(LSOF_PATH);
+    let mut cmd = Cmd::new(LSOF_PATH);
     cmd.args(["-n", "-P", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"]);
     let out = output_by(cmd, deadline)?;
     String::from_utf8_lossy(&out)
@@ -146,7 +146,7 @@ pub(super) fn process_info_ps(pid: u32, deadline: Instant) -> Option<super::Proc
     if !Path::new(PS_PATH).is_file() {
         return None;
     }
-    let mut cmd = Command::new(PS_PATH);
+    let mut cmd = Cmd::new(PS_PATH);
     cmd.args(["-o", "ppid=,uid=", "-p", &pid.to_string()]);
     let out = output_by(cmd, deadline)?;
     let text = String::from_utf8_lossy(&out);
@@ -191,7 +191,7 @@ pub(super) fn snapshot(deadline: Instant) -> super::ProbeSnapshot {
         };
     }
 
-    let mut cmd = Command::new(LSOF_PATH);
+    let mut cmd = Cmd::new(LSOF_PATH);
     cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpnt"]);
     let Some(out) = output_by(cmd, deadline) else {
         let timed_out = Instant::now() >= deadline;

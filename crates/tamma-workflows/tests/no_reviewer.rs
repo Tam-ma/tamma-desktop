@@ -2,6 +2,7 @@
 //! model, else the same model in a fresh session (chosen by the provider hub). The run never
 //! stops to ask "Who should review this work?" (#119's question is gone) and records which
 //! case it used.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

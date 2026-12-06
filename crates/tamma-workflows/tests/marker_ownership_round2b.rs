@@ -1,4 +1,5 @@
 //! Failed tracker writes preserve exactly the ownership the next cleanup can act on.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::{json, Value};

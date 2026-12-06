@@ -1,5 +1,6 @@
 //! Round-5 security regression tests, performance stress test, nested link-following tree walks,
 //! macOS symlink-root robustness, and low-risk baseline carve-outs for the action levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

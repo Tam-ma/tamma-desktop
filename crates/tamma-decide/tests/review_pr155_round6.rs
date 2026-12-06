@@ -1,5 +1,6 @@
 //! Round-6 structural fail-closed layer (A1–A5) and regression tests (B1–B9) for the action
 //! levels v2 matcher.
+#![allow(clippy::disallowed_types)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -1,4 +1,5 @@
 //! Failure decisions cross the lifecycle journal, the workflow inbox and restart.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

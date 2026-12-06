@@ -1,5 +1,6 @@
 //! Wave 13D: `tamma accounts setup | login | models | probe` against an in-process daemon
 //! whose provider hub runs deterministic scripted drivers (no binaries, accounts or network).
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

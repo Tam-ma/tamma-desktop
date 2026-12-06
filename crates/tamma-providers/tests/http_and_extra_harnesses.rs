@@ -1,6 +1,7 @@
 //! Wave 13C: direct HTTP streaming API adapters against real loopback HTTP servers (no external
 //! network), and mock-peer protocol tests for the OpenCode, Pi, Cursor CLI and Gemini CLI
 //! adapters (in-process peers; no harness binaries required, so these run on every OS).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -21,6 +22,7 @@ use tamma_providers::drivers::{
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::tool_actions::ToolSet;
 
 /// A fake bound credential; it must never appear in any error, event or debug output.
 const CANARY: &str = "canary-bound-value-7f3a9c";
@@ -1118,6 +1120,18 @@ fn tools(sink: &CollectingSink) -> ToolLog {
     (started, done)
 }
 
+/// Every started call names the harness's tool set, the one its approval requests carry.
+fn assert_tool_set(sink: &CollectingSink, want: Option<ToolSet>) {
+    let mut seen = 0;
+    for e in sink.events() {
+        if let TurnEvent::ToolCallStarted { tool_set, .. } = e {
+            assert_eq!(tool_set, want);
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "no tool call started");
+}
+
 const HOSTILE: &str = "--dangerously-skip-permissions rm -rf";
 
 // --- OpenCode --------------------------------------------------------------------------------
@@ -1187,6 +1201,7 @@ fn opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread() {
     assert_eq!(out.usage.cache_write_input_tokens, 2);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::OpenCode));
     assert_eq!(started, vec![("call_1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("call_1".to_owned(), false)]);
 }
@@ -1276,6 +1291,40 @@ fn opencode_errors_are_classified() {
     ));
 }
 
+/// Each finished step reports the turn's running total, so a turn that fails after its steps
+/// still has their tokens to record.
+#[test]
+fn opencode_reports_each_steps_running_total_before_a_failure() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 5, "output": 1}}}),
+        );
+        p.emit(
+            json!({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish",
+            "tokens": {"input": 4, "output": 2}}}),
+        );
+        p.emit(json!({"type": "error", "sessionID": "ses_1", "error": {"name": "APIError", "data": {"message": "Rate limit exceeded (429)"}}}));
+    });
+    let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+    let (sink, exec) = collecting();
+    harness(ExtraHarness::OpenCode, connector)
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap_err();
+    let totals: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::UsageUpdated(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(totals, [(5, 1), (9, 3)]);
+    let spent = exec.take_usage().unwrap();
+    assert_eq!((spent.input_tokens, spent.output_tokens), (9, 3));
+}
+
 // --- Pi --------------------------------------------------------------------------------------
 
 #[test]
@@ -1348,6 +1397,7 @@ fn pi_rpc_streams_tools_approvals_steering_and_reports_the_session_file() {
     assert_eq!(out.usage.cache_write_input_tokens, 4);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::Pi));
     assert_eq!(started, vec![("tc1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("tc1".to_owned(), false)]);
     let approval = sink.events().into_iter().find_map(|e| match e {
@@ -1490,6 +1540,7 @@ fn cursor_stream_json_parses_deltas_tools_and_resume() {
     assert_eq!(out.usage.input_tokens, 50);
     assert_eq!(out.usage.cached_input_tokens, 20);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(
         started,
         vec![
@@ -1577,6 +1628,7 @@ fn gemini_stream_json_parses_deltas_tools_usage_and_resume() {
     assert_eq!(out.usage.cached_input_tokens, 25);
     assert_eq!(out.usage.output_tokens, 30);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(started.len(), 2);
     assert_eq!(
         done,

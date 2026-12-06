@@ -1,6 +1,7 @@
 //! D2-1 AC1 against the real `tammad` binary: concurrent startup through a filesystem alias
 //! converges on one lock holder, a SIGKILLed owner is replaced cleanly, a duplicate command
 //! after the crash replays its receipt, and SIGTERM drains gracefully.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

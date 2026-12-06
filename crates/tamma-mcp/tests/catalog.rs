@@ -1,4 +1,5 @@
 //! Exercise the wire contract that a client discovers through tools/list.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use serde_json::{json, Value};
