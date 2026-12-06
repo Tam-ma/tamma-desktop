@@ -179,6 +179,13 @@ pub const SECRET_SUFFIXES: &[&str] = &[
 pub const SECRET_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 /// Directories whose whole content is secret.
 pub const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".password-store", ".azure"];
+/// Files that are secret only inside their folder, as path parts (`.kube/config`).
+pub const SECRET_DIR_FILES: &[&[&str]] = &[
+    &[".docker", "config.json"],
+    &[".kube", "config"],
+    &[".config", "gcloud"],
+    &[".config", "gh", "hosts.yml"],
+];
 
 /// `true` when the path names a secret file. Public keys (`*.pub`) and `.env` templates are
 /// not secret.
@@ -502,6 +509,14 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn every_secret_dir_file_is_a_secret_path() {
+    for parts in SECRET_DIR_FILES {
+        assert!(is_secret_path(Path::new(&parts.join("/"))), "{parts:?}");
+    }
 }
 
 #[cfg(test)]

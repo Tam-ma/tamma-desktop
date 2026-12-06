@@ -828,6 +828,35 @@ fn regex_like(name: &str) -> bool {
 /// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
 const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 
+/// The escapes that open a regex word: a word boundary or a tab (`\bpub`, `\treturn`). Any
+/// other first name is a root's (`\root`, `\var`, `\Windows`, `\Desktop`).
+const REGEX_WORD_OPENERS: &[char] = &['b', 't'];
+
+/// The single-letter regex escapes the escape letters lack: anchors (`\A`, `\z`, `\Z`, `\G`),
+/// the escape character (`\e`) and horizontal whitespace (`\h`). Any other single letter may
+/// be a drive-like root (`\C\Windows`).
+const OTHER_ESCAPE_LETTERS: &str = "AzZGeh";
+
+/// Whether a first part is a regex escape the escape letters lack: one of
+/// [`OTHER_ESCAPE_LETTERS`], a hex or Unicode code (`\x20`, `\u00e9`), or a Unicode class
+/// (`\pL`, `\p{L}`).
+fn other_escape(first: &str) -> bool {
+    let hex = |s: &str, n: usize| {
+        s.as_bytes()
+            .get(..n)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
+    };
+    let mut chars = first.chars();
+    match (chars.next(), chars.as_str()) {
+        (Some(c), "") => OTHER_ESCAPE_LETTERS.contains(c),
+        (Some('x'), rest) => hex(rest, 2),
+        (Some('u'), rest) => hex(rest, 4),
+        // `\p{L}` reads as a regex already, by its brace.
+        (Some('p' | 'P'), rest) => rest.starts_with(|c: char| c.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
 /// The names that hold credentials, from the shared secret lists (folders such as `.ssh` and
 /// files such as `.netrc` or `secrets.yml`). After a backslash, a `.name` that is not secret is
 /// a regex's escaped dot (`\.test\.ts`, `\.github`, `\bconsole\.log`); a secret one is a
@@ -918,24 +947,41 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     if matches!((slashes, first), (2, "." | "?") | (1, "??")) {
         return true;
     }
-    // A dot-folder and the file the shared lists hold secret in it (`\.kube\config`,
-    // `\.docker\config.json`).
-    if first.starts_with('.')
-        && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&rest.replace('\\', "/")))
-    {
-        return true;
+    // A secret folder and anything in it (`\.ssh\b`), or a dot-folder and a file the shared
+    // lists hold secret only in it, or a glob that can name them, matched as Windows matches
+    // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`,
+    // `\.config\gh\*`.
+    if first.starts_with('.') {
+        let parts: Vec<&str> = rest
+            .split(['\\', '/'])
+            .map(|part| part.trim_end_matches(['.', ' ']))
+            .collect();
+        // A glob that names the folder on the way to the file counts too (`\.config\gh`).
+        let names = |file: &&[&str]| {
+            file.iter()
+                .zip(&parts)
+                .all(|(name, part)| crate::shell_reach::glob_match(part, name, true))
+        };
+        let path = parts.join("/");
+        if tamma_sensitive_paths::is_secret_path(std::path::Path::new(&path))
+            || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names)
+        {
+            return true;
+        }
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
     // A regex operator after an escape letter: a lone escape then an operator no glob uses
     // (`\s+`, `\d{4}`), or a `|` or `.*` (`\b|`, `\bar|baz`, `\b.*`); never inside an extglob
     // group, which is glob syntax (`\Users\bob@(x|y)`). Then the parts are a regex, and a
     // `\bWord\b` in it (a part that opens with an escape letter, then a lone escape) is a
-    // word, not a folder: `\bTODO\b|\bFIXME\b`. When the first part opens with an escape
-    // letter too, so is one between two operators: `\bpub\b.*\bfn\b.*` runs, while
-    // `\Users\b.*\Documents\b.*` asks. A glob wildcard makes no
+    // word, not a folder: `\bTODO\b|\bFIXME\b`. When the first part opens a regex word too
+    // (`\b`, `\t`), so is one between two operators: `\bpub\b.*\bfn\b.*` runs, while
+    // `\Users\b.*\Documents\b.*` and `\Windows\b.*\Documents\b.*` ask. A glob wildcard makes no
     // regex (`\Users\b*\Documents`), and neither does a name that may hold `(`, `+` or `{`
     // (`\Users\bob (old)`, `\Users\dev+test`).
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
+    // A first part that opens like a regex word (`\bpub`, `\treturn`), not a root's name.
+    let word_opener = first.starts_with(REGEX_WORD_OPENERS);
     let operator = |s: &str| {
         !EXTGLOB_OPENERS.iter().any(|g| s.contains(g))
             && ((lone_escape(s) && s.contains(REGEX_OPERATORS))
@@ -947,7 +993,7 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
             && escape_letter(later[i])
             && later.get(i + 1).is_some_and(|next| {
                 lone_escape(next)
-                    || (escape_letter(first)
+                    || (word_opener
                         && operator(next)
                         && i.checked_sub(1).is_some_and(|p| operator(later[p])))
             })
@@ -956,6 +1002,7 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     // whatever else it reads as (`\ProgramData\secrets.*`). After a plain root, so is any part
     // that can (`\Users\.s*`, `\Users\s*`), below.
     let secret = |s: &str| secret_names().any(|n| crate::shell_reach::glob_match(s, n, true));
+    let plain_secret = |s: &str| bare_secret_suffix(s) || secret(s);
     let names = (0..later.len())
         .filter(|&i| {
             names_a_folder(later[i]) && (secret(later[i]) || (!operator(later[i]) && !word(i)))
@@ -970,9 +1017,13 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         names >= 1
     } else if regex_first {
         false
-    } else if lone_escape(first) {
-        // `\\s\share` is a share, though `s` is an escape letter; `\\n\\t` is a regex.
-        (slashes == 2 && later.first().is_some_and(|s| names_a_folder(s)))
+    } else if lone_escape(first) || other_escape(first) {
+        // `\\s\share` and `\\s\.s*` are shares, though `s` is an escape letter; `\\n\\t` is a
+        // regex.
+        (slashes == 2
+            && later
+                .first()
+                .is_some_and(|s| names_a_folder(s) || plain_secret(s)))
             || glob_next
             || names >= 2
     } else if escaped_punctuation(first) {
@@ -980,14 +1031,14 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     } else {
         // `\\server\` is a share whatever follows (`\\fileserver\d`); a trailing separator
         // names the folder itself (`\etc\`).
-        // After a plain root (an escape letter may open a regex), a bare secret suffix is a
-        // file name (`\Users\.key`), and a glob that can match a secret name is a name
-        // (`\Users\.s*`).
+        // After a plain root (not a regex word such as `\bself`), a bare secret suffix is a
+        // file name (`\Users\.key`, `\Windows\.key`), and a glob that can match a secret name
+        // is a name (`\Users\.s*`, `\root\.s*`).
         slashes == 2
             || glob_next
             || names >= 1
             || later.iter().all(|s| s.is_empty())
-            || (!escape_letter(first) && later.iter().any(|s| bare_secret_suffix(s) || secret(s)))
+            || (!word_opener && later.iter().any(|s| plain_secret(s)))
     }
 }
 

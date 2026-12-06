@@ -1227,6 +1227,8 @@ fn an_ordinary_acp_text_query_runs() {
         r"\bself\.key\b",
         r"\bcert\.PEM\b",
         r"\bself\.key.\b",
+        // A tab opens a regex word too.
+        r"\treturn\.key\b",
         // A secret suffix after a regex part is an extension to find.
         r"\w+\.pem",
         // A doubled backslash before an escape letter is a backslash to find, not a share.
@@ -1464,6 +1466,21 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\.docker\config.json", "path": "src"}),
         json!({"query": r"\.kube\config", "path": "src"}),
         json!({"query": r"\.config\gcloud", "path": "src"}),
+        json!({"query": r"\.KUBE\Config", "path": "src"}),
+        json!({"query": r"\.[k]ube\config", "path": "src"}),
+        json!({"query": r"\.config\gh", "path": "src"}),
+        // Anything in a secret folder, an escape included.
+        json!({"query": r"\.ssh\b", "path": "src"}),
+        json!({"query": r"\.ssh.\d", "path": "src"}),
+        // A hex or Unicode escape needs all its digits; anything else is a root's name.
+        json!({"query": r"\xa\s*", "path": "src"}),
+        json!({"query": r"\u00e\s*", "path": "src"}),
+        json!({"query": r"\xaé\s*", "path": "src"}),
+        // A share named like an escape letter, then a bare secret suffix.
+        json!({"query": r"\\s\.key", "path": "src"}),
+        // A root that opens with an escape letter but not a regex word: no `\bWord\b` in it.
+        json!({"query": r"\Windows\b.*\Documents\b.*", "path": "src"}),
+        json!({"query": r"\Windows\.key", "path": "src"}),
         // A `globPattern` the text rule passes but the gate cannot prove relative.
         json!({"globPattern": "*.[!a]x", "path": "src"}),
         json!({"globPattern": "{a", "path": "src"}),
@@ -1679,4 +1696,133 @@ fn a_single_member_brace_group_is_judged_as_what_it_names() {
         run.decide(&req("Glob", json!({"pattern": "{.env,x", "path": out}))),
         secrets
     );
+}
+
+/// Whether the gate runs a text query, under each text key.
+fn runs_under_each_key(run: &Run, query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["query", "pattern", "regex"] {
+        let (runs, _) = run.decide(&tool(
+            "acp",
+            "search: Find",
+            json!({key: query, "path": "src"}),
+        ));
+        out.push((key, runs));
+    }
+    out.into_iter()
+        .map(|(k, r)| format!("{k}: {query} runs={r}"))
+        .collect()
+}
+
+/// A plain root whose name opens with an escape letter (`\root`, `\Windows`, `\Desktop`) is
+/// still a plain root: a glob that can name `.ssh` after it asks, as it does after `\Users`.
+#[test]
+fn a_secret_glob_after_a_root_opening_with_an_escape_letter_asks() {
+    let run = Run::new();
+    let mut wrong = Vec::new();
+    for query in [
+        r"\root\.s*",
+        r"\var\.s*",
+        r"\Windows\.s*",
+        r"\Desktop\.s*",
+        r"\Documents\.[s]sh",
+        r"\Downloads\.ss?",
+        r"\root\.*",
+        r"\Windows\.*",
+    ] {
+        if !names_a_place(query) {
+            wrong.push(format!("names no place: {query}"));
+        }
+        for line in runs_under_each_key(&run, query) {
+            if line.ends_with("runs=true") {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A share whose server is named like an escape letter is a share whatever glob follows
+/// (`\\s\*` asks; `\\srv\.s*` asks).
+#[test]
+fn a_secret_glob_on_a_share_named_like_an_escape_letter_asks() {
+    let mut wrong = Vec::new();
+    for query in [r"\\s\.s*", r"\\s\.[s]sh", r"\\d\.ss?", r"\\s\s*"] {
+        if !names_a_place(query) {
+            wrong.push(query);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Windows drops trailing dots and spaces from a name, so the dot-folder and its secret file
+/// ask however they are spelled, as `.ssh.` does.
+#[test]
+fn a_dot_folders_secret_file_asks_with_trailing_dots_and_spaces() {
+    let mut wrong = Vec::new();
+    for query in [
+        r"\.kube.\config",
+        r"\.kube \config",
+        r"\.kube\config.",
+        r"\.kube\config ",
+        r"\.docker.\config.json",
+        r"\.docker\config.json.",
+        r"\.config\gcloud.",
+        r"\.config.\gcloud",
+    ] {
+        if !names_a_place(query) {
+            wrong.push(query);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A glob that can name the folder's secret file asks, as `\.kube\*` and `\.docker\*` do.
+#[test]
+fn a_glob_that_can_name_a_dot_folders_secret_file_asks() {
+    let mut wrong = Vec::new();
+    for query in [
+        r"\.kube\conf*",
+        r"\.docker\c*",
+        r"\.docker\config.js*",
+        r"\.config\gh\*",
+        r"\.config\gcl*",
+    ] {
+        if !names_a_place(query) {
+            wrong.push(query);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A regex that opens with an escape the list does not hold (`\A`, `\pL`, `\x20`, `\e`, `\h`)
+/// and a quantified `\s` is a regex, not a root and a glob that can name `secrets.yml`.
+#[test]
+fn a_quantified_whitespace_after_an_escape_the_list_lacks_runs() {
+    let run = Run::new();
+    let mut wrong = Vec::new();
+    for query in [
+        r"\A\s*",
+        r"\A\s*\z",
+        r"\pL\s*",
+        r"\x20\s*",
+        r"\e\s*",
+        r"\h\s*",
+        r"\z\s*",
+        r"\Z\s*",
+        r"\G\s*",
+        r"\PL\s*",
+        r"\p{L}\s*",
+        r"\u00e9\s*",
+    ] {
+        if names_a_place(query) {
+            wrong.push(format!("names a place: {query}"));
+        }
+        for line in runs_under_each_key(&run, query) {
+            if line.ends_with("runs=false") {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
