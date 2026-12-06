@@ -39,6 +39,8 @@
   let exitCode = $state<number | null>(null);
   /** Why Tamma stopped following the installer's terminal, when it lost it. */
   let lost = $state<string | null>(null);
+  /** The check for the tool after the installer failed itself (shown as `error`). */
+  let checkFailed = $state(false);
   let error = $state<string | null>(null);
 
   async function loadPlan(): Promise<void> {
@@ -85,6 +87,8 @@
   async function finished(code: number | null, lostReason: string | null = null): Promise<void> {
     exitCode = code;
     lost = lostReason;
+    checkFailed = false;
+    error = null;
     phase = "checking";
     try {
       await daemon.request("daemon_call", { op: { op: "provider_tools_refresh", force: true } });
@@ -94,18 +98,27 @@
     try {
       await onInstalled();
     } catch (e) {
+      checkFailed = true;
       error = i18n.t("provider.install.detectFailed", { tool: toolLabel, error: toTransportError(e).message });
     } finally {
       phase = "after";
     }
   }
 
+  /**
+   * What happened, while this panel is still showing (the tool wasn't found, or the check for it
+   * failed). Never claims "not found" when the check failed: that failure shows on its own.
+   */
   function afterMessage(p: InstallPlan): string {
-    if (lost !== null) return i18n.t("provider.install.lost", { tool: toolLabel, error: lost });
+    if (lost !== null) {
+      return checkFailed
+        ? i18n.t("provider.install.lost", { error: lost })
+        : i18n.t("provider.install.lostNotFound", { tool: toolLabel, error: lost });
+    }
     if (exitCode !== 0 && exitCode !== null) {
       return p.npm ? i18n.t("provider.install.npmFailed", { code: exitCode }) : i18n.t("provider.install.failed", { code: exitCode });
     }
-    return i18n.t("provider.install.stillMissing", { tool: toolLabel });
+    return checkFailed ? i18n.t("provider.install.finished") : i18n.t("provider.install.stillMissing", { tool: toolLabel });
   }
 
   async function openLink(url: string): Promise<void> {

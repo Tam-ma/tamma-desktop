@@ -278,7 +278,9 @@ describe("what the person sees around the install", () => {
     render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled });
     await fireEvent.click(await screen.findByTestId("provider-install-btn"));
     expect(await screen.findByTestId("provider-install-error")).toHaveTextContent("Tamma couldn't look for Claude again: detect broke");
-    expect(screen.getByTestId("provider-install-after")).toBeVisible();
+    // Only the failure: never also "can't find", which nobody checked.
+    expect(screen.getByTestId("provider-install-after")).toHaveTextContent("The installer finished.");
+    expect(screen.getByTestId("provider-install-after")).not.toHaveTextContent("can't find");
     expect(screen.getByTestId("provider-install-btn")).toBeEnabled();
   });
 
@@ -288,7 +290,7 @@ describe("what the person sees around the install", () => {
     render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled });
     await fireEvent.click(await screen.findByTestId("provider-install-btn"));
     expect(await screen.findByTestId("provider-install-after", {}, { timeout: 6000 })).toHaveTextContent(
-      "Tamma lost contact with the installer (daemon unreachable). It may still be running.",
+      "Tamma lost contact with the installer (daemon unreachable). It may still be running, and Tamma can't find Claude yet.",
     );
     expect(screen.getByTestId("provider-install-terminal")).toHaveAttribute("data-running", "false");
     expect(screen.queryByTestId("provider-install-stop")).toBeNull();
@@ -344,6 +346,7 @@ describe("a check that fails after Install", () => {
     await fireEvent.click(screen.getByTestId("wizard-next-btn"));
     await fireEvent.click(await screen.findByTestId("provider-install-btn"));
     expect(await screen.findByTestId("provider-install-error")).toHaveTextContent(/couldn't look for .+ again: detection crashed/);
+    expect(screen.getByTestId("provider-install-after")).not.toHaveTextContent("can't find");
     expect(fake.installs).toHaveLength(1);
     expect(fake.calls.some((c) => c.op === "provider_account_register")).toBe(false);
   });
