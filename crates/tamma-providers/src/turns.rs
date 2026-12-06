@@ -173,6 +173,7 @@ impl TurnStartSpec {
             checkpoint_id: self.checkpoint_id.clone(),
             review_authors: Vec::new(),
             ephemeral: false,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: self.allowed_tools.clone(),
             max_turns: self.max_turns,
