@@ -148,12 +148,27 @@ pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), Exte
     .await
 }
 
-/// Hands `url` to the OS launcher, first recording the act (the launcher's name and one
-/// argument, never the URL; `human.channel`: the person asked for it).
+/// macOS: hands `url` to LaunchServices from this process. No program starts with the URL in
+/// its arguments, where any process on this computer could read it (an agent's sandboxed
+/// command included, through `sysctl KERN_PROCARGS2`), and with it a sign-in's `state`.
+#[cfg(target_os = "macos")]
 fn open_recorded(url: String) -> std::io::Result<()> {
-    let launcher = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    let opened = NSURL::URLWithString(&NSString::from_str(&url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    opened
+        .then_some(())
+        .ok_or_else(|| std::io::Error::other("the system did not open the link"))
+}
+
+/// Hands `url` to the OS launcher, first recording the act (the launcher's name and one
+/// argument, never the URL; `human.channel`: the person asked for it). Linux turns run in their
+/// own pid namespace and Windows has no OS sandbox for commands, so the URL in the launcher's
+/// arguments is no secret from a turn there that it isn't already.
+#[cfg(not(target_os = "macos"))]
+fn open_recorded(url: String) -> std::io::Result<()> {
+    let launcher = if cfg!(windows) {
         "explorer"
     } else {
         "xdg-open"

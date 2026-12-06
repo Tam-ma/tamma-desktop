@@ -885,6 +885,94 @@ async fn a_mistyped_code_is_explained_while_the_browser_attempt_keeps_waiting() 
     assert_eq!(v["status"], "connected", "{v}");
 }
 
+/// Review of #580 (round 4): a command already running when the connect listener opens may
+/// connect and say nothing. The listener reads each connection in turn (up to 5 s), so one idle
+/// connection holds the browser's real ticket back, and a new one every few seconds keeps it
+/// back for the whole attempt.
+#[tokio::test]
+async fn rev580r4_an_idle_connection_does_not_hold_up_the_real_ticket() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let ticket = fx.mock.github_ticket(77, &[]);
+    let answered = tokio::time::timeout(
+        Duration::from_secs(2),
+        reqwest::get(format!(
+            "http://127.0.0.1:{port}/github/linked?ticket={ticket}"
+        )),
+    )
+    .await;
+    drop(idle);
+    let page = answered
+        .expect("the real ticket waited more than 2 s behind one idle connection")
+        .unwrap();
+    assert_eq!(page.status(), 200);
+}
+
+/// Past the listener's limit of connections read at once the oldest is dropped, so a flood of
+/// idle ones still can't keep the browser's ticket out.
+#[tokio::test]
+async fn a_flood_of_idle_connections_does_not_keep_the_real_ticket_out() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let mut idle = Vec::new();
+    for _ in 0..100 {
+        idle.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap(),
+        );
+    }
+    let ticket = fx.mock.github_ticket(77, &[]);
+    let page = tokio::time::timeout(
+        Duration::from_secs(3),
+        reqwest::get(format!(
+            "http://127.0.0.1:{port}/github/linked?ticket={ticket}"
+        )),
+    )
+    .await
+    .expect("the real ticket waited behind idle connections")
+    .unwrap();
+    drop(idle);
+    assert_eq!(page.status(), 200);
+}
+
+/// Review of #580 (round 4): anything on this computer can send a well-shaped ticket to the
+/// listener. When the gateway can't confirm it (here 503), the browser's real attempt is not
+/// ended: the made-up ticket gets 502 and a reason, and the real one still connects.
+#[tokio::test]
+async fn an_error_confirming_a_made_up_ticket_does_not_end_the_attempt() {
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    fx.mock
+        .inject("/v2/github/installations", 503, ErrorCode::Unavailable);
+    let forged = reqwest::get(format!(
+        "http://127.0.0.1:{port}/github/linked?ticket=YYYYY-88888"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(forged.status(), 502);
+    let s = app.status().unwrap();
+    assert_eq!(s["connect"]["status"], "waiting", "{s}");
+    assert!(s["connect"]["message"].is_string(), "{s}");
+    let ticket = fx.mock.github_ticket(77, &[]);
+    let page = reqwest::get(format!(
+        "http://127.0.0.1:{port}/github/linked?ticket={ticket}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(app.status().unwrap()["connect"]["status"], "connected");
+}
+
 /// Every events request so far that carried `cursor`.
 fn polls_with_cursor(mock: &MockBrain, cursor: u64) -> usize {
     mock.seen()

@@ -1066,6 +1066,14 @@ impl BrowserBackend for HeadlessChromiumBackend {
         })
     }
 
+    fn add_origin_header(&self, tab: &str, secret: &OriginSecret) -> Result<()> {
+        self.with_tab(tab, |t| {
+            let session_id = t.session_id.clone();
+            t.cdp
+                .add_origin_header(&session_id, &secret.origin, &secret.header, &secret.value)
+        })
+    }
+
     fn navigate(&self, tab: &str, url: &str) -> Result<DocumentInfo> {
         self.with_tab(tab, |t| {
             t.console.clear();

@@ -29,6 +29,7 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "sessionid",
     "sig",
     "signature",
+    "tamma_preview",
     "token",
     "x-amz-signature",
     "x-amz-credential",
@@ -41,6 +42,7 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "proxy-authorization",
     "set-cookie",
     "x-api-key",
+    "x-tamma-preview",
     "x-auth-token",
     "x-csrf-token",
     "x-xsrf-token",
@@ -184,6 +186,11 @@ mod tests {
             "https://example.test/cb?code=[REDACTED]&state=x&access_token=[REDACTED]#id_token=[REDACTED]"
         );
         assert_eq!(strip_url_credentials("about:blank"), "about:blank");
+        // The screen check's preview secret, by its old query name.
+        assert_eq!(
+            strip_url_credentials("http://127.0.0.1:5000/?tamma_preview=abc"),
+            "http://127.0.0.1:5000/?tamma_preview=[REDACTED]"
+        );
     }
 
     #[test]
@@ -191,9 +198,11 @@ mod tests {
         let h = redact_headers(&[
             ("Cookie".into(), "sid=1".into()),
             ("Accept".into(), "*/*".into()),
+            ("X-Tamma-Preview".into(), "abc".into()),
         ]);
         assert_eq!(h[0].1, MASK);
         assert_eq!(h[1].1, "*/*");
+        assert_eq!(h[2].1, MASK);
         assert_eq!(
             scrub_text("auth Bearer abc.def ok session=xyz"),
             "auth Bearer [REDACTED] ok session=[REDACTED]"

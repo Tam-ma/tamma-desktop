@@ -18,7 +18,7 @@
 //!
 //! Nothing here logs an event, a ticket or a token: failures are logged by stable code only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -913,6 +913,10 @@ impl GithubApp {
         let deadline = tokio::time::sleep(wait);
         tokio::pin!(deadline);
         let mut accept_errors = 0u32;
+        // Each connection's request is read on its own, so one that says nothing (anything on
+        // this computer may connect) never holds up the browser's. Dropped with this loop.
+        let mut readers = tokio::task::JoinSet::new();
+        let mut oldest = VecDeque::new();
         loop {
             let accepted = async {
                 match &listener {
@@ -927,10 +931,19 @@ impl GithubApp {
                     return;
                 }
                 conn = accepted => {
-                    let mut stream = match conn {
-                        Some(Ok((stream, _))) => {
+                    match conn {
+                        Some(Ok((mut stream, _))) => {
                             accept_errors = 0;
-                            stream
+                            oldest.retain(|r: &tokio::task::AbortHandle| !r.is_finished());
+                            if oldest.len() >= MAX_LOOPBACK_READERS {
+                                if let Some(r) = oldest.pop_front() {
+                                    r.abort();
+                                }
+                            }
+                            oldest.push_back(readers.spawn(async move {
+                                let ticket = read_ticket(&mut stream).await;
+                                (stream, ticket)
+                            }));
                         }
                         Some(Err(_)) | None => {
                             // No tight loop on a failing listener; after many failures in a
@@ -941,12 +954,13 @@ impl GithubApp {
                                 return;
                             }
                             tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
                         }
-                    };
-                    let ticket = tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        t = read_ticket(&mut stream) => t,
+                    }
+                }
+                joined = readers.join_next(), if !readers.is_empty() => {
+                    // A reader dropped for a newer connection has nothing to answer.
+                    let Some(Ok((mut stream, ticket))) = joined else {
+                        continue;
                     };
                     if !self.still(&a) {
                         return;
@@ -965,19 +979,18 @@ impl GithubApp {
                             self.update_connect(&connect_id, ConnectStatus::Connected, None);
                             return;
                         }
-                        // A ticket that doesn't belong to this attempt (stale tab, someone
-                        // else's link) is refused, and the attempt keeps waiting.
-                        Err(message) if code_refused(message) => {
-                            tracing::warn!("github connect callback refused a ticket");
-                            let _ = reply(&mut stream, 403, "Couldn't finish connecting",
+                        // Anything on this computer can send a well-shaped ticket here, so no
+                        // answer to one ends the attempt: a ticket the gateway refuses (stale
+                        // tab, someone else's link, made up), and an error confirming it (rate
+                        // limited, gateway down, offline, signed out) alike. The attempt keeps
+                        // waiting with the reason, until the real one arrives, is typed, or
+                        // the attempt expires.
+                        Err(message) => {
+                            let status = if code_refused(message) { 403 } else { 502 };
+                            tracing::warn!(status, "github connect callback did not take a ticket");
+                            let _ = reply(&mut stream, status, "Couldn't finish connecting",
                                 "Go back to Tamma Desktop to try again.").await;
                             self.note_connect(&connect_id, message);
-                        }
-                        Err(message) => {
-                            let _ = reply(&mut stream, 502, "Couldn't finish connecting",
-                                "Go back to Tamma Desktop to try again.").await;
-                            self.update_connect(&connect_id, ConnectStatus::Failed, Some(message));
-                            return;
                         }
                     }
                 }
@@ -1706,6 +1719,9 @@ async fn read_ticket(stream: &mut TcpStream) -> Option<String> {
         .find_map(|kv| kv.strip_prefix("ticket="))
         .and_then(normalize_ticket)
 }
+
+/// Loopback connections read at once while connecting; past this the oldest is dropped.
+const MAX_LOOPBACK_READERS: usize = 64;
 
 /// A short page with no scripts, no external resources and nothing to cache or refer.
 async fn reply(

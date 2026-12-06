@@ -48,12 +48,24 @@ enum Incoming {
     TooLarge,
 }
 
+/// A header added to every request one target sends to one origin, through `Fetch`, where the
+/// page can't see it: the screen check's preview server and its secret.
+#[derive(Debug)]
+struct OriginHeader {
+    session_id: String,
+    /// `http://host:port/`: a request whose URL starts with this gets the header.
+    prefix: String,
+    name: String,
+    value: String,
+}
+
 /// Synchronous CDP connection over the browser's debugging pipe.
 pub struct CdpClient {
     incoming: Receiver<Incoming>,
     writer: Box<dyn Write + Send>,
     next_id: u64,
     events: VecDeque<CdpEvent>,
+    origin_headers: Vec<OriginHeader>,
 }
 
 impl std::fmt::Debug for CdpClient {
@@ -86,6 +98,84 @@ impl CdpClient {
             writer: Box::new(writer),
             next_id: 1,
             events: VecDeque::new(),
+            origin_headers: Vec::new(),
+        }
+    }
+
+    /// From now on every request `session_id`'s page sends to `origin` (`http://host:port`)
+    /// carries `name: value`, added on its way out. The page's own scripts never see it: it is
+    /// not in a URL, a cookie, or anything the page can read, and no other origin gets it.
+    pub fn add_origin_header(
+        &mut self,
+        session_id: &str,
+        origin: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.origin_headers.push(OriginHeader {
+            session_id: session_id.to_owned(),
+            prefix: format!("{}/", origin.trim_end_matches('/')),
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+        let patterns: Vec<Value> = self
+            .origin_headers
+            .iter()
+            .filter(|h| h.session_id == session_id)
+            .map(|h| json!({"urlPattern": format!("{}*", h.prefix), "requestStage": "Request"}))
+            .collect();
+        self.send(
+            Some(session_id),
+            "Fetch.enable",
+            json!({ "patterns": patterns }),
+        )
+        .map(|_| ())
+    }
+
+    /// Lets a request `Fetch` paused go on, with its origin's header if it has one. Answered
+    /// wherever the client reads, so a command waiting on the page never waits on this.
+    fn continue_paused(&mut self, msg: &Value) -> Result<()> {
+        let session_id = msg.get("sessionId").and_then(Value::as_str);
+        let request = &msg["params"]["request"];
+        let url = request["url"].as_str().unwrap_or_default();
+        let mut params = json!({"requestId": msg["params"]["requestId"]});
+        if let Some(h) = self
+            .origin_headers
+            .iter()
+            .find(|h| Some(h.session_id.as_str()) == session_id && url.starts_with(&h.prefix))
+        {
+            let mut headers: Vec<Value> = request["headers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(&h.name))
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect();
+            headers.push(json!({"name": h.name, "value": h.value}));
+            params["headers"] = Value::Array(headers);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let body = json!({
+            "id": id,
+            "method": "Fetch.continueRequest",
+            "params": params,
+            "sessionId": msg["sessionId"],
+        });
+        self.write_text_frame(&body.to_string())
+    }
+
+    /// The next message that isn't a paused request (those are answered here).
+    fn next_message(&mut self, deadline: Instant) -> Result<FrameOutcome> {
+        loop {
+            match self.read_json_message(deadline)? {
+                FrameOutcome::Message(msg)
+                    if msg.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") =>
+                {
+                    self.continue_paused(&msg)?;
+                }
+                other => return Ok(other),
+            }
         }
     }
 
@@ -117,7 +207,7 @@ impl CdpClient {
 
         let deadline = Instant::now() + timeout;
         loop {
-            match self.read_json_message(deadline)? {
+            match self.next_message(deadline)? {
                 FrameOutcome::Message(msg) => {
                     if msg.get("id").and_then(Value::as_u64) == Some(id) {
                         if let Some(err) = msg.get("error") {
@@ -151,7 +241,7 @@ impl CdpClient {
     pub fn drain_events(&mut self, poll_timeout: Duration) -> Vec<CdpEvent> {
         let deadline = Instant::now() + poll_timeout;
         for _ in 0..256 {
-            match self.read_json_message(deadline) {
+            match self.next_message(deadline) {
                 Ok(FrameOutcome::Message(msg)) => self.push_event(msg),
                 _ => break,
             }
@@ -176,7 +266,7 @@ impl CdpClient {
             }
         }
         let deadline = Instant::now() + timeout;
-        while let Ok(FrameOutcome::Message(msg)) = self.read_json_message(deadline) {
+        while let Ok(FrameOutcome::Message(msg)) = self.next_message(deadline) {
             if let Some(ev) = to_event(msg) {
                 let matched = ev.method == method && ev.session_id.as_deref() == Some(session_id);
                 collected.push(ev);

@@ -443,6 +443,16 @@ pub(crate) enum Callback {
     Failed(SignInError),
 }
 
+/// Whether `got` is `want`, taking the same time for every wrong value of `want`'s length.
+fn same_secret(got: &str, want: &str) -> bool {
+    got.len() == want.len()
+        && got
+            .bytes()
+            .zip(want.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
 /// Reads the redirect's request target (`/callback?code=…&state=…`).
 pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callback {
     let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
@@ -458,7 +468,7 @@ pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callba
     };
     // A request without this sign-in's state is someone else's: it can neither finish nor
     // fail the sign-in.
-    if param("state").as_deref() != Some(state) {
+    if !param("state").is_some_and(|got| same_secret(&got, state)) {
         return Callback::Ignore(400);
     }
     if param("error").is_some() {
@@ -496,18 +506,47 @@ pub(crate) fn bind_loopback() -> std::io::Result<(Loopback, String)> {
     Ok((loopback, format!("http://127.0.0.1:{port}/callback")))
 }
 
-fn request_target(stream: &mut TcpStream) -> Option<String> {
-    stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while buf.len() < 8192 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+/// How long a connection may take to send its request line and headers.
+const REQUEST_WINDOW: Duration = Duration::from_secs(2);
+/// Connections read at once; past this the oldest is dropped.
+const MAX_PENDING: usize = 64;
+
+/// A connection whose request hasn't fully arrived. Read without blocking, so a connection that
+/// says nothing (or says it slowly) never holds up the browser's.
+struct Pending {
+    stream: TcpStream,
+    since: Instant,
+    head: Vec<u8>,
+}
+
+enum Arrival {
+    /// Still arriving.
+    More,
+    /// The whole head, or what there was when the peer stopped: the `GET` target, if any.
+    Done(Option<String>),
+}
+
+impl Pending {
+    fn read(&mut self) -> Arrival {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(n) if n > 0 => {
+                    self.head.extend_from_slice(&chunk[..n]);
+                    if self.head.len() >= 8192 || self.head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Arrival::Done(get_target(&self.head));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Arrival::More,
+                // The peer stopped (or the connection broke): judge what arrived.
+                _ => return Arrival::Done(get_target(&self.head)),
+            }
         }
     }
-    let head = String::from_utf8_lossy(&buf);
+}
+
+fn get_target(head: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(head);
     let mut parts = head.lines().next()?.split(' ');
     match (parts.next(), parts.next()) {
         (Some("GET"), Some(target)) => Some(target.to_owned()),
@@ -524,6 +563,8 @@ fn reason(status: u16) -> &'static str {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, message: &str) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(REQUEST_WINDOW));
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Tamma</title></head>\
          <body style=\"font-family:system-ui;margin:3rem\"><p>{message}</p></body></html>"
@@ -547,45 +588,71 @@ pub(crate) fn wait_for_code(
     state: &str,
     server: &AuthServer,
 ) -> Result<String, SignInError> {
+    let mut pending: Vec<Pending> = Vec::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(SignInError::Cancelled);
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(SignInError::TimedOut);
         }
-        let Ok((mut stream, _)) = loopback.listener.accept() else {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
-        };
-        let outcome = match request_target(&mut stream) {
-            Some(target) => callback(&target, state, server),
-            None => Callback::Ignore(400),
-        };
-        match outcome {
-            // Anything without this sign-in's state: answered with nothing, recorded, and the
-            // sign-in keeps waiting. Never the target, which may hold someone's code.
-            Callback::Ignore(status) => {
-                tracing::warn!(status, "juice sign-in callback refused a request");
-                respond(&mut stream, status, "Nothing to see here.");
+        while let Ok((stream, _)) = loopback.listener.accept() {
+            let _ = stream.set_nonblocking(true);
+            if pending.len() >= MAX_PENDING {
+                pending.remove(0);
             }
-            Callback::Code(code) => {
-                respond(
-                    &mut stream,
-                    200,
-                    "Juice is connected. You can close this tab and go back to Tamma.",
-                );
-                return Ok(code);
-            }
-            Callback::Failed(error) => {
-                respond(
-                    &mut stream,
-                    200,
-                    "The sign-in did not finish. Go back to Tamma and try again.",
-                );
-                return Err(error);
+            pending.push(Pending {
+                stream,
+                since: now,
+                head: Vec::new(),
+            });
+        }
+        let mut i = 0;
+        while i < pending.len() {
+            let target = match pending[i].read() {
+                Arrival::More if now.duration_since(pending[i].since) < REQUEST_WINDOW => {
+                    i += 1;
+                    continue;
+                }
+                // Too slow: closed with nothing said.
+                Arrival::More => {
+                    pending.swap_remove(i);
+                    continue;
+                }
+                Arrival::Done(target) => target,
+            };
+            let mut stream = pending.swap_remove(i).stream;
+            let outcome = match target {
+                Some(target) => callback(&target, state, server),
+                None => Callback::Ignore(400),
+            };
+            match outcome {
+                // Anything without this sign-in's state: answered with nothing, recorded, and the
+                // sign-in keeps waiting. Never the target, which may hold someone's code.
+                Callback::Ignore(status) => {
+                    tracing::warn!(status, "juice sign-in callback refused a request");
+                    respond(&mut stream, status, "Nothing to see here.");
+                }
+                Callback::Code(code) => {
+                    respond(
+                        &mut stream,
+                        200,
+                        "Juice is connected. You can close this tab and go back to Tamma.",
+                    );
+                    return Ok(code);
+                }
+                Callback::Failed(error) => {
+                    respond(
+                        &mut stream,
+                        200,
+                        "The sign-in did not finish. Go back to Tamma and try again.",
+                    );
+                    return Err(error);
+                }
             }
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1058,6 +1125,23 @@ mod tests {
     }
 
     #[test]
+    fn a_state_of_the_same_length_or_another_length_is_not_this_sign_ins() {
+        let iss = "iss=https%3A%2F%2Fauth.tryjuice.ai";
+        for wrong in ["sx", "ts", "s", "stt", ""] {
+            assert_eq!(
+                callback(
+                    &format!("/callback?code=abc&state={wrong}&{iss}"),
+                    "st",
+                    &server()
+                ),
+                Callback::Ignore(400),
+                "{wrong}"
+            );
+        }
+        assert!(same_secret("st", "st") && !same_secret("sT", "st"));
+    }
+
+    #[test]
     fn only_this_sign_ins_redirect_counts() {
         let s = server();
         let iss = "iss=https%3A%2F%2Fauth.tryjuice.ai";
@@ -1178,6 +1262,76 @@ mod tests {
         let (_port, cancel, handle) = waiting(Duration::from_secs(20));
         cancel.store(true, Ordering::SeqCst);
         assert_eq!(handle.join().unwrap(), Err(SignInError::Cancelled));
+    }
+
+    /// Review of #580 (round 4): a command already running when the sign-in opens its listener
+    /// may connect and say nothing. The listener answers one connection at a time, each held
+    /// until its read times out, so a few of them keep the real callback waiting past the
+    /// sign-in's window.
+    #[test]
+    fn rev580r4_idle_connections_do_not_hold_up_the_real_callback() {
+        let (port, _cancel, handle) = waiting(Duration::from_secs(4));
+        let idle: Vec<TcpStream> = (0..5)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let page = get(
+            port,
+            "/callback?code=the-code&state=st&iss=https%3A%2F%2Fauth.tryjuice.ai",
+        );
+        drop(idle);
+        let result = handle.join().unwrap();
+        assert_eq!(
+            result,
+            Ok("the-code".to_owned()),
+            "five idle connections kept the real callback waiting: {page:?}"
+        );
+    }
+
+    /// Past `MAX_PENDING` idle connections the oldest is dropped, so a flood of them still
+    /// can't keep the browser's callback out.
+    #[test]
+    fn a_flood_of_idle_connections_does_not_keep_the_real_callback_out() {
+        let (port, _cancel, handle) = waiting(Duration::from_secs(10));
+        let idle: Vec<TcpStream> = (0..MAX_PENDING + 40)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let page = get(
+            port,
+            "/callback?code=the-code&state=st&iss=https%3A%2F%2Fauth.tryjuice.ai",
+        );
+        drop(idle);
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert_eq!(handle.join().unwrap(), Ok("the-code".to_owned()));
+    }
+
+    /// A connection that says nothing is closed, with nothing said, once its window passes; one
+    /// that sends more than a request head without ending it is refused.
+    #[test]
+    fn a_silent_or_endless_request_is_closed_or_refused() {
+        let (port, _cancel, handle) = waiting(Duration::from_secs(20));
+        let mut silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        silent.set_read_timeout(Some(REQUEST_WINDOW * 3)).unwrap();
+        let started = Instant::now();
+        let mut answer = Vec::new();
+        let _ = silent.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{answer:?}");
+        assert!(started.elapsed() < REQUEST_WINDOW * 2);
+
+        let mut endless = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        endless.write_all(&[b'a'; 8192]).unwrap();
+        let mut answer = String::new();
+        let _ = endless.read_to_string(&mut answer);
+        assert!(
+            answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{answer}"
+        );
+
+        let page = get(
+            port,
+            "/callback?code=the-code&state=st&iss=https%3A%2F%2Fauth.tryjuice.ai",
+        );
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert_eq!(handle.join().unwrap(), Ok("the-code".to_owned()));
     }
 
     #[test]

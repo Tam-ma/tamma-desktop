@@ -35,6 +35,7 @@ pub fn main() {
         rev580r3_a_command_cannot_write_or_replace_the_ports_file(&servers);
         rev580r3_a_missing_or_malformed_ports_file_refuses_the_command(&servers);
         rev580r3_a_command_already_running_is_refused_by_a_listener_opened_later(&servers);
+        rev580r4_what_a_command_can_read_of_another_programs_arguments(&servers);
         a_background_child_never_holds_up_its_command(&servers);
     }
     review_tamma_own_ports_stay_out_of_reach();
@@ -1086,4 +1087,65 @@ fn rev580r3_a_missing_or_malformed_ports_file_refuses_the_command(turn: &Turn) {
         code == 0 && out == "ran\n",
         "restored file: {code} {out:?} {err}"
     );
+}
+
+/// Review of #580 (round 4): can a command read another program's arguments? On Linux, no: the
+/// turn has its own pid namespace. On macOS, yes: Seatbelt refuses `ps`, but the kernel's own
+/// call (`sysctl KERN_PROCARGS2`) answers for any program of the same user. So Tamma never puts
+/// a secret in a program's arguments there: the browser gets its page over the DevTools pipe,
+/// the preview token travels as a header, and the Desktop opens sign-in links in-process
+/// (`NSWorkspace`), not with `open <url>`. If the macOS half fails, Seatbelt now hides them.
+fn rev580r4_what_a_command_can_read_of_another_programs_arguments(turn: &Turn) {
+    let marker = format!("tamma-argv-{}", uuid::Uuid::new_v4().simple());
+    // Started by this test, outside the sandbox, with the marker as an argument; killed below.
+    let mut outside = Command::new("/bin/sh")
+        .args(["-c", "sleep 30; :", &marker])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // `ps`, every `/proc/*/cmdline`, and the kernel's own call for a process's arguments
+    // (`sysctl KERN_PROCARGS2` on macOS), aimed at the outside process's pid.
+    let probe = "import ctypes,sys\n\
+        pid=int(sys.argv[1])\n\
+        try:\n\
+        \tlibc=ctypes.CDLL(None)\n\
+        \tmib=(ctypes.c_int*3)(1,49,pid)\n\
+        \tsize=ctypes.c_size_t(1<<20)\n\
+        \tbuf=ctypes.create_string_buffer(1<<20)\n\
+        \trc=libc.sysctl(mib,3,buf,ctypes.byref(size),None,0)\n\
+        \tprint('sysctl', rc, buf.raw[:size.value].replace(b'\\0',b' ').decode('latin-1'))\n\
+        except Exception as e:\n\
+        \tprint('sysctl failed', type(e).__name__)\n\
+        try:\n\
+        \tprint('proc', open('/proc/%d/cmdline'%pid,'rb').read().replace(b'\\0',b' ').decode('latin-1'))\n\
+        except Exception as e:\n\
+        \tprint('proc failed', type(e).__name__)\n";
+    std::fs::write(turn.run.join("r4_args.py"), probe).unwrap();
+    let (code, out, err) = turn.shell(
+        Some("/bin/zsh"),
+        &format!(
+            "ps -axww -o pid=,args= 2>&1; echo; cat /proc/*/cmdline 2>/dev/null | tr '\\0' ' '; \
+             echo; python3 r4_args.py {} 2>&1; echo ps-ran",
+            outside.id()
+        ),
+    );
+    let _ = outside.kill();
+    let _ = outside.wait();
+    assert!(
+        out.contains("ps-ran") && out.contains("sysctl") && out.contains("proc"),
+        "the check never ran: code {code} {out:?} {err}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            out.contains("sysctl 0 ") && out.contains(&marker),
+            "a command can no longer read another program's arguments on macOS: {out}"
+        );
+        assert!(out.contains("operation not permitted: ps"), "{out}");
+    } else {
+        assert!(
+            !out.contains(&marker),
+            "a command read another program's arguments: {out}"
+        );
+    }
 }

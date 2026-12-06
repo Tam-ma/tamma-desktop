@@ -73,7 +73,16 @@ struct Host {
 }
 
 fn host_at(dir: &std::path::Path, clock: Arc<AtomicU64>) -> Host {
+    host_with(dir, clock, |_| {})
+}
+
+fn host_with(
+    dir: &std::path::Path,
+    clock: Arc<AtomicU64>,
+    tweak: impl FnOnce(&mut SaqrConfig),
+) -> Host {
     let mut cfg = SaqrConfig::new(dir);
+    tweak(&mut cfg);
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
@@ -546,6 +555,46 @@ fn host_key_substitution_fails_before_any_handshake() {
         .err()
         .map(|e| e.code);
     assert_eq!(err, Some(codes::BUNDLE_INVALID));
+}
+
+/// The per-minute budgets of op 3 (session open) and op 6 (envelope ingest) are spent only by a
+/// paired device: its key opens a session, its secret seals an envelope. Garbage from anyone who
+/// can reach the gateway (on this computer, a command of an agent's turn) spends neither, so it
+/// can't keep a paired phone from connecting (review of #580, round 4).
+#[test]
+fn session_open_and_envelope_ingest_budgets_are_spent_only_by_a_paired_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host_with(dir.path(), Arc::new(AtomicU64::new(T0)), |cfg| {
+        cfg.session_attempts_per_minute = 2;
+        cfg.envelope_attempts_per_minute = 3;
+    });
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    for _ in 0..10 {
+        let bad = json!({"message": b64url(b"bad")});
+        assert_ne!(h.code("remote.session.open", bad), codes::RATE_LIMITED);
+        let bad = json!({"frame": b64url(b"bad")});
+        assert_ne!(h.code("remote.envelope.ingest", bad), codes::RATE_LIMITED);
+    }
+    let session = h.session(&phone).unwrap();
+    h.session(&phone).unwrap();
+    assert_eq!(
+        h.session(&phone).err().map(|e| e.code),
+        Some(codes::RATE_LIMITED)
+    );
+    let sealed = || {
+        let frame = session
+            .seal_offline("orc.prompt", json!({}), &cid(), h.now(), 60_000)
+            .unwrap();
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&frame)}))
+    };
+    for _ in 0..3 {
+        assert_ne!(sealed(), codes::RATE_LIMITED);
+    }
+    assert_eq!(sealed(), codes::RATE_LIMITED);
+    // A minute later both budgets are back.
+    h.advance(61_000);
+    assert!(h.session(&phone).is_ok());
 }
 
 #[test]

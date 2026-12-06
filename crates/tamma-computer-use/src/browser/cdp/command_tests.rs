@@ -135,3 +135,46 @@ fn a_reader_that_fails_or_is_interrupted_ends_or_keeps_the_connection() {
         .message
         .contains("closed"));
 }
+
+/// Requests the preview origin's page sends get the origin's header on their way out, replacing
+/// any of the same name the page set; other origins' (and other targets') requests go on
+/// untouched. Paused requests are answered even while a command waits for its own reply.
+#[test]
+fn paused_requests_get_their_origins_header_and_no_other_does() {
+    let (mut client, mut peer) = TestPeer::pair();
+    peer.send(&json!({"id":1,"result":{}}));
+    client
+        .add_origin_header("s1", "http://127.0.0.1:4000", "X-Secret", "k")
+        .unwrap();
+    assert_eq!(
+        peer.command().unwrap(),
+        json!({"id":1,"method":"Fetch.enable","sessionId":"s1","params":{"patterns":[
+            {"urlPattern":"http://127.0.0.1:4000/*","requestStage":"Request"}]}})
+    );
+    let paused = |id: &str, session: &str, url: &str| {
+        json!({"method":"Fetch.requestPaused","sessionId":session,"params":{
+            "requestId":id,"request":{"url":url,"headers":{"Accept":"*/*","x-secret":"page's"}}}})
+    };
+    peer.send(&paused("ours", "s1", "http://127.0.0.1:4000/app.js"));
+    peer.send(&paused("other-port", "s1", "http://127.0.0.1:40001/x"));
+    peer.send(&paused("other-tab", "s2", "http://127.0.0.1:4000/x"));
+    peer.send(&json!({"id":2,"result":{"done":true}}));
+    assert_eq!(
+        client
+            .send(Some("s1"), "Runtime.evaluate", json!({}))
+            .unwrap(),
+        json!({"done":true})
+    );
+    let sent: Vec<Value> = (0..4).map(|_| peer.command().unwrap()).collect();
+    assert_eq!(sent[0]["method"], "Runtime.evaluate");
+    assert_eq!(
+        sent[1]["params"],
+        json!({"requestId":"ours","headers":[
+            {"name":"Accept","value":"*/*"},{"name":"X-Secret","value":"k"}]})
+    );
+    assert_eq!(sent[1]["method"], "Fetch.continueRequest");
+    assert_eq!(sent[1]["sessionId"], "s1");
+    assert_eq!(sent[2]["params"], json!({"requestId":"other-port"}));
+    assert_eq!(sent[3]["params"], json!({"requestId":"other-tab"}));
+    assert_eq!(sent[3]["sessionId"], "s2");
+}
