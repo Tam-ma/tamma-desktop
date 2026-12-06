@@ -1113,6 +1113,7 @@ fn an_ordinary_acp_text_query_runs() {
         r"\s*\btrue\b",
         r"\n\nfn main",
         r"\d\d\d",
+        r"\(foo\)bar",
         r"\w\\",
         // Code comment markers, not a root.
         "// TODO",
@@ -1210,6 +1211,12 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\etc\(x)", "path": "src"}),
         json!({"query": r"\1\*", "path": "src"}),
         json!({"query": r"\etc\\", "path": "src"}),
+        // A first name with a dot or a letter beyond ASCII.
+        json!({"query": r"\.ssh\id_rsa", "path": "src"}),
+        json!({"query": r"\.aws\credentials", "path": "src"}),
+        json!({"query": r"\my.dir\x", "path": "src"}),
+        json!({"query": r"\Usuários\x", "path": "src"}),
+        json!({"query": r"\Windows\.", "path": "src"}),
         // A comment marker before a place.
         json!({"query": r"// \Windows\x", "path": "src"}),
         json!({"query": "// /etc/passwd", "path": "src"}),
