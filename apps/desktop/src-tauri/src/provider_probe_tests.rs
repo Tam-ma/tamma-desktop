@@ -347,3 +347,29 @@ fn windows_extension_lookup_returns_the_actual_candidate_in_pathext_order() {
         vec!["TOOL.EXE"]
     );
 }
+
+/// A program whose first start waits longer than the first try allows (the antivirus scan of
+/// a fresh download): Desktop's own check runs it again once and reads its version.
+#[cfg(unix)]
+#[test]
+fn a_version_check_that_times_out_on_a_first_start_is_tried_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let warm = dir.path().join("warm");
+    let cold = dir.path().join("cold");
+    program(
+        &cold,
+        &format!(
+            "echo run >> '{}'\nif [ ! -e '{w}' ]; then : > '{w}'; exec sleep 5; fi\necho 1.2.3",
+            runs.display(),
+            w = warm.display()
+        ),
+    );
+    let out = run_version_probe(&cold, &[], Duration::from_millis(300)).unwrap();
+    assert!(!out.timed_out);
+    assert_eq!(
+        parse_cli_version(&out.stdout, &out.stderr, out.success).as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+}
