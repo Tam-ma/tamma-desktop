@@ -1274,13 +1274,70 @@ fn skip_double(src: &str, mut i: usize) -> Option<usize> {
     None
 }
 
+/// Where a `case` inside a substitution is, for [`skip_paren`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseAt {
+    /// After `case`, before `in`.
+    Head,
+    /// Reading an arm's patterns: the `)` after them closes nothing.
+    Pattern,
+    /// In an arm's body, until `;;`, `;&`, `;;&` or `esac`.
+    Body,
+}
+
 /// Index just past the `)` closing a `$(` whose contents start at `i`. Heredocs inside are
-/// skipped whole, so their text (apostrophes, brackets) never unbalances the scan.
+/// skipped whole, so their text (apostrophes, brackets) never unbalances the scan, and a
+/// `case` arm's pattern (`x)`, `(x)`) closes nothing.
 fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
     let b = src.as_bytes();
     let mut depth = 1;
     let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut cases: Vec<CaseAt> = Vec::new();
     while i < b.len() {
+        let at_word = i == 0
+            || matches!(
+                b[i - 1],
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+            );
+        if at_word && (b[i].is_ascii_alphabetic()) {
+            let n = b[i..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count();
+            let ends = b
+                .get(i + n)
+                .is_none_or(|c| matches!(c, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b')'));
+            if ends {
+                match (&src[i..i + n], cases.last().copied()) {
+                    ("case", Some(CaseAt::Body) | None) => cases.push(CaseAt::Head),
+                    ("in", Some(CaseAt::Head)) => *cases.last_mut()? = CaseAt::Pattern,
+                    ("esac", Some(CaseAt::Body | CaseAt::Pattern)) => {
+                        cases.pop();
+                    }
+                    _ => {}
+                }
+            }
+            i += n;
+            continue;
+        }
+        match cases.last().copied() {
+            Some(CaseAt::Pattern) if b[i] == b')' => {
+                *cases.last_mut()? = CaseAt::Body;
+                i += 1;
+                continue;
+            }
+            // `(x)`: the optional `(` before a pattern opens nothing.
+            Some(CaseAt::Pattern) if b[i] == b'(' => {
+                i += 1;
+                continue;
+            }
+            Some(CaseAt::Body) if b[i..].starts_with(b";;") || b[i..].starts_with(b";&") => {
+                *cases.last_mut()? = CaseAt::Pattern;
+                i += if b[i..].starts_with(b";;&") { 3 } else { 2 };
+                continue;
+            }
+            _ => {}
+        }
         match b[i] {
             b'\\' => i += 1,
             b'\'' => {
@@ -4349,6 +4406,24 @@ mod tests {
         assert!(dynamic("echo ${PIPESTATUS[x]}"));
         assert!(dynamic("i=$1; echo ${a[i]}"));
         assert!(!dynamic("i=2; echo ${a[i]} ${a[i+1]} ${PIPESTATUS[0]}"));
+    }
+
+    /// A `case` inside `$( … )` inside double quotes: its arm patterns end in `)`, which close
+    /// nothing, and a backquote or another `$( … )` in an arm is read too (CI's generated set,
+    /// bash 5).
+    #[test]
+    fn a_case_in_a_quoted_substitution_is_read() {
+        for cmd in [
+            "echo \"$( case x in x) head -3 README.md;; *) f() { echo `ls src`; }; f;; esac )\"",
+            "echo \"$( case x in x) cat src/a.js \\\n  && echo `ls src`;; *) echo \"$( printf '%s\\n' a )\";; esac )\"",
+            "echo \"$( case x in x) ls;; esac )\"",
+            "echo $( case x in (x) ls;; esac )",
+        ] {
+            match split(cmd, None, None) {
+                Split::Parts(_) => {}
+                Split::Unread(why) => panic!("{cmd:?}: {why:?}"),
+            }
+        }
     }
 
     /// `case`, functions, process substitutions and heredocs with no end line are read.

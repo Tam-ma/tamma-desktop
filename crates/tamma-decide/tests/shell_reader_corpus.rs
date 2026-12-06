@@ -345,7 +345,9 @@ impl Gen {
         }
         let a = self.command(depth - 1, modern);
         let b = self.command(depth - 1, modern);
-        let form = self.next() % if modern { 18 } else { 17 };
+        // One draw for every bash, so bash 3 and bash 5 read the same commands: only the
+        // spelling of `|&` differs.
+        let form = self.next() % 18;
         match form {
             0 => format!("{a}; {b}"),
             1 => format!("{a} && {b}"),
@@ -364,7 +366,8 @@ impl Gen {
             14 => format!("echo \"$( {a} )\""),
             15 => format!("{a} 2>/dev/null"),
             16 => format!("for ((i=0; i<1; i++)); do {a}; done"),
-            _ => format!("{a} |& {b}"),
+            _ if modern => format!("{a} |& {b}"),
+            _ => format!("{a} 2>&1 | {b}"),
         }
     }
 }
@@ -389,26 +392,47 @@ fn generated_commands_are_read_and_broken_ones_named_invalid() {
     };
     let run = Run::new();
     let modern = major >= 4;
-    let mut g = Gen(0x5eed_cafe_f00d_d00d);
+    // `SHELL_READER_SEEDS=1,2,3` runs other seeds (hex with `0x`); each failure names its seed.
+    let seeds: Vec<u64> = std::env::var("SHELL_READER_SEEDS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|s| {
+                    let s = s.trim();
+                    s.strip_prefix("0x")
+                        .map_or_else(|| s.parse(), |h| u64::from_str_radix(h, 16))
+                        .expect("SHELL_READER_SEEDS: a number")
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![0x5eed_cafe_f00d_d00d]);
     let mut bad = Vec::new();
-    for i in 0..300u64 {
-        let cmd = g.command(3, modern);
-        if !bash_accepts(&cmd) {
-            bad.push(format!("#{i}: the generator made invalid shell: {cmd:?}"));
-            continue;
-        }
-        let cls = run.bash(&cmd);
-        if let Some(why) = unread(&cls) {
-            bad.push(format!("#{i}: unread: {why}: {cmd:?}"));
-        }
-        if i % 10 == 0 {
-            let cut = broken(&cmd, i / 10);
-            if bash_accepts(&cut) {
+    for seed in seeds {
+        let mut g = Gen(seed);
+        for i in 0..300u64 {
+            let cmd = g.command(3, modern);
+            if !bash_accepts(&cmd) {
+                bad.push(format!(
+                    "seed {seed:#x} #{i}: the generator made invalid shell: {cmd:?}"
+                ));
                 continue;
             }
-            let cls = run.bash(&cut);
-            if cls.action_id != "shell.invalid" {
-                bad.push(format!("#{i}: {} for invalid {cut:?}", cls.action_id));
+            let cls = run.bash(&cmd);
+            if let Some(why) = unread(&cls) {
+                bad.push(format!("seed {seed:#x} #{i}: unread: {why}: {cmd:?}"));
+            }
+            if i % 10 == 0 {
+                let cut = broken(&cmd, i / 10);
+                if bash_accepts(&cut) {
+                    continue;
+                }
+                let cls = run.bash(&cut);
+                if cls.action_id != "shell.invalid" {
+                    bad.push(format!(
+                        "seed {seed:#x} #{i}: {} for invalid {cut:?}",
+                        cls.action_id
+                    ));
+                }
             }
         }
     }
