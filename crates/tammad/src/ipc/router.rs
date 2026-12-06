@@ -971,6 +971,9 @@ async fn dispatch(
     if super::environments::handles(method) {
         return super::environments::dispatch(state, method, raw).await;
     }
+    if method == super::run_timing::METHOD {
+        return super::run_timing::dispatch(state, raw).await;
+    }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;
     }
