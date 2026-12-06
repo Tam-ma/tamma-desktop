@@ -3306,26 +3306,14 @@ mod tests {
             (Some("block"), Some("auth_challenge"))
         );
         drop(turn);
-        // Act events name the host a command reaches (the act, `docs/spec/ACT-EVENTS.md`);
-        // the cards and every other stored event never do. No event carries the token.
-        let (acts, rest): (Vec<_>, Vec<_>) =
-            stored.lock().unwrap().iter().cloned().partition(|e| {
-                e["event_type"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("ACT."))
-            });
         let all = format!(
             "{}{}",
             serde_json::to_string(&shown).unwrap(),
-            serde_json::to_string(&rest).unwrap()
+            serde_json::to_string(&*stored.lock().unwrap()).unwrap()
         );
         for needle in [NET_HOST, "vendor-two", "example", token.as_str()] {
             assert!(!all.contains(needle), "{needle} leaked");
         }
-        assert!(!acts.is_empty());
-        assert!(!serde_json::to_string(&acts)
-            .unwrap()
-            .contains(token.as_str()));
     }
 }
 

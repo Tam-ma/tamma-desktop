@@ -5,9 +5,10 @@
 //!
 //! The rule: every action (a tool call of any provider's agent, or something Tamma does in a
 //! run's checkout) is an event that names the act — the action id, the program, the path, the
-//! host, the commit sha — and never carries content: no command output, file contents, diffs,
-//! request or response bodies, prompts, query strings or environment values. Sizes stand in for
-//! content.
+//! commit sha — and never carries content: no command output, file contents, diffs, request or
+//! response bodies, prompts, query strings or environment values. Sizes stand in for content.
+//! No stored event names a network host: command lines show `[HOST]`, and a web fetch records
+//! only its scheme and the class of its target (loopback, LAN, public, …).
 //!
 //! Every act event carries `actionId`, `level`, `decision`, `workflowId`, `threadId`, `turnId`
 //! and `toolCallId` in its payload (the last is `null` for what a turn's end observes), and is
@@ -181,6 +182,35 @@ fn env_assignment() -> &'static Regex {
     })
 }
 
+/// Network endpoints in a command line, which stored events never name: URL authorities (with
+/// any credentials), `user@host` targets, IP addresses, and bare domain names that end in a
+/// common top-level domain (file names such as `build.sh` or `lib.rs` don't).
+fn host_patterns() -> &'static [(Regex, &'static str)] {
+    static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RE.get_or_init(|| {
+        [
+            (r"(?i)\b([a-z][a-z0-9+.-]*)://[^\s'\x22/?#]*", "$1://[HOST]"),
+            (r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]*[a-z0-9]", "[HOST]"),
+            (r"\b\d{1,3}(\.\d{1,3}){3}\b", "[HOST]"),
+            (r"(?i)\[[0-9a-f]*:[0-9a-f:.]*\]", "[HOST]"),
+            (
+                r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|co|cloud|example|invalid|test|internal|local|gov|edu|info|biz|xyz|tech|site|online|me|tv|gg|uk|de|eu|us|ca|au|jp|cn|ru|fr|nl|br|ch|se|no|es|it|pl|kr)\b",
+                "[HOST]",
+            ),
+        ]
+        .into_iter()
+        .map(|(re, to)| (Regex::new(re).expect("constant host regex compiles"), to))
+        .collect()
+    })
+}
+
+/// `text` with every network endpoint replaced by `[HOST]`.
+pub fn without_hosts(text: &str) -> String {
+    host_patterns().iter().fold(text.to_owned(), |t, (re, to)| {
+        re.replace_all(&t, *to).into_owned()
+    })
+}
+
 /// A path as an act event shows it: relative to `root` when inside it, else with home folders
 /// replaced by `~` and other absolute paths redacted ([`crate::redact::redact_local_paths`]).
 pub fn shown_path(path: &str, root: Option<&Path>) -> String {
@@ -204,6 +234,7 @@ pub fn shown_command(command: &str, root: Option<&Path>) -> String {
         }
     }
     let text = env_assignment().replace_all(&text, "$1=[REDACTED]");
+    let text = without_hosts(&text);
     let text = crate::redact::redact(&text);
     let text = crate::homes::scrub_with_homes(&text, &[]);
     clip(&crate::redact::redact_local_paths(&text), MAX_COMMAND_CHARS)
@@ -229,39 +260,13 @@ pub fn program_of(command: &str) -> Option<String> {
     (!name.is_empty()).then(|| clip(name, MAX_NAME_CHARS))
 }
 
-/// The host and path of a URL, parsed as a browser would, with credentials, port, query and
-/// fragment removed and the path redacted: known tokens and secrets become `[REDACTED]`, and so
-/// does any path segment that looks like an opaque id or key (long, mixing letters and digits).
+/// The scheme and host of a URL, parsed as a browser would (credentials, port, path, query and
+/// fragment dropped). The host is for classifying the target only; act events never store it.
 /// `None` when the URL doesn't parse or has no host.
-pub fn url_target(url: &str) -> Option<(String, String)> {
+pub fn url_parts(url: &str) -> Option<(String, String)> {
     let parsed = url::Url::parse(url.trim()).ok()?;
     let host = parsed.host_str().filter(|h| !h.is_empty())?;
-    let path: Vec<String> = parsed
-        .path()
-        .split('/')
-        .map(|segment| {
-            if opaque(segment) {
-                "[REDACTED]".to_owned()
-            } else {
-                crate::redact::redact(segment)
-            }
-        })
-        .collect();
-    Some((
-        clip(&host.to_ascii_lowercase(), MAX_NAME_CHARS),
-        clip(&path.join("/"), MAX_NAME_CHARS),
-    ))
-}
-
-/// A path segment that looks like a key, token or opaque id rather than a word: at least 20
-/// characters of letters, digits and `-_.~%`, with both letters and digits.
-fn opaque(segment: &str) -> bool {
-    segment.len() >= 20
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.~%".contains(c))
-        && segment.chars().any(|c| c.is_ascii_digit())
-        && segment.chars().any(|c| c.is_ascii_alphabetic())
+    Some((parsed.scheme().to_owned(), host.to_ascii_lowercase()))
 }
 
 /// The first `cap` items and how many were left out.
@@ -338,31 +343,39 @@ mod tests {
     }
 
     #[test]
-    fn urls_keep_host_and_path_only() {
+    fn urls_give_scheme_and_host_for_classification() {
         assert_eq!(
-            url_target("https://user:pw@Example.com/a/b?token=x#f"),
-            Some(("example.com".into(), "/a/b".into()))
+            url_parts("https://user:pw@Example.com:8443/a/b?token=x#f"),
+            Some(("https".into(), "example.com".into()))
         );
-        assert_eq!(url_target("http://h.io"), Some(("h.io".into(), "/".into())));
-        assert_eq!(url_target("not a url"), None);
-        assert_eq!(url_target("file:///etc"), None);
+        assert_eq!(url_parts("not a url"), None);
+        assert_eq!(url_parts("file:///etc"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
-        assert_eq!(url_target("https://user:pa/ss@evil.example/x"), None);
+        assert_eq!(url_parts("https://user:pa/ss@evil.example/x"), None);
+    }
+
+    #[test]
+    fn commands_name_no_host() {
+        for (command, gone) in [
+            (
+                "curl -s https://user:pw@api.vendor-one.example/v1?k=1",
+                "vendor-one",
+            ),
+            ("ssh deploy@build.vendor.io uptime", "vendor"),
+            ("ping 10.1.2.3", "10.1.2.3"),
+            ("curl http://[fe80::1]:8080/", "fe80"),
+            ("dig mirror.vendor.org", "vendor"),
+            ("curl https://docs.rs/serde", "docs.rs"),
+            ("git push git@github.com:o/r.git", "github"),
+        ] {
+            let shown = shown_command(command, None);
+            assert!(!shown.contains(gone), "{command} -> {shown}");
+            assert!(shown.contains("[HOST]"), "{command} -> {shown}");
+        }
         assert_eq!(
-            url_target("https://user:p%40ss@evil.example:8443/x"),
-            Some(("evil.example".into(), "/x".into()))
-        );
-        assert_eq!(
-            url_target("https://api.example.com/v1/files/9f8e7d6c5b4a39281706afbe/raw"),
-            Some(("api.example.com".into(), "/v1/files/[REDACTED]/raw".into()))
-        );
-        let (_, path) =
-            url_target("https://h.io/hook/ghp_abcdefghijklmnopqrstuvwxyz0123456789").unwrap();
-        assert!(!path.contains("ghp_"), "{path}");
-        assert_eq!(
-            url_target("https://docs.rs/serde/latest/serde/index.html"),
-            Some(("docs.rs".into(), "/serde/latest/serde/index.html".into()))
+            shown_command("cargo build && ./build.sh lib.rs a.txt", None),
+            "cargo build && ./build.sh lib.rs a.txt"
         );
     }
 

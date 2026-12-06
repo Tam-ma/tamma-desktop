@@ -129,9 +129,11 @@ fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> 
         };
     } else if let Some(url) = input.get("url").and_then(Value::as_str) {
         m.insert("kind".into(), json!("web_fetch"));
-        if let Some((host, path)) = act::url_target(url) {
-            m.insert("host".into(), json!(host));
-            m.insert("path".into(), json!(path));
+        // No stored event names a host: only the scheme and the gate's class of the target.
+        if let Some((scheme, host)) = act::url_parts(url) {
+            let (class, ..) = tamma_decide::matrix::local_hosts::classify_host(&host);
+            m.insert("scheme".into(), json!(scheme));
+            m.insert("hostClass".into(), json!(class.as_fact_str()));
         }
     } else if lower.contains("search") && lower.contains("web") {
         m.insert("kind".into(), json!("web_search"));
