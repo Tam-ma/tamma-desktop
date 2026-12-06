@@ -329,11 +329,9 @@ impl ReadPolicy {
         validated_cwd: Option<&Path>,
         missing_mounted_scratch: bool,
     ) -> AskReason {
-        if missing_mounted_scratch {
-            AskReason::OutsideCheckout
-        } else if canonical_root.is_none() {
+        if canonical_root.is_none() {
             AskReason::NoCheckout
-        } else if validated_cwd.is_none() || self.worktree_edits {
+        } else if missing_mounted_scratch || validated_cwd.is_none() || self.worktree_edits {
             AskReason::OutsideCheckout
         } else {
             AskReason::ReadOnlyStep
@@ -8966,6 +8964,15 @@ mod ask_reasons {
             no_scratch.baseline(Some(&run), &write),
             Baseline::Ask(Some(AskReason::OutsideCheckout))
         );
+        // Also in a step that may not edit: the missing scratch, not the read-only step.
+        let read_only_no_scratch = ReadPolicy {
+            worktree_edits: false,
+            ..no_scratch.clone()
+        };
+        assert_eq!(
+            read_only_no_scratch.baseline(Some(&run), &write),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
         let read_only = ReadPolicy {
             worktree_edits: false,
             ..mounted
@@ -8975,6 +8982,43 @@ mod ask_reasons {
             read_only.baseline(Some(&run), &search),
             Baseline::Ask(Some(AskReason::OutsideCheckout))
         );
+    }
+
+    /// A mounted `/tmp` with no checkout and no scratch folder: a write or a patch there names
+    /// the missing checkout, as a read or a search does.
+    #[cfg(unix)]
+    #[test]
+    fn with_no_checkout_a_mounted_scratch_write_names_no_checkout() {
+        let mounted = ReadPolicy {
+            private_tmp_mounted: true,
+            sandbox_verified: true,
+            scratch_dir: None,
+            ..policy(75, true)
+        };
+        for (name, req) in [
+            (
+                "write",
+                tool("Write", json!({"file_path": "/tmp/notes.md"})),
+            ),
+            (
+                "patch",
+                tool(
+                    "apply_patch",
+                    json!({"changes": [{"path": "/tmp/notes.md", "kind": "add"}]}),
+                ),
+            ),
+            ("read", tool("Read", json!({"file_path": "/tmp/notes.md"}))),
+            (
+                "search",
+                tool("Grep", json!({"pattern": "x", "path": "/tmp"})),
+            ),
+        ] {
+            assert_eq!(
+                mounted.baseline(None, &req),
+                Baseline::Ask(Some(AskReason::NoCheckout)),
+                "{name}"
+            );
+        }
     }
 
     /// No ask is ever without its reason, across tools, commands, roots and dials.
