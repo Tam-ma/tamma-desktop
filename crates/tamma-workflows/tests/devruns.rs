@@ -3424,6 +3424,260 @@ fn green_sent_back_by_verify_names_verify_on_its_step_event() {
     assert_eq!(back[0]["attempt"], 1);
 }
 
+/// Design, verify and self-review take what Tamma measures itself instead of running it again:
+/// design is told Tamma runs the baseline, verify that Tamma runs the tests and lint after it
+/// (with the latest measured run), and self-review gets verify's measured test and lint runs.
+#[test]
+fn design_verify_and_self_review_use_tammas_measured_results() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let prompt = |stage: &str| {
+        f.agent
+            .calls()
+            .iter()
+            .find(|c| c.stage == stage)
+            .map(|c| c.prompt.clone())
+            .unwrap_or_else(|| panic!("no {stage} call"))
+    };
+    let design = prompt(coding::DESIGN);
+    assert!(
+        design.contains("Run no tests here: the red step runs them."),
+        "{design}"
+    );
+    assert!(
+        design.contains("Before red, Tamma runs the test command `cargo test` itself"),
+        "{design}"
+    );
+    let verify = prompt(coding::VERIFY);
+    assert!(
+        verify.contains(
+            "Tamma runs the test command `cargo test` and the lint command `cargo clippy` itself"
+        ),
+        "{verify}"
+    );
+    assert!(verify.contains("### Tamma's own test run"), "{verify}");
+    let review = prompt(coding::SELF_REVIEW);
+    assert!(review.contains("Do not run them again"), "{review}");
+    assert!(review.contains("### Tamma's own test run"), "{review}");
+    assert!(review.contains("### Tamma's own lint run"), "{review}");
+    for stage in [coding::RED, coding::GREEN, coding::REFACTOR] {
+        assert!(
+            !prompt(stage).contains("### What Tamma measures"),
+            "{stage}"
+        );
+    }
+}
+
+/// Verify #1's lint run fails and green fixes the code: verify #2 is not shown verify #1's
+/// lint failure, which no longer describes the code. Tamma runs lint again after it.
+#[test]
+fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 3);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(101, RED2); // green #2: the tests fail
+    f.runner.push(0, PASS6); // green #3
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    let greens = calls.iter().filter(|c| c.stage == coding::GREEN).count();
+    assert_eq!(
+        greens, 3,
+        "the lint failure sends the run back to green, and green retries"
+    );
+    let verifies: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    for prompt in &verifies {
+        assert!(!prompt.contains("stale_lint_marker"), "{prompt}");
+        assert!(!prompt.contains("### Tamma's own lint run"), "{prompt}");
+    }
+    // Green #2 is sent back by that lint failure and is shown it, and so is its retry after
+    // failing tests, until verify #2 runs lint again.
+    let greens: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| &c.prompt)
+        .collect();
+    assert!(!greens[0].contains("stale_lint_marker"), "{}", greens[0]);
+    for prompt in &greens[1..] {
+        assert!(prompt.contains("stale_lint_marker"), "{prompt}");
+    }
+    // Self-review comes after verify #2's own lint run, which passed.
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap();
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Verify #1's lint run fails; verify #2's lint command cannot start. Self-review is not
+/// shown verify #1's failure as if it were the last lint result.
+#[test]
+fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 2);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // green #2
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::VERIFY).count(),
+        2,
+        "{}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
+/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
+/// #1's failure as the lint run after verify.
+#[test]
+fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "blocker": "the dev server port is taken",
+            "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
+    assert_eq!(
+        stages[first_verify + 1],
+        coding::VERIFY,
+        "verify runs again straight away: {stages:?} {}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {stages:?} {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// With no pinned test command Tamma measures nothing, so no step is told it does.
+#[test]
+fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, None))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert!(
+        calls.iter().any(|c| c.stage == coding::DESIGN),
+        "design never ran"
+    );
+    for call in calls {
+        assert!(
+            !call.prompt.contains("### What Tamma measures"),
+            "{}",
+            call.stage
+        );
+    }
+}
+
 /// v0.1.44 gridcalc-sort: the agent hashed the red files itself with printf/cat loops, which
 /// cost 4 approvals. Tamma hashes them: a reply without a hash is accepted, a hash the agent
 /// reports anyway is ignored, and the run records Tamma's own.
