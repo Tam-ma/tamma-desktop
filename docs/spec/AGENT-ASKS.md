@@ -16,10 +16,15 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
+| 0 | `unclear` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | as rule 4 |
 | 1 | `always_ask` | level 101, or the guard is `always_human`, `unknown_action` or `action_missing` | the person |
 | 2 | `above_dial` | the action's level is above the dial | the person |
 | 3 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
 | 4 | `unclear` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own) | the Orchestrator's model (follow-up); the person until then |
+
+Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for
+the person, but it is not a risk the rules can weigh, so it is unclear rather than always-ask:
+the Orchestrator's model is to judge it with the other unclear asks.
 
 Rule 3 is the only rule that answers today. The Orchestrator:
 
@@ -157,5 +162,5 @@ read-only steps (verify, self-review) no longer reach the person at all.
 
 These asks still reach the person without passing through `route`: a provider's own ask-the-person
 tool as a question (`AskUserQuestion`, Codex `requestUserInput`; the approval part is routed as
-`always_ask`), agent help requests, thread and delegation questions, and the requirements, dev-run
+`unclear`, rule 0), agent help requests, thread and delegation questions, and the requirements, dev-run
 and brain respond paths. They are follow-ups.

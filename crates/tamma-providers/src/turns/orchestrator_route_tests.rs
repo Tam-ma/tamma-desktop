@@ -501,16 +501,25 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
     );
 }
 
-/// An always-ask action goes to the person. A provider's ask-the-person tool (Claude's
-/// AskUserQuestion, `agent.ask.person`, 101) is one: the Orchestrator passes it on.
+/// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
+/// unclear to the rules, not always-ask: the Orchestrator's model is to judge it (follow-up),
+/// and the person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes
+/// shown).
 #[test]
-fn an_always_ask_action_and_the_ask_the_person_tool_go_to_the_person() {
+fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-always", "verify", false);
     let req = ApprovalRequest {
         request_id: "ask-person".into(),
         tool_name: "AskUserQuestion".into(),
-        input: json!({"questions": [{"question": "Which header rule?", "options": []}]}),
+        input: json!({"questions": [{
+            "header": "Rate",
+            "multiSelect": false,
+            "options": [{
+                "description": "\"1.085\" means 1 EUR = 1.085 USD, so dollars = amount × rate. This is how bank receipts usually show it.",
+                "label": "Dollars per 1 unit (Recommended)"
+            }]
+        }]}),
         tool_use_id: None,
         suggestions: None,
         tool_set: Some(crate::tool_actions::ToolSet::Claude),
@@ -519,6 +528,28 @@ fn an_always_ask_action_and_the_ask_the_person_tool_go_to_the_person() {
     assert!(carded(&turn, "ask-person"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["actionId"], "agent.ask.person", "{a}");
+    assert_eq!(a["level"], 101, "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+}
+
+/// An always-ask action goes to the person.
+#[test]
+fn an_always_ask_action_goes_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-always", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "plan-exit".into(),
+        tool_name: "ExitPlanMode".into(),
+        input: json!({"plan": "do it"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "plan-exit"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "always_ask", "{a}");
 }
@@ -907,4 +938,40 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
     );
     // The parked ask ends at its own timeout, untouched by the answer above.
     assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
+}
+
+/// Roombook 888, replayed from its card, which was shortened: the card showed 394 of the 697
+/// bytes and ended mid-command at `grep -E`, so the replay stops before that last part. A
+/// verify step's checks that also save the test output to the temp folder: `shell.run` at 85,
+/// above the dial, so the person answers it, as the person did. (Answering it without a person
+/// would need the temp-folder write-then-read rule loosened; not decided.)
+#[test]
+fn roombook_888_from_its_shortened_card_is_above_the_dial_and_goes_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-rb888", "verify", false);
+    let root = run.root_path();
+    let command = format!(
+        "cd '{}' && grep -E \"^ℹ (tests|pass|fail)|^✖\" .run-output/cod-01a24b18-396d-770c-8551-97907fa4550f-refactor-s7-test-output.txt | head; ls -l .run-output/*s7*; git diff --stat; npm run lint 2>&1 | tail -1; npm run test > \"$TMPDIR/v.txt\" 2>&1; echo exit=$?",
+        root.display()
+    );
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(bash("rb-888", &command)));
+    assert!(carded(&turn, "rb-888"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["actionId"], "shell.run", "{a}");
+    assert_eq!(a["level"], 85, "{a}");
+    // What raises it: the output written to the temp folder and then read back by the line
+    // counts as a script the map cannot see.
+    let raised = a["shape"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["level"] == 85);
+    assert_eq!(
+        raised.map(|p| p["raised_by"].clone()),
+        Some(json!("write_then_read")),
+        "{a}"
+    );
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
 }

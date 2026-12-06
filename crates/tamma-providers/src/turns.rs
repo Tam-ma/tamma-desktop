@@ -410,7 +410,7 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
 struct ReviewSlot {
     fingerprint: [u8; 32],
     /// The review, the gate's metadata, and why the call asks (set whenever it asks).
-    review: Arc<OnceLock<(ApprovalReview, DecisionMeta, Option<AskReason>)>>,
+    review: Arc<OnceLock<Reviewed>>,
     /// The Orchestrator's routing when its allow no longer held at dispatch time: it replaces
     /// the routing in `review`.
     rechecked: Option<Routing>,
@@ -489,6 +489,9 @@ struct LiveTurn {
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
+    /// Writes `store`'s events after the answers they record, when the registry has one: the
+    /// turn waits for it once it finishes.
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
     approvals_listener: ApprovalsListenerSlot,
     /// The registry's per-run local test server answers.
     local_servers: Arc<LocalServerAnswers>,
@@ -711,29 +714,26 @@ impl LiveTurn {
     }
 
     /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
-    /// asked; `None` when the ask goes to the person (the full review then runs).
+    /// asked. When the ask goes to the person instead, the rules' audit and its routing come
+    /// back, not yet recorded, for the full review to use.
     fn orchestrator_answers(
         &self,
         policy: &crate::approvals::ReadPolicy,
         req: &ApprovalRequest,
+        classified: &crate::approvals::Classified,
         asked_at: Instant,
-    ) -> Option<(ApprovalReview, DecisionMeta, Option<AskReason>)> {
-        policy.read_only_step_answer(self.cwd.as_deref(), req)?;
-        self.net_flagged_to_warned(policy, req);
-        let decision_req = policy.classify_decision(
-            self.project_id.as_deref().unwrap_or(""),
-            &self.workflow_id,
-            self.cwd.as_deref(),
-            req,
-        );
+    ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
         let (_, audit) =
-            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req);
+            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
         let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
-        orchestrator_disposition(&routing)?;
+        if orchestrator_disposition(&routing).is_none() {
+            return Err(Box::new((audit, routing)));
+        }
+        self.net_flagged_to_warned(policy, req);
         self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
-        let mut meta = decision_meta(&decision_req);
+        let mut meta = decision_meta(&classified.request);
         meta.routing = Some(routing);
-        Some((
+        Ok((
             ApprovalReview {
                 disposition: Disposition::Ask,
                 hint: None,
@@ -961,13 +961,26 @@ impl LiveTurn {
                 local = LocalServerStep::Ticket(command.clone());
             }
         }
+        // The request is classified once for this approval: its baseline, its audit and its
+        // card all read the same classification.
+        let classified = std::cell::OnceCell::new();
+        let classify = || {
+            classified.get_or_init(|| {
+                policy.classify(
+                    self.project_id.as_deref().unwrap_or(""),
+                    &self.workflow_id,
+                    self.cwd.as_deref(),
+                    req,
+                )
+            })
+        };
         let (baseline, baseline_reason) = if timeout.is_none() || refused {
             (Disposition::Refuse, None)
         } else if local.asks() {
             // Still a card only when `net.listen.local` is above the dial (else a ticket).
             (Disposition::Ask, Some(AskReason::AboveDial))
         } else {
-            match policy.baseline(self.cwd.as_deref(), req) {
+            match policy.baseline_of(classify()) {
                 Baseline::Run => (Disposition::Run, None),
                 Baseline::Ask(reason) => (Disposition::Ask, reason),
             }
@@ -977,9 +990,11 @@ impl LiveTurn {
             evaluated_now.set(true);
             // An ask the Orchestrator answers itself is decided by the rules alone, at once: no
             // model (the fast-decisions point) is asked on that path.
+            let mut routed = None;
             if baseline == Disposition::Ask && timeout.is_some() && !local.asks() {
-                if let Some(answered) = self.orchestrator_answers(&policy, req, asked_at) {
-                    return answered;
+                match self.orchestrator_answers(&policy, req, classify(), asked_at) {
+                    Ok(answered) => return answered,
+                    Err(to_person) => routed = Some(*to_person),
                 }
             }
             // A known action under the dial that the rules allow runs at once: no model (the
@@ -1006,11 +1021,9 @@ impl LiveTurn {
             // Why it asks: the rules' guard. No model tightens a call the rules would run.
             let ask_reason = baseline_reason;
 
-            let project_id = self.project_id.as_deref().unwrap_or("");
             // H6: flagged data to a site on the warn list moves the site to the block list.
             self.net_flagged_to_warned(&policy, req);
-            let mut decision_req =
-                policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
+            let mut decision_req = classify().request.clone();
             let mut meta = if local.asks() {
                 // A person answering this card answers `net.listen.local`.
                 DecisionMeta {
@@ -1059,12 +1072,15 @@ impl LiveTurn {
                         .1
                 };
                 let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
-                    let (audit, routing) = self.route_to_orchestrator(
-                        &policy,
-                        req,
-                        audit,
-                        local.asks().then_some(local_level),
-                    );
+                    // Routed already when the Orchestrator was asked first: the same audit.
+                    let (audit, routing) = routed.unwrap_or_else(|| {
+                        self.route_to_orchestrator(
+                            &policy,
+                            req,
+                            audit,
+                            local.asks().then_some(local_level),
+                        )
+                    });
                     meta.routing = Some(routing);
                     audit
                 } else {
@@ -1394,6 +1410,9 @@ fn stored_view(event: &Value) -> Value {
     v
 }
 
+/// An approval as the turn decided it: its review, what it was about, and why it asks.
+type Reviewed = (ApprovalReview, DecisionMeta, Option<AskReason>);
+
 /// Streams driver events into the live turn.
 struct RegistrySink {
     turn: Arc<LiveTurn>,
@@ -1708,6 +1727,7 @@ pub struct ActiveTurnRegistry {
     drives: Mutex<HashMap<String, TurnControl>>,
     turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
     store: EventSink,
+    store_writer: Option<Arc<store_writer::StoreWriter>>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
@@ -1733,11 +1753,24 @@ impl ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             store,
+            store_writer: None,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
             local_servers: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
+        }
+    }
+
+    /// [`Self::new`], with `store` written on a thread of its own, in order: an automatic
+    /// approval is answered before its record is written, so a slow store never delays it.
+    /// A turn waits for its records once it finishes.
+    pub fn recording_after_answers(store: EventSink) -> Self {
+        let writer = Arc::new(store_writer::StoreWriter::spawn(store));
+        let queued = writer.clone();
+        ActiveTurnRegistry {
+            store_writer: Some(writer),
+            ..Self::new(Arc::new(move |event| queued.send(event)))
         }
     }
 
@@ -2088,6 +2121,7 @@ impl ActiveTurnRegistry {
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
+            store_writer: self.store_writer.clone(),
             approvals_listener: self.approvals_listener.clone(),
             local_servers: self.local_servers.clone(),
             act_seen: self.act_seen.clone(),
@@ -2190,7 +2224,16 @@ impl ActiveTurnRegistry {
         }
         turn.act_finish(status);
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
+        // A reader woken by `turn_finished` finds the turn's records in the store, and the
+        // turn's own last record is there once it is done.
+        let flush = || {
+            if let Some(writer) = &turn.store_writer {
+                writer.flush();
+            }
+        };
+        flush();
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
+        flush();
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
@@ -4694,4 +4737,5 @@ mod registry_contract_tests;
 mod orchestrator_route_tests;
 
 #[cfg(test)]
-mod git_spawn_tests;
+mod approval_gate_tests;
+mod store_writer;

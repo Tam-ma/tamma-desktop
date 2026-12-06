@@ -6,6 +6,9 @@
 //! - **At or below the dial**, a read-only step's guard: the Orchestrator answers at once. It
 //!   allows a write into the run's temp folder or a local run, and refuses a change to project
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
+//! - The agent's question to the person (`agent.ask.person`: Claude's AskUserQuestion) is not
+//!   a risk the rules can weigh; it is unclear to them ([`RouteRule::Unclear`], below), not
+//!   always-ask, though its level is 101 (tabby 104).
 //! - **Always-ask** actions (level 101), unknown actions and programs the command map does not
 //!   know go to the person ([`RouteRule::AlwaysAsk`]).
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
@@ -63,6 +66,9 @@ impl<'a> Ask<'a> {
     }
 }
 
+/// The agent asking the person a question ([`route`] calls it unclear).
+pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
+
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 pub fn route(ask: &Ask<'_>) -> Routing {
     let guard = ask.guard;
@@ -73,6 +79,9 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
     };
+    if ask.rules.action_id == ASK_PERSON_ACTION {
+        return routing(RouteTo::Person, RouteRule::Unclear, None);
+    }
     let always_ask = ask.level >= ALWAYS_HUMAN
         || matches!(
             guard,

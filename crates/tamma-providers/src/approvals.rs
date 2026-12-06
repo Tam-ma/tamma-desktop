@@ -96,6 +96,26 @@ impl AskReason {
     }
 }
 
+/// A request as the rules classified it ([`ReadPolicy::classify`]).
+#[derive(Debug, Clone)]
+pub struct Classified {
+    pub request: DecisionRequest,
+    /// Why the rules ask, when they do.
+    pub reason: Option<AskReason>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLASSIFIER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a request has been classified on this thread (tests count the classifier
+/// runs one approval makes).
+#[cfg(test)]
+pub(crate) fn classifier_runs() -> usize {
+    CLASSIFIER_RUNS.with(std::cell::Cell::get)
+}
+
 /// What the rules do with a tool call before any decider: run it, or ask and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Baseline {
@@ -267,13 +287,31 @@ impl ReadPolicy {
 
     /// Whether the rules run the request within the dial, or ask, and which guard asked.
     pub fn baseline(&self, root: Option<&Path>, req: &ApprovalRequest) -> Baseline {
-        let (decision_req, reason) = self.classify_decision_inner("", "", root, req);
-        let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
+        self.baseline_of(&self.classify("", "", root, req))
+    }
+
+    /// [`Self::baseline`] of a request already classified.
+    pub fn baseline_of(&self, classified: &Classified) -> Baseline {
+        let decision = DecisionModule::with_rules(self.dial).decide(&classified.request);
         if decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once()) {
             Baseline::Run
         } else {
-            Baseline::Ask(reason)
+            Baseline::Ask(classified.reason)
         }
+    }
+
+    /// One classification of `req` ([`Self::classify_decision`]) and, when the rules ask, why.
+    /// The approval path classifies a request once and reads its baseline and its audit from
+    /// this.
+    pub fn classify(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Classified {
+        let (request, reason) = self.classify_decision_inner(project_id, run_id, root, req);
+        Classified { request, reason }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -343,6 +381,8 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> (DecisionRequest, Option<AskReason>) {
+        #[cfg(test)]
+        CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {

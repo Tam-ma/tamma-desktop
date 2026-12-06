@@ -1,0 +1,81 @@
+name: Approval delay
+
+# Nightly, a release build answers 100 approvals of g46-2 (the recorded project checks on a
+# read-only step, which the rules run at once) and checks that 95 of them take 100 ms or
+# less. A failure files a defect. The per-approval counts and the loose debug bound run on
+# every pull request with the rest of the tests.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-p95:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # As in the main test job: a project's check command never runs a program from a folder
+      # anyone can write to, and the runner image ships some world-writable tool folders.
+      - name: Keep tool folders private
+        run: |
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              sudo chmod o-w "$d"
+            fi
+          done
+      - name: Approvals the rules run, release build
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p tamma-providers --lib \
+            release_an_approval_the_rules_run_is_answered_within_100ms_p95 \
+            -- --ignored --nocapture 2>&1 | tee p95.log
+      - name: Keep the measurement
+        if: always()
+        run: grep -E 'g46-2|p95|panicked' p95.log | tail -20 > p95-summary.txt || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: p95-summary
+          path: p95-summary.txt
+
+  # Files the defect in a job of its own, with no third-party action, so only this job can
+  # write issues.
+  file-defect:
+    needs: release-p95
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: p95-summary
+      - name: File a defect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "The nightly release check of the approval delay failed: 95 of 100 approvals of g46-2 must be answered within 100 ms."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo '```'
+            cat p95-summary.txt 2>/dev/null || echo "(no measurement: the build or test did not run)"
+            echo '```'
+          } > body.md
+          gh issue create \
+            --title "Approval delay over 100 ms at p95 (nightly, $(date -u +%Y-%m-%d))" \
+            --label bug \
+            --body-file body.md
