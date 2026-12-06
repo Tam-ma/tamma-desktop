@@ -104,7 +104,7 @@ Every payload has `turnId`; the contract test checks the required fields per typ
 
 | left out | read as |
 |---|---|
-| any field whose value is `null` | `null` |
+| any field whose value is `null` (but a start-less completion's `toolName`) | `null` |
 | `workflowId` when the `threadId` tag names it (the tag itself, or its part before the first `:` for a stage's sub-thread) | from the tag |
 | `decision: pending` on `ACT.TOOL.STARTED`; `decision: auto` on every other type that carries one | that default |
 | `decidedBy: harness` on an event with the gate's fields | `harness` |
@@ -219,8 +219,9 @@ close of its own, so it runs to the end of the input. A heredoc's body ends only
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). Only a space or a tab separates words, so
 a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so. A
-control or BiDi character (other than a newline or tab) is read as a space first, so it never
-joins two words into one (`echo\x0bSECRET` is `echo <arg>`).
+`\r\n` line end is a newline. Any other control or BiDi character (but a newline or tab) masks
+the word it is in, which is then never shown: it neither joins two words nor splits one
+(`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`).
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
 heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
 `$"EOF"`. A
@@ -257,8 +258,9 @@ was read after the call, `false` when the turn's read budget was spent, `null` f
 tool or a call cut off at the turn's end). When that read found files the call changed, it also
 carries `changed: {files, more?, truncated?}` (see below).
 
-A completion whose start Tamma never saw is still recorded as `COMPLETED`, with no `toolName` and
-no `durationMs` (both `null`), and the gate's decision for that call if there was one (else `tool:unknown`
+A completion whose start Tamma never saw is still recorded as `COMPLETED`, with `toolName: null`
+(kept, though nulls are otherwise left out: it marks the call as having no recorded start), no
+`durationMs`, and the gate's decision for that call if there was one (else `tool:unknown`
 at level 101). Tamma keeps at most 256 open calls and 256 gate answers per turn, dropping the
 oldest; a completion past that is recorded the same way.
 

@@ -126,9 +126,16 @@ fn assert_contract(events: &[ProviderEvent]) {
             act::envelope(e.event_type, &e.payload, Some(REPLAY_THREAD)).workflow_id,
             Some("wf-replay")
         );
-        // What a reader fills back in is never stored (`act::slim`).
+        // What a reader fills back in is never stored (`act::slim`), but for the null
+        // `toolName` that marks a completion with no recorded start.
         let p = e.payload.as_object().unwrap();
-        assert!(p.values().all(|v| !v.is_null()), "{}", e.payload);
+        assert!(
+            p.iter()
+                .all(|(k, v)| !v.is_null()
+                    || (e.event_type == act::TOOL_COMPLETED && k == "toolName")),
+            "{}",
+            e.payload
+        );
         assert_ne!(
             p.get("decision").and_then(Value::as_str),
             Some(act::default_decision(e.event_type))
@@ -396,7 +403,11 @@ fn calls_without_an_id_are_recorded_unpaired() {
     }
     // The end is recorded as one with no start: it names nothing it can't know, but says
     // where it ran, since no start does.
-    assert_eq!(ends[0]["toolName"], Value::Null);
+    assert_eq!(
+        ends[0].get("toolName"),
+        Some(&Value::Null),
+        "kept: it marks no start"
+    );
     assert_eq!(ends[0]["durationMs"], Value::Null);
     assert_eq!(
         (&ends[0]["stageId"], &ends[0]["phase"]),

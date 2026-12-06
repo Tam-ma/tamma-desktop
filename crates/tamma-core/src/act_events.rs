@@ -196,14 +196,16 @@ enum Token {
     Op(String),
 }
 
-/// A control or BiDi character (other than a newline or tab) as a space; any other unchanged.
-fn spaced_control(c: char) -> char {
+/// A control or BiDi character (other than a newline or tab) as U+FFFD, which no shown word
+/// holds ([`plain`]): the word it is in stays one word and is hidden whole. Any other character
+/// unchanged.
+fn masked_control(c: char) -> char {
     let bidi = matches!(
         c,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     );
     if bidi || (c.is_control() && c != '\n' && c != '\t') {
-        ' '
+        '\u{fffd}'
     } else {
         c
     }
@@ -213,9 +215,10 @@ fn spaced_control(c: char) -> char {
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
 /// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
-/// escape (`C:\Users\<name>`), and a word holding one is never shown. A control or BiDi
-/// character other than a newline or tab is read as a space, so it never joins two words into
-/// one (`echo\x0bSECRET`).
+/// escape (`C:\Users\<name>`), and a word holding one is never shown. A `\r\n` line end is a
+/// newline. Any other control or BiDi character (but a newline or tab) masks the word it is in,
+/// which is then never shown: it neither joins two words nor splits one (`API_KEY=\x1bSECRET`
+/// stays one hidden assignment).
 fn tokens(command: &str) -> Vec<Token> {
     /// A heredoc delimiter no line equals: a line never holds a newline.
     const UNMATCHED_DELIMITER: &str = "\n";
@@ -258,7 +261,11 @@ fn tokens(command: &str) -> Vec<Token> {
             self.dollar_quoted = false;
         }
     }
-    let chars: Vec<char> = command.chars().map(spaced_control).collect();
+    let chars: Vec<char> = command
+        .replace("\r\n", "\n")
+        .chars()
+        .map(masked_control)
+        .collect();
     let mut w = Words {
         out: Vec::new(),
         word: String::new(),
@@ -1315,9 +1322,14 @@ fn workflow_of_thread(thread: &str) -> &str {
 /// Leaves out of an act event's payload what a reader fills in ([`envelope`], [`sandboxed`]):
 /// null fields, the type's default `decision` ([`default_decision`]), a `decidedBy` of
 /// `harness`, `sandboxed: false`, and `workflowId` when the event's thread tag (`thread`) names
-/// it. Shared by every writer of act-shaped events, so all are read one way.
+/// it. A completion's `toolName: null` is kept: it says no start was recorded for the call, so
+/// the completion isn't taken for one that pairs. Shared by every writer of act-shaped events, so
+/// all are read one way.
 pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>, thread: &str) {
-    payload.retain(|k, v| !v.is_null() && !(k == "sandboxed" && *v == Value::Bool(false)));
+    payload.retain(|k, v| {
+        (event_type == TOOL_COMPLETED && k == "toolName")
+            || !v.is_null() && !(k == "sandboxed" && *v == Value::Bool(false))
+    });
     let is = |p: &serde_json::Map<String, Value>, k: &str, v: &str| {
         p.get(k).and_then(Value::as_str) == Some(v)
     };
@@ -1820,16 +1832,38 @@ mod tests {
             // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
             (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
             (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
-            // A control character is a space, never a join.
-            (format!("echo\u{b}{pw}"), "echo <arg>"),
+            // A control character masks its word, which is hidden whole: it neither joins two
+            // words nor splits one.
+            (format!("echo\u{b}{pw}"), "<arg>"),
             // A number given as an option is shown only as `head`'s or `tail`'s count, at most 4
             // digits.
             (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
             (format!("tool -{pin}"), "tool -<arg>"),
             (format!("tail -{pin} f"), "tail -1234 f"),
             (format!("head -{pin}5 f"), "head -<arg> <arg>"),
-            // End of #539's round 4. A BiDi mark is a space too.
-            (format!("echo\u{202e}{pw}"), "echo <arg>"),
+            // End of #539's round 4. A BiDi mark masks its word too, and a masked word never
+            // splits into a shown part.
+            (format!("echo\u{202e}{pw}"), "<arg>"),
+            (
+                format!("API_KEY=\u{1b}{pw} make build"),
+                "API_KEY=[REDACTED] make build",
+            ),
+            (format!("ls x\u{1b}{pw}dir"), "ls <arg>"),
+            (format!("cat a\u{0}{pw}"), "cat <arg>"),
+            (
+                format!("git checkout main\u{1b}feature/{pw}"),
+                "git checkout <arg>",
+            ),
+            (format!("ssh {name}\u{1b}@h.example"), "ssh <arg>"),
+            (format!("git push origin main\u{1b}{pw}"), "git push origin <arg>"),
+            (format!("ls src\u{1b} && ls b"), "ls <arg> && ls b"),
+            // A `\r\n` line end is a newline, so a continuation across one keeps the option's
+            // value with its option.
+            (
+                format!("curl -u \\\r\n {pw} https://h.example/x"),
+                "curl -u <arg> https://h.example/<arg>",
+            ),
+            ("ls a\r\nls b".into(), "ls a ; ls b"),
             // A heredoc or here-string right after another operator is an operator of its own.
             (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
             (format!("x&<<EOF\n{pw}\nEOF\nls"), "x & << EOF ; ls"),
@@ -1955,6 +1989,17 @@ mod tests {
         let done = serde_json::json!({"turnId": "t-1", "toolCallId": "c1", "status": "ok"});
         let read = envelope(TOOL_COMPLETED, &done, Some("wf-1"));
         assert_eq!((read.decision, read.decided_by), (Some("auto"), None));
+        // A completion with no recorded start keeps its null `toolName`, marking it unpaired.
+        let mut startless =
+            serde_json::json!({"turnId": "t-1", "toolName": null, "exitCode": null})
+                .as_object()
+                .cloned()
+                .unwrap();
+        slim(TOOL_COMPLETED, &mut startless, "wf-1");
+        assert_eq!(
+            Value::Object(startless),
+            serde_json::json!({"turnId": "t-1", "toolName": null})
+        );
         let fact = serde_json::json!({"turnId": "t-1"});
         assert_eq!(
             envelope(SESSION_STARTED, &fact, Some("wf-1")).decision,
