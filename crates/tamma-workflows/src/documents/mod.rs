@@ -537,7 +537,41 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
     );
     render_shape(schemas::body_shape(key), 1, &mut out);
     out.push_str("Deterministic rules: identifiers are unique, references resolve, ranks are contiguous from 1, dependency graphs are acyclic; violations are returned with stable codes for repair.\n");
+    for rule in type_rules(key) {
+        out.push_str(&format!("- {rule}\n"));
+    }
+    // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
+    let example =
+        serde_json::to_string(&examples::valid_example(key)).expect("a JSON value serializes");
+    out.push_str(&format!(
+        "Example body that passes every check (it shows the shape only; write your own content):\n{example}\n"
+    ));
     out
+}
+
+/// The checks a body must pass beyond its shape, stated before the first draft so that draft
+/// passes them instead of coming back for a repair turn.
+fn type_rules(key: DocumentTypeKey) -> &'static [&'static str] {
+    use DocumentTypeKey as K;
+    match key {
+        K::Findings => &[
+            "Rank findings by score, highest first: a finding never scores higher than the one ranked above it (FINDINGS.RANKING_UNSTABLE). Two findings may share a score.",
+            "Every evidenceIds entry is the id of an item in evidence (FINDINGS.UNRESOLVED_EVIDENCE).",
+        ],
+        K::Diagnosis => &[
+            "Rank hypotheses by confidence, highest first: a hypothesis never has a higher confidence than the one ranked above it (DIAGNOSIS.RANKING_UNSTABLE).",
+        ],
+        K::Plan => &[
+            "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).",
+        ],
+        K::Review => &[
+            "`subject` is the review subject given below (`kind:id@revision`) as {\"kind\", \"id\", \"revision\"}.",
+            "`verdict` is approve, request_changes or reject, and never approve while an issue is blocking (REVIEW.BLOCKING_ISSUE_APPROVED). `summary` is one string.",
+            "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members.",
+            "When guidance above shows another reply shape (`summary.decision`, `issues[].file`, `issue`, `fix`), reply with this shape instead: decision APPROVE → verdict approve and REQUEST_CHANGES → request_changes; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file and line → location.",
+        ],
+        _ => &[],
+    }
 }
 
 fn render_shape(s: &shape::Shape, depth: usize, out: &mut String) {
@@ -605,6 +639,68 @@ fn describe(s: &shape::Shape) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// Every document type's prompt carries an example body, and that example, sent back as a
+    /// first attempt, passes the shape and semantic checks.
+    #[test]
+    fn each_prompt_example_passes_as_a_first_attempt() {
+        const LEAD: &str = "Example body that passes every check (it shows the shape only; write your own content):\n";
+        for k in DocumentTypeKey::ALL {
+            let contract = prompt_contract(*k);
+            let (_, rest) = contract
+                .split_once(LEAD)
+                .unwrap_or_else(|| panic!("{k}: no example"));
+            let example: Value =
+                serde_json::from_str(rest.trim()).unwrap_or_else(|e| panic!("{k}: {e}"));
+            let report = validate_body(*k, &example, &ReferenceSets::default());
+            assert!(report.violations.is_empty(), "{k}: {:?}", report.violations);
+        }
+    }
+
+    /// The checks that sent gridcalc-sort's first drafts back are stated in their prompts.
+    #[test]
+    fn prompts_state_the_rules_their_first_drafts_broke() {
+        for (k, rule) in [
+            (DocumentTypeKey::Findings, "FINDINGS.RANKING_UNSTABLE"),
+            (DocumentTypeKey::Diagnosis, "DIAGNOSIS.RANKING_UNSTABLE"),
+            (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_UNNAMED"),
+            (DocumentTypeKey::Review, "REVIEW.BLOCKING_ISSUE_APPROVED"),
+            (
+                DocumentTypeKey::Review,
+                "decision APPROVE → verdict approve",
+            ),
+            (DocumentTypeKey::Review, "`summary` is one string"),
+        ] {
+            assert!(prompt_contract(k).contains(rule), "{k}: {rule}");
+        }
+    }
+
+    /// The diff reviewer's own guidance (`code-review.md`) asks for `summary.decision` and
+    /// `issues[].file`; the gridcalc-sort review used that shape and was sent back for it. Read
+    /// through the mapping the contract states, that reply is a valid review.
+    #[test]
+    fn a_code_review_reply_mapped_as_the_contract_says_is_a_valid_review() {
+        let reply = serde_json::json!({
+            "issues": [{"file": "src/ops.js", "line": "12", "severity": "major", "category": "test-coverage",
+                "issue": "No test covers an empty selection.", "fix": "Add one."}],
+            "summary": {"decision": "REQUEST_CHANGES", "text": "Checked the sort."}
+        });
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "abc"},
+            "verdict": "request_changes",
+            "summary": reply["summary"]["text"],
+            "issues": [{"id": "R1", "severity": "major", "category": "test",
+                "description": reply["issues"][0]["issue"], "proposedAction": reply["issues"][0]["fix"],
+                "location": {"kind": "file", "ref": "src/ops.js", "lines": {"start": 12, "end": 12}}}]
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        let raw = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        assert!(
+            !raw.violations.is_empty(),
+            "the guidance's own shape is not a review"
+        );
+    }
 
     #[test]
     fn vocabulary_is_pinned() {

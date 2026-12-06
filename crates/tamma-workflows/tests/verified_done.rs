@@ -1249,6 +1249,12 @@ fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
         .filter(|c| c.document_type == K::Plan)
         .collect();
     assert_eq!(plans.len(), 2, "one repair turn");
+    // The first draft is told the rule covers a criterion a command checks, too.
+    let first = plans[0].render_prompt();
+    assert!(
+        first.contains("That holds for a criterion a command checks too"),
+        "{first}"
+    );
     let codes: Vec<&str> = plans[1]
         .violations
         .iter()

@@ -769,11 +769,15 @@ pub(crate) fn project_context(cwd: Option<&Path>) -> String {
     let mut files = discover_project_evidence(root);
     let mut notes = String::new();
     if project_components(&files).is_empty() {
-        notes.push_str("This project has no component files. In designSystem.components, name existing elements by the CSS class, id or element name they use in a cited .html or .css file (for example `card` for `.card`), or leave designSystem.components empty and mark new elements {\"new\":true} with a reason.\n");
+        notes.push_str("This project has no component files. In designSystem.components, name existing elements by the CSS class, id or element name they use in a cited .html or .css file (for example `card` for `.card`), or leave designSystem.components empty and mark new elements {\"new\":true} with a reason. Each entry is one name: a class (`card` or `.card`), an id (`#rows`) or an element (`button`), never a selector of several parts (`grid td.selected` is sent back).\n");
+    } else {
+        notes.push_str("Name each existing component in designSystem.components after a component file you cite.\n");
     }
     if design_tokens(&files).is_empty() {
-        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty.\n");
+        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is one selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back.\n");
     }
+    notes.push_str("Copy each token's value exactly as the cited file declares it, with nothing added: `#6b7380`, not `#6b7380 (font-size 12px)`.\n");
+    notes.push_str("In screens[].components, a string must be a name listed in designSystem.components; anything else is {\"name\": …, \"new\": true, \"reason\": …}.\n");
     files.sort_by_key(|file| {
         let style = Path::new(&file.relative)
             .extension()
@@ -1871,6 +1875,46 @@ mod vanilla_markup_tests {
         let mut out = Vec::new();
         validate_grounding(body, root, &mut out);
         out
+    }
+
+    /// The notes a vanilla project's UX step gets state each grounding rule; a body that
+    /// follows them passes on the first try, and the gridcalc-sort run's first draft (compound
+    /// selectors, a made-up property, values with notes added) breaks exactly those rules.
+    #[test]
+    fn a_first_draft_that_follows_the_notes_passes_grounding() {
+        let root = vanilla();
+        let notes = project_context(Some(root.path()));
+        for rule in [
+            "never a selector of several parts",
+            "a made-up property such as `size` is sent back",
+            "Copy each token's value exactly",
+            "a string must be a name listed in designSystem.components",
+        ] {
+            assert!(notes.contains(rule), "{rule}: {notes}");
+        }
+        let mut body = retry_brief();
+        body["designSystem"]["tokens"] = json!([
+            {"name": "body background", "value": "#f7f7f2"},
+            {"name": ".card padding", "value": "16px"}
+        ]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+
+        let mut broken = body.clone();
+        broken["designSystem"]["components"] = json!(["card", "rows .del"]);
+        broken["designSystem"]["tokens"] = json!([
+            {"name": ".card size", "value": "16px"},
+            {"name": ".card padding", "value": "16px (inner)"}
+        ]);
+        broken["screens"] = json!([{"components": ["card", "rows .del"]}]);
+        assert_eq!(
+            codes(root.path(), &broken),
+            [
+                "UX_DESIGN.TOKEN_NOT_GROUNDED",
+                "UX_DESIGN.TOKEN_VALUE_MISMATCH",
+                "UX_DESIGN.COMPONENT_NOT_GROUNDED",
+                "UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED",
+            ]
+        );
     }
 
     #[test]
