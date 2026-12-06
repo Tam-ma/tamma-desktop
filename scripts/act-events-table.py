@@ -14,6 +14,7 @@ MATRIX = ROOT / "crates/tamma-decide/src/matrix/action-matrix-v2.toml"
 GATE = "DECISION.AUDIT.MADE"
 CHUNK = "TURN.STREAMED (name, bytes)"
 TOOL = "ACT.TOOL.STARTED/COMPLETED"
+ASKED = "DECISION.APPROVAL.REQUESTED (reasonCode)"
 
 # Tamma's own record when Tamma itself performs the action (verified event constants).
 OWN = [
@@ -173,7 +174,7 @@ def main():
         after = []
         if tool:
             extra, _ = first(AFTER, aid)
-            after.append(TOOL + (f"; {extra}" if extra else ""))
+            after.append(TOOL + (f"; {extra}" if extra else "") + f"; {ASKED} when asked")
         if own:
             after.append(own)
         if aid in process:

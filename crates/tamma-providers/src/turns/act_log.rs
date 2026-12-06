@@ -164,21 +164,26 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
             "kind".into(),
             json!(if server == "tamma" { "tamma" } else { "mcp" }),
         );
-        m.insert("server".into(), json!(act::name_of(server)));
-        m.insert("tool".into(), json!(act::name_of(tool)));
-        // Another thread a Tamma tool reads or writes: an id, never its history.
+        for (field, name) in [("server", server), ("tool", tool)] {
+            if let Some(name) = act::name_of(name) {
+                m.insert(field.into(), json!(name));
+            }
+        }
+        // Another thread a Tamma tool reads or writes: an id, never its history, and never one
+        // shaped like a credential.
         let target = ["thread_id", "threadId", "target_thread_id", "to_thread_id"]
             .iter()
-            .find_map(|key| input.get(*key).and_then(Value::as_str));
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .and_then(act::name_of);
         if let Some(id) = target {
-            m.insert("targetThreadId".into(), json!(act::name_of(id)));
+            m.insert("targetThreadId".into(), json!(id));
         }
     } else if crate::env_access::is_shell(req) {
         m.insert("kind".into(), json!("shell"));
         // Only the command fields themselves: a shell tool without one records no command.
         if let Some(command) = act_command(input) {
-            if let Some(program) = act::program_of(&command) {
-                m.insert("program".into(), json!(act::name_of(&program)));
+            if let Some(program) = act::program_of(&command).and_then(|p| act::name_of(&p)) {
+                m.insert("program".into(), json!(program));
             }
             m.insert("command".into(), json!(act::shown_command(&command, root)));
         }
@@ -209,8 +214,9 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
             .get("subagent_type")
             .or_else(|| input.get("agent"))
             .and_then(Value::as_str)
+            .and_then(act::name_of)
         {
-            m.insert("agentType".into(), json!(act::name_of(t)));
+            m.insert("agentType".into(), json!(t));
         }
     } else if lower.starts_with("todo") {
         m.insert("kind".into(), json!("todo"));
@@ -535,6 +541,17 @@ impl LiveTurn {
                 Decision::Denied
             };
         }
+    }
+
+    /// The act an approval request asks for, as `ACT.TOOL.STARTED` records it: its kind,
+    /// `toolName` (an identifier, or left out), and its target (the redacted, capped command;
+    /// paths relative to the checkout or `~`). Never the prompt or file content.
+    pub(super) fn act_of_request(&self, req: &ApprovalRequest) -> Map<String, Value> {
+        let mut body = act_of(req, self.cwd.as_deref());
+        if let Some(name) = act::name_of(&req.tool_name) {
+            body.insert("toolName".into(), json!(name));
+        }
+        body
     }
 
     /// `ACT.TOOL.STARTED`. `tool_set` is the harness's, as on its approval requests, so the
@@ -1089,6 +1106,78 @@ fn change_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(tool: &str, input: Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_shown_is_left_out_never_null() {
+        let root = Path::new("/w/project");
+        let cases = [
+            (
+                request("Task", json!({"subagent_type": "my agent!"})),
+                "agentType",
+            ),
+            (
+                request(
+                    "Bash",
+                    json!({"command": format!("{} --go", "a".repeat(150))}),
+                ),
+                "program",
+            ),
+            (request("mcp__my server__run", json!({})), "server"),
+            (request("mcp__tamma__do it", json!({})), "tool"),
+        ];
+        for (req, field) in cases {
+            let act = act_of(&req, Some(root));
+            assert!(!act.contains_key(field), "{field}: {act:?}");
+            assert!(act.values().all(|v| !v.is_null()), "{act:?}");
+        }
+        let named = act_of(
+            &request("Task", json!({"subagent_type": "code-reviewer"})),
+            Some(root),
+        );
+        assert_eq!(named["agentType"], "code-reviewer");
+    }
+
+    #[test]
+    fn a_credential_shaped_thread_id_or_file_name_is_never_recorded() {
+        // Built at run time so no literal secret is in the source.
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let root = Path::new("/w/project");
+        let thread = act_of(
+            &request(
+                "mcp__tamma__thread_read",
+                json!({"thread_id": format!("thr-{token}")}),
+            ),
+            Some(root),
+        );
+        assert_eq!(thread["kind"], "tamma", "{thread:?}");
+        assert!(!thread.contains_key("targetThreadId"), "{thread:?}");
+        let plain = act_of(
+            &request("mcp__tamma__thread_read", json!({"thread_id": "thr-42"})),
+            Some(root),
+        );
+        assert_eq!(plain["targetThreadId"], "thr-42");
+        let file = act_of(
+            &request(
+                "Write",
+                json!({"file_path": format!("/w/project/src/{token}.rs")}),
+            ),
+            Some(root),
+        );
+        let shown = Value::Object(file).to_string();
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(shown.contains("src/"), "{shown}");
+    }
 
     #[test]
     fn branch_names_are_clipped_like_any_name() {
