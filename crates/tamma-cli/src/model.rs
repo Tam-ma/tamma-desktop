@@ -399,12 +399,7 @@ pub async fn replay_pages(
                 .unwrap_or(tamma_core::REPLAY_WINDOW)
                 .min(tamma_core::REPLAY_WINDOW),
         };
-        let value = client
-            .call(
-                "events.replay",
-                serde_json::to_value(&query).map_err(|e| CliError::internal(e.to_string()))?,
-            )
-            .await?;
+        let value = client.call("events.replay", json!(query)).await?;
         let page: EventPage = serde_json::from_value(value)
             .map_err(|e| CliError::internal(format!("unexpected replay page: {e}")))?;
         seen += page.events.len();
@@ -582,7 +577,7 @@ pub fn submit_params(
     let command_id = CommandId::generate();
     let mut params = json!({
         "command_id": command_id,
-        "events": [serde_json::to_value(event).map_err(|e| CliError::internal(e.to_string()))?],
+        "events": [event],
     });
     if let Some(b) = boundary {
         params["boundary"] = b;
