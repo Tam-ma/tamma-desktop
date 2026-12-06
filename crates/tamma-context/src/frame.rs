@@ -121,15 +121,15 @@ pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
 }
 
 /// Whether a torn tail can be cut without keeping a copy: zero fill (a file extended but never
-/// written), or one frame cut short, whose length fits and reaches the end of the file or past
-/// it. Anything else (several damaged frames, garbage) may hold record bytes, so it is copied
-/// to quarantine first.
+/// written), or one frame cut short, whose length fits and reaches past the end of the file.
+/// Anything else (a whole frame that fails its CRC, several damaged frames, garbage) may hold
+/// record bytes, so it is copied to quarantine first.
 pub fn disposable_tail(tail: &[u8]) -> bool {
     if tail.iter().all(|b| *b == 0) || tail.len() < FRAME_HEAD as usize {
         return true;
     }
     let len = u32_at(tail, 0) as usize;
-    len <= MAX_BODY && tail.len() <= FRAME_HEAD as usize + len
+    len <= MAX_BODY && tail.len() < FRAME_HEAD as usize + len
 }
 
 /// Every whole frame of a damaged segment. Past a bad frame it searches for the next valid one.
@@ -360,10 +360,10 @@ mod tests {
         assert!(disposable_tail(&[0u8; 4096]));
         assert!(disposable_tail(&frame[..5]));
         assert!(disposable_tail(&frame[..frame.len() - 1]));
-        // Whole length, bad CRC: still one frame.
+        // Whole length, bad CRC: the bytes of an acknowledged record, damaged. Keep a copy.
         let mut bad = frame.clone();
         bad[FRAME_HEAD as usize] ^= 1;
-        assert!(disposable_tail(&bad));
+        assert!(!disposable_tail(&bad));
         // Two frames' worth, or garbage whose length is out of range: keep a copy.
         let two = [bad.clone(), bad].concat();
         assert!(!disposable_tail(&two));

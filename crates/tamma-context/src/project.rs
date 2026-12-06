@@ -343,9 +343,10 @@ impl Project {
             let stored = std::fs::read(&zst)?;
             let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
             refuse_newer(&raw, &zst)?;
-            if !frame::scan(&raw).frames.is_empty() {
+            let parsed = parse_frames(&raw, &frame::scan(&raw).frames);
+            if !parsed.0.is_empty() {
                 // The seal got as far as its rename: finish it.
-                self.index_frames(dir, first, &raw, Some((last, stored.len() as u64)))?;
+                self.index_sealed(dir, first, (last, stored.len() as u64), &zst, &raw, &parsed)?;
                 std::fs::remove_file(seg)?;
                 return Ok(());
             }
@@ -355,8 +356,8 @@ impl Project {
         refuse_newer(&bytes, seg)?;
         let scan = frame::scan(&bytes);
         let whole = scan.valid_end == bytes.len() as u64;
-        let all_records = scan.frames.iter().all(|f| is_record(&bytes, f));
-        if !all_records || (!whole && !frame::torn_tail(&bytes, scan.valid_end)) {
+        let (records, all) = parse_frames(&bytes, &scan.frames);
+        if !all || (!whole && !frame::torn_tail(&bytes, scan.valid_end)) {
             // Damage in the middle, not a write that never finished: keep everything.
             return self.quarantine(dir, first, seg, &bytes);
         }
@@ -370,13 +371,13 @@ impl Project {
             file.set_len(scan.valid_end)?;
             file.sync_all()?;
         }
-        if scan.frames.is_empty() {
+        if records.is_empty() {
             // Only a header, or a first frame that never finished: nothing was acknowledged.
             self.drop_segment_rows(dir, first)?;
             std::fs::remove_file(seg)?;
             return Ok(());
         }
-        self.index_frames(dir, first, &bytes[..scan.valid_end as usize], None)
+        self.index_frames(dir, first, &records, scan.valid_end, None)
     }
 
     /// Drops every index row of segment `first` of the thread in folder `dir`.
@@ -416,26 +417,47 @@ impl Project {
     /// file is rebuilt from every frame that is still whole, so intact records stay readable.
     fn quarantine(&mut self, dir: &str, first: u64, seg: &Path, bytes: &[u8]) -> Result<()> {
         self.keep_copy(dir, first, seg, bytes)?;
-        let frames: Vec<frame::Frame> = frame::salvage(bytes)
-            .into_iter()
-            .filter(|f| is_record(bytes, f))
-            .collect();
+        let (salvaged, _) = parse_frames(bytes, &frame::salvage(bytes));
         let mut rebuilt = frame::header().to_vec();
-        for f in &frames {
+        let mut records = Vec::with_capacity(salvaged.len());
+        for (f, rec) in salvaged {
             let start = f.offset as usize;
+            let moved = frame::Frame {
+                offset: rebuilt.len() as u64,
+                len: f.len,
+            };
             rebuilt.extend_from_slice(&bytes[start..start + (FRAME_HEAD + f.len as u64) as usize]);
+            records.push((moved, rec));
         }
         // Offsets move: drop the old rows first, so a crash here leaves the damaged file to
         // quarantine again rather than rows pointing into the rebuilt one.
         self.drop_segment_rows(dir, first)?;
-        if frames.is_empty() {
+        if records.is_empty() {
             std::fs::remove_file(seg)?;
             return Ok(());
         }
         let live_dir = self.ensure_sub("live", dir)?;
         let tmp = self.tmp_path();
         perms::write_atomic(&tmp, &live_dir, &format!("{}.seg", pad(first)), &rebuilt)?;
-        self.index_frames(dir, first, &rebuilt, None)
+        self.index_frames(dir, first, &records, rebuilt.len() as u64, None)
+    }
+
+    /// Indexes a finished `.zst`. The file is never rewritten, so its offsets stay valid: a
+    /// whole frame that is not a record is left out of the index, and a copy of the segment
+    /// goes to quarantine.
+    fn index_sealed(
+        &mut self,
+        dir: &str,
+        first: u64,
+        sealed: (u64, u64),
+        zst: &Path,
+        raw: &[u8],
+        (records, all): &Parsed,
+    ) -> Result<()> {
+        if !all {
+            self.keep_copy(dir, first, zst, raw)?;
+        }
+        self.index_frames(dir, first, records, raw.len() as u64, Some(sealed))
     }
 
     /// A sealed file the index does not know (an index rolled back or lost): index it, so its
@@ -455,11 +477,12 @@ impl Project {
         }
         let stored = std::fs::read(zst)?;
         let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
-        if frame::scan(&raw).frames.is_empty() {
-            tracing::warn!(file = %zst.display(), "context: a sealed file does not decode");
+        let parsed = parse_frames(&raw, &frame::scan(&raw).frames);
+        if parsed.0.is_empty() {
+            tracing::warn!(file = %zst.display(), "context: a sealed file holds no readable record");
             return Ok(());
         }
-        self.index_frames(dir, first, &raw, Some((last, stored.len() as u64)))
+        self.index_sealed(dir, first, (last, stored.len() as u64), zst, &raw, &parsed)
     }
 
     /// Index rows that say `live` for a `.seg` that is gone. When its seal's unlink survived a
@@ -483,33 +506,25 @@ impl Project {
         Ok(())
     }
 
-    /// Brings the index in line with one segment's whole frames. `sealed` is `(last_seq,
-    /// stored bytes)` when the bytes come from a finished `.zst`.
+    /// Brings the index in line with one segment's records, `raw_len` bytes long. `sealed` is
+    /// `(last_seq, stored bytes)` when the bytes come from a finished `.zst`.
     fn index_frames(
         &mut self,
         dir: &str,
         first: u64,
-        bytes: &[u8],
+        records: &[(frame::Frame, Record)],
+        raw_len: u64,
         sealed: Option<(u64, u64)>,
     ) -> Result<()> {
-        let scan = frame::scan(bytes);
-        let records = scan
-            .frames
-            .iter()
-            .map(|f| {
-                let body = frame::body_at(bytes, f.offset, f.len)?;
-                Ok((*f, serde_json::from_slice::<Record>(body)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let (state, last, stored) = match sealed {
             Some((last, stored)) => ("sealed", Some(last), stored),
-            None => ("live", None, scan.valid_end),
+            None => ("live", None, raw_len),
         };
         let now = now_ms();
         let blobs_root = self.dir.join("blobs");
         let tx = self.conn.transaction()?;
         let mut touched = BTreeSet::new();
-        for (f, rec) in &records {
+        for (f, rec) in records {
             let key = rec.thread_key.as_str();
             tx.execute(
                 "INSERT OR IGNORE INTO threads
@@ -534,7 +549,7 @@ impl Project {
                  ON CONFLICT (thread_key, first_seq) DO UPDATE SET last_seq = excluded.last_seq,
                      state = excluded.state, bytes_raw = excluded.bytes_raw,
                      bytes_stored = excluded.bytes_stored",
-                params![key, first, last, state, scan.valid_end, stored],
+                params![key, first, last, state, raw_len, stored],
             )?;
             let added = tx.execute(
                 "INSERT OR IGNORE INTO records (thread_key, seq, kind, at_ms, turn_id, attempt_id,
@@ -573,7 +588,7 @@ impl Project {
                 touched.insert(hash);
             }
         }
-        delete_from(&tx, dir, first, scan.valid_end)?;
+        delete_from(&tx, dir, first, raw_len)?;
         recount(&tx, &touched)?;
         tx.commit()?;
         Ok(())
@@ -982,11 +997,25 @@ fn parse_live(name: &str) -> Option<u64> {
     name.strip_suffix(".seg")?.parse().ok()
 }
 
-/// Whether a whole frame's body is a record. A frame with a valid CRC and a `{` body that is not
-/// one is damage, and goes to quarantine like any other.
-fn is_record(bytes: &[u8], f: &frame::Frame) -> bool {
-    frame::body_at(bytes, f.offset, f.len)
-        .is_ok_and(|body| serde_json::from_slice::<Record>(body).is_ok())
+/// A segment's records with their frames, and whether every whole frame was one.
+type Parsed = (Vec<(frame::Frame, Record)>, bool);
+
+/// The records among whole frames, each body parsed once (the frames' CRCs were checked when
+/// they were found). `false` when some whole frame is not a record: a frame with a valid CRC
+/// and a `{` body that is not one is damage, and goes to quarantine like any other.
+fn parse_frames(bytes: &[u8], frames: &[frame::Frame]) -> Parsed {
+    let records: Vec<(frame::Frame, Record)> = frames
+        .iter()
+        .filter_map(|f| {
+            let start = (f.offset + FRAME_HEAD) as usize;
+            let body = &bytes[start..start + f.len as usize];
+            serde_json::from_slice::<Record>(body)
+                .ok()
+                .map(|rec| (*f, rec))
+        })
+        .collect();
+    let all = records.len() == frames.len();
+    (records, all)
 }
 
 /// Refuses a segment a newer Tamma wrote: it is never rewritten, truncated or deleted here, so
