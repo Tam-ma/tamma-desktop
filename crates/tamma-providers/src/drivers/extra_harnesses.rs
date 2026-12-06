@@ -489,15 +489,25 @@ impl OpenCodeCodec {
     }
 
     fn error(err: &Value) -> ProviderError {
-        // An error with no message (OpenCode's `ProviderModelNotFoundError` names only the
-        // provider and the model) reads as its name and what it names, so it is classified.
-        let named = s_at(err, "/name")
-            .zip(s_at(err, "/data/providerID"))
-            .zip(s_at(err, "/data/modelID"))
-            .map(|((name, provider), model)| format!("{name}: {provider}/{model}"));
+        // OpenCode's missing-model error has no message, only its name and the provider and
+        // model: it is one by its name, whatever ids it carries. They go in the message (string
+        // ids only, without control characters), never into what is classified, so a model
+        // named `gpt-9-quota` doesn't read as a spent quota.
+        if s_at(err, "/name") == Some("ProviderModelNotFoundError") {
+            let ids: Vec<&str> = ["/data/providerID", "/data/modelID"]
+                .iter()
+                .filter_map(|at| s_at(err, at))
+                .collect();
+            let ids: String = ids.join("/").chars().filter(|c| !c.is_control()).collect();
+            let msg = if ids.is_empty() {
+                "ProviderModelNotFoundError".to_owned()
+            } else {
+                format!("ProviderModelNotFoundError: {ids}")
+            };
+            return ProviderError::new(ErrorKind::ModelUnavailable, msg);
+        }
         let msg = s_at(err, "/data/message")
             .or_else(|| s_at(err, "/message"))
-            .or(named.as_deref())
             .or_else(|| s_at(err, "/name"))
             .unwrap_or("OpenCode reported an error");
         if s_at(err, "/name") == Some("MessageAbortedError") {

@@ -1306,6 +1306,46 @@ fn r9_opencode_provider_model_not_found_is_a_model_error() {
     assert_eq!(e.kind, ErrorKind::ModelUnavailable, "{e:?}");
 }
 
+/// The missing-model error is one by its name, whatever ids it carries and whatever they say.
+#[test]
+fn r10_opencode_provider_model_not_found_is_a_model_error_by_its_name() {
+    let name = "ProviderModelNotFoundError";
+    for (data, message) in [
+        (json!({}), name.to_owned()),
+        (Value::Null, name.to_owned()),
+        (json!({"providerID": "openai"}), format!("{name}: openai")),
+        (json!({"modelID": "gpt-9"}), format!("{name}: gpt-9")),
+        (
+            json!({"providerID": 1, "modelID": ["gpt-9"]}),
+            name.to_owned(),
+        ),
+        (
+            json!({"providerID": "openai", "modelID": "gpt-9-quota"}),
+            format!("{name}: openai/gpt-9-quota"),
+        ),
+        (
+            json!({"providerID": "openai", "modelID": "gpt-9\nusage limit"}),
+            format!("{name}: openai/gpt-9usage limit"),
+        ),
+    ] {
+        let mut error = json!({"name": "ProviderModelNotFoundError"});
+        if !data.is_null() {
+            error["data"] = data.clone();
+        }
+        let connector = MockConnector::new(move |p| {
+            p.wait_eof();
+            p.emit(json!({"type": "error", "sessionID": "ses_1", "error": error.clone()}));
+        });
+        let (_t, ctx) = mk_ctx("opencode", json!({}), None);
+        let (_sink, exec) = collecting();
+        let e = harness(ExtraHarness::OpenCode, connector)
+            .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ModelUnavailable, "{data}: {e:?}");
+        assert_eq!(e.message, message, "{data}");
+    }
+}
+
 /// Each finished step reports the turn's running total, so a turn that fails after its steps
 /// still has their tokens to record.
 #[test]
