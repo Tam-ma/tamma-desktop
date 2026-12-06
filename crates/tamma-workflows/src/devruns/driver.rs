@@ -1550,8 +1550,6 @@ impl Workflows {
             .filter(|t| reads_checks && !stale_lint && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
             available.insert(InputKind::Checks);
-        }
-        if test_output.is_some() || lint_output.is_some() {
             set.add(
                 InputKind::Checks,
                 &format!("checks-{}-{}", row.run_id, row.step_seq),
@@ -2049,6 +2047,12 @@ impl Workflows {
                 );
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
+                if matches!(stage, coding::GREEN | coding::REFACTOR) {
+                    // The last lint run (verify's) was shown to this step, which changes the
+                    // code: it no longer describes it, so no later step is shown it. The next
+                    // verify runs lint again.
+                    facts.last_lint_output = None;
+                }
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
@@ -2096,7 +2100,9 @@ impl Workflows {
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {
+                            // No lint result for this code: an earlier run's no longer applies.
                             facts.lint_passed = None;
+                            facts.last_lint_output = None;
                         }
                         if let Some(lint) = lint_run.filter(ran) {
                             let ok = lint.passed();

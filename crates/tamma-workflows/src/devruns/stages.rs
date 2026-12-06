@@ -743,13 +743,12 @@ fn shown_command(argv: &[String]) -> String {
             format!("{}…", text.chars().take(max).collect::<String>())
         }
     };
+    // Redacted before clipping: a clipped token no longer matches the token patterns.
     let line = argv
         .iter()
         .map(|arg| {
-            clip(
-                arg.split_whitespace().collect::<Vec<_>>().join(" "),
-                MAX_ARG,
-            )
+            let arg = arg.split_whitespace().collect::<Vec<_>>().join(" ");
+            clip(tamma_core::redact::redact(&arg), MAX_ARG)
         })
         .filter(|arg| !arg.is_empty())
         .collect::<Vec<_>>()
@@ -1179,6 +1178,21 @@ mod tests {
         let shown = shown_command(&many);
         assert_eq!(shown.chars().count(), 160 + 3, "{shown}");
         assert!(shown.ends_with("…`"), "{shown}");
+    }
+
+    #[test]
+    fn a_pinned_command_never_shows_a_token() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Built here, never pasted: a GitHub-token-shaped value long enough to be clipped.
+        let token = format!("gh{}_{}", 'p', "a1".repeat(40));
+        let inline = format!("GH_TOKEN={token} npm test");
+        let shown = shown_command(&argv(&["sh", "-c", &inline]));
+        assert!(!shown.contains("a1a1"), "{shown}");
+        assert!(shown.contains(tamma_core::redact::REDACTED), "{shown}");
+        let shown = shown_command(&argv(&["npm", "test", "--", &token]));
+        assert_eq!(shown, format!("`npm test -- {}`", tamma_core::redact::REDACTED));
+        let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     #[test]
