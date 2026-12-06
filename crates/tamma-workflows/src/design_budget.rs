@@ -205,13 +205,15 @@ impl Budget {
     }
 }
 
-/// A stored budget amount is negative. Tamma never writes one, so the records were changed
-/// outside Tamma, and nothing that depends on them is trusted.
+/// A stored budget record Tamma could not have written: an amount that is negative or not a
+/// whole number, this month's spends adding past what can be summed, or who set the budget not
+/// being text. The records were changed outside Tamma, and nothing that depends on them is
+/// trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unreadable;
 
 /// What the person and the designer are told about [`Unreadable`] records.
-pub const UNREADABLE: &str = "Tamma could not read this project's Juice budget records: a stored amount is negative, which Tamma never writes.";
+pub const UNREADABLE: &str = "Tamma could not read this project's Juice budget records: they hold a value Tamma never writes.";
 
 /// A project's budget this month and the known per-design price, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,17 +223,24 @@ pub(crate) struct State {
 }
 
 /// Reads the project's budget this month and the price, or says the records are unreadable.
-/// Every amount is checked before any is read, so a read below cannot meet a negative one.
+/// Every value read below is checked first (its type, its sign, the month's sums), so no read
+/// below can fail on a stored value.
 pub(crate) fn state(
     conn: &Connection,
     project_id: &str,
     period: &str,
 ) -> Result<std::result::Result<State, Unreadable>> {
     let negative: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM design_budgets WHERE project_id = ?1 AND limit_micros < 0)
+        "SELECT EXISTS(SELECT 1 FROM design_budgets WHERE project_id = ?1
+                       AND (typeof(limit_micros) <> 'integer' OR limit_micros < 0
+                            OR typeof(set_by) <> 'text'))
              OR EXISTS(SELECT 1 FROM design_spend WHERE project_id = ?1 AND period = ?2
-                       AND (usd_micros < 0 OR designs < 0))
-             OR EXISTS(SELECT 1 FROM design_price WHERE per_design_micros < 0)",
+                       AND (typeof(usd_micros) <> 'integer' OR typeof(designs) <> 'integer'
+                            OR usd_micros < 0 OR designs < 0))
+             OR (SELECT COALESCE(TOTAL(usd_micros), 0) >= 9.0e18 OR COALESCE(TOTAL(designs), 0) >= 9.0e18
+                 FROM design_spend WHERE project_id = ?1 AND period = ?2)
+             OR EXISTS(SELECT 1 FROM design_price
+                       WHERE typeof(per_design_micros) <> 'integer' OR per_design_micros < 0)",
         params![project_id, period],
         |r| r.get(0),
     )?;
@@ -630,6 +639,8 @@ impl Workflows {
     pub fn design_budget_set(&self, raw: Value, principal: &str) -> Result<Value> {
         let project_id = project_param(&raw)?;
         let limit = usd_param(&raw)?;
+        // A create in progress is judged against one limit: a change waits until it is done.
+        let _spending = crate::service::lock(&self.design_spend);
         let (key, resets_at) = period(self.now_ms())?;
         let now = self.now();
         self.tx(|tx| {

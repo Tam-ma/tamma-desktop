@@ -40,6 +40,7 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `00:00:00Z` on the first.
 - **One at a time.** A create holds a lock across the account read, the budget check, the Juice
   call and its spend record, so two creates at once cannot both fit in the last of a budget.
+  Setting the budget takes the same lock, so a create in progress is judged against one limit.
 - **Design step.** When a design step's create is held for the person (`none`, `used_up`,
   or `unpriced`), the held create (its exact arguments) is kept in `design_held` and
   the step stops and asks. The escalation task's `subject.evidence` carries `question` and
@@ -54,12 +55,18 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
   card's project, whichever project is active.
-- **Unreadable records.** Tamma never stores a negative amount. A create first checks the
-  project's budget, this month's spends and the price, under the spend lock. If any is
-  negative, nothing is sent to Juice: the answer is `needs_you` (outcome `approval_needed`,
+- **Unreadable records.** Tamma never stores a negative amount, an amount that is not a whole
+  number, spends that add past what can be summed, or a budget whose `set_by` is not text. A
+  create the budget may answer first checks the project's budget row, this month's spends and
+  the stored price, under the spend lock and after the account read. If any of them holds such a
+  value, nothing is sent to Juice: the answer is `needs_you` (outcome `approval_needed`,
   `reason: "budget_unreadable"`), and a design step stops with a card that says the budget
-  records are unreadable. It has no Allow, because there is no create to allow. `get` and
-  `set` answer an error in the same words.
+  records are unreadable. It has no Allow, because there is no create to allow. `get` and `set`
+  answer an error in the same words.
+  - **The price is read last.** When the account names a price, reading the account first
+    replaces the stored price, so a bad stored price then stops nothing.
+  - **A person-confirmed create and Allow are not stopped.** They are the person's own approval
+    of that create; the budget is never asked and so is not read. The spend is still recorded.
 - **A spend is always recorded.** Once a create may have been charged (Allow included), its
   spend is recorded even when the earlier records are unreadable. It then has no price to
   estimate from, and its `DESIGN.BUDGET.SPENT` leaves out the month totals.
@@ -169,11 +176,12 @@ Juice may have charged for a create.
 - `crates/tamma-workflows/tests/design_budget.rs`: each rule above, spend sources, the price
   learned from a 402, the records, the period boundary, the design step's card evidence (no
   budget, used up, room left), the whole prompt and the count on the card, Allow running exactly the held create once, Allow running nothing
-  for a create the card did not name, a $0 price never learned, a negative stored amount (limit, spend or price) refused, unreadable records stopping a design step before Juice, a spend after Allow recorded even then, the $10,000 limit, and a reply
+  for a create the card did not name, a $0 price never learned, a value Tamma never writes (a negative or non-integer amount, spends that cannot be summed, a non-text `set_by`) refused in plain words, a person-confirmed create not stopped by it, unreadable records stopping a design step before Juice, a spend after Allow recorded even then, the $10,000 limit, and a reply
   running nothing.
 - `crates/tamma-workflows/tests/design_budget_review.rs`: two creates at once cannot both fit
   in the last of a budget (the lock), a create whose reply was an unreadable page counts as
-  spent, and one project's budget covers no other.
+  spent, one project's budget covers no other, and a budget change waits for the create in
+  progress.
 - `crates/tamma-connectors/src/juice/mcp.rs`
   `a_spending_call_that_got_an_unclear_reply_is_outcome_unknown`: which replies to a create
   count as made.

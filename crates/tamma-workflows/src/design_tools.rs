@@ -497,9 +497,18 @@ impl Workflows {
             (Some(juice), true) => self.read_account(juice)?,
             _ => crate::design_budget::Account::default(),
         };
-        // A create reads the budget before it is asked (under the spend lock); unreadable
-        // records stop it here, before anything is sent to Juice.
-        let state = if creates {
+        // A create the budget may answer reads the budget first (under the spend lock), and
+        // unreadable records stop it here, before anything is sent to Juice. A create the person
+        // confirmed is their own approval: the budget is never asked, so it is not read, and the
+        // spend is still recorded.
+        let confirmed = matches!(
+            caller,
+            ToolCaller::Person {
+                confirmed: true,
+                ..
+            }
+        );
+        let state = if creates && !confirmed {
             match self.design_budget_state(&project_id, self.now_ms())? {
                 Ok(state) => Some(state),
                 Err(crate::design_budget::Unreadable) => {

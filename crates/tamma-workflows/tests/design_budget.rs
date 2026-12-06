@@ -796,10 +796,32 @@ type Corrupt = (&'static str, fn(&Fx));
 
 #[test]
 fn a_negative_stored_amount_is_an_error_not_zero() {
-    let corrupt: [Corrupt; 3] = [
+    let corrupt: [Corrupt; 6] = [
+        ("limit text", |f| {
+            f.db()
+                .execute(
+                    "UPDATE design_budgets SET limit_micros = 'five dollars'",
+                    [],
+                )
+                .unwrap();
+        }),
+        ("price text", |f| {
+            f.db()
+                .execute(
+                    "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+                     VALUES (1, 'four cents', 'account', '2026-11-30T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        }),
         ("limit", |f| {
             f.db()
                 .execute("UPDATE design_budgets SET limit_micros = -1", [])
+                .unwrap();
+        }),
+        ("set_by", |f| {
+            f.db()
+                .execute("UPDATE design_budgets SET set_by = X'00'", [])
                 .unwrap();
         }),
         ("spend", corrupt_spend),
@@ -821,7 +843,8 @@ fn a_negative_stored_amount_is_an_error_not_zero() {
             f.wf.design_budget_get(json!({"project_id": PROJECT}))
                 .unwrap_err();
         assert!(get.to_string().contains("budget records"), "{which}: {get}");
-        if which != "limit" {
+        // Setting a budget rewrites the budget row, so only the other records stay bad.
+        if !matches!(which, "limit" | "limit text" | "set_by") {
             // Setting a new budget does not hide the bad record either.
             let set =
                 f.wf.design_budget_set(json!({"project_id": PROJECT, "usd": 6}), "local:person")
@@ -1161,4 +1184,139 @@ fn r4_allow_then_a_negative_stored_amount_still_tells_the_designer_what_was_made
             .any(|p| p.contains("Tamma made it once")),
         "the designer was never told: {run}"
     );
+}
+
+/// Stored amounts that are not negative but still cannot be read as this month's spend: two
+/// rows whose amounts add past what SQLite can sum, and an amount stored as text. Tamma never
+/// writes either, so the records were changed outside Tamma, the same as a negative amount.
+type Unreadable = (&'static str, fn(&Fx));
+
+fn unsummable_rows() -> [Unreadable; 2] {
+    [
+        ("sum overflows", |f| {
+            let conn = f.db();
+            for id in ["s-big-1", "s-big-2"] {
+                conn.execute(
+                    "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+                     VALUES (?1, ?2, '2026-11', 1, 9000000000000000000, 'measured', 'budget', 'd-big', 'ok', '2026-11-30T00:00:00Z')",
+                    rusqlite::params![id, PROJECT],
+                )
+                .unwrap();
+            }
+        }),
+        ("amount is text", |f| {
+            f.db()
+                .execute(
+                    "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+                     VALUES ('s-text', ?1, '2026-11', 1, 'about two dollars', 'measured', 'budget', 'd-text', 'ok', '2026-11-30T00:00:00Z')",
+                    [PROJECT],
+                )
+                .unwrap();
+        }),
+    ]
+}
+
+/// R5, the money rule: a create Juice may have charged for is always on record. Allow runs the
+/// held create; if this month's earlier rows cannot be read for a reason other than a negative
+/// amount, the spend row and `DESIGN.BUDGET.SPENT` must still be written, without month totals,
+/// the way an unreadable (negative) record is handled. Today the read failure aborts the record
+/// and the charged design vanishes.
+#[test]
+fn r5_allow_then_earlier_rows_that_cannot_be_summed_still_records_the_spend() {
+    let mut lost = Vec::new();
+    for (which, corrupt) in unsummable_rows() {
+        let (f, out, run) = design_step(None, 0);
+        held(&out);
+        let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+        let card = pending_task(&f.wf, &workflow_id);
+        corrupt(&f);
+        f.h.agent.push_body(K::UxSpec, design_brief());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            respond(&f.wf, &card, "accept", json!({}))
+        }));
+        assert_eq!(
+            f.fake.count("create_generation"),
+            1,
+            "{which}: Juice made the design"
+        );
+        let rows: i64 = f
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM design_spend WHERE project_id = ?1 AND spend_id NOT LIKE 's-%'",
+                [PROJECT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if rows != 1 || f.spent().len() != 1 {
+            lost.push(format!(
+                "{which}: {rows} spend rows and {} SPENT events for one charged create",
+                f.spent().len()
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "charged but unrecorded: {lost:?}");
+}
+
+/// R5: a create that meets such records is stopped before anything is sent, with the same
+/// `needs_you` / `budget_unreadable` answer a negative amount gets, not a raw error.
+#[test]
+fn r5_records_that_cannot_be_summed_stop_a_create_with_a_needs_you_answer() {
+    let mut wrong = Vec::new();
+    for (which, corrupt) in unsummable_rows() {
+        let (h, repo) = Harness::new().with_git();
+        ui_project(&repo);
+        let f = fx_on(h);
+        f.set_budget(json!(5));
+        corrupt(&f);
+        let (workflow_id, _approval) = run_at_design(&f, &repo);
+        let (caller, access) = designer(Some(&workflow_id));
+        let out = f.wf.design_tool_call(
+            &caller,
+            &access,
+            CREATE,
+            json!({"prompt": "A settings screen"}),
+        );
+        assert_eq!(f.fake.count("create_generation"), 0, "{which}");
+        match out {
+            Err(e) => wrong.push(format!("{which}: a raw error, not an answer: {e}")),
+            Ok(out) if out["reason"] != "budget_unreadable" => {
+                wrong.push(format!("{which}: {out}"));
+            }
+            Ok(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// R5: Settings reads the budget in plain words for such records, as it does for a negative
+/// amount, not an SQLite message.
+#[test]
+fn r5_settings_say_in_plain_words_when_records_cannot_be_summed() {
+    let mut wrong = Vec::new();
+    for (which, corrupt) in unsummable_rows() {
+        let f = fx();
+        f.set_budget(json!(5));
+        corrupt(&f);
+        match f.wf.design_budget_get(json!({"project_id": PROJECT})) {
+            Err(e) if e.to_string().contains("budget records") => {}
+            other => wrong.push(format!("{which}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// R5: the spec's rule for a person who confirms the call at Desktop is "Unchanged: the
+/// person's own approval. The spend still counts." The reason Allow on a card runs with
+/// unreadable budget records is the same: the person approved that create, and the budget is
+/// not asked. A confirmed create must therefore not be stopped by unreadable budget records
+/// (and its spend is recorded), or the spec row and the Allow path are both wrong.
+#[test]
+fn r5_a_person_confirmed_create_is_not_stopped_by_unreadable_budget_records() {
+    let f = fx();
+    f.set_budget(json!(5));
+    corrupt_spend(&f);
+    let out = f.confirmed(1);
+    assert_eq!(out["outcome"], "ok", "{out}");
+    assert_eq!(f.fake.count("create_generation"), 1);
+    assert_eq!(f.spent().len(), 1, "the spend still counts");
 }

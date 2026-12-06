@@ -198,3 +198,28 @@ fn a_budget_on_one_project_covers_no_other_project() {
     assert_eq!(f.fake.count("create_generation"), 1);
     assert_eq!(used(&f.wf, "blog"), 0.0);
 }
+
+#[test]
+fn a_budget_change_waits_for_the_create_in_progress() {
+    // The create is held at Juice (up to 1500 ms: no second create comes).
+    let f = fx(Mode::HoldFirst);
+    budget(&f.wf, "shop", 1.0);
+    let (created, changed) = std::thread::scope(|s| {
+        let create = s.spawn(|| {
+            let out = design(&f.wf, "shop");
+            (out, std::time::Instant::now())
+        });
+        // The create has reached Juice before the person changes the budget.
+        while f.net.flight.lock().unwrap().arrived == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        budget(&f.wf, "shop", 0.0);
+        let changed = std::time::Instant::now();
+        (create.join().unwrap(), changed)
+    });
+    assert_eq!(created.0["outcome"], "ok", "{}", created.0);
+    assert!(
+        changed >= created.1,
+        "the budget changed while the create it was judged against was still running"
+    );
+}
