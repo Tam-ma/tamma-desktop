@@ -466,7 +466,9 @@ impl CommandExecutor for StoreExecutor {
             CommandId::parse(&c.command_id).map_err(|_| invalid("commandId must be a UUIDv7"))?;
         let principal = PrincipalId::new(Principal::remote_name(&c.device_id))
             .map_err(|_| invalid("invalid remote principal"))?;
-        let result = self.dispatch(c, principal.as_str())?;
+        // A read leaves this computer only through its field allowlist.
+        let result =
+            super::remote_reads::remote_reply(&c.method, self.dispatch(c, principal.as_str())?);
         if !matches!(
             c.method.as_str(),
             "orc.prompt"
