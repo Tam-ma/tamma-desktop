@@ -2,6 +2,7 @@
 //! account and says why, avoids a nearly-used-up account for long work, re-checks stale or
 //! expired readings (and detects early and on-schedule resets), waits when the only account is
 //! out, and posts each "out" / "back" notice once.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -902,15 +903,17 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
     assert_eq!(api.counters().discoveries, calls_before_disable);
 
     let hub = Arc::downgrade(&rig.hub);
-    rig.factory.account("unranked").during_next_call(move || {
-        hub.upgrade()
-            .unwrap()
-            .set_chain(spec(json!({"chain": {
-                "id": "private-review", "scope": {"project": "other", "role": "reviewer"},
-                "entries": [{"instance_id": "unranked", "model": "m"}],
-            }})))
-            .unwrap();
-    });
+    rig.factory
+        .account("unranked")
+        .during_next_discovery(move || {
+            hub.upgrade()
+                .unwrap()
+                .set_chain(spec(json!({"chain": {
+                    "id": "private-review", "scope": {"project": "other", "role": "reviewer"},
+                    "entries": [{"instance_id": "unranked", "model": "m"}],
+                }})))
+                .unwrap();
+        });
     let changed_scope = rig
         .hub
         .models_view_for(Some("shop"), Some("unranked"), None, true);
@@ -932,7 +935,7 @@ fn disabling_an_account_during_discovery_preserves_its_catalog() {
     rig.clock.advance(MIN);
     account.set_models(Err(ProviderError::unsupported("catalog unavailable")));
     let hub = Arc::downgrade(&rig.hub);
-    account.during_next_call(move || {
+    account.during_next_discovery(move || {
         hub.upgrade()
             .unwrap()
             .update(spec(json!({"instance_id": "a", "enabled": false})))

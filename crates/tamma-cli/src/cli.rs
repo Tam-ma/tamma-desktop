@@ -62,6 +62,8 @@ pub enum Command {
     Quotas(QuotasArgs),
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
+    /// What Tamma keeps on this computer and how much room each part takes.
+    Storage(StorageArgs),
     /// Workflows and the durable thread tree.
     #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
@@ -551,6 +553,28 @@ pub struct CostArgs {
     /// Budget scope (e.g. `global`, `provider:<id>`, `workflow:<id>`).
     #[arg(long, value_name = "SCOPE")]
     pub scope: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub action: Option<StorageAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageAction {
+    /// Measure everything again, in the background.
+    Refresh,
+    /// Clear one expendable row (`tamma storage` lists them). Shows what goes first.
+    Clear {
+        /// The section, e.g. `logs`.
+        section: String,
+        /// The row, e.g. `old_logs` or `worktree:<id>`.
+        row: String,
+        /// Skip the confirmation (required when stdin is not a terminal or with --json).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]

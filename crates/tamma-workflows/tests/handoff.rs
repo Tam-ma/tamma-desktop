@@ -1,6 +1,7 @@
 //! Cross-project hand-off: a project's Tamma opens a thread in another project with
 //! `thread_launch`, the other project's Tamma owns the work and reports back with
 //! `thread_send`, and the issue that waited on it is blocked until the result is `done`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

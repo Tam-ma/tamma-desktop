@@ -1,4 +1,5 @@
 //! Folder identity is validated through the public hub, including settings edits.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

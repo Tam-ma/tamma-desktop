@@ -1,5 +1,6 @@
 //! The keychain scope follows `$TAMMA_HOME`, as the daemon's does. Its own test binary, since
 //! it sets a process-wide variable.
+#![allow(clippy::disallowed_types)]
 
 use tamma_jev_eval::key;
 

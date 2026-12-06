@@ -1,4 +1,5 @@
 //! Follow the local question ID to its answer and verify the exact document the receipt names.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
 use tamma_workflows::requirements::{policy, stages::*};

@@ -1,6 +1,7 @@
 //! A turn pinned from the message box (`TurnSpec::model`) runs on that account for that turn
 //! only, follows the configured order when the account cannot run, and names only a model the
 //! account discovered.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

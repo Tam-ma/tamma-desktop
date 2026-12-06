@@ -363,6 +363,9 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         "orc.chat" => Some("send chat messages as the person"),
         "workflow.start" => Some("start work directly"),
         "schedule.create" => Some("schedule work"),
+        // Clearing what Tamma keeps is the person's choice (Desktop) or the autonomy policy's
+        // (`tamma storage clear`), never an agent's.
+        "storage.clear" => Some("clear Tamma's storage"),
         _ => None,
     }
 }
@@ -399,6 +402,8 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
+            // Only the daemon records what a storage clear removed.
+            || ty.starts_with("STORAGE.")
     })
 }
 
@@ -828,7 +833,7 @@ fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn ps_parents(program: &std::ffi::OsStr) -> Result<HashMap<u32, u32>, SnapshotError> {
-    let out = std::process::Command::new(program)
+    let out = tamma_core::process::Cmd::new(program)
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")

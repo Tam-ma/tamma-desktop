@@ -1,5 +1,6 @@
 //! Agents never work in the person's own checkout: stages before implementation run in the
 //! run's managed worktree, and the orchestrator's chat turn runs in the project's orch worktree.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

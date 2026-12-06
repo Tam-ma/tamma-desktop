@@ -1,4 +1,5 @@
 //! Daemon-less CLI contracts: argument parsing, help/version, exit codes and `--json` errors.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

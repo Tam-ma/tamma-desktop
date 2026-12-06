@@ -1,4 +1,5 @@
 //! The ambiguity document and the requirements run both consume the P2 decision.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

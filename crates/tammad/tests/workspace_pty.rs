@@ -1,4 +1,5 @@
 //! D2-3 / D2-4 end-to-end tests through the daemon's JSON-RPC entry point.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -2,6 +2,7 @@
 //! full paid flow (device registration → start → all four ExactCall kinds →
 //! recursive sub-workflows with completion-proof fan-in → complete), disk forensics for the
 //! compiled brief, and structured error handling.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

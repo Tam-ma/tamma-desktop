@@ -2,7 +2,7 @@
 //! seat token and given the Fast-decisions key and consent without Tamma Desktop. Refused on
 //! the default home and on any unmarked folder; secrets never come from argv and never reach
 //! output, logs, events or any file but the seat session Desktop also keeps.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,6 +1,7 @@
 //! Comprehensive tests for worktree dependency detection, matching, CoW clone vs. link fallback,
 //! install level classification, project config escalation, trusted binary/env rules, mid-run
 //! lockfile changes, and privacy-safe event payloads.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use std::ffi::OsString;

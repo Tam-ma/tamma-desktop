@@ -1,6 +1,7 @@
 //! Wave 13D end-to-end daemon tests: streaming `provider.turn.*` RPCs (start → events →
 //! approval → steer → completed, cancel, fail-closed approval timeout), guided setup, official
 //! login tracking and explicit model refresh — all against deterministic scripted drivers.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

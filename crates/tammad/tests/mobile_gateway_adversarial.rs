@@ -3,6 +3,7 @@
 //! crafts raw Noise records, DPoP proofs and relay envelopes the reference client never produces,
 //! to break framing, pairing, the allowlist, replay, revocation and settings paths.
 //! Attack surface: `docs/investigations/mobile-gateway-tests.md`.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

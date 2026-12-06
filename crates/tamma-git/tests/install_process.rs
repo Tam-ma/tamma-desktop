@@ -1,4 +1,5 @@
 //! Run the dependency installer against a local stand-in without changing another test's PATH.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
