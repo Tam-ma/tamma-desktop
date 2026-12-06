@@ -173,18 +173,39 @@ pub(crate) fn run_bounded(
     })
 }
 
-/// Text saying the account cannot serve the requested model (lowercase input). Only a vendor's
-/// own sentence or error name counts, or a short phrase followed by the model it names
-/// (`model not found: qwen-x`, `unknown model 'x'`): a CLI's own "unknown model flag" or
+/// Text saying the account cannot serve the requested model (lowercase input). What counts: a
+/// vendor's own sentence or error name; a short message that is the whole line ("Model is
+/// unavailable."); or a short phrase followed by the model it names (`model not found: qwen-x`,
+/// `unknown model 'x'`, `unknown model gpt-4o`). A CLI's own "unknown model flag --foo" or
 /// "model not found in registry.json" after a tool ran is not the account refusing a model.
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
-    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    use std::sync::OnceLock;
+    static NAMED: OnceLock<regex::Regex> = OnceLock::new();
+    static BARE: OnceLock<regex::Regex> = OnceLock::new();
+    static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
     let named = NAMED.get_or_init(|| {
         regex::Regex::new(
             // The phrase, then the model: after a colon, or quoted.
             r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::\s*['"`]?|\s+['"`])[a-z0-9]"#,
         )
         .expect("constant regex compiles")
+    });
+    // `unknown model gpt-4o`: the phrase, then a word shaped like a model id (a digit, `-` or
+    // `/` in it), not a flag's or a file's name.
+    let bare = BARE.get_or_init(|| {
+        regex::Regex::new(r"(?:unknown|invalid) model ([a-z0-9][a-z0-9._:/\-]*)")
+            .expect("constant regex compiles")
+    });
+    let model_shaped = |id: &str| id.contains(|c: char| c.is_ascii_digit() || c == '-' || c == '/');
+    // The whole message, on a line of its own.
+    let whole_line = lc.lines().any(|line| {
+        matches!(
+            line.trim().trim_end_matches(['.', '!']),
+            "model is unavailable" | "model not found" | "model not available on your plan"
+        )
+    });
+    let anthropic = ANTHROPIC.get_or_init(|| {
+        regex::Regex::new(r#""message"\s*:\s*"model:"#).expect("constant regex compiles")
     });
     [
         // OpenCode.
@@ -199,10 +220,14 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     .iter()
     .any(|m| lc.contains(m))
         // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
-        || (lc.contains("not_found_error") && lc.contains(r#""message":"model:"#))
+        || (lc.contains("not_found_error") && anthropic.is_match(lc))
         // OpenAI's API: "The model `gpt-x` does not exist or you do not have access to it."
         || (lc.contains("the model ") && lc.contains("does not exist or you do not have access"))
         || named.is_match(lc)
+        || bare
+            .captures_iter(lc)
+            .any(|c| model_shaped(c[1].trim_end_matches(['.', ',', ';', ':'])))
+        || whole_line
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -932,6 +957,15 @@ mod tests {
             "error: unknown model 'gpt-x'",
             "ProviderModelNotFoundError: unknown model",
             "Upstream request failed: Model is unavailable.",
+            // Short messages that are the whole line.
+            "Model is unavailable",
+            "model not found",
+            "Error\nModel not available on your plan.",
+            // The phrase, then a word shaped like a model id.
+            "unknown model gpt-4o",
+            "invalid model anthropic/claude-x",
+            // Anthropic's error, written with spaces.
+            r#"{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
         ] {
             assert_eq!(
                 classify_text(text).kind,
@@ -944,6 +978,8 @@ mod tests {
             "error: unknown model flag --foo",
             "error: model not found in registry.json",
             "warning: model unavailable, using the default",
+            "unknown model flag",
+            "the model is unavailable in this sandbox until the tool restarts",
             r#"{"type":"not_found_error","message":"file: model.bin"}"#,
         ] {
             assert_eq!(classify_text(text).kind, ErrorKind::Unknown, "{text}");

@@ -44,7 +44,8 @@ const DATA_WORDS: &[&str] = &["data", "form"];
 fn url_userinfo() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@]+@").expect("constant regex compiles")
+        // Up to the authority's last `@`: a password may hold one.
+        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/]+@").expect("constant regex compiles")
     })
 }
 
@@ -72,15 +73,34 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
     tamma_core::redact::is_sensitive_key(name) || secret_long(name)
 }
 
-/// The delimiter of a heredoc a line opens (`<<EOF`, `<<-EOF`, `<< 'EOF'`), not a here-string.
-fn heredoc_delimiter(line: &str) -> Option<String> {
+/// A heredoc delimiter no line matches (a line holds no newline).
+const NO_LINE: &str = "\n";
+
+/// The heredoc a line opens (`<<EOF`, `<<-EOF`, `<< 'EOF'`), not a here-string: the line that
+/// ends it, and whether `<<-` opened it (its lines lose their leading tabs). A delimiter the
+/// shell's reading can't be told from (a backslash, a `$`, quotes inside it) is ended by no
+/// line: the rest is body (fail closed).
+fn heredoc(line: &str) -> Option<(String, bool)> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#)
-            .expect("constant regex compiles")
-    })
-    .captures(line)
-    .map(|c| c[1].to_owned())
+    let caps = RE
+        .get_or_init(|| {
+            Regex::new(r"(?:^|[^<])<<(-?)[ \t]*([^\s<>|;&()]+)").expect("constant regex compiles")
+        })
+        .captures(line)?;
+    let tabs = !caps[1].is_empty();
+    let raw = &caps[2];
+    let special = |t: &str| t.contains(['\'', '"', '\\', '$', '`']);
+    let quoted = raw.len() >= 2
+        && (raw.starts_with('\'') && raw.ends_with('\'')
+            || raw.starts_with('"') && raw.ends_with('"'));
+    let delim = if quoted && !special(&raw[1..raw.len() - 1]) {
+        raw[1..raw.len() - 1].to_owned()
+    } else if special(raw) {
+        NO_LINE.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    Some((delim, tabs))
 }
 
 /// Hides what a pipeline feeds an option that reads a credential from stdin
@@ -111,12 +131,23 @@ fn words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
+    // Inside `$'…'` a backslash escapes too, even a quote.
+    let mut ansi = false;
+    // The character before was an escaping backslash: this one is literal.
+    let mut escaped = false;
     for c in line.chars() {
+        if std::mem::take(&mut escaped) {
+            word.push(c);
+            continue;
+        }
         match quote {
             Some(q) => {
                 word.push(c);
-                if c == q {
+                if c == '\\' && (q == '"' || ansi) {
+                    escaped = true;
+                } else if c == q {
                     quote = None;
+                    ansi = false;
                 }
             }
             None if c == ' ' || c == '\t' => {
@@ -125,7 +156,10 @@ fn words(line: &str) -> Vec<String> {
                 }
             }
             None => {
-                if c == '\'' || c == '"' {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '\'' || c == '"' {
+                    ansi = c == '\'' && word.ends_with('$');
                     quote = Some(c);
                 }
                 word.push(c);
@@ -201,10 +235,14 @@ fn scrub_command_line(text: &str) -> String {
         hide_piped_secret(&mut words_out);
         lines.push(words_out.join(" "));
         // A heredoc's body is content the command was given: only its size is kept.
-        if let Some(delim) = heredoc_delimiter(line) {
+        if let Some((delim, tabs)) = heredoc(line) {
+            // Only a line that is exactly the delimiter ends it (`<<-`: after leading tabs).
             let body = all[at..]
                 .iter()
-                .position(|l| l.trim() == delim)
+                .position(|l| {
+                    let l = if tabs { l.trim_start_matches('\t') } else { l };
+                    l == delim
+                })
                 .unwrap_or(all.len() - at);
             lines.push(format!("<heredoc: {body} line(s) hidden>"));
             at += body;
@@ -316,21 +354,57 @@ mod tests {
                 format!("echo {fake} | sudo -S ls"),
                 "echo <hidden> | sudo -S ls",
             ),
+            // A URL whose password holds `@`: hidden up to the authority's last one.
+            (
+                format!("git clone https://u:pa@{fake}@example.com/r.git"),
+                "git clone https://<hidden>@example.com/r.git",
+            ),
+            // ANSI-C quoting: an escaped quote doesn't end the word.
+            (
+                format!("mysql -p $'{fake}\\' x' && ls src"),
+                "mysql -p <hidden> && ls src",
+            ),
+            // Inside double quotes, an escaped quote doesn't end the word.
+            (
+                format!("mysql -p \"{fake}\\\" y\" app"),
+                "mysql -p <hidden> app",
+            ),
+            // An escaped space doesn't end the word.
+            (format!("mysql -p {fake}\\ y app"), "mysql -p <hidden> app"),
+            // A heredoc ends only at a line that is exactly its delimiter.
+            (
+                format!("cat <<EOF\n  EOF\n{fake}\nEOF\nls src"),
+                "cat <<EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // `<<-` drops leading tabs only.
+            (
+                format!("cat <<-EOF\n  EOF\n{fake}\n\t\tEOF\nls src"),
+                "cat <<-EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // A delimiter the shell's reading can't be told from: the rest is body.
+            (
+                format!("cat <<\\EOF\n{fake}\nEOF\nls src"),
+                "cat <<\\EOF ⏎ <heredoc: 3 line(s) hidden>",
+            ),
         ];
+        // Every row is checked, and a failure names each wrong row by its place and what was
+        // wanted, never the input or the output: either may hold the dummy value.
+        let mut wrong = Vec::new();
         for (i, (command, want)) in cases.iter().enumerate() {
             let got = shown(command, 500);
-            assert!(
-                !got.contains(&fake),
-                "case {i}: the dummy value is still there"
-            );
-            assert!(got == *want, "case {i}: not shown as {want:?}");
+            if got.contains(&fake) {
+                wrong.push(format!("case {i}: the dummy value is still there"));
+            } else if got != *want {
+                wrong.push(format!("case {i}: not shown as {want:?}"));
+            }
             // A command a tool ran is kept default deny: no dummy value there either.
-            let command_line = crate::record_command::shown_command(command, 500);
-            assert!(
-                !command_line.contains(&fake),
-                "case {i}: the dummy value is in the command as recorded"
-            );
+            if crate::record_command::shown_command(command, 500).contains(&fake) {
+                wrong.push(format!(
+                    "case {i}: the dummy value is in the command as recorded"
+                ));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // A home folder becomes `~`.
         if let Some(home) = home {
             let got = shown(&format!("cat {home}/notes/plan.md"), 500);
