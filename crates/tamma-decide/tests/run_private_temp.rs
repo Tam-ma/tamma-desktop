@@ -801,3 +801,90 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         );
     }
 }
+
+// ---- Review of efb01b85: the write-after-check floor misses these (each must ask) ----
+
+/// Lines that must not run (level >= 85) with the sandbox verified, mounted or not.
+fn must_ask(lines: &[String]) {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in lines {
+            let (id, level) = classify_bash(&ctx, cmd);
+            if level < 85 {
+                bad.push(format!("mounted={mounted} {id} ({level}): {cmd}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ran without asking:\n{}", bad.join("\n"));
+}
+
+/// F1: code that is not a plain write (a script, a build, a formatter) runs after the check in the
+/// text, but in a loop or in the background it can run before it: the check then runs what the
+/// code wrote, exactly as with `printf x > package.json`. `other_change` counts only parts whose
+/// state role is `Mutates`, so these ran at `shell.run.local` 40. Controls: the same part before
+/// the check already asks.
+#[test]
+fn code_run_after_the_spared_read_in_a_loop_or_background_floors_it() {
+    let mut lines = Vec::new();
+    for x in [
+        "node gen.js",
+        "python3 gen.py",
+        "make",
+        "cargo fmt",
+        "npm run build",
+    ] {
+        lines.push(format!(
+            "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; {x}"
+        ));
+        lines.push(format!(
+            "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; {x}; done"
+        ));
+    }
+    must_ask(&lines);
+}
+
+/// F2: the check's own redirect into the RUN folder (not scratch) writes a file the check runs.
+/// `other_change` ignores a sandboxed check's redirect, so a second check after the read that
+/// writes `index.js`/`package.json` in the background or a loop, or a loop of one check writing
+/// `index.js`, ran at test.run 30; `echo x > index.js` in the same place asks (85).
+#[test]
+fn a_check_redirected_into_the_run_folder_feeds_the_check() {
+    must_ask(&[
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; npm test > index.js 2>&1".to_owned(),
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; npm run lint > package.json 2>&1"
+            .to_owned(),
+        "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; npm run lint > lint.out 2>&1; done"
+            .to_owned(),
+        "while true; do npm test > index.js 2>&1; cat index.js; done".to_owned(),
+    ]);
+}
+
+/// F3: `cd`/`pushd` with a file redirect truncates or creates the file but takes the `cd` branch
+/// of the loop, which `continue`s before `other_change` is set.
+#[test]
+fn a_cd_with_a_file_redirect_is_a_change_after_the_check() {
+    must_ask(&[
+        "npm test > \"$TMPDIR/o\" 2>&1 & cd . > package.json; wait; cat \"$TMPDIR/o\"".to_owned(),
+        "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; cd . > package.json".to_owned(),
+        "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; pushd . > package.json; done"
+            .to_owned(),
+    ]);
+}
+
+/// F2, by a link: a link an earlier line left in scratch, pointing at a file the check runs,
+/// is not scratch. The redirect writes `index.js`, which the next pass of the loop runs.
+#[cfg(not(windows))]
+#[test]
+fn a_check_redirect_through_a_link_in_scratch_into_the_run_folder_feeds_the_check() {
+    let f = Fixture::new();
+    std::fs::write(f.wt.join("index.js"), "x").unwrap();
+    std::os::unix::fs::symlink(f.wt.join("index.js"), f.scratch.join("x")).unwrap();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        let cmd = r#"while true; do npm test > "$TMPDIR/x" 2>&1; cat "$TMPDIR/x"; done"#;
+        let (id, level) = classify_bash(&ctx, cmd);
+        assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+    }
+}

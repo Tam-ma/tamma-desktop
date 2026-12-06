@@ -7343,6 +7343,7 @@ fn classify_bash_depth(
             }
             if cd_had_file_write {
                 prior_mutated_general = true;
+                other_change = true;
             }
             // H18 + Round 15: Never drop prior cwds across `||`/`;`, env-prefixed `cd`, or when the
             // target is not a verified existing readable directory inside `run_root`. On a pure
@@ -7471,7 +7472,7 @@ fn classify_bash_depth(
             let check_in_run = SANDBOX_CONFINES_CHECK_READS
                 && in_run
                 && seg_cls.action_id == "test.run"
-                && redirects_write_only_in_run(matrix, &current_ctx, seg_clean, resolver);
+                && redirects_write_only_in_scratch(matrix, &current_ctx, seg_clean, resolver);
             seg_in_run_only &=
                 (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
             seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
@@ -7500,10 +7501,11 @@ fn classify_bash_depth(
 
         prior_ran_code |= seg_runs_code;
         let role = classify_s1_segment_state_role(matrix, seg_clean);
-        // A change by anything but the sandboxed check's redirect.
+        // A change, or code run, by anything but the sandboxed check's redirect: in a loop or
+        // in the background it can come before the check, which then runs what it wrote.
         let spared_check =
             role == SegmentStateRole::Mutates && seg_in_run_only && !seg_in_run_only_unsandboxed;
-        other_change |= role != SegmentStateRole::None && !spared_check;
+        other_change |= !spared_check && (role != SegmentStateRole::None || seg_runs_code);
         prior_spared_check |= spared_check;
         match role {
             SegmentStateRole::None => {}
@@ -7873,13 +7875,15 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
 }
 
-/// Whether every file a segment's redirections name is a plain write in the run's own folder
-/// or scratch folder, and it reads none (`npm test > "$TMPDIR/out.txt" 2>&1`). Used only when
+/// Whether every file a segment's redirections name is a plain write in the run's scratch
+/// folder (with links followed), and it reads none
+/// (`npm test > "$TMPDIR/out.txt" 2>&1`). A write into the run's own folder is not: in a loop or
+/// in the background the check may then run what it wrote (`npm test > index.js`). Used only when
 /// the whole line runs in the verified OS sandbox: there secret paths are unreadable and writes
 /// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
 /// the confirmed check's redirect counts as a write in the run, like
 /// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
-fn redirects_write_only_in_run(
+fn redirects_write_only_in_scratch(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     seg_clean: &str,
@@ -7901,7 +7905,20 @@ fn redirects_write_only_in_run(
             .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
             .all(|t| {
                 let c = classify_edit(matrix, &own_scratch_only, t, resolver);
-                c.action_id == "fs.write" && c.scope == ActionScope::Run && !c.elevated
+                // With links followed: a link left in scratch by an earlier line may point at a
+                // file the check runs.
+                let in_scratch = ctx.scratch_root.as_deref().is_some_and(|sc| {
+                    let r = resolve_logical_path_for_ctx(t, ctx.cwd.as_deref(), ctx);
+                    let canon = (
+                        canonicalize_with_suffix(&r.path, ctx),
+                        canonicalize_with_suffix(sc, ctx),
+                    );
+                    matches!(canon, (Some(cr), Some(cs)) if plat_path::within(&cr, &cs))
+                });
+                c.action_id == "fs.write"
+                    && c.scope == ActionScope::Run
+                    && !c.elevated
+                    && in_scratch
             })
 }
 

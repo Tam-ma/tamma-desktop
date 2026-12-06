@@ -35,14 +35,17 @@ the verified sandbox.
 When all of these hold, the confirmed check also does not count as a change:
 - The part is the confirmed check (`test.run`, the project's test or lint command).
 - It does not run what the line writes. A check after a write in the run counts as running
-  code (above). Nothing else in the line changes files or git state, before or after the check:
-  in a loop, in the background (`&`) or across a pipe, a write after the check in the text can
-  run before it (`while …; do npm test > "$TMPDIR/o"; printf x > package.json; done`). With any
-  other change in the line, the read after the check keeps the floor, with reason
-  `map.s1_write_then_read`.
-- Every output redirect of that part writes inside the run: the run folder, or the private
-  scratch folder Tamma made for this run (the sandbox's `$TMPDIR`, or its literal path).
-  `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never means:
+  code (above). Nothing else in the line changes files or git state or runs code, before or
+  after the check: in a loop, in the background (`&`) or across a pipe, a part after the check
+  in the text can run before it (`while …; do npm test > "$TMPDIR/o"; printf x > package.json;
+  done`, `…; node gen.js`, `cd . > package.json`). With any of those in the line, the read
+  after the check keeps the floor, with reason `map.s1_write_then_read`.
+- Every output redirect of that part writes inside the private scratch folder Tamma made for
+  this run (the sandbox's `$TMPDIR`, or its literal path), with links followed. The run folder
+  itself is not enough: in a loop or in the background the check can run what it wrote
+  (`while true; do npm test > index.js; cat index.js; done`), and a link left in scratch can
+  point at such a file. `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never
+  means:
   - a shared temp folder (`/tmp`, `/var/tmp`, the person's own `TMPDIR`), even where the
     sandbox mounts the scratch folder on `/tmp`;
   - another run's scratch folder;
@@ -92,6 +95,7 @@ The OS denies every read, and the script's own read of a file in the run succeed
   mounted (`npm test > /tmp/x`);
 - the check after a write in the run (`sed -i …; npm test > "$TMPDIR/x"; grep …`): it runs what
   was just written;
-- any other change in the line, after the check too (`npm test > "$TMPDIR/o" & printf x >
-  package.json; wait; cat "$TMPDIR/o"`);
+- any other change or code run in the line, after the check too (`npm test > "$TMPDIR/o" &
+  printf x > package.json; wait; cat "$TMPDIR/o"`, `…; node gen.js`);
+- the check writing into the run folder rather than scratch (`npm test > index.js`);
 - a part with a file redirect of its own, after code ran.
