@@ -5,7 +5,10 @@
 //! path, a command line, a context-store reference or a credential in any other field of the
 //! row, projection or payload stays on this computer, whatever a later change adds to the
 //! local read model. Every kept string is also passed through [`tamma_core::redact::redact`],
-//! so a token pasted into a title or message reaches the device as `[REDACTED]`.
+//! so a token pasted into a title or message reaches the device as `[REDACTED]`. Free text
+//! that explains a failure or a decision (a thread's last error, a card's reason, a check's
+//! reason, a review issue) is [`Shape::Prose`]: before that redaction, [`LocalPaths`] makes each
+//! path in it relative to its project, so neither the home folder nor the user name leaves.
 //!
 //! [`REMOTE_READS`] names the shape of each remote read method, and `NOT_REMOTE_READS` (test only) names
 //! every other remote method and why it has none. A test checks the two lists against the
@@ -13,6 +16,7 @@
 //! ship without a decision here.
 
 use serde_json::{Map, Value};
+use tamma_core::homes::{Homes, Rules};
 
 /// How one value of a remote reply is copied.
 #[derive(Debug)]
@@ -20,6 +24,10 @@ pub(crate) enum Shape {
     /// A JSON scalar (null, boolean, number or string), with strings redacted. An object or
     /// a list in its place is left out.
     Scalar,
+    /// A string of free text explaining a failure or a decision: its paths are made
+    /// project-relative by [`LocalPaths::scrub`], then it is redacted like a [`Shape::Scalar`].
+    /// Anything but a string or null is left out.
+    Prose,
     /// A list whose every item is copied by the inner shape.
     List(&'static Shape),
     /// An object of which only the named fields are copied, each by its own shape.
@@ -31,14 +39,209 @@ pub(crate) enum Shape {
     Either(&'static Shape, &'static Shape),
 }
 
-use Shape::{Either, Fields, Keyed, List, Scalar};
+use Shape::{Either, Fields, Keyed, List, Prose, Scalar};
+
+/// What [`Shape::Prose`] replaces a path outside every project and every home folder with.
+pub(crate) const OUTSIDE_PROJECT: &str = "<outside project>";
+
+/// This computer's project folders and home folders, against which [`Shape::Prose`] text is
+/// rewritten: a path inside a project becomes relative to it, a path under a home folder
+/// becomes `~/…` without the user name, and any other absolute path (Unix, `C:\…` or a
+/// `\\server` share) becomes [`OUTSIDE_PROJECT`].
+#[derive(Debug, Clone)]
+pub(crate) struct LocalPaths {
+    /// Project folders, longest first, so a worktree inside a repository wins.
+    roots: Vec<String>,
+    homes: Homes,
+}
+
+impl LocalPaths {
+    pub(crate) fn new(roots: Vec<String>, homes: &[&str]) -> Self {
+        LocalPaths {
+            roots: Vec::new(),
+            homes: Homes::new(homes),
+        }
+        .with_roots(roots)
+    }
+
+    /// `roots` with this computer's own home folders.
+    pub(crate) fn local(roots: Vec<String>) -> Self {
+        let homes = tamma_core::homes::local_homes();
+        Self::new(roots, &homes.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn with_roots(mut self, roots: impl IntoIterator<Item = String>) -> Self {
+        for root in roots {
+            let root = root.trim().trim_end_matches(['/', '\\']).to_owned();
+            // A drive or filesystem root would make every path "inside the project".
+            if root.len() > 3 && !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
+        self.roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+        self
+    }
+
+    /// These paths plus every `repo_path` and `worktree_path` the local `reply` names (a
+    /// thread's own folders), read before the reply is projected.
+    fn with_reply_roots(&self, reply: &Value) -> Self {
+        fn collect(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(obj) => {
+                    for (k, v) in obj {
+                        match (k.as_str(), v) {
+                            ("repo_path" | "worktree_path", Value::String(s)) => {
+                                out.push(s.clone());
+                            }
+                            _ => collect(v, out),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        collect(reply, &mut found);
+        self.clone().with_roots(found)
+    }
+
+    /// `text` with each project path made relative, each home folder made `~` and each other
+    /// absolute path replaced by [`OUTSIDE_PROJECT`].
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for root in &self.roots {
+            out = relative_to(&out, root);
+        }
+        let out = self.homes.scrub(&out, Rules::Request).into_owned();
+        outside_paths(&out)
+    }
+}
+
+/// Whether `c` ends a path in prose.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace() || "\"'`<>|()[]{},;".contains(c)
+}
+
+/// Whether a path may start right after `prev` (the start of the text, a space, a quote or
+/// an opening bracket), so a URL's or a relative path's inner `/` is never taken for one.
+fn may_start_path(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| c.is_whitespace() || "\"'`<([{=,;".contains(c))
+}
+
+/// Whether `root` is a Windows path, compared without case and with either separator.
+fn is_windows_path(root: &str) -> bool {
+    let b = root.as_bytes();
+    (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || root.starts_with("\\\\")
+}
+
+/// The length in bytes of `root` at the start of `text`, compared with either separator and,
+/// for a Windows root, without case.
+fn root_prefix(text: &str, root: &str, windows: bool) -> Option<usize> {
+    let mut chars = text.char_indices();
+    for r in root.chars() {
+        let (_, t) = chars.next()?;
+        let same = match (r, t) {
+            ('/' | '\\', '/' | '\\') => true,
+            _ if windows => r.to_lowercase().eq(t.to_lowercase()),
+            _ => r == t,
+        };
+        if !same {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(text.len(), |(i, _)| i))
+}
+
+/// `text` with every whole occurrence of the project folder `root` made relative to it:
+/// `root/src/a.rs` becomes `src/a.rs` and `root` alone becomes `.`.
+fn relative_to(text: &str, root: &str) -> String {
+    let windows = is_windows_path(root);
+    let mut out = String::with_capacity(text.len());
+    let mut prev = None;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if may_start_path(prev) {
+            if let Some(n) = root_prefix(rest, root, windows) {
+                match rest[n..].chars().next() {
+                    Some('/' | '\\') => {
+                        i += n + 1;
+                        prev = Some('/');
+                        continue;
+                    }
+                    next if next.is_none_or(|c| ends_path(c) || c == '.' || c == ':') => {
+                        out.push('.');
+                        i += n;
+                        prev = Some('.');
+                        continue;
+                    }
+                    // A longer folder name that starts with the root's: not this project.
+                    _ => {}
+                }
+            }
+        }
+        let c = rest.chars().next().expect("i is below the text's length");
+        out.push(c);
+        prev = Some(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// The length in bytes of an absolute path at the start of `rest`, if one starts there: a Unix
+/// path (`/a`, never `//`), a drive path (`C:\` or `C:/`) or a share (`\\server`).
+fn absolute_path_len(rest: &str) -> Option<usize> {
+    let b = rest.as_bytes();
+    let starts = match b {
+        [b'/', c, ..] => *c != b'/' && !ends_path(char::from(*c)),
+        [d, b':', b'/' | b'\\', ..] => d.is_ascii_alphabetic(),
+        [b'\\', b'\\', c, ..] => *c != b'\\' && !ends_path(char::from(*c)),
+        _ => false,
+    };
+    if !starts {
+        return None;
+    }
+    let end = rest.find(ends_path).unwrap_or(rest.len());
+    // Sentence punctuation after a path is not part of it.
+    Some(rest[..end].trim_end_matches(['.', ':']).len())
+}
+
+/// `text` with every absolute path that starts where a path may start replaced by
+/// [`OUTSIDE_PROJECT`].
+fn outside_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev = None;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if may_start_path(prev) {
+            if let Some(n) = absolute_path_len(rest) {
+                out.push_str(OUTSIDE_PROJECT);
+                i += n;
+                prev = Some('>');
+                continue;
+            }
+        }
+        let c = rest.chars().next().expect("i is below the text's length");
+        out.push(c);
+        prev = Some(c);
+        i += c.len_utf8();
+    }
+    out
+}
 
 /// Copies `value` by `shape`, or `None` when its JSON kind does not match the shape. Fields
 /// absent from `value` stay absent, so a client sees no new nulls.
-pub(crate) fn project(value: &Value, shape: &Shape) -> Option<Value> {
+pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Option<Value> {
+    let project = |v: &Value, s: &Shape| project(v, s, paths);
     match (shape, value) {
         (Scalar, Value::String(s)) => Some(Value::String(tamma_core::redact::redact(s))),
         (Scalar, Value::Null | Value::Bool(_) | Value::Number(_)) => Some(value.clone()),
+        (Prose, Value::String(s)) => {
+            Some(Value::String(tamma_core::redact::redact(&paths.scrub(s))))
+        }
+        (Prose, Value::Null) => Some(Value::Null),
         (List(item), Value::Array(items)) => Some(Value::Array(
             items.iter().filter_map(|v| project(v, item)).collect(),
         )),
@@ -66,10 +269,12 @@ pub(crate) fn project(value: &Value, shape: &Shape) -> Option<Value> {
 }
 
 /// What a paired device receives for a `method` reply: the reply projected through the
-/// method's allowlist, or the reply as is for a method that is not a remote read.
-pub(crate) fn remote_reply(method: &str, reply: Value) -> Value {
+/// method's allowlist, with [`Shape::Prose`] paths made relative to `paths` and the folders
+/// the reply itself names, or the reply as is for a method that is not a remote read.
+pub(crate) fn remote_reply(method: &str, reply: Value, paths: &LocalPaths) -> Value {
     match REMOTE_READS.iter().find(|(m, _)| *m == method) {
-        Some((_, shape)) => project(&reply, shape).unwrap_or_else(|| Value::Object(Map::new())),
+        Some((_, shape)) => project(&reply, shape, &paths.with_reply_roots(&reply))
+            .unwrap_or_else(|| Value::Object(Map::new())),
         None => reply,
     }
 }
@@ -172,7 +377,7 @@ const THREAD_READ: Shape = Fields(&[
             ("thread_id", Scalar),
             ("work_state", Scalar),
             ("autonomy_level", Scalar),
-            ("last_error", Scalar),
+            ("last_error", Prose),
             ("updated_at", Scalar),
         ]),
     ),
@@ -239,7 +444,7 @@ const INBOX_LIST: Shape = Fields(&[
             ("title", Scalar),
             ("summary", Scalar),
             ("action_key", Scalar),
-            ("reason", Scalar),
+            ("reason", Prose),
             ("severity", Scalar),
             ("revision", Scalar),
             ("state", Scalar),
@@ -288,7 +493,7 @@ const REVIEW: Shape = Fields(&[
         List(&Fields(&[
             ("id", Scalar),
             ("severity", Scalar),
-            ("description", Scalar),
+            ("description", Prose),
         ])),
     ),
 ]);
@@ -298,7 +503,7 @@ const REVIEW: Shape = Fields(&[
 const CHECKS: Shape = List(&Fields(&[
     ("id", Scalar),
     ("ok", Scalar),
-    ("reason", Scalar),
+    ("reason", Prose),
 ]));
 
 /// `workflow.read`: the run's status, generation (sent back with a stop) and stages, its
@@ -428,13 +633,41 @@ mod tests {
     }
 
     const HOST: &str = "build-7.corp.internal";
-    const PATH: &str = "/Users/someone/Code/secret-repo/src/main.rs";
+    /// The user name, and the home folder and project built from it at run time, so the source
+    /// holds no personal path.
+    const USER: &str = "someone";
+
+    fn home() -> String {
+        ["", "Users", USER].join("/")
+    }
+
+    fn repo() -> String {
+        format!("{}/Code/secret-repo", home())
+    }
+
+    fn path() -> String {
+        format!("{}/src/main.rs", repo())
+    }
+
+    /// A run's worktree, outside the repository as Tamma keeps them.
+    fn worktree() -> String {
+        format!("{}/.tamma/worktrees/w-1", home())
+    }
+
+    /// The paths a test daemon knows: no registered project, and the test home folder.
+    fn paths() -> LocalPaths {
+        LocalPaths::new(Vec::new(), &[&home()])
+    }
+
+    fn reply(method: &str, local: Value) -> Value {
+        remote_reply(method, local, &paths())
+    }
     const COMMAND: &str = "cargo run --release -- --db /var/lib/app.db";
     const CTX: &str = "ctx:v1:blob-7f3a9c";
 
     /// What an agent did on this computer, as an ACT.* payload records it.
     fn act() -> Value {
-        json!({"host": HOST, "path": PATH, "command": COMMAND, "context": CTX, "auth": token()})
+        json!({"host": HOST, "path": path(), "command": COMMAND, "context": CTX, "auth": token()})
     }
 
     /// Adds local-only fields to every object in `v`, at every depth: a remote reply that
@@ -446,7 +679,7 @@ mod tests {
                 obj.insert("act".into(), act());
                 obj.insert("context_ref".into(), json!(CTX));
                 obj.insert("credential".into(), json!(token()));
-                obj.insert("cwd".into(), json!(PATH));
+                obj.insert("cwd".into(), json!(path()));
                 obj.insert("command_line".into(), json!(COMMAND));
                 obj.insert("host".into(), json!(HOST));
             }
@@ -473,8 +706,8 @@ mod tests {
                 json!({"threads": [{
                     "thread_id": "t-1", "parent_thread_id": null, "root_thread_id": "t-1",
                     "project_id": "p-1", "title": format!("Fix login {tok}"),
-                    "task": "Fix the login page", "repo_path": PATH, "worktree_path": PATH,
-                    "options": {"env": {"TOKEN": tok}, "cwd": PATH}, "branch": "fix/login",
+                    "task": "Fix the login page", "repo_path": repo(), "worktree_path": worktree(),
+                    "options": {"env": {"TOKEN": tok}, "cwd": path()}, "branch": "fix/login",
                     "work_state": "working", "status": "running", "last_error": COMMAND,
                     "panel_id": CTX, "waiting_on": [act()],
                 }]}),
@@ -482,9 +715,11 @@ mod tests {
             (
                 "thread.read",
                 json!({
-                    "thread": {"thread_id": "t-1", "work_state": "failed", "repo_path": PATH,
-                               "worktree_path": PATH, "options": act(), "task": COMMAND,
-                               "last_error": format!("auth failed {tok}"),
+                    "thread": {"thread_id": "t-1", "work_state": "failed", "repo_path": repo(),
+                               "worktree_path": worktree(), "options": act(), "task": COMMAND,
+                               "last_error": format!(
+                                   "auth failed {tok} in {}/src/lib.rs, log at {}/tmp/x.log, see /etc/hosts",
+                                   repo(), home()),
                                "autonomy_level": 40},
                     "children": [{"thread_id": "t-2", "role_id": "coder", "work_state": "idle"}],
                     "messages": [{"message_id": "m-1", "state": "delivered", "text": "Hello",
@@ -508,8 +743,9 @@ mod tests {
                     "project_id": "p-1", "bookmark_id": CTX, "issue_id": "i-1",
                     "title": format!("Approve {tok}"), "summary": "Push the branch",
                     "revision": 2, "state": "pending", "age_ms": 5,
+                    "reason": format!("Push {} to {}", repo(), "C:\\Temp\\out"),
                     "subject": {"kind": "diff", "revision": "abc", "candidates": [COMMAND],
-                                "lint_candidates": [COMMAND], "open": [PATH], "repo": PATH},
+                                "lint_candidates": [COMMAND], "open": [path()], "repo": path()},
                     "response": act(), "options": [{"id": "x", "label": COMMAND}],
                 }]}),
             ),
@@ -530,13 +766,16 @@ mod tests {
                     "stages": [{"stage_id": "implement", "state": "running",
                                 "role": "coder", "failure": act(), "document_id": CTX}],
                     "outputs": {"implement": {"checkpoint_id": "cp-1", "head": "abc",
-                                              "worktree_path": PATH,
+                                              "worktree_path": worktree(),
                                               "pending_review": {"verdict": "request_changes",
-                                                  "issues": [], "evidence": {"run_commands": [COMMAND],
-                                                  "excerpts": [{"file": PATH}]}}},
-                                "done_evidence": {"commands": [COMMAND], "cwd": PATH},
+                                                  "issues": [{"id": "i-1", "severity": "blocking",
+                                                      "description": format!("Fix {}", path())}], "evidence": {"run_commands": [COMMAND],
+                                                  "excerpts": [{"file": path()}]}}},
+                                "done_evidence": {"commands": [COMMAND], "cwd": path()},
                                 "note": format!("token {tok}")},
-                    "completion_check": {"checks": [{"open": [PATH]}]},
+                    "completion_check": {"verdict": "not_finished", "checks": [{
+                        "id": "tests", "ok": false, "open": [path()],
+                        "reason": format!("{} failed under {}", path(), home())}]},
                     "review_history": [act()], "pending_tasks": [act()],
                 }),
             ),
@@ -544,7 +783,7 @@ mod tests {
                 "diff.read",
                 json!({
                     "checkpoint_id": "cp-1", "layout": "unified",
-                    "attribution": {"by": HOST}, "segments": [{"repo": PATH}],
+                    "attribution": {"by": HOST}, "segments": [{"repo": path()}],
                     "files": [{"path": "src/lib.rs", "old_oid": CTX, "new_mode": "100644",
                                "hunks": [{"old_start": 1, "old_lines": 1, "new_start": 1,
                                           "new_lines": 2, "section": "fn main",
@@ -577,7 +816,16 @@ mod tests {
 
     fn assert_nothing_local(method: &str, out: &Value) {
         let text = out.to_string();
-        for leaked in [HOST, PATH, COMMAND, CTX, &token(), "/var/lib/app.db"] {
+        for leaked in [
+            HOST,
+            &path(),
+            &home(),
+            USER,
+            COMMAND,
+            CTX,
+            &token(),
+            "/var/lib/app.db",
+        ] {
             assert!(!text.contains(leaked), "{method} leaked {leaked:?}: {text}");
         }
     }
@@ -585,13 +833,13 @@ mod tests {
     /// The local reply of `method`, as is and poisoned at every depth, leaves out every
     /// local-only value on its way to a remote.
     fn assert_leak_free(method: &str) {
-        let (_, mut reply) = local_replies()
+        let (_, mut local) = local_replies()
             .into_iter()
             .find(|(m, _)| *m == method)
             .expect("a leak fixture for each remote read");
-        assert_nothing_local(method, &remote_reply(method, reply.clone()));
-        poison(&mut reply);
-        assert_nothing_local(method, &remote_reply(method, reply));
+        assert_nothing_local(method, &reply(method, local.clone()));
+        poison(&mut local);
+        assert_nothing_local(method, &reply(method, local));
     }
 
     macro_rules! leak_tests {
@@ -647,7 +895,7 @@ mod tests {
     #[test]
     fn what_the_shipped_remote_screens_read_survives() {
         let replies: std::collections::HashMap<_, _> = local_replies().into_iter().collect();
-        let out = |m: &str| remote_reply(m, replies[m].clone());
+        let out = |m: &str| reply(m, replies[m].clone());
 
         let threads = out("thread.list");
         let row = &threads["threads"][0];
@@ -662,7 +910,8 @@ mod tests {
         assert_eq!(
             read["thread"],
             json!({"thread_id": "t-1", "work_state": "failed",
-                   "last_error": "auth failed [REDACTED]", "autonomy_level": 40})
+                   "last_error": "auth failed [REDACTED] in src/lib.rs, log at ~/tmp/x.log, see <outside project>",
+                   "autonomy_level": 40})
         );
         assert_eq!(
             read["messages"],
@@ -685,12 +934,23 @@ mod tests {
             json!({"kind": "diff", "revision": "abc"})
         );
         assert_eq!(inbox["tasks"][0]["revision"], 2);
+        // Outside every known project: under the home folder, then outside it.
+        assert_eq!(
+            inbox["tasks"][0]["reason"],
+            "Push ~/Code/secret-repo to <outside project>"
+        );
 
         let run = out("workflow.read");
         assert_eq!(
             run["outputs"],
             json!({"implement": {"checkpoint_id": "cp-1", "head": "abc",
-                   "pending_review": {"verdict": "request_changes", "issues": []}}})
+                   "pending_review": {"verdict": "request_changes", "issues": [
+                       {"id": "i-1", "severity": "blocking", "description": "Fix ~/Code/secret-repo/src/main.rs"}]}}})
+        );
+        assert_eq!(
+            run["completion_check"],
+            json!({"verdict": "not_finished", "checks": [
+                {"id": "tests", "ok": false, "reason": "~/Code/secret-repo/src/main.rs failed under ~"}]})
         );
         assert_eq!(
             run["stages"],
@@ -733,12 +993,80 @@ mod tests {
 
     #[test]
     fn a_reply_that_is_not_an_object_reaches_a_remote_as_an_empty_one() {
-        assert_eq!(remote_reply("thread.list", json!([PATH])), json!({}));
+        assert_eq!(reply("thread.list", json!([path()])), json!({}));
     }
 
     #[test]
     fn a_method_that_is_not_a_read_passes_through_unchanged() {
-        let reply = json!({"work_state": "working", "mode": "steer"});
-        assert_eq!(remote_reply("orc.steer", reply.clone()), reply);
+        let local = json!({"work_state": "working", "mode": "steer"});
+        assert_eq!(reply("orc.steer", local.clone()), local);
+    }
+
+    #[test]
+    fn a_path_inside_a_project_becomes_relative_to_it() {
+        let paths = LocalPaths::new(vec![repo(), format!("{}/", home())], &[&home()]);
+        assert_eq!(
+            paths.scrub(&format!("cannot open {} (in {}).", path(), repo())),
+            "cannot open src/main.rs (in .)."
+        );
+        // A worktree inside the repository is the longer, closer root.
+        let worktree = format!("{}/.tamma/wt-1", repo());
+        let paths = LocalPaths::new(vec![repo(), worktree.clone()], &[&home()]);
+        assert_eq!(paths.scrub(&format!("{worktree}/a.rs")), "a.rs");
+        // A folder whose name only starts with the project's is another folder.
+        assert_eq!(
+            paths.scrub(&format!("{}2/a.rs", repo())),
+            "~/Code/secret-repo2/a.rs"
+        );
+        // A home folder or a drive given as a project would make everything relative.
+        assert_eq!(
+            LocalPaths::new(vec!["/".into(), "C:\\".into()], &[]).roots,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_path_outside_every_project_loses_the_home_folder_and_user_name() {
+        let paths = LocalPaths::new(vec![repo()], &[&home()]);
+        let out = paths.scrub(&format!(
+            "read {}/.ssh/config, wrote '/var/tmp/x.log', see https://example.com/a/b and src/lib.rs",
+            home()
+        ));
+        assert_eq!(
+            out,
+            "read ~/.ssh/config, wrote '<outside project>', see https://example.com/a/b and src/lib.rs"
+        );
+        // Another user's home is a home too.
+        let other = ["", "home", "alice", "notes.md"].join("/");
+        assert_eq!(paths.scrub(&other), "~/notes.md");
+        assert!(!paths.scrub(&home()).contains(USER));
+    }
+
+    #[test]
+    fn windows_paths_follow_the_same_rule() {
+        let home = ["C:", "Users", USER].join("\\");
+        let project = format!("{home}\\Code\\shop");
+        let paths = LocalPaths::new(vec![project], &[&home]);
+        let text = format!(
+            "at c:/users/{USER}/code/shop/src/a.rs: and {home}\\AppData\\x.log, D:\\tmp\\y and \\\\server\\share\\f"
+        );
+        let out = paths.scrub(&text);
+        assert!(!out.contains(USER), "{out}");
+        assert!(out.starts_with("at src/a.rs: and ~"), "{out}");
+        assert!(
+            out.ends_with("x.log, <outside project> and <outside project>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn prose_that_is_neither_text_nor_null_is_left_out() {
+        let out = reply(
+            "thread.read",
+            json!({"thread": {"thread_id": "t-1", "last_error": {"path": path()}}}),
+        );
+        assert_eq!(out, json!({"thread": {"thread_id": "t-1"}}));
+        let out = reply("thread.read", json!({"thread": {"last_error": null}}));
+        assert_eq!(out, json!({"thread": {"last_error": null}}));
     }
 }

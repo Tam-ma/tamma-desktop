@@ -196,6 +196,22 @@ pub(crate) struct StoreExecutor(
 );
 
 impl StoreExecutor {
+    /// Every registered project's folder, against which a remote reply's free text is made
+    /// project-relative. None while the daemon runs without its threads service.
+    fn project_folders(&self) -> Vec<String> {
+        let threads = self
+            .1
+            .get()
+            .and_then(|s| s.upgrade())
+            .and_then(|s| s.threads.clone());
+        threads
+            .and_then(|t| t.project_folders().ok())
+            .into_iter()
+            .flatten()
+            .map(|(_, _, path)| path)
+            .collect()
+    }
+
     fn dispatch(&self, c: &RemoteCommand, principal: &str) -> tamma_saqr::Result<Value> {
         let state = self
             .1
@@ -467,8 +483,9 @@ impl CommandExecutor for StoreExecutor {
         let principal = PrincipalId::new(Principal::remote_name(&c.device_id))
             .map_err(|_| invalid("invalid remote principal"))?;
         // A read leaves this computer only through its field allowlist.
-        let result =
-            super::remote_reads::remote_reply(&c.method, self.dispatch(c, principal.as_str())?);
+        let reply = self.dispatch(c, principal.as_str())?;
+        let paths = super::remote_reads::LocalPaths::local(self.project_folders());
+        let result = super::remote_reads::remote_reply(&c.method, reply, &paths);
         if !matches!(
             c.method.as_str(),
             "orc.prompt"
