@@ -1553,6 +1553,16 @@ fn a_command_that_shows_differently_than_it_runs_is_never_on_a_start_card() {
         r["reason"].as_str().unwrap().contains("doesn't show"),
         "{r}"
     );
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": ["npm", "run", "te\u{200B}st"]}),
+    );
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(
+        r["reason"].as_str().unwrap().contains("doesn't show"),
+        "{r}"
+    );
     let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
     let e = approve_as(
         &wf,
@@ -1563,6 +1573,69 @@ fn a_command_that_shows_differently_than_it_runs_is_never_on_a_start_card() {
     .unwrap_err();
     assert!(e.message.contains("doesn't show"), "{e:?}");
     assert!(project.stored().is_empty());
+}
+
+/// A start proposal stored by an earlier version (before commands that don't show were
+/// refused) waits across an upgrade: approving it is refused, for either command, and
+/// confirms nothing.
+#[test]
+fn a_stored_proposal_with_a_hidden_character_is_refused_at_approval() {
+    for (path, hidden) in [
+        (
+            "$.test_command",
+            json!(["sh", "-c", "npm run test\u{202E}hs|x lruc"]),
+        ),
+        (
+            "$.input.lint_command",
+            json!(["npm", "run", "li\u{200B}nt"]),
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let project = Project::new();
+        let (wf, chat) = open_with_folder(&h, &project, &repo);
+        let r = propose(
+            &chat,
+            &wf,
+            json!({"test_command": GRIDCALC_TEST, "lint_command": GRIDCALC_LINT}),
+        );
+        let conn =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE orc_messages SET body = json_set(body, ?1, json(?2)) WHERE kind = 'start.proposal'",
+                [path, hidden.to_string().as_str()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        let e = approve_as(&wf, &r, json!({}), PERSON).unwrap_err();
+        assert!(e.message.contains("doesn't show"), "{path}: {e:?}");
+        assert!(project.stored().is_empty(), "{path}");
+        assert!(project.stored_lint().is_empty(), "{path}");
+        let key = json!({"project_id": "shop", "proposal_id": r["proposal_id"]});
+        assert_eq!(wf.orc_start_proposal(key).unwrap()["state"], "recorded");
+    }
+}
+
+/// The person edits a command on the start card and the start then fails: the card waits
+/// again showing the command as they edited it (the one now confirmed), never the original.
+#[test]
+fn a_start_card_shows_the_edited_command_after_its_start_fails() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    std::fs::rename(repo.join(".git"), repo.join(".git-away")).unwrap();
+    approve_as(&wf, &r, json!({"test_command": "npm test"}), PERSON).unwrap_err();
+    let key = json!({"project_id": "shop", "proposal_id": r["proposal_id"]});
+    let shown = wf.orc_start_proposal(key).unwrap();
+    assert_eq!(shown["state"], "recorded");
+    assert_eq!(shown["test_command"], json!(["npm", "test"]));
+    assert_eq!(project.stored(), [Some(argv(&["npm", "test"]))]);
+    // Approved again as shown, the run starts with the edited command.
+    std::fs::rename(repo.join(".git-away"), repo.join(".git")).unwrap();
+    let id = approve(&wf, &r, json!({}));
+    assert!(confirmed_commands(&h, &id).contains(&json!(["npm", "test"])));
 }
 
 #[test]

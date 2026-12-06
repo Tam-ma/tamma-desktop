@@ -1,7 +1,8 @@
+import { commandText } from "../lawh/test-command";
 import { expect, it } from "vitest";
 import {
   codingStatusLines, codingWaitText, formatStartProposalDetails, limitsWaitNow, limitsWaitText,
-  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands, commandText,
+  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands,
 } from "./projection";
 
 it("presents the executable arguments in a start proposal without losing argument boundaries", () => {
@@ -66,6 +67,5 @@ it("writes a command so the daemon reads back exactly its arguments", () => {
   expect(commandText(["sh", "-c", "a b", "x\\y", "l1\nl2", "it's", "$HOME"])).toBe(
     "sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'",
   );
-  expect(commandText([])).toBeNull();
-  expect(commandText(["npm", 7])).toBeNull();
+  expect(startProposalCommands({ test_command: [], lint_command: ["npm", 7] })).toEqual({ test: null, lint: null });
 });

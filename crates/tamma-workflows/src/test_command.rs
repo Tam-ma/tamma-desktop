@@ -457,9 +457,14 @@ fn shown_and_typed<'a>(
     raw: &'a Value,
     key: &str,
 ) -> Result<Option<(Vec<String>, Option<&'a str>)>> {
-    let shown = slot
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-        .filter(|argv| !argv.is_empty());
+    let shown = slot.and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+    // Checked again here, not only when Tamma proposed it: a proposal stored by an earlier
+    // version waits across an upgrade, and approving it lets the command run unasked.
+    if shown.iter().flatten().any(|arg| !shows_as_it_runs(arg)) {
+        return Err(WorkflowError::invalid(
+            "This start's command has a character that doesn't show (a control, invisible or text-direction character), so it can't be approved. Ask Tamma to propose it again.",
+        ));
+    }
     let typed = match raw.get(key) {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.trim()),
@@ -1078,6 +1083,26 @@ mod tests {
             assert!(e.message.contains("doesn't show"), "{text:?}: {e:?}");
         }
         assert!(shows_as_it_runs("line one\n\tline two"));
+    }
+
+    #[test]
+    fn only_characters_that_show_are_in_a_command() {
+        for (arg, shows) in [
+            ("npm run test", true),
+            ("line one\n\tline two", true),
+            ("اختبار", true),
+            ("ok\u{202E}hs", false),
+            ("te\u{200B}st", false),
+            ("bell\u{0007}", false),
+            ("cr\rhidden", false),
+            ("nel\u{0085}hidden", false),
+            ("ls\u{2028}hidden", false),
+            ("nb\u{00A0}sp", false),
+            ("bom\u{FEFF}", false),
+            ("iso\u{2066}late", false),
+        ] {
+            assert_eq!(shows_as_it_runs(arg), shows, "{arg:?}");
+        }
     }
 
     #[test]

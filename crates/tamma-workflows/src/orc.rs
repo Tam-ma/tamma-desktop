@@ -2249,14 +2249,13 @@ impl Workflows {
         })?;
         // Recorded before the start, so the run's checks stage never races it. A start that then
         // fails leaves them confirmed: the person's answer about the commands stands, and the card
-        // waits again only for the start itself.
+        // waits again only for the start itself, showing the commands as confirmed (edits too).
         let confirmed = checks.as_ref().map_or(Ok(()), |checks| {
-            let repo = match args["repo_path"].as_str() {
-                Some(path) => Some(std::path::PathBuf::from(path)),
-                None => self.known_project_folder(project)?,
-            };
-            self.confirm_start_checks(project, id, repo.as_deref(), checks, principal)
+            let repo = args["repo_path"].as_str().map(Path::new);
+            self.confirm_start_checks(project, id, repo, checks, principal)
         });
+        // What the card shows if the start fails: the commands as the person approved them.
+        let shown = serde_json::to_string(&args)?;
         let result = match confirmed.and_then(|()| self.start_with_approved_lint(args, principal)) {
             Ok(res) => res,
             Err(e) => {
@@ -2264,7 +2263,8 @@ impl Workflows {
                     let _ = self.tx(|tx| {
                         tx.execute(
                             "UPDATE orc_messages
-                             SET state = CASE
+                             SET body = ?3,
+                                 state = CASE
                                  WHEN EXISTS (
                                      SELECT 1 FROM orc_messages newer
                                      WHERE newer.project_id = orc_messages.project_id
@@ -2277,7 +2277,7 @@ impl Workflows {
                                AND project_id = ?2
                                AND kind = 'start.proposal'
                                AND state = 'approving'",
-                            [id, project],
+                            [id, project, shown.as_str()],
                         )?;
                         Ok(())
                     });

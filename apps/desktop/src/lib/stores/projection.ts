@@ -6,6 +6,7 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
@@ -314,23 +315,17 @@ export function formatStartProposalDetails(raw: unknown): string[] {
   return [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
 }
 
-/**
- * A command's arguments as the person would type them in a terminal, quoted so the daemon's
- * parser (POSIX shell words, nothing expanded) reads back exactly these arguments: a plain word
- * as it is, anything else in single quotes (a quote inside as `'\''`), an empty one as `''`.
- */
-export function commandText(v: unknown): string | null {
+/** A command's arguments as typed text (see `commandText`), or null when it isn't one. */
+function argvText(v: unknown): string | null {
   if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string")) return null;
-  return (v as string[])
-    .map((arg) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`))
-    .join(" ");
+  return commandText(v as string[]);
 }
 
 /** The test and lint commands a start proposal shows, as the person would type them. */
 export function startProposalCommands(raw: unknown): { test: string | null; lint: string | null } {
   if (typeof raw !== "object" || raw === null) return { test: null, lint: null };
   const p = raw as Payload;
-  return { test: commandText(p["test_command"]), lint: commandText(p["lint_command"]) };
+  return { test: argvText(p["test_command"]), lint: argvText(p["lint_command"]) };
 }
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
