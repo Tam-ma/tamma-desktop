@@ -162,7 +162,9 @@ const UNREAD_OPTION: &str = "<other>";
 
 /// An action on something outside the project (`fs.read.outside`, `fs.write.outside`, …).
 fn names_outside(action_id: &str) -> bool {
-    action_id.split('.').any(|w| w == "outside" || w.starts_with("outside_"))
+    action_id
+        .split('.')
+        .any(|w| w == "outside" || w.starts_with("outside_"))
 }
 
 /// Actions whose target (host, URL, page) is in the request's values, not its shape.
@@ -204,7 +206,10 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         return Err(NotRememberable::Raised);
     }
     if cwd == CwdClass::Outside
-        || req.action.all_entries().any(|e| names_outside(&e.action_id))
+        || req
+            .action
+            .all_entries()
+            .any(|e| names_outside(&e.action_id))
         || req.action.parts.iter().any(|p| names_outside(&p.action_id))
     {
         return Err(NotRememberable::OutsideProject);

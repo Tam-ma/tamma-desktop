@@ -36,8 +36,8 @@ use tamma_decide::approval_memory::{
 };
 use tamma_decide::decision::{
     ActionShape, ActionTrait, AuditEvent, ChoiceId, DeciderKind, DecisionKind, DecisionModule,
-    DecisionOutcome, DecisionReason, DecisionRequest,
-    ReasonCode, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    DecisionOutcome, DecisionReason, DecisionRequest, ReasonCode, ALWAYS_HUMAN,
+    DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -2787,7 +2787,15 @@ mod tests {
                 ..Default::default()
             };
             let (_turn, exec) = registry
-                .register(engine.clone(), &spec, None, true, Duration::from_secs(2), None, None)
+                .register(
+                    engine.clone(),
+                    &spec,
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                    None,
+                    None,
+                )
                 .unwrap();
             let read = ApprovalRequest {
                 request_id: "req-under".into(),

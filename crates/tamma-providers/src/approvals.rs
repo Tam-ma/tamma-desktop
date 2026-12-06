@@ -1133,9 +1133,8 @@ impl ReadPolicy {
         )
     }
 
-    /// The shape key and shape guard of a request this policy classifies here, whatever the
-    /// dial (tests of the key; [`Self::memory_key`] also needs the rules to have escalated it
-    /// for being above the dial).
+    /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
+    /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
     #[cfg(test)]
     pub(crate) fn memory_key_of(
         &self,
@@ -1146,8 +1145,15 @@ impl ReadPolicy {
         tamma_decide::approval_memory::NotRememberable,
     > {
         let canonical = crate::tool_actions::canonical(req);
-        let decision_req = self.classify_decision("", "", root, &canonical);
-        tamma_decide::approval_memory::shape_key(&decision_req, self.cwd_class(root, req))
+        let asking = Self {
+            dial: 0,
+            ..self.clone()
+        };
+        asking.memory_key(
+            root,
+            req,
+            &asking.classify_decision("", "", root, &canonical),
+        )
     }
 
     /// Where a request runs: the run's folder (the default), its scratch folder, or outside.

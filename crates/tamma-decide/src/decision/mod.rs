@@ -1534,9 +1534,7 @@ mod delay_tests {
         let audit = || AuditEvent::read_only_summary("p", "r", "fs.read", "Read", 1, 75, 3);
         assert!(audit().to_payload().get("delayMs").is_none());
 
-        let fast = audit()
-            .with_delay_ms(AUTO_APPROVAL_BUDGET_MS)
-            .to_payload();
+        let fast = audit().with_delay_ms(AUTO_APPROVAL_BUDGET_MS).to_payload();
         assert_eq!(fast["delayMs"], 100);
         assert!(fast.get("delayReason").is_none());
 

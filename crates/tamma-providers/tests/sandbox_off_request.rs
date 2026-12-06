@@ -116,8 +116,9 @@ fn a_remembered_decision_for_the_ordinary_command_never_covers_it() {
     let plain = bash(json!({"command": "npm run lint"}));
     let off = bash(json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}));
 
-    // The ordinary command can be remembered for the project...
-    assert!(key(&p, &plain).is_ok());
+    // The ordinary command, when it asks (above the dial), can be remembered for the
+    // project...
+    assert!(key(&policy(0, true), &plain).is_ok());
     // ...but the sandbox-off request never can, so nothing remembered answers it.
     assert!(key(&p, &off).is_err());
     // Not even at the top of the dial.

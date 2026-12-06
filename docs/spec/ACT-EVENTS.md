@@ -514,6 +514,19 @@ are governance events, written to the workflow outbox:
 | `APPROVAL.MEMORY.REMEMBERED` | `project_id`, `entry_id` (`am-<n>`), `decision` (`allow`, `deny`), `source` (`person`, `orchestrator`), `action_id` |
 | `APPROVAL.MEMORY.REMOVED` | `project_id`, `entry_id`, `reason`: `removed` (the person removed it in Settings) or `replaced` (a newer decision for the same shape) |
 
+**Order and delay.** The gate classifies the action first. It answers at once, with no model call, whatever the rules settle: a known action within the dial, or a refusal. A request that would ask is answered from memory next, still with no model call. Only a request that is still an ask goes to the fast-decisions model, which can only tighten it.
+
+Memory answers only an ask the rules escalated for being above the dial (or a read-only step's out-of-scope command). It never answers:
+
+- a guard that needs the person;
+- level 101;
+- an unknown, opaque or `ACTION.MISSING` action;
+- a request outside the project;
+- a request that reaches a host;
+- an option the shape can't read.
+
+Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+
 The shape and the request id stay in the table. They never go into the events. A tool call that
 a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code
 `remembered_decision` and `remembered: {entryId, decision, source}`. The answer that created an

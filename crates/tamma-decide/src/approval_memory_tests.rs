@@ -302,10 +302,18 @@ fn nothing_outside_the_project_is_remembered() {
     );
     for action in ["fs.read.outside", "fs.write.outside", "fs.delete.outside"] {
         let req = request(ActionEntry::known(action, "outside", 90), Vec::new());
-        assert_eq!(refused_because(&req), NotRememberable::OutsideProject, "{action}");
+        assert_eq!(
+            refused_because(&req),
+            NotRememberable::OutsideProject,
+            "{action}"
+        );
         let mut part = shell();
         part.action.parts[1].action_id = action.into();
-        assert_eq!(refused_because(&part), NotRememberable::OutsideProject, "{action}");
+        assert_eq!(
+            refused_because(&part),
+            NotRememberable::OutsideProject,
+            "{action}"
+        );
     }
 }
 
@@ -318,11 +326,20 @@ fn a_key_never_widens_across_options_it_cannot_read() {
     let rm = |options: &[&str]| {
         request(
             ActionEntry::known("fs.delete", "Delete files", 50),
-            vec![part("rm", None, options, &["option", "positional"], "fs.delete")],
+            vec![part(
+                "rm",
+                None,
+                options,
+                &["option", "positional"],
+                "fs.delete",
+            )],
         )
     };
     // As the command map reads `rm -rv x` and `rm -rf x`.
-    assert_eq!(refused_because(&rm(&["<other>"])), NotRememberable::UnreadOption);
+    assert_eq!(
+        refused_because(&rm(&["<other>"])),
+        NotRememberable::UnreadOption
+    );
     // Options it reads one by one each make their own key.
     let r = ok(&rm(&["-r"]));
     let rf = ok(&rm(&["-f", "-r"]));
@@ -338,18 +355,34 @@ fn a_key_never_widens_across_options_it_cannot_read() {
 #[test]
 fn memory_answers_only_an_ask_above_the_dial() {
     let req = shell();
-    assert_eq!(escalation_is_rememberable(ReasonCode::ExceedsDial, &req), Ok(()));
+    assert_eq!(
+        escalation_is_rememberable(ReasonCode::ExceedsDial, &req),
+        Ok(())
+    );
     for (reason, why) in [
-        (ReasonCode::PolicyHumanRequired, NotRememberable::GuardNeedsPerson),
-        (ReasonCode::OutsideProject, NotRememberable::GuardNeedsPerson),
+        (
+            ReasonCode::PolicyHumanRequired,
+            NotRememberable::GuardNeedsPerson,
+        ),
+        (
+            ReasonCode::OutsideProject,
+            NotRememberable::GuardNeedsPerson,
+        ),
         (ReasonCode::OutOfScope, NotRememberable::GuardNeedsPerson),
         (ReasonCode::WithinDial, NotRememberable::GuardNeedsPerson),
-        (ReasonCode::DeciderEscalated, NotRememberable::GuardNeedsPerson),
+        (
+            ReasonCode::DeciderEscalated,
+            NotRememberable::GuardNeedsPerson,
+        ),
         (ReasonCode::AlwaysHuman, NotRememberable::AlwaysAsk),
         (ReasonCode::UnknownAction, NotRememberable::UnknownAction),
         (ReasonCode::ActionMissing, NotRememberable::ActionMissing),
     ] {
-        assert_eq!(escalation_is_rememberable(reason, &req), Err(why), "{reason:?}");
+        assert_eq!(
+            escalation_is_rememberable(reason, &req),
+            Err(why),
+            "{reason:?}"
+        );
     }
     let mut read_only = shell();
     read_only.action.primary = read_only

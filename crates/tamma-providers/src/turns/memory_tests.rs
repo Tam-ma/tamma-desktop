@@ -644,7 +644,11 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
         );
         assert!(started.elapsed() < QUICK, "{:?}", started.elapsed());
     }
-    assert_eq!(model.calls(), 1, "a remembered answer never calls the model");
+    assert_eq!(
+        model.calls(),
+        1,
+        "a remembered answer never calls the model"
+    );
     assert_eq!(t.cards.lock().unwrap().len(), 1);
     let remembered: Vec<_> = audits(&t)
         .into_iter()
@@ -652,7 +656,9 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
         .collect();
     assert_eq!(remembered.len(), 20);
     for a in &remembered {
-        let ms = a["delayMs"].as_u64().expect("an automated answer records its delay");
+        let ms = a["delayMs"]
+            .as_u64()
+            .expect("an automated answer records its delay");
         assert!(ms < 5000, "{a}");
         assert_eq!(a.get("delayReason").is_some(), ms > 100, "{a}");
     }
@@ -688,7 +694,11 @@ fn nothing_the_rules_or_memory_settle_waits_on_a_busy_model_or_an_open_ask() {
                 ApprovalDecision::AllowOnce,
                 "{command}"
             );
-            assert!(started.elapsed() < QUICK, "{command}: {:?}", started.elapsed());
+            assert!(
+                started.elapsed() < QUICK,
+                "{command}: {:?}",
+                started.elapsed()
+            );
         }
     };
     std::thread::scope(|s| {
@@ -717,7 +727,10 @@ fn nothing_the_rules_or_memory_settle_waits_on_a_busy_model_or_an_open_ask() {
         .filter(|a| a["reasonCode"] == "human_resolved")
         .collect();
     assert_eq!(automated.len() - person.len(), 4, "{automated:#?}");
-    for a in automated.iter().filter(|a| a["reasonCode"] != "human_resolved") {
+    for a in automated
+        .iter()
+        .filter(|a| a["reasonCode"] != "human_resolved")
+    {
         assert!(a["delayMs"].is_u64(), "{a}");
     }
     assert!(person.iter().all(|a| a.get("delayMs").is_none()));
@@ -822,6 +835,3 @@ fn remembering_one_rm_never_answers_another() {
     ask(&t, &bash("rf2", "rm -rf x"));
     assert_eq!(t.cards.lock().unwrap().len(), 5);
 }
-
-
-
