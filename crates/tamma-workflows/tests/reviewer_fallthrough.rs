@@ -68,6 +68,7 @@ fn plan_review() -> AgentRequest {
         cwd: None,
         review_authors: vec!["claude-msd".into()],
         review_author_models: vec!["claude-opus-5-5".into()],
+        review_author_reported_models: Vec::new(),
         sub_thread_id: "wf-1:plan:review:1".into(),
         op_id: "wf-1:plan:g1:review:r1".into(),
         workflow_id: "wf-1".into(),

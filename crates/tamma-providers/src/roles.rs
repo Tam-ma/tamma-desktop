@@ -546,7 +546,8 @@ fn same_model(a: &str, b: &str) -> bool {
     a.is_empty() || b.is_empty() || a == b || a.contains(&b) || b.contains(&a)
 }
 
-/// An author of the work under review: the account and the model it actually used.
+/// An author of the work under review: the account and the model compared (one kind for all
+/// authors and the reviewer; see [`check_independence`]).
 #[derive(Debug, Clone)]
 pub struct Author<'a> {
     pub account: &'a ProviderInstance,
@@ -563,8 +564,10 @@ pub struct Authors<'a> {
 }
 
 impl<'a> Authors<'a> {
-    /// Authors from parallel lists of account ids and models (a missing model is the
-    /// account's default).
+    /// Authors from parallel lists of account ids and models. A missing or empty model is not
+    /// known and is never filled with the account's default: it matches every model, so the
+    /// author caps a same-provider reviewer at a fresh session. (A resolved model already
+    /// names the default when that is what Tamma asked for.)
     pub fn resolve(registry: &'a Registry, accounts: &[String], models: &[String]) -> Self {
         let mut out = Authors::default();
         for (i, id) in accounts.iter().enumerate() {
@@ -574,9 +577,7 @@ impl<'a> Authors<'a> {
             };
             let model = models
                 .get(i)
-                .filter(|m| !m.trim().is_empty())
-                .cloned()
-                .or_else(|| account.default_model.clone())
+                .map(|m| m.trim().to_owned())
                 .unwrap_or_default();
             out.known.push(Author { account, model });
         }
@@ -687,6 +688,80 @@ pub fn fallback_order(
 ) -> Vec<ChainEntry> {
     order_by_standing(registry, &mut entries, named, |_| ());
     entries
+}
+
+/// Which kind of model ([`crate::model_kinds`]) a review's independence was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceBasis {
+    /// The reviewer and every author reported the model that ran.
+    Reported,
+    /// Nobody reported a model: the models Tamma asked the tools for.
+    Resolved,
+    /// Some sides reported and some did not: each side's reported model where known, its
+    /// resolved model otherwise.
+    Mixed,
+}
+
+/// A finished review's independence and what it was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndependenceCheck {
+    pub independence: ReviewerIndependence,
+    pub basis: IndependenceBasis,
+    /// The reported models show less independence than the resolved ones alone claimed: the
+    /// reviewer ran on an author's model after all. A failure to surface, never hidden behind
+    /// the resolved value.
+    pub failed: bool,
+}
+
+/// A model entry, when it names one.
+fn known(m: Option<&String>) -> Option<&str> {
+    m.map(|m| m.trim()).filter(|m| !m.is_empty())
+}
+
+/// How independent a finished review was. Each side is judged on its reported model where it
+/// has one and its resolved model otherwise, so a report from either side counts as evidence.
+/// `author_*` are parallel to `author_accounts`; an empty entry is not known.
+pub fn check_independence(
+    registry: &Registry,
+    account: &ProviderInstance,
+    resolved: &str,
+    reported: Option<&str>,
+    author_accounts: &[String],
+    author_resolved: &[String],
+    author_reported: &[String],
+) -> IndependenceCheck {
+    let reported = reported.map(str::trim).filter(|m| !m.is_empty());
+    let authors_reported: Vec<bool> = (0..author_accounts.len())
+        .map(|i| known(author_reported.get(i)).is_some())
+        .collect();
+    let author_models: Vec<String> = (0..author_accounts.len())
+        .map(|i| {
+            known(author_reported.get(i))
+                .or(known(author_resolved.get(i)))
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let on = |model: &str, models: &[String]| {
+        classify(
+            account,
+            model,
+            &Authors::resolve(registry, author_accounts, models),
+        )
+    };
+    let on_resolved = on(resolved, author_resolved);
+    let independence = on(reported.unwrap_or(resolved), &author_models);
+    let basis = match (reported.is_some(), authors_reported.iter().all(|r| *r)) {
+        (true, true) => IndependenceBasis::Reported,
+        (false, _) if !authors_reported.contains(&true) => IndependenceBasis::Resolved,
+        _ => IndependenceBasis::Mixed,
+    };
+    IndependenceCheck {
+        independence,
+        basis,
+        failed: independence > on_resolved,
+    }
 }
 
 /// The reviewer order for a ranking: the fallback order ([`order_by_standing`]), and within each
