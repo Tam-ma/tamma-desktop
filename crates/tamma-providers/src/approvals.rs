@@ -4928,6 +4928,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `git_read` itself needs both flags wherever git would start a diff program: it is the
+    /// check that admits a diff of the run's commits, so it does not lean on an earlier one.
+    #[test]
+    fn git_read_needs_the_flags_only_where_a_diff_program_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let base = git_commit_clean(&root);
+        let revisions = vec![base.clone()];
+        let roots: Vec<PathBuf> = Vec::new();
+        // A new check each time: `Readable` reads git's config once per folder.
+        let read =
+            |args: &[&str]| Readable::new(&roots, &revisions).git_read("diff", args, &root, &root);
+        let flags = ["--no-ext-diff", "--no-textconv"];
+        assert!(read(&[base.as_str()]));
+        assert!(read(&[flags[0], flags[1], base.as_str()]));
+        let status = std::process::Command::new("git")
+            .args(["config", "diff.external", "false"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!read(&[base.as_str()]));
+        assert!(!read(&[flags[0], base.as_str()]));
+        assert!(!read(&[flags[1], base.as_str()]));
+        assert!(read(&[flags[0], flags[1], base.as_str()]));
+    }
+
     /// Repo-hygiene PR 5: a shell commit is its own operation, in every form git reaches it.
     #[test]
     fn shell_commits_and_pushes_are_their_own_operations() {

@@ -448,6 +448,34 @@ fn a_diff_program_set_up_in_the_same_line_asks() {
     }
 }
 
+/// When git cannot read the repository's config, it cannot say which programs it would start:
+/// every diff, log and show asks, with or without the flags.
+#[test]
+fn an_unreadable_git_config_makes_every_git_read_ask() {
+    let run = Run::new("corrupt");
+    let policy = run.policy(CHECKS);
+    let lines = [
+        "git diff",
+        "git diff --stat",
+        "git diff {FIRST} {SHA}",
+        "git diff --no-ext-diff --no-textconv {FIRST} {SHA}",
+        "git log --oneline {FIRST}..{SHA}",
+        "git log --no-ext-diff --no-textconv --oneline {FIRST}..{SHA}",
+        "git show HEAD",
+        "git show --no-ext-diff --no-textconv {SHA}",
+    ];
+    // Each runs while the config reads.
+    for line in &lines[..2] {
+        assert!(!run.decide(&policy, &bash(&run.fill(line))).1, "{line}");
+    }
+    std::fs::write(run.project.join(".git/config"), "[core\n\tbroken").unwrap();
+    for line in lines {
+        let line = run.fill(line);
+        let (action, asks) = run.decide(&policy, &bash(&line));
+        assert!(asks, "{line}: {action}");
+    }
+}
+
 /// A check command nobody confirmed still asks.
 #[test]
 fn an_unconfirmed_lint_command_asks() {

@@ -5499,10 +5499,11 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// The command as the part-by-part pass reads it, for a check that reads plain commands only:
 /// its parts joined back with their operators (`for` loops run once per listed word, `( … )`
 /// and `{ …; }` brackets removed, data heredoc bodies dropped, known substitutions replaced).
-/// `None` when the text cannot be split into parts. With the brackets gone a `cd` inside a
-/// subshell reads as if it moved the commands after it; the part-by-part pass places each part
-/// in its real folder, and a path into Tamma's data is refused from the original text, so that
-/// reading never lets a command through.
+/// `None` when the text is over the size limit or cannot be split into parts. With the brackets
+/// gone a `cd` inside a subshell reads as if it moved the commands after it. That is safe for
+/// the floor's reading (`shell_reach`): it keeps every folder a command may be in, and a `cd`
+/// adds a folder without dropping the one before, so a later path is still checked from the
+/// folder the shell really runs it in.
 pub fn shell_flat_text(command: &str) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
@@ -18682,6 +18683,19 @@ fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_flat_text_refuses_text_over_the_size_limit() {
+        // A data heredoc's body is dropped from the flat text, so only the size check keeps
+        // an oversized script out.
+        let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
+        let small = script(16);
+        assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
+        assert!(super::shell_flat_text(&small).is_some());
+        let big = script(super::MAX_BASH_SCRIPT_BYTES);
+        assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
+        assert_eq!(super::shell_flat_text(&big), None);
+    }
+
     use super::*;
     use crate::matrix::shipped_matrix;
 
