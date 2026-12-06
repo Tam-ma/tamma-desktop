@@ -432,8 +432,30 @@ pub struct PreparedTurnSandbox {
     pub receipt: Confined,
 }
 
+/// The first word of a value's debug form: an enum's variant name without its fields.
+fn variant_name(debug: &str) -> String {
+    debug
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn sandbox_profile(prepared: &PreparedTurnSandbox) -> serde_json::Value {
+    let policy = &prepared.policy;
+    serde_json::json!({
+        "backend": variant_name(&format!("{:?}", prepared.receipt.backend())),
+        "purpose": variant_name(&format!("{:?}", policy.purpose())),
+        "network": variant_name(&format!("{:?}", policy.network())),
+        "writes": ["run folder", "scratch folder"],
+        "extraReadRoots": policy.read_roots().len() + prepared.read_only.len(),
+        "writableFiles": policy.write_files().len(),
+    })
+}
+
 #[derive(Debug, Default)]
 struct ControllerInner {
+    profile: Option<serde_json::Value>,
     attempt_gen: u64,
     prepared: Option<PreparedTurnSandbox>,
     receipt: Option<Confined>,
@@ -488,7 +510,17 @@ impl TurnSandboxController {
         if self.latched_failed.load(Ordering::SeqCst) {
             return;
         }
-        self.lock().prepared = Some(prepared);
+        let profile = sandbox_profile(&prepared);
+        let mut inner = self.lock();
+        inner.profile = Some(profile);
+        inner.prepared = Some(prepared);
+    }
+
+    /// What the turn's sandbox allows, for its act event: backend, purpose, network rule and
+    /// counts of extra read roots and writable files. The run folder and scratch folder are
+    /// named by role only; no path, environment value or secret.
+    pub fn profile(&self) -> Option<serde_json::Value> {
+        self.lock().profile.clone()
     }
 
     /// Takes the prepared turn sandbox for this dispatch, if any.
