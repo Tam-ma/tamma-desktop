@@ -1554,33 +1554,14 @@ fn write_or_fail_shape(path: &str, line: &str) -> Option<&'static str> {
     use std::sync::OnceLock;
     static SHAPES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     let shapes = SHAPES.get_or_init(|| {
-        [
-            ("a write call", r"\.(?:write\w*|save\w*|persist\w*|append\w*|mkdir\w*|unlink\w*|rmSync|rmdir\w*|rename\w*|copyFile\w*|setItem|removeItem|setex|sadd|hset\w*|lpush|rpush|zadd|put|post|patch|execute\w*|commit|rollback)\("),
-            ("a database call", r"\b(?:db|database|conn|connection|client|pool|stmt|statement|tx|txn|cursor|knex)\.(?:run|exec|query|insert\w*|update\w*|delete\w*|create\w*|upsert\w*)\("),
-            ("a database call", r"\.collection\([^)]*\)\.(?:add|set|update|delete)\("),
-            ("a file write", r"\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bopen\([^)]*['\x22][wax]b?\+?['\x22]"),
-            ("a file write", r"(?:^|\W)(?:writeFile|appendFile|createWriteStream|copyFile|unlink|rmdir|mkdir)\w*\(|\bshutil\.(?:copy\w*|move|rmtree)\(|\b(?:json|pickle|marshal)\.dump\(|\bos\.(?:remove|replace|makedirs)\("),
-            ("a database call", r"\.(?:insertOne|insertMany|updateOne|updateMany|replaceOne|deleteOne|deleteMany|bulkWrite|findOneAndUpdate|findOneAndReplace|findOneAndDelete|createMany|upsert|bulkCreate|findOrCreate)\("),
-            ("fs::", r"\bfs::"),
-            ("panic!", r"\bpanic!"),
-            ("bail!", r"\bbail!"),
-            ("throw", r"\bthrow\s"),
-            ("raise", r"\braise\s"),
-            ("catch", r"\bcatch\s*[({]|\.catch\("),
-            ("try", r"\btry\s*[{:]"),
-            ("except", r"^\s*except\b"),
-            ("rescue", r"^\s*rescue\b"),
-            ("assert", r"^\s*assert\b"),
-            ("Err(", r"\bErr\("),
-            ("an error value", r"\bnew \w*Error\(|\bPromise\.reject\(|\bfmt\.Errorf\(|\berrors\.New\("),
-            ("a Go error path", r"\berr\s*!=\s*nil|\breturn\b.*,\s*err\s*$"),
-            ("unwrap", r"\.unwrap\(\)|\.expect\("),
-            ("exit", r"\b(?:process\.exit|os\.Exit|sys\.exit)\(|process::exit\("),
-            ("SQL write", r"\b(?:UPDATE|INSERT|DELETE)\b"),
-        ]
-        .into_iter()
-        .map(|(name, re)| (name, Regex::new(re).expect("valid literal patterns")))
-        .collect()
+        include_str!("write_shapes.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| {
+                let (name, re) = l.split_once('\t').expect("a `label<TAB>pattern` line");
+                (name, Regex::new(re).expect("valid literal patterns"))
+            })
+            .collect()
     });
     static RUST_TRY: OnceLock<Regex> = OnceLock::new();
     let rust_try = RUST_TRY
