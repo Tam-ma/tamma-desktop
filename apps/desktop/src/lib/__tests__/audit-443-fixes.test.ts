@@ -38,7 +38,8 @@ it("preserves the confirmed answer when an earlier document read finishes", asyn
   };
   store.state.decisions = [card];
   const document = deferredReply();
-  vi.spyOn(store, "request").mockReturnValueOnce(document.promise).mockResolvedValueOnce({});
+  vi.spyOn(store, "request").mockReturnValueOnce(document.promise)
+    .mockResolvedValueOnce({ task: { task_id: "task-review", project_id: "project", kind: "acceptance", state: "resolved", revision: 5, response: { decision: "accept" } } });
 
   const reading = store.loadDecisionDocument(card.id);
   expect(await store.answerDecision(card.id, "accept")).toMatchObject({ state: "committed", settled: true });
