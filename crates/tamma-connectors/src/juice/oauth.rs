@@ -7,7 +7,7 @@
 //! address is the loopback redirect on `127.0.0.1`, which never carries a token.
 
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -491,17 +491,18 @@ pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callba
 /// The loopback redirect's listener, registered as Tamma's own port while it listens, so a turn
 /// that starts meanwhile denies it to the agent's commands.
 pub(crate) struct Loopback {
-    listener: TcpListener,
+    heads: RequestHeads,
     _registered: tamma_core::tamma_ports::TammaPortGuard,
 }
 
 /// Binds the loopback redirect on a free port.
 pub(crate) fn bind_loopback() -> std::io::Result<(Loopback, String)> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    listener.set_nonblocking(true)?;
+    let listener = tamma_core::loopback_requests::bind_loopback()?;
     let port = listener.local_addr()?.port();
     let loopback = Loopback {
-        listener,
+        // Read without blocking, so a connection that says nothing (or a byte at a time) never
+        // holds up the browser's, and a flood of them never drops a request that has arrived.
+        heads: RequestHeads::new(listener, REQUEST_WINDOW, MAX_PENDING)?,
         _registered: tamma_core::tamma_ports::register_tamma_port(port),
     };
     Ok((loopback, format!("http://127.0.0.1:{port}/callback")))
@@ -509,7 +510,7 @@ pub(crate) fn bind_loopback() -> std::io::Result<(Loopback, String)> {
 
 /// How long a connection may take to send its request line and headers.
 const REQUEST_WINDOW: Duration = Duration::from_secs(2);
-/// Connections held while their heads arrive; past this the silent ones are closed first
+/// Connections held while their heads arrive; past this the oldest are closed first
 /// ([`RequestHeads`]).
 const MAX_PENDING: usize = 64;
 /// At most one log line per this long for requests the callback refused.
@@ -558,9 +559,10 @@ pub(crate) fn wait_for_code(
     state: &str,
     server: &AuthServer,
 ) -> Result<String, SignInError> {
-    // Read without blocking, so a connection that says nothing (or says it slowly) never holds
-    // up the browser's, and a flood of them never drops a request that has arrived.
-    let mut pending = RequestHeads::new(REQUEST_WINDOW, MAX_PENDING);
+    let Loopback {
+        heads: mut pending,
+        _registered,
+    } = loopback;
     let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
     let outcome = loop {
         if cancel.load(Ordering::SeqCst) {
@@ -569,7 +571,7 @@ pub(crate) fn wait_for_code(
         if Instant::now() >= deadline {
             break Err(SignInError::TimedOut);
         }
-        let pass = pending.pass(&loopback.listener);
+        let pass = pending.pass();
         let mut done = None;
         for RequestHead { mut stream, head } in pass.heads {
             let outcome = match get_target(&head) {
@@ -609,7 +611,7 @@ pub(crate) fn wait_for_code(
             break done;
         }
         if !pass.busy {
-            std::thread::sleep(Duration::from_millis(10));
+            pending.wait(Duration::from_millis(10));
         }
     };
     log_refusals(refusals.take_unlogged());
@@ -1166,6 +1168,20 @@ mod tests {
         out
     }
 
+    /// A connection from the test that resets when dropped, so a flood leaves no port of this
+    /// computer waiting out TIME_WAIT for the tests that run after it.
+    fn burst_connect<A: std::net::ToSocketAddrs>(addr: A) -> std::io::Result<TcpStream> {
+        let s = TcpStream::connect(addr)?;
+        socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO))?;
+        Ok(s)
+    }
+
+    /// One flood or burst at a time: two at once run the computer out of ports for the client.
+    fn flooding() -> std::sync::MutexGuard<'static, ()> {
+        static FLOODING: Mutex<()> = Mutex::new(());
+        FLOODING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn waiting(
         timeout: Duration,
     ) -> (
@@ -1259,6 +1275,7 @@ mod tests {
     /// can't keep the browser's callback out.
     #[test]
     fn a_flood_of_idle_connections_does_not_keep_the_real_callback_out() {
+        let _one = flooding();
         let (port, _cancel, handle) = waiting(Duration::from_secs(10));
         let idle: Vec<TcpStream> = (0..MAX_PENDING + 40)
             .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
@@ -1270,6 +1287,218 @@ mod tests {
         drop(idle);
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
         assert_eq!(handle.join().unwrap(), Ok("the-code".to_owned()));
+    }
+
+    /// Review of #580 (round 6): 64 connections that each sent a byte and stalled fill the
+    /// sign-in's held connections; the browser's is silent between connecting and sending, so
+    /// "silent ones go first" closes it. It sends its redirect whole 30 ms after connecting.
+    #[test]
+    fn rev580r6_slow_connections_do_not_close_the_browsers_before_it_sends() {
+        let _one = flooding();
+        let (port, cancel, handle) = waiting(Duration::from_secs(20));
+        let slow: Vec<TcpStream> = (0..MAX_PENDING)
+            .map(|_| {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(b"G").unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut real = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = write!(
+            real,
+            "GET /callback?code=the-code&state=st&iss=https%3A%2F%2Fauth.tryjuice.ai HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        real.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut answer = String::new();
+        let _ = real.read_to_string(&mut answer);
+        cancel.store(true, Ordering::SeqCst);
+        let outcome = handle.join().unwrap();
+        drop(slow);
+        assert!(
+            answer.starts_with("HTTP/1.1 200"),
+            "the browser's connection was closed before it sent its redirect: {} bytes back",
+            answer.len()
+        );
+        assert_eq!(outcome, Ok("the-code".to_owned()));
+    }
+
+    /// The round-5 flood tests end their flood before their requests start and pass on round 4's
+    /// code in most runs. The case they were written for: a stranger's request (answered 400
+    /// once read), then a burst of connections behind it in the same moment.
+    #[cfg(unix)]
+    #[test]
+    fn rev580r6_a_burst_after_a_request_does_not_drop_it() {
+        let _one = flooding();
+        let (port, cancel, handle) = waiting(Duration::from_secs(60));
+        let mut unanswered = 0;
+        for _ in 0..30 {
+            // The last round's burst may still fill the backlog: connect as a browser does after a reset.
+            let started = Instant::now();
+            let mut real = loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(s) => break s,
+                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            write!(
+                real,
+                "GET /callback?code=c&state=not-this-one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .unwrap();
+            let burst: Vec<TcpStream> = (0..MAX_PENDING + 36)
+                .filter_map(|_| burst_connect(("127.0.0.1", port)).ok())
+                .collect();
+            let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut answer = String::new();
+            let _ = real.read_to_string(&mut answer);
+            if !answer.starts_with("HTTP/1.1 400") {
+                unanswered += 1;
+            }
+            drop(burst);
+        }
+        cancel.store(true, Ordering::SeqCst);
+        let _ = handle.join().unwrap();
+        assert_eq!(
+            unanswered, 0,
+            "{unanswered} of 30 requests were not answered"
+        );
+    }
+
+    /// A flood timed to the loop's sleep between passes (10 ms when a pass found less than 16
+    /// waiting): what waits meanwhile is bounded by the listener's backlog, so a burst bigger
+    /// than it (300 connections) leaves the browser's own connect refused (reset on macOS,
+    /// dropped and retried a second later on Linux) if it comes right behind.
+    #[cfg(unix)]
+    #[test]
+    fn rev580r6_a_burst_between_passes_does_not_refuse_the_browsers_connect() {
+        let _one = flooding();
+        let (port, cancel, handle) = waiting(Duration::from_secs(60));
+        let mut failed = Vec::new();
+        for round in 0..30 {
+            let burst: Vec<TcpStream> = (0..300)
+                .filter_map(|_| burst_connect(("127.0.0.1", port)).ok())
+                .collect();
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(mut real) => {
+                    let _ = write!(
+                        real,
+                        "GET /callback?code=c&state=not-this-one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                    );
+                    let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut answer = String::new();
+                    let _ = real.read_to_string(&mut answer);
+                    if !answer.starts_with("HTTP/1.1 400") {
+                        failed.push((round, "no answer".to_owned()));
+                    }
+                }
+                Err(e) => failed.push((round, format!("{:?}", e.kind()))),
+            }
+            drop(burst);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        cancel.store(true, Ordering::SeqCst);
+        let _ = handle.join().unwrap();
+        assert!(
+            failed.is_empty(),
+            "the browser's connect failed in {} of 30 rounds: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(3)]
+        );
+    }
+
+    /// Makes every log call site interesting for good, process-wide, so a test's own logger sees its
+    /// events however other tests' threads met the call site first. It drops what it is sent.
+    fn every_call_site_logs() {
+        struct Accepting;
+        impl tracing::Subscriber for Accepting {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Accepting);
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
+    /// The `refused` counts of the log lines `wait_for_code` writes while it runs.
+    #[derive(Clone, Default)]
+    struct RefusedLines(Arc<Mutex<Vec<u64>>>);
+
+    impl tracing::Subscriber for RefusedLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Count(Option<u64>);
+            impl tracing::field::Visit for Count {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "refused" {
+                        self.0 = Some(value);
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut count = Count(None);
+            event.record(&mut count);
+            if let Some(n) = count.0 {
+                self.0.lock().unwrap().push(n);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Review of #580 (round 6): the wiring of the refusal log. `RefusalLog` is tested alone, but
+    /// nothing tests that the sign-in listener uses it: a build that logs every refusal, or never
+    /// writes the last line when the sign-in ends, passes every other test. Six strangers' requests
+    /// are one line at once (1) and one more when the sign-in ends (5).
+    #[test]
+    fn rev580r6_refusals_are_one_line_at_once_and_a_last_line_when_the_sign_in_ends() {
+        every_call_site_logs();
+        let (loopback, redirect) = bind_loopback().unwrap();
+        let port = Url::parse(&redirect).unwrap().port().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let lines = RefusedLines::default();
+        let handle = {
+            let (flag, lines) = (cancel.clone(), lines.clone());
+            std::thread::spawn(move || {
+                tracing::subscriber::with_default(lines, || {
+                    wait_for_code(
+                        loopback,
+                        Instant::now() + Duration::from_secs(60),
+                        &flag,
+                        "st",
+                        &server(),
+                    )
+                })
+            })
+        };
+        for _ in 0..6 {
+            assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
+        }
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(handle.join().unwrap(), Err(SignInError::Cancelled));
+        assert_eq!(*lines.0.lock().unwrap(), vec![1, 5]);
     }
 
     /// A connection that says nothing is closed, with nothing said, once its window passes; one
@@ -1302,67 +1531,12 @@ mod tests {
         assert_eq!(handle.join().unwrap(), Ok("the-code".to_owned()));
     }
 
-    /// Review of #580 (round 5): while a command keeps opening connections, the listener's round
-    /// of accepting takes everything waiting before it reads any, and past `MAX_PENDING` drops the
-    /// oldest unread one: the browser's request among them. Ten requests (a stranger's, answered
-    /// 400 once read) sent during a flood.
-    #[test]
-    fn rev580r5_a_flood_of_connections_does_not_drop_a_request() {
-        let (port, cancel, handle) = waiting(Duration::from_secs(60));
-        let stop = Arc::new(AtomicBool::new(false));
-        let flooders: Vec<_> = (0..16)
-            .map(|_| {
-                let stop = stop.clone();
-                std::thread::spawn(move || {
-                    // Bounded, so the computer's ports last the test.
-                    for _ in 0..250 {
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let _ = TcpStream::connect(("127.0.0.1", port));
-                    }
-                })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(100));
-        let mut unanswered = Vec::new();
-        for round in 0..10 {
-            let mut real = loop {
-                if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                    break s;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            real.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            write!(
-                real,
-                "GET /callback?code=c&state=not-this-one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-            )
-            .unwrap();
-            let mut answer = String::new();
-            let _ = real.read_to_string(&mut answer);
-            if !answer.starts_with("HTTP/1.1 400") {
-                unanswered.push((round, answer));
-            }
-        }
-        stop.store(true, Ordering::SeqCst);
-        for f in flooders {
-            f.join().unwrap();
-        }
-        cancel.store(true, Ordering::SeqCst);
-        let _ = handle.join().unwrap();
-        assert!(
-            unanswered.is_empty(),
-            "a request was not answered in {} of 10 tries during a flood: {unanswered:?}",
-            unanswered.len()
-        );
-    }
-
     /// Connections that keep arriving (any command can open them) keep the accept round from
     /// ending, and the deadline and the cancel flag are looked at only between rounds, so the
     /// sign-in neither times out nor can be cancelled while they last.
     #[test]
     fn rev580r5_a_flood_of_connections_does_not_keep_the_sign_in_from_timing_out() {
+        let _one = flooding();
         let (port, _cancel, handle) = waiting(Duration::from_millis(1500));
         let stop = Arc::new(AtomicBool::new(false));
         let flooders: Vec<_> = (0..32)
@@ -1374,7 +1548,7 @@ mod tests {
                         if stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let _ = TcpStream::connect(("127.0.0.1", port));
+                        let _ = burst_connect(("127.0.0.1", port));
                     }
                 })
             })

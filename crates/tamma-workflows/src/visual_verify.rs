@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +77,8 @@ const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_PREVIEW_COMMAND_LEN: usize = 512;
 /// How long a connection to the static preview server may take to send its request head.
 const PREVIEW_REQUEST_WINDOW: Duration = Duration::from_secs(2);
-/// Connections the static preview server holds while their heads arrive; past this the silent
-/// ones are closed first ([`RequestHeads`]).
+/// Connections the static preview server holds while their heads arrive; past this the oldest
+/// are closed first ([`RequestHeads`]).
 const MAX_PREVIEW_PENDING: usize = 64;
 /// At most one log line per this long for requests the preview server refused.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -2754,7 +2754,7 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
     // Fixed now: a folder swapped for a link later can't move what is served.
     let root = std::fs::canonicalize(&root)
         .map_err(|e| format!("static preview folder unavailable: {e}"))?;
-    let listener = TcpListener::bind("127.0.0.1:0")
+    let listener = tamma_core::loopback_requests::bind_loopback()
         .map_err(|e| format!("failed to bind static preview server: {e}"))?;
     let addr = listener
         .local_addr()
@@ -2770,27 +2770,29 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
         value: access.token.clone(),
     };
     let browser_url = format!("{}/", secret.origin);
-    listener
-        .set_nonblocking(true)
+    // Every connection's request head is read without blocking, so connections that say
+    // nothing or a byte at a time (anything on this computer may connect) never hold up the
+    // browser's, and a flood of them never drops a request that has arrived.
+    let mut pending = RequestHeads::new(listener, PREVIEW_REQUEST_WINDOW, MAX_PREVIEW_PENDING)
         .map_err(|e| format!("static preview server: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    // The server logs where whoever started it logs.
+    let logger = tracing::dispatcher::get_default(Clone::clone);
     let handle = std::thread::spawn(move || {
-        // Every connection's request head is read without blocking, so connections that say
-        // nothing (anything on this computer may connect) never hold up the browser's, and a
-        // flood of them never drops a request that has arrived.
-        let mut pending = RequestHeads::new(PREVIEW_REQUEST_WINDOW, MAX_PREVIEW_PENDING);
-        let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
-        while !stop_flag.load(Ordering::SeqCst) {
-            let pass = pending.pass(&listener);
-            for request in pass.heads {
-                answer_static_request(request, &root, &access, &refusals);
+        tracing::dispatcher::with_default(&logger, || {
+            let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+            while !stop_flag.load(Ordering::SeqCst) {
+                let pass = pending.pass();
+                for request in pass.heads {
+                    answer_static_request(request, &root, &access, &refusals);
+                }
+                if !pass.busy {
+                    pending.wait(Duration::from_millis(5));
+                }
             }
-            if !pass.busy {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        log_refusals(refusals.take_unlogged());
+            log_refusals(refusals.take_unlogged());
+        });
     });
     Ok((
         browser_url,
@@ -3442,7 +3444,7 @@ mod tests {
         // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
         // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
         // loopback URL served by a local TcpListener in this test, and waits.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let script = format!(
             "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
@@ -3620,33 +3622,73 @@ mod rev580r4 {
         let port = addr.rsplit(':').next().unwrap().to_owned();
         let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let t = &token;
-        for (i, request) in [
-            "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
-            "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
-            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n".to_owned(),
-            "GET /../ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
-            "GET /%2e%2e/ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
-            "GET //index.html HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
-            format!("GET /#tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
-            format!("GET /?TAMMA_PREVIEW={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
-            format!(
-                "GET /?tamma_preview={} HTTP/1.1\r\nHost: x\r\n\r\n",
-                t.to_uppercase()
+        // Each probe is named by what it is, never by its text: 8 of them hold the token, which
+        // no failure message may print.
+        for (what, request) in [
+            ("HEAD", "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n".to_owned()),
+            (
+                "OPTIONS",
+                "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
             ),
-            format!(
-                "GET /?tamma_preview={}  HTTP/1.1\r\nHost: x\r\n\r\n",
-                &t[..63]
+            (
+                "POST",
+                "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n".to_owned(),
             ),
-            format!("GET /?x=1;tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
-            format!("GET / HTTP/1.1\r\nHost: x\r\nCookie: Tamma_Preview_{port}={t}\r\n\r\n"),
-            format!("GET / HTTP/1.1\r\nHost: x\r\nReferer: http://x/?tamma_preview={t}\r\n\r\n"),
-            format!("GET / HTTP/1.1\r\nHost: x\r\nX-Original-URL: /?tamma_preview={t}\r\n\r\n"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let answer = raw(&addr, request);
-            assert_eq!(answer, refused, "probe {i}: {request:?}");
+            (
+                "a path above the folder",
+                "GET /../ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "an encoded path above the folder",
+                "GET /%2e%2e/ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "a doubled slash",
+                "GET //index.html HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "the token in a fragment",
+                format!("GET /#tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the query name in capitals",
+                format!("GET /?TAMMA_PREVIEW={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the token in capitals",
+                format!(
+                    "GET /?tamma_preview={} HTTP/1.1\r\nHost: x\r\n\r\n",
+                    t.to_uppercase()
+                ),
+            ),
+            (
+                "the token short of a character",
+                format!(
+                    "GET /?tamma_preview={}  HTTP/1.1\r\nHost: x\r\n\r\n",
+                    &t[..63]
+                ),
+            ),
+            (
+                "the token after a semicolon",
+                format!("GET /?x=1;tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the token in a cookie",
+                format!("GET / HTTP/1.1\r\nHost: x\r\nCookie: Tamma_Preview_{port}={t}\r\n\r\n"),
+            ),
+            (
+                "the token in the referrer",
+                format!(
+                    "GET / HTTP/1.1\r\nHost: x\r\nReferer: http://x/?tamma_preview={t}\r\n\r\n"
+                ),
+            ),
+            (
+                "the token in a rewritten URL",
+                format!("GET / HTTP/1.1\r\nHost: x\r\nX-Original-URL: /?tamma_preview={t}\r\n\r\n"),
+            ),
+        ] {
+            let answer = raw(&addr, &request);
+            assert_eq!(answer, refused, "{what}");
         }
         // The token in the query (where the first URL used to carry it) no longer opens it.
         assert_eq!(
@@ -3699,28 +3741,17 @@ mod rev580r5 {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// One flood at a time: two at once run the computer out of ports for the client side.
-    static FLOODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn raw(addr: &str, request: &str) -> String {
-        // A flood can use up this computer's ports for a while; the request waits for one.
-        let started = Instant::now();
-        let mut s = loop {
-            match TcpStream::connect(addr) {
-                Ok(s) => break s,
-                Err(e) if started.elapsed() < Duration::from_secs(10) => {
-                    assert_eq!(e.kind(), std::io::ErrorKind::AddrNotAvailable, "{e}");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let _ = s.write_all(request.as_bytes());
-        let mut answer = String::new();
-        let _ = s.read_to_string(&mut answer);
-        answer
+    /// One flood or burst at a time (this module's and `rev580r6`'s): two at once run the
+    /// computer out of ports for the client side.
+    /// A connection from the test that resets when dropped, so a flood leaves no port of this
+    /// computer waiting out TIME_WAIT for the tests that run after it.
+    pub(super) fn burst_connect<A: std::net::ToSocketAddrs>(addr: A) -> std::io::Result<TcpStream> {
+        let s = TcpStream::connect(addr)?;
+        socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO))?;
+        Ok(s)
     }
+
+    pub(super) static FLOODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn serve() -> (tempfile::TempDir, String, String, AppUnderTest) {
         let tmp = tempfile::tempdir().unwrap();
@@ -3749,44 +3780,11 @@ mod rev580r5 {
                         if stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let _ = TcpStream::connect(&addr);
+                        let _ = burst_connect(&addr);
                     }
                 })
             })
             .collect()
-    }
-
-    /// The server's accept loop takes every connection that is waiting before it reads any, and
-    /// past `MAX_PREVIEW_PENDING` it drops the oldest unread one. While a command keeps opening
-    /// connections, the browser's request, sent whole, is among the oldest of a round of
-    /// accepting and is dropped without an answer, so the page fails to load.
-    #[test]
-    fn rev580r5_a_flood_of_connections_does_not_drop_the_browsers_request() {
-        let _one = FLOODING.lock().unwrap_or_else(|e| e.into_inner());
-        let (_tmp, addr, token, app) = serve();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flooders = flood(&addr, 16, &stop);
-        std::thread::sleep(Duration::from_millis(100));
-        let mut unanswered = Vec::new();
-        for round in 0..10 {
-            let answer = raw(
-                &addr,
-                &format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n"),
-            );
-            if !answer.starts_with("HTTP/1.1 200") {
-                unanswered.push((round, answer));
-            }
-        }
-        stop.store(true, Ordering::SeqCst);
-        for f in flooders {
-            f.join().unwrap();
-        }
-        drop(app);
-        assert!(
-            unanswered.is_empty(),
-            "the browser's request was not answered in {} of 10 tries during a flood: {unanswered:?}",
-            unanswered.len()
-        );
     }
 
     /// The accept loop only looks at its stop flag between rounds of accepting, and a round
@@ -3814,6 +3812,243 @@ mod rev580r5 {
         assert!(
             stopped,
             "dropping the preview server did not return within 5 s of a flood of connections"
+        );
+    }
+}
+
+/// Review of #580 (round 6).
+#[cfg(all(test, unix))]
+mod rev580r6 {
+    #![allow(clippy::unwrap_used)]
+    use super::rev580r5::burst_connect;
+    use super::*;
+
+    /// 64 connections that each sent a byte and stalled fill the server's held connections; the
+    /// browser's connection is silent between connecting and sending, which is when it is held,
+    /// so "silent ones go first" closes it. It sends its request whole 30 ms after connecting.
+    #[test]
+    fn rev580r6_slow_connections_do_not_close_the_browsers_before_it_sends() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let slow: Vec<TcpStream> = (0..MAX_PREVIEW_PENDING)
+            .map(|_| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(b"G").unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut real = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = real.write_all(
+            format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n").as_bytes(),
+        );
+        real.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut answer = String::new();
+        let _ = real.read_to_string(&mut answer);
+        drop(slow);
+        drop(app);
+        assert!(
+            answer.starts_with("HTTP/1.1 200"),
+            "the browser's connection was closed before it sent its request: {} bytes back",
+            answer.len()
+        );
+    }
+
+    /// The round-5 flood tests above end their flood (4000 connections, a few tens of ms) before
+    /// their requests start, and pass on round 4's code in most runs. This is the case they were
+    /// written for, without timing luck: the browser's request, then a burst of connections that
+    /// waits behind it in the same moment, so one round of accepting holds all of them.
+    #[test]
+    fn rev580r6_a_burst_after_the_browsers_request_does_not_drop_it() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let mut unanswered = 0;
+        for _ in 0..30 {
+            // The last round's burst may still fill the backlog: connect as a browser does after a reset.
+            let started = Instant::now();
+            let mut real = loop {
+                match TcpStream::connect(addr) {
+                    Ok(s) => break s,
+                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            real.write_all(
+                format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+            let burst: Vec<TcpStream> = (0..MAX_PREVIEW_PENDING + 36)
+                .filter_map(|_| burst_connect(addr).ok())
+                .collect();
+            let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut answer = String::new();
+            let _ = real.read_to_string(&mut answer);
+            if !answer.starts_with("HTTP/1.1 200") {
+                unanswered += 1;
+            }
+            drop(burst);
+        }
+        drop(app);
+        assert_eq!(
+            unanswered, 0,
+            "{unanswered} of 30 requests were not answered"
+        );
+    }
+
+    /// A flood timed to the loop's sleep between passes: the server sleeps 5 ms whenever a pass
+    /// found less than 16 waiting, and what waits meanwhile is bounded by the listener's backlog,
+    /// so a burst bigger than it (300 connections, a tenth of a millisecond of a command's time)
+    /// leaves the browser's own connect refused (reset on macOS, dropped and retried a second
+    /// later on Linux) if it comes right behind. Round 5's cap of 16 a pass does not change that.
+    #[test]
+    fn rev580r6_a_burst_between_passes_does_not_refuse_the_browsers_connect() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let mut failed = Vec::new();
+        for round in 0..30 {
+            let burst: Vec<TcpStream> = (0..300).filter_map(|_| burst_connect(addr).ok()).collect();
+            match TcpStream::connect(addr) {
+                Ok(mut real) => {
+                    let _ = real.write_all(
+                        format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n")
+                            .as_bytes(),
+                    );
+                    let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut answer = String::new();
+                    let _ = real.read_to_string(&mut answer);
+                    if !answer.starts_with("HTTP/1.1 200") {
+                        failed.push((round, "no answer".to_owned()));
+                    }
+                }
+                Err(e) => failed.push((round, format!("{:?}", e.kind()))),
+            }
+            drop(burst);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(app);
+        assert!(
+            failed.is_empty(),
+            "the browser's connect failed in {} of 30 rounds: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(3)]
+        );
+    }
+
+    /// Makes every log call site interesting for good, process-wide, so a test's own logger sees its
+    /// events however other tests' threads met the call site first. It drops what it is sent.
+    fn every_call_site_logs() {
+        struct Accepting;
+        impl tracing::Subscriber for Accepting {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Accepting);
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
+    /// The `refused` counts of the log lines written while it is the default logger.
+    #[derive(Clone, Default)]
+    struct RefusedLines(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl tracing::Subscriber for RefusedLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Count(Option<u64>);
+            impl tracing::field::Visit for Count {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "refused" {
+                        self.0 = Some(value);
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut count = Count(None);
+            event.record(&mut count);
+            if let Some(n) = count.0 {
+                self.0.lock().unwrap().push(n);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The preview server's refusals are one line at once and then one line per interval, and
+    /// the count not yet logged is written when the server stops. Six requests without the
+    /// token: a line for the first (1) and one when the server stops (5).
+    #[test]
+    fn refusals_are_one_line_at_once_and_a_last_line_when_the_server_stops() {
+        every_call_site_logs();
+        let lines = RefusedLines::default();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = tracing::subscriber::with_default(lines.clone(), || {
+            start_static_server(tmp.path().to_owned()).unwrap()
+        });
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        for _ in 0..6 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            let _ = s.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        }
+        assert_eq!(*lines.0.lock().unwrap(), vec![1]);
+        drop(app);
+        assert_eq!(*lines.0.lock().unwrap(), vec![1, 5]);
+    }
+
+    /// CodeQL alert 129 was a test's failure message printing the preview token. The same kind of
+    /// message is in `nothing_but_the_exact_token_in_the_query_or_the_port_cookie_is_answered`:
+    /// 8 of its 14 requests hold the token, and its message prints each request in full. (A
+    /// source scan, as the message is only built when the test fails.)
+    #[test]
+    fn rev580r6_no_failure_message_prints_a_request_that_holds_the_token() {
+        let source = include_str!("visual_verify.rs");
+        let printing_a_request = concat!("\"probe {i}: ", "{request:?}\"");
+        assert!(
+            !source.contains(printing_a_request),
+            "an assert message prints each request in full, and 8 of them hold the preview token"
         );
     }
 }

@@ -1510,15 +1510,60 @@ async fn session_before_approval_is_pending_then_rejected() {
     h.daemon.shutdown().await;
 }
 
+/// Review of #580 (round 6, the shepherd's call): unreadable handshakes from one address are
+/// budgeted on their own. Past thirty a minute, that address's handshakes are refused before any
+/// Noise work, a well-formed pairing request included, and nothing reaches the pairing flow.
+#[tokio::test]
+async fn a_flood_of_unreadable_handshakes_from_one_address_is_refused_unread() {
+    let mut h = Harness::start(Some(0)).await;
+    let url = h.wait_for_lan(true).await;
+    let bundle = h.bundle().await;
+    let mut ws = Lan::connect(&url).await.unwrap();
+    for i in 0..30 {
+        assert_eq!(
+            ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
+            codes::NOISE_HANDSHAKE,
+            "garbage {i}"
+        );
+    }
+    // A new connection from the same address is the same source.
+    let mut again = Lan::connect(&url).await.unwrap();
+    for op in [2, 3] {
+        assert_eq!(
+            again.exchange(op, &[0u8; 8]).await.unwrap_err(),
+            codes::RATE_LIMITED
+        );
+    }
+    let phone = DeviceKeys::generate();
+    let (qr, _, _) = h.qr(json!({})).await;
+    assert_eq!(
+        wire_pair(&mut again, &bundle, &qr, &phone, "Cut off", h.now())
+            .await
+            .unwrap_err(),
+        codes::RATE_LIMITED
+    );
+    assert_eq!(
+        h.call("device.pair.pending", json!({})).await["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "a request refused unread reached the pairing flow"
+    );
+    drop((ws, again));
+    h.daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn pairing_rate_limit_is_global_and_recovers() {
     let mut h = Harness::start(Some(0)).await;
     let url = h.wait_for_lan(true).await;
     let bundle = h.bundle().await;
     let mut ws = Lan::connect(&url).await.unwrap();
-    // Garbage names no invitation, so it spends nothing: anyone who can reach the gateway
-    // without a pairing code can't use the budget up.
-    for i in 0..40 {
+    // Garbage names no invitation, so it spends nothing of the pairing budget: anyone who can
+    // reach the gateway without a pairing code can't use it up. (29: one short of the address's
+    // own budget for unreadable handshakes.)
+    for i in 0..29 {
         assert_eq!(
             ws.exchange(2, &[0u8; 8]).await.unwrap_err(),
             codes::NOISE_HANDSHAKE,

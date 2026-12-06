@@ -943,74 +943,157 @@ async fn a_flood_of_idle_connections_does_not_keep_the_real_ticket_out() {
     assert_eq!(page.status(), 200);
 }
 
-/// Review of #580 (round 5): while a command keeps opening connections, every request the
-/// listener is sent still gets its answer. Ten requests without a ticket (each answered 404 once
-/// read) sent during a flood, and then the browser's ticket.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rev580r5_a_flood_of_connections_does_not_drop_a_request() {
+/// Review of #580 (round 6): 64 connections that each sent a byte and stalled (free for anything
+/// on this computer) fill the listener's readers, and then the oldest reader *that has sent
+/// nothing* goes whenever another connection arrives. The browser's connection is silent for the
+/// moment between connecting and sending, so it is the one that goes.
+#[tokio::test]
+async fn rev580r6_slow_connections_do_not_close_the_browsers_before_it_sends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let fx = fx().await;
     let app = fx.app(fast());
     app.connect_start().await.unwrap();
     let port = fx.mock.github_install_ports()[0].unwrap();
-    let unanswered = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = Arc::new(AtomicBool::new(false));
-        let flooders: Vec<_> = (0..16)
-            .map(|_| {
-                let stop = stop.clone();
-                std::thread::spawn(move || {
-                    // Bounded, so the computer's ports last the test.
-                    for _ in 0..250 {
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-                    }
-                })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(100));
-        let mut unanswered = Vec::new();
-        for round in 0..10 {
-            let mut real = loop {
-                if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                    break s;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            real.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            write!(
-                real,
-                "GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-            )
+    let mut slow = Vec::new();
+    for _ in 0..64 {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
             .unwrap();
-            let mut answer = String::new();
-            let _ = real.read_to_string(&mut answer);
-            if !answer.starts_with("HTTP/1.1 404") {
-                unanswered.push((round, answer));
-            }
-        }
-        stop.store(true, Ordering::SeqCst);
-        for f in flooders {
-            f.join().unwrap();
-        }
-        unanswered
+        s.write_all(b"G").await.unwrap();
+        slow.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut real = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Any other connection arriving before the browser's request does.
+    let _other = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = real
+        .write_all(b"GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), real.read_to_end(&mut answer)).await;
+    assert!(
+        answer.starts_with(b"HTTP/1.1 404"),
+        "the browser's connection was closed unanswered ({} bytes back)",
+        answer.len()
+    );
+    drop(slow);
+}
+
+/// Review of #580 (round 6): a reader that has not been polled yet has not "spoken", although the
+/// request is already in its socket. When connections arrive faster than the readers get to run
+/// (here the runtime has one thread, as on a one-core computer or a busy one), the 65th accept
+/// aborts the oldest "silent" reader, which is the browser's, whose whole request is waiting.
+#[tokio::test]
+async fn rev580r6_a_reader_that_has_not_run_yet_is_not_dropped_as_silent() {
+    use std::io::{Read, Write};
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    // Blocking connects: the listener's task does not run until this test next awaits.
+    let mut real = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    real.write_all(b"GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    let silent: Vec<_> = (0..100)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let answer = tokio::task::spawn_blocking(move || {
+        real.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut answer = Vec::new();
+        let _ = real.read_to_end(&mut answer);
+        (answer, silent)
     })
     .await
-    .unwrap();
+    .unwrap()
+    .0;
     assert!(
-        unanswered.is_empty(),
-        "a request was not answered in {} of 10 tries during a flood: {unanswered:?}",
-        unanswered.len()
+        answer.starts_with(b"HTTP/1.1 404"),
+        "the browser's whole request was dropped unanswered ({} bytes back)",
+        answer.len()
     );
-    let ticket = fx.mock.github_ticket(77, &[]);
-    let page = reqwest::get(format!(
-        "http://127.0.0.1:{port}/github/linked?ticket={ticket}"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(page.status(), 200);
+}
+
+/// The round-5 flood test above ends its flood before its requests start and passes on round 4's
+/// code. The case it was written for: a request that has begun (here sent in two parts, as a slow
+/// client does) when 100 connections arrive. Past the limit the oldest reader goes: round 4's
+/// went whatever it was doing, so the browser's was cut off mid-request.
+#[tokio::test]
+async fn rev580r6_a_request_that_has_begun_survives_a_flood_of_silent_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let mut real = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    real.write_all(b"GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut silent = Vec::new();
+    for _ in 0..100 {
+        silent.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap(),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = real.write_all(b"\r\n").await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), real.read_to_end(&mut answer)).await;
+    drop(silent);
+    assert!(
+        answer.starts_with(b"HTTP/1.1 404"),
+        "a request that had begun was cut off by a flood of silent connections ({} bytes back)",
+        answer.len()
+    );
+}
+
+/// Review of #580 (round 6), against a mutant (deleting the reaping of finished readers passes
+/// every other test; this passes on the real code): readers that are done and answered do not
+/// count toward the limit. A request that has begun, then 300 others (more than the limit of
+/// 256) that each finish, then the rest of the first.
+#[tokio::test]
+async fn rev580r6_readers_that_are_done_do_not_count_against_the_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    let mut slow = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    slow.write_all(b"GET /github/linked HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for _ in 0..300 {
+        let mut done = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        done.write_all(b"GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), done.read_to_end(&mut answer)).await;
+        assert!(answer.starts_with(b"HTTP/1.1 404"));
+    }
+    let _ = slow.write_all(b"\r\n").await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut answer)).await;
+    assert!(
+        answer.starts_with(b"HTTP/1.1 404"),
+        "a request that had begun was cut off by 300 that had finished ({} bytes back)",
+        answer.len()
+    );
 }
 
 /// Review of #580 (round 4): anything on this computer can send a well-shaped ticket to the
@@ -1281,3 +1364,87 @@ async fn a_disconnect_racing_a_seat_switch_keeps_the_new_seats_state() {
 
 #[path = "unit/github_recovery.rs"]
 mod recovery;
+
+/// Makes every log call site interesting for good, process-wide, so a test's own logger sees its
+/// events however other tests' threads met the call site first. It drops what it is sent.
+fn every_call_site_logs() {
+    struct Accepting;
+    impl tracing::Subscriber for Accepting {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Accepting);
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
+/// The `refused` counts of the log lines written while it is the default logger.
+#[derive(Clone, Default)]
+struct RefusedLines(Arc<Mutex<Vec<u64>>>);
+
+impl tracing::Subscriber for RefusedLines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Count(Option<u64>);
+        impl tracing::field::Visit for Count {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "refused" {
+                    self.0 = Some(value);
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut count = Count(None);
+        event.record(&mut count);
+        if let Some(n) = count.0 {
+            self.0.lock().unwrap().push(n);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Review of #580 (round 6): the connect listener's refusals are one line at once and then one
+/// line per interval, and the count not yet logged is written when the attempt ends. Six
+/// requests without a ticket: a line for the first (1) and one at the end (5).
+#[tokio::test]
+async fn refusals_are_one_line_at_once_and_a_last_line_when_the_attempt_ends() {
+    every_call_site_logs();
+    let lines = RefusedLines::default();
+    let _logger = tracing::subscriber::set_default(lines.clone());
+    let fx = fx().await;
+    let app = fx.app(fast());
+    app.connect_start().await.unwrap();
+    let port = fx.mock.github_install_ports()[0].unwrap();
+    for _ in 0..6 {
+        let page = reqwest::get(format!("http://127.0.0.1:{port}/favicon.ico"))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 404);
+    }
+    assert_eq!(*lines.0.lock().unwrap(), vec![1]);
+    app.connect_cancel().unwrap();
+    let started = std::time::Instant::now();
+    while lines.0.lock().unwrap().len() < 2 && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*lines.0.lock().unwrap(), vec![1, 5]);
+}

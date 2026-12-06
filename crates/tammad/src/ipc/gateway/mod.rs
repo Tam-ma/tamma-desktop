@@ -11,16 +11,17 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, VecDeque},
     future::Future,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tamma_saqr::{
     codes,
     routes::RouteKind,
     util::{b64url, b64url_decode},
-    Saqr, SaqrError,
+    ErrorKind, Saqr, SaqrError,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -235,8 +236,9 @@ async fn listen(
         .ok();
     svc.gateway_route(RouteKind::Lan, Some(&format!("ws://{addr}/saqr")))?;
     let _published = Published(svc.clone(), RouteKind::Lan);
+    let unreadable = Arc::new(Unreadable::new(UNREADABLE_SOURCES));
     accept_peers(listener, lan_peers::allowed, |stream| {
-        serve(stream, host.clone(), svc.clone())
+        serve(stream, host.clone(), svc.clone(), unreadable.clone())
     })
     .await
 }
@@ -350,7 +352,13 @@ pub(super) async fn send_peer_envelope_ws(
     gateway_rpc_ws(route_url, 6, sealed_frame, wait_timeout).await
 }
 
-async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result<(), Error> {
+async fn serve(
+    stream: TcpStream,
+    host: Arc<SaqrHost>,
+    svc: Arc<Saqr>,
+    unreadable: Arc<Unreadable>,
+) -> Result<(), Error> {
+    let source = stream.peer_addr()?.ip();
     #[allow(clippy::result_large_err)]
     fn check(req: &Request, res: Response) -> Result<Response, ErrorResponse> {
         if req.uri().path() == "/saqr" && req.headers().get("origin").is_none() {
@@ -371,6 +379,7 @@ async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result
         svc,
         session: None,
         cursor: None,
+        source: Some((source, unreadable)),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(350));
     loop {
@@ -405,6 +414,63 @@ struct Channel {
     svc: Arc<Saqr>,
     session: Option<String>,
     cursor: Option<(String, u64)>,
+    /// The LAN peer's address and the budget its unreadable handshakes spend. `None` through the
+    /// relay, which is not reachable by anyone on the LAN.
+    source: Option<(IpAddr, Arc<Unreadable>)>,
+}
+
+/// Unreadable handshakes a LAN address may send a minute before its handshakes are refused
+/// unread. Separate from the pairing budget, which only a real invitation spends.
+const UNREADABLE_PER_MINUTE: usize = 30;
+/// LAN addresses tracked at once.
+const UNREADABLE_SOURCES: usize = 4096;
+
+/// Per LAN address, when its last unreadable handshakes (ones the Noise layer could not read)
+/// arrived. Past [`UNREADABLE_PER_MINUTE`] in a minute, the address's handshakes are refused
+/// before any Noise work, so a flood of garbage costs the host a map lookup per packet.
+struct Unreadable {
+    sources: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    max_sources: usize,
+}
+
+impl Unreadable {
+    fn new(max_sources: usize) -> Self {
+        Self {
+            sources: Mutex::new(HashMap::new()),
+            max_sources,
+        }
+    }
+
+    /// Whether `source` has used its minute's budget.
+    fn spent(&self, source: IpAddr, now: Instant) -> bool {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        sources.get_mut(&source).is_some_and(|times| {
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+            {
+                times.pop_front();
+            }
+            times.len() >= UNREADABLE_PER_MINUTE
+        })
+    }
+
+    /// Counts one unreadable handshake from `source`. With every slot taken by addresses still
+    /// within their minute, a new address goes uncounted: the cost stays bounded either way.
+    fn spend(&self, source: IpAddr, now: Instant) {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = |times: &VecDeque<Instant>| {
+            times
+                .back()
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+        };
+        if !sources.contains_key(&source) && sources.len() >= self.max_sources {
+            sources.retain(|_, times| recent(times));
+        }
+        if sources.contains_key(&source) || sources.len() < self.max_sources {
+            sources.entry(source).or_default().push_back(now);
+        }
+    }
 }
 impl Drop for Channel {
     fn drop(&mut self) {
@@ -462,13 +528,30 @@ impl Channel {
                     .into_bytes())
             }
             2 | 3 if body.len() <= 65535 => {
+                if let Some((source, unreadable)) = &self.source {
+                    if unreadable.spent(*source, Instant::now()) {
+                        return Err(SaqrError::new(
+                            ErrorKind::RateLimited,
+                            codes::RATE_LIMITED,
+                            "too many unreadable handshakes from this address; wait a minute",
+                        ));
+                    }
+                }
                 let _ = self.host.sync_owner(&self.svc);
                 let method = if op == 2 {
                     "remote.pair.handshake"
                 } else {
                     "remote.session.open"
                 };
-                let v = self.svc.call(method, json!({"message":b64url(body)}))?;
+                let v = match self.svc.call(method, json!({"message":b64url(body)})) {
+                    Err(e) if e.code == codes::NOISE_HANDSHAKE => {
+                        if let Some((source, unreadable)) = &self.source {
+                            unreadable.spend(*source, Instant::now());
+                        }
+                        return Err(e);
+                    }
+                    other => other?,
+                };
                 if op == 3 {
                     let id = v["sessionId"].as_str().ok_or_else(bad)?;
                     if expected_device.is_some() && expected_device != v["deviceId"].as_str() {
@@ -521,12 +604,16 @@ impl Channel {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_peers, lan_peers, Error};
+    use super::{
+        accept_peers, lan_peers, Error, Unreadable, UNREADABLE_PER_MINUTE, UNREADABLE_SOURCES,
+    };
+    use std::net::IpAddr;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
     use std::time::Duration;
+    use std::time::Instant;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -615,6 +702,49 @@ mod tests {
         assert!(bundle["hostId"].as_str().is_some_and(|id| !id.is_empty()));
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([192, 168, 1, last])
+    }
+
+    #[test]
+    fn an_address_that_sends_too_many_unreadable_handshakes_is_cut_off_and_no_other_is() {
+        let unreadable = Unreadable::new(UNREADABLE_SOURCES);
+        let t0 = Instant::now();
+        for i in 0..UNREADABLE_PER_MINUTE {
+            assert!(!unreadable.spent(ip(1), t0), "cut off after {i}");
+            unreadable.spend(ip(1), t0);
+        }
+        assert!(unreadable.spent(ip(1), t0));
+        assert!(
+            !unreadable.spent(ip(2), t0),
+            "another address was cut off too"
+        );
+        assert!(
+            !unreadable.spent(ip(1), t0 + Duration::from_secs(60)),
+            "still cut off a minute later"
+        );
+    }
+
+    #[test]
+    fn with_every_slot_taken_a_new_address_goes_uncounted_until_a_slot_is_stale() {
+        let unreadable = Unreadable::new(2);
+        let t0 = Instant::now();
+        unreadable.spend(ip(1), t0);
+        unreadable.spend(ip(2), t0);
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(ip(3), t0);
+        }
+        assert!(!unreadable.spent(ip(3), t0), "a third address was counted");
+        let later = t0 + Duration::from_secs(61);
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(ip(3), later);
+        }
+        assert!(
+            unreadable.spent(ip(3), later),
+            "a stale slot was not given up"
+        );
     }
 
     const UPGRADE: &[u8] = b"GET /saqr HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
