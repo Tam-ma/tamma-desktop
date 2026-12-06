@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tamma_providers::sandbox::{
-    CommandSandbox, LauncherGuard, CLAUDE_SHELL_PREFIX_ENV, CLAUDE_TMPDIR_ENV,
+    CommandSandbox, LauncherGuard, LocalServers, CLAUDE_SHELL_PREFIX_ENV, CLAUDE_TMPDIR_ENV,
 };
 use tamma_sandbox::{probe, SandboxConfig};
 
@@ -38,23 +38,12 @@ fn main() {
     };
     claude_shaped_commands_run_and_return_output(&turn);
     a_failing_command_still_reports_its_own_exit_code(&turn);
-    a_turn_without_the_local_server_setting_changes_nothing(&turn);
-    if turn.local_server_reach == tamma_sandbox::LocalServerReach::HostLoopback {
-        let Some(open) = Turn::start(true) else {
-            return;
-        };
-        only_a_ticketed_command_runs_a_local_test_server(&open);
-        a_background_child_never_holds_up_a_watched_command(&open);
-    } else {
-        assert!(
-            !(required() && cfg!(target_os = "macos")),
-            "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 on macOS, but no local test server to check"
-        );
-    }
+    with_the_setting_off_commands_keep_todays_sandbox(&turn);
     // Building an app means running it and testing it: with the local-servers setting on (its
-    // default), every command of a turn may run local servers and reach them.
+    // default), every command of a turn may run local servers and reach them, with no ask.
     if let Some(servers) = Turn::start(true) {
         local_servers_and_connections(&servers);
+        a_background_child_never_holds_up_its_command(&servers);
     }
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
@@ -117,7 +106,12 @@ impl Turn {
             .prepare_launcher(&policy, &read_only, None, local_server)
             .unwrap();
         assert_eq!(launcher.scratch(), scratch.as_path());
-        assert_eq!(launcher.local_server().is_some(), local_server);
+        let reach = sandbox.local_server();
+        assert_eq!(
+            launcher.local_servers() != LocalServers::Off,
+            local_server && reach != tamma_sandbox::LocalServerReach::Unsupported,
+            "{reach:?}"
+        );
         Some(Self {
             _dir: dir,
             run,
@@ -202,153 +196,19 @@ fn a_failing_command_still_reports_its_own_exit_code(turn: &Turn) {
     assert_eq!(stdout, "before-failure\n");
 }
 
-/// A test that runs a server on a port the kernel picks, the way the roombook and gridcalc
-/// tests do (`server.listen(0)`), with python3 standing in for Node. One plain command with no
-/// quote, like a confirmed test command; [`write_server`] puts the script in a folder.
-const SERVER_TEST: &str = "python3 serve.py";
-
-fn write_server(dir: &Path) {
-    std::fs::write(
-        dir.join("serve.py"),
-        "import socket\n\
-         s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
-         c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2)\n\
-         print('served')\n",
-    )
-    .unwrap();
-}
-
-fn a_turn_without_the_local_server_setting_changes_nothing(turn: &Turn) {
-    write_server(&turn.run);
-    let cwd_file = turn.launcher.scratch().join("claude-off-cwd");
-    let command = turn.claude_command(SERVER_TEST, &cwd_file);
-    let (code, stdout, stderr) = turn.shell(Some("/bin/zsh"), &command);
+/// The local-servers setting off: today's sandbox exactly. On macOS a command can't listen.
+fn with_the_setting_off_commands_keep_todays_sandbox(turn: &Turn) {
+    assert_eq!(turn.launcher.local_servers(), LocalServers::Off);
     if turn.local_server_reach == tamma_sandbox::LocalServerReach::HostLoopback {
+        let (code, stdout, stderr) = turn.python("off.py", SOCKETS_CASE, "");
         assert_ne!(code, 0, "{stdout}");
-        // Today's behaviour exactly: no note, nothing recorded.
-        assert!(!stderr.contains("tamma: the sandbox refused"), "{stderr}");
+        assert!(stderr.contains("Operation not permitted"), "{stderr}");
     }
 }
 
-/// Writes a ticket as Tamma does: an owner-only file named by the nonce, holding the SHA-256 (hex)
-/// of the one command it is for.
-fn write_ticket(dir: &Path, nonce: &str, command: &str) {
-    use sha2::{Digest, Sha256};
-    let path = dir.join(nonce);
-    std::fs::write(&path, hex::encode(Sha256::digest(command.as_bytes()))).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-}
-
-fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
-    write_server(&turn.run);
-    let files = turn.launcher.local_server().unwrap().clone();
-    let cwd_file = turn.launcher.scratch().join("claude-ls-cwd");
-    // 1. No ticket: the listen is refused, the agent hears why, and Tamma records it.
-    let (code, stdout, stderr) = turn.shell(
-        Some("/bin/zsh"),
-        &turn.claude_command(SERVER_TEST, &cwd_file),
-    );
-    assert_ne!(code, 0, "{stdout}");
-    assert!(
-        stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
-        "{stderr}"
-    );
-    assert!(files.refused_marker.is_file());
-    // 2. A ticket Tamma wrote: that one command runs its server.
-    let ticket = "0123456789abcdef0123456789abcdef".replace('0', "a");
-    write_ticket(&files.tickets_dir, &ticket, SERVER_TEST);
-    let ticketed = tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket);
-    let (code, stdout, stderr) =
-        turn.shell(Some("/bin/zsh"), &turn.claude_command(&ticketed, &cwd_file));
-    assert_eq!((code, stdout.as_str()), (0, "served\n"), "{stderr}");
-    assert!(!files.tickets_dir.join(&ticket).exists(), "redeemed");
-    // 3. The same ticket again, or a forged one: refused as before.
-    for forged in [ticket.clone(), ticket.replace('a', "b")] {
-        let again = tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &forged);
-        let (code, _, stderr) =
-            turn.shell(Some("/bin/zsh"), &turn.claude_command(&again, &cwd_file));
-        assert_ne!(code, 0, "{stderr}");
-    }
-    // 4. A valid ticket on another command: refused, whether the server comes after the
-    //    approved command or the ticket is only echoed in front of the server.
-    for (i, attack) in [
-        format!(
-            "{} ; {SERVER_TEST}",
-            tamma_providers::sandbox::with_local_server_ticket("true", "NONCE")
-        ),
-        format!(
-            "echo {} ; {SERVER_TEST}",
-            tamma_providers::sandbox::with_local_server_ticket("true", "NONCE")
-        ),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let nonce = ticket.replace('a', &format!("{}", i + 5));
-        write_ticket(&files.tickets_dir, &nonce, "true");
-        let attack = attack.replace("NONCE", &nonce);
-        let (code, stdout, stderr) =
-            turn.shell(Some("/bin/zsh"), &turn.claude_command(&attack, &cwd_file));
-        assert_ne!(
-            (code, stdout.as_str()),
-            (0, "served\n"),
-            "{attack}: {stderr}"
-        );
-        assert!(
-            stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
-            "{attack}: {stderr}"
-        );
-    }
-    // 5. A ticket from a subfolder of the run is spent but not honoured: the server script is
-    //    there too, so only the run-folder check refuses it. The same launch from the run
-    //    folder, with a fresh ticket, serves.
-    let sub = turn.run.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    write_server(&sub);
-    let from = |dir: &Path, nonce: &str| {
-        write_ticket(&files.tickets_dir, nonce, SERVER_TEST);
-        let out = Command::new(turn.launcher.script_path())
-            .arg(turn.claude_command(
-                &tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, nonce),
-                &cwd_file,
-            ))
-            .current_dir(dir)
-            .env("SHELL", "/bin/zsh")
-            .output()
-            .unwrap();
-        assert!(!files.tickets_dir.join(nonce).exists(), "spent");
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-    let (code, stdout, stderr) = from(&sub, &ticket.replace('a', "c"));
-    assert_ne!(code, Some(0), "{stdout}");
-    assert!(
-        stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
-        "{stderr}"
-    );
-    let (code, stdout, stderr) = from(&turn.run, &ticket.replace('a', "e"));
-    assert_eq!((code, stdout.as_str()), (Some(0), "served\n"), "{stderr}");
-    // 6. The file limits hold for the ticketed command, and it can't create links.
-    let ticket3 = ticket.replace('a', "d");
-    write_ticket(&files.tickets_dir, &ticket3, "ln -s /etc l");
-    let (code, _, _) = turn.shell(
-        Some("/bin/zsh"),
-        &turn.claude_command(
-            &tamma_providers::sandbox::with_local_server_ticket("ln -s /etc l", &ticket3),
-            &cwd_file,
-        ),
-    );
-    assert_ne!(code, 0);
-    assert!(std::fs::symlink_metadata(turn.run.join("l")).is_err());
-}
-
-/// A watched command (its turn could get a local test server, it has no ticket) returns as soon as
-/// it ends, even when it leaves a child running that holds its stderr; that child's later stderr
-/// still arrives.
-fn a_background_child_never_holds_up_a_watched_command(turn: &Turn) {
+/// A command returns as soon as it ends, even when it leaves a child running that holds its
+/// stderr; that child's later stderr still arrives.
+fn a_background_child_never_holds_up_its_command(turn: &Turn) {
     let cwd_file = turn.launcher.scratch().join("claude-bg-cwd");
     let out = turn.outside.join("bg-stdout");
     let err = turn.outside.join("bg-stderr");
@@ -368,6 +228,10 @@ fn a_background_child_never_holds_up_a_watched_command(turn: &Turn) {
     assert!(status.success());
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "started\n");
     assert!(took < Duration::from_secs(2), "held up for {took:?}");
+    if cfg!(target_os = "linux") {
+        // Linux: the child ends with its command (each command has its own pid namespace).
+        return;
+    }
     // The child's stderr outlives the launcher.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(&err).unwrap().contains("late") {

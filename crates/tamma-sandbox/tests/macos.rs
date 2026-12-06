@@ -621,14 +621,14 @@ fn serve(sb: &Sandbox, p: &Policy, host: &str) -> (i32, String, String) {
 }
 
 #[test]
-fn a_local_test_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
+fn a_local_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
     let f = fixture();
     let sb = sandbox(&f);
     assert_eq!(
         sb.local_server(),
         tamma_sandbox::LocalServerReach::HostLoopback
     );
-    let p = policy(&f).local_test_server().build().unwrap();
+    let p = policy(&f).local_servers().build().unwrap();
     for host in ["127.0.0.1", "0.0.0.0", "::"] {
         let (code, out, err) = serve(&sb, &p, host);
         assert_eq!((code, out.trim()), (0, "served"), "{host}: {err}");
@@ -656,42 +656,47 @@ fn the_sentinel_still_holds_for_a_command_without_the_allowance() {
     let plain = policy(&f).build().unwrap();
     let nc = format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");
     assert_ne!(sh(&sb, &plain, &nc).0, 0);
-    let open = policy(&f).local_test_server().build().unwrap();
-    // The stated exposure: the test command can reach other services on this machine's
-    // loopback while the allowance holds.
+    let open = policy(&f).local_servers().build().unwrap();
+    // The stated exposure: a command can reach other services on this machine's loopback.
     assert_eq!(sh(&sb, &open, &nc).0, 0);
-    // Still no network beyond this computer, and still no UDP.
+    // UDP to loopback works; nothing reaches past this computer, over TCP or UDP.
     assert_ne!(sh(&sb, &open, "/usr/bin/nc -z -G 2 192.0.2.1 80").0, 0);
-    let udp = format!(
-        "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"127.0.0.1\", {port}))'",
-        python()
-    );
-    assert_ne!(sh(&sb, &open, &udp).0, 0);
+    let udp = |host: &str| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"{host}\", {port}))'",
+            python()
+        )
+    };
+    assert_eq!(sh(&sb, &open, &udp("127.0.0.1")).0, 0);
+    assert_ne!(sh(&sb, &open, &udp("192.0.2.1")).0, 0);
+    assert_ne!(sh(&sb, &plain, &udp("127.0.0.1")).0, 0);
 }
 
 #[test]
-fn a_local_test_server_keeps_the_file_limits_and_creates_no_links() {
+fn local_servers_keep_the_file_limits() {
     let f = fixture();
     let sb = sandbox(&f);
-    let p = policy(&f).local_test_server().build().unwrap();
+    let p = policy(&f).local_servers().build().unwrap();
     let (code, _, _) = sh(&sb, &p, "echo hi > made.txt && mkdir sub && echo x > sub/y");
     assert_eq!(code, 0);
     assert!(f.run.join("sub/y").is_file());
-    let (code, _, err) = sh(&sb, &p, "ln -s /etc/passwd link");
-    assert_ne!(code, 0, "{err}");
-    assert!(std::fs::symlink_metadata(f.run.join("link")).is_err());
-    let (code, _, _) = sh(
-        &sb,
-        &p,
-        &format!("{} -c 'import os; os.symlink(\"/etc\", \"l2\")'", python()),
-    );
-    assert_ne!(code, 0);
+    // Links in the run folder work, as for any command (`python3 -m venv`, npm's `.bin`).
+    assert_eq!(sh(&sb, &p, "ln -s hello.txt link").0, 0);
     // Secrets, state and other projects stay unreadable.
     let ssh = f.home.join(".ssh/id_test");
     assert_ne!(sh(&sb, &p, &format!("cat '{}'", ssh.display())).0, 0);
     let other = f.outside.join("notes.txt");
     assert_ne!(sh(&sb, &p, &format!("cat '{}'", other.display())).0, 0);
-    // A command without the allowance still creates links in its run folder as before.
-    let plain = policy(&f).build().unwrap();
-    assert_eq!(sh(&sb, &plain, "ln -s hello.txt plain-link").0, 0);
+    // A Unix socket outside the run and scratch folders (Tamma's, Docker's) stays unreachable,
+    // and none can be made there.
+    let outside_sock = f.outside.join("svc.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&outside_sock).unwrap();
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+        python(),
+        outside_sock.display()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
 }
