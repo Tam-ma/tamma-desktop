@@ -713,7 +713,10 @@ fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
 
     // An account folder that has gone away: no list call runs.
     let folders = tempfile::tempdir().unwrap();
-    let custom = folders.path().canonicalize().unwrap().join("work");
+    // A plain drive path on Windows (no `\\?\` prefix), as a person picks one.
+    let custom = tamma_core::paths::canonicalize(folders.path())
+        .unwrap()
+        .join("work");
     std::fs::create_dir(&custom).unwrap();
     rig.hub
         .update(spec(
