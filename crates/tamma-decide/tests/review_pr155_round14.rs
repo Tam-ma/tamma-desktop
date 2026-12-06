@@ -16,6 +16,7 @@
 //!   override fails closed).
 //! - L7: `git restore --source=<rev>` / `-s <rev>` and `git checkout <rev> -- <paths>` floor at 85.
 //! - Over-raises: `git stash show --stat stash@{0}` -> 25 and `git log --no-follow src/main.rs` -> 1.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

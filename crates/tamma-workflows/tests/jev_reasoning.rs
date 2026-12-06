@@ -1,6 +1,7 @@
 //! `jev.decide`: Jev as the orchestrator's reasoning step. Off by default per project; when on,
 //! `full` context mode (the default) sends real text with secrets kept out, `abstract` mode
 //! sends only abstract requests, and a Jev failure is a typed result the turn carries on past.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

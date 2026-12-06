@@ -25,10 +25,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -232,7 +232,9 @@ impl PeerConnector for ProcessConnector {
         let (resolved, args) =
             crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
                 .map_err(not_started)?;
-        let mut cmd = Command::new(resolved);
+        let mut cmd = Cmd::new(resolved);
+        // The agent CLI for a turn.
+        cmd.act_as("model.turn");
         cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
@@ -452,7 +454,9 @@ impl OpenCodeCodec {
         }
     }
 
-    fn step_finish(&mut self, part: &Value) {
+    /// Adds a step's tokens and reports the turn's running total, so a turn that fails after a
+    /// step still has what it spent recorded.
+    fn step_finish(&mut self, part: &Value, out: &mut Vec<Inbound>) {
         self.saw_step_finish = true;
         let t = part.get("tokens").unwrap_or(&Value::Null);
         self.usage = add_usage(
@@ -468,6 +472,7 @@ impl OpenCodeCodec {
         if let Some(c) = usd_micros(part.get("cost")) {
             self.cost = Some(self.cost.unwrap_or(0).saturating_add(c));
         }
+        out.push(Inbound::Event(TurnEvent::UsageUpdated(self.usage)));
     }
 
     fn final_outcome(&self) -> Final {
@@ -544,11 +549,11 @@ impl Codec for OpenCodeCodec {
                     }
                 }
                 Some("tool") => self.tool_part(&part, &mut out),
-                Some("step-finish") => self.step_finish(&part),
+                Some("step-finish") => self.step_finish(&part, &mut out),
                 _ => {}
             },
             "tool_use" => self.tool_part(&part, &mut out),
-            "step_finish" => self.step_finish(&part),
+            "step_finish" => self.step_finish(&part, &mut out),
             "permission.asked" | "permission.updated" => {
                 let p = if props.is_null() { &v } else { &props };
                 let id = s_at(p, "/id").unwrap_or_default().to_owned();

@@ -1,4 +1,5 @@
 //! What reviewers and completion see after a person accepts a finding.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::{json, Value};

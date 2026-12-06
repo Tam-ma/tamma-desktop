@@ -1,4 +1,5 @@
 //! The results clients consume when a local runtime has no connected service.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

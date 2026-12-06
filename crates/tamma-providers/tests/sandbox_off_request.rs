@@ -3,6 +3,7 @@
 //! locked, never answered by the dial, an "allow for this session" grant or an override, and
 //! never confused with the ordinary command it carries. Tamma keeps its own sandbox on: an
 //! approved request runs with the flag removed.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;

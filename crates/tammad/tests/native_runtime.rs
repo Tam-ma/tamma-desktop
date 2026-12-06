@@ -8,6 +8,7 @@
 //!    never injects; crash reconciliation across a restart.
 //! 4. Xcode typed build + diagnostics and signing escalation that never runs.
 //! 5. Telemetry, WAL self-healing and an RPC perf gate.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

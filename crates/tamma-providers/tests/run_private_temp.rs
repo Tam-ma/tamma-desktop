@@ -1,6 +1,6 @@
 //! End-to-end `ReadPolicy` + `env_access` + `LaunchEnv` tests for per-run private temp folders
 //! and sandboxed `/tmp` classification.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;

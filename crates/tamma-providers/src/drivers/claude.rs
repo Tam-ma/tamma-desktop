@@ -19,10 +19,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -262,7 +262,9 @@ fn spawn_peer(
     // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
     let (resolved, args) =
         crate::detect::launch_target(program, args, &env, cfg!(windows)).map_err(not_started)?;
-    let mut cmd = Command::new(resolved);
+    let mut cmd = Cmd::new(resolved);
+    // The agent CLI for a turn.
+    cmd.act_as("model.turn");
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -967,6 +969,9 @@ fn drive_inner(
     let mut session_allowed: HashSet<String> = HashSet::new();
     let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
     let mut legacy: Option<Value> = None;
+    // Every result's tokens so far, failed ones included: reported as a running total, as
+    // every driver reports usage, so a turn that fails after a result still has them all.
+    let mut spent = crate::driver::TokenUsage::default();
     let mut interrupted_at: Option<Instant> = None;
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
@@ -1049,11 +1054,13 @@ fn drive_inner(
                         claude_result_after(&v, rejection.is_some()),
                         rejection.as_ref(),
                     );
-                    if let Ok(o) = &parsed {
-                        exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
-                    } else if let Some(usage) = v.get("usage") {
-                        exec.sink
-                            .on_event(TurnEvent::UsageUpdated(claude_usage(usage)));
+                    let used = match &parsed {
+                        Ok(o) => Some(o.usage),
+                        Err(_) => v.get("usage").map(claude_usage),
+                    };
+                    if let Some(used) = used {
+                        spent = super::codex::add_usage(spent, used);
+                        exec.sink.on_event(TurnEvent::UsageUpdated(spent));
                     }
                     outcome = Some(match (outcome.take(), parsed) {
                         (Some(Ok(prev)), Ok(next)) => Ok(merge_outcome(prev, next)),

@@ -1,4 +1,5 @@
 //! Validate remote changes against the local metadata a tracker consumer sees.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{Fx, GH_TOKEN_A};

@@ -2,6 +2,7 @@
 //! `shell_reach` / `env_access`, while remaining strictly fail-closed on explicit
 //! state-root references, boundary ambiguities, sensitive paths, outside writes,
 //! environment floors, and `sandbox_verified: false`.
+#![allow(clippy::disallowed_types)]
 
 use serde_json::json;
 use std::path::{Path, PathBuf};

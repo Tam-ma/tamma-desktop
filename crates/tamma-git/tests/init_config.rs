@@ -1,6 +1,7 @@
 //! `git init` for a person's folder ignores their global and system config (a `core.bare` or
 //! template there can't change what is made) but starts on their `init.defaultBranch` when it
 //! is a plain branch name. Its own test binary: it sets process-wide git variables.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tamma_git::init::{head_branch, init_repository};
