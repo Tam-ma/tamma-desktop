@@ -2091,6 +2091,9 @@ fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
     }
+    if cfg!(windows) && plat_path::is_verbatim(path) {
+        return path.to_path_buf();
+    }
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -19046,6 +19049,20 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    /// Recorded on Windows CI (PR #579, efb01b85): the typed path can't be parsed (a `/` after
+    /// `\\?\`), and rebuilding it part by part turned it into `<scratch>\test.log`, because
+    /// Windows' `PathBuf::push` onto a verbatim path splits at `/`. That spelling was in Tamma's
+    /// state root while the typed one was not carved out: `fs.write.agent_permissions` (101). It
+    /// is kept as typed. The rewrite is Windows' own `push`, so this row runs there.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed() {
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpd45OF3\state\worktrees\scratch\wt-1/test.log";
+        assert_eq!(normalize_path(Path::new(typed)), PathBuf::from(typed));
+        let dotdot = r"\\?\C:\run\..\state\tamma.db";
+        assert_eq!(normalize_path(Path::new(dotdot)), PathBuf::from(dotdot));
     }
 
     /// Recorded on Windows CI (PR #579): `npm test > '<scratch>/test.log'` with the run's
