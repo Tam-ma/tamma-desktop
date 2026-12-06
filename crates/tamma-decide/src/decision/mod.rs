@@ -1234,8 +1234,21 @@ pub struct ActionShape {
 }
 
 impl ActionShape {
-    /// The shape of a shipped action, with the request's shell parts.
+    /// The shape of a shipped action, with the request's shell parts. `unknown` is no
+    /// shipped action, but a shell request decided as `unknown` still carries the part that
+    /// made it so (`<size>`, `<syntax>`, `<unread>`): the event keeps it, so the command that
+    /// needs a map entry or a parser fix can be named.
     pub fn for_action(action_id: &str, parts: &[PartDecision]) -> Option<Self> {
+        if action_id == "unknown" && !parts.is_empty() {
+            return Some(Self {
+                app: "unknown".to_owned(),
+                verb: Vec::new(),
+                where_: Vec::new(),
+                scope: ActionScope::Unknown,
+                cost: ActionCost::None,
+                parts: parts.to_vec(),
+            });
+        }
         let action = shipped_matrix().action_by_id(action_id)?;
         Some(Self {
             app: action.app.clone(),
