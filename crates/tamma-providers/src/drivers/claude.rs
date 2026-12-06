@@ -357,6 +357,49 @@ fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// What Claude Code's `system`/`init` message reports loaded: `mcp_servers` (`{name, status}`),
+/// `plugins` (`{name, path}`: the path is left out), `skills`, `slash_commands`, `agents` and
+/// `tools`. Each list may hold names or objects with a `name`.
+fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
+    let names = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().or_else(|| str_at(x, "name")).map(str::to_owned))
+            .collect()
+    };
+    crate::driver::SessionInventory {
+        mcp_servers: v
+            .get("mcp_servers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some((
+                    str_at(s, "name")?.to_owned(),
+                    str_at(s, "status").unwrap_or("unknown").to_owned(),
+                ))
+            })
+            .collect(),
+        plugins: names("plugins"),
+        skills: names("skills"),
+        slash_commands: names("slash_commands"),
+        agents: names("agents"),
+        tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+    }
+}
+
+/// The status a failed Claude `Bash` result starts with (`Exit code 2`).
+fn exit_code_line(text: &str) -> Option<i32> {
+    text.trim_start()
+        .strip_prefix("Exit code ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Claude tool_result `content`: a string or an array of `{type: text, text}` blocks.
 fn tool_result_text(content: &Value) -> String {
     match content {
@@ -512,7 +555,14 @@ impl Wire for StreamJsonWire {
             return out;
         };
         match kind.as_str() {
-            "system" => st.note_session(&v, &mut out),
+            "system" => {
+                st.note_session(&v, &mut out);
+                if str_at(&v, "subtype") == Some("init") {
+                    out.push(Inbound::Event(TurnEvent::SessionInventory(
+                        claude_inventory(&v),
+                    )));
+                }
+            }
             "stream_event" => {
                 st.note_session(&v, &mut out);
                 let ev = v.get("event").unwrap_or(&Value::Null);
@@ -565,6 +615,7 @@ impl Wire for StreamJsonWire {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
                                     input: b.get("input").cloned().unwrap_or(Value::Null),
+                                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
                         }
@@ -586,10 +637,12 @@ impl Wire for StreamJsonWire {
                     let id = str_at(&b, "tool_use_id").unwrap_or_default().to_owned();
                     if st.completed_tools.insert(id.clone()) {
                         let text = tool_result_text(b.get("content").unwrap_or(&Value::Null));
+                        let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         out.push(Inbound::Event(TurnEvent::ToolCallCompleted {
                             call_id: id,
+                            exit_code: is_error.then(|| exit_code_line(&text)).flatten(),
                             output: tamma_core::redact::sanitize(&text, TOOL_OUTPUT_BUDGET),
-                            is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            is_error,
                         }));
                     }
                 }
