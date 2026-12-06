@@ -25,7 +25,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::receipt::{is_sha256, CodingReceipt, DocKind, DocSummary, Outcome, StepReceipt};
+use super::missing_tool::{self, MISSING_TOOL};
+use super::receipt::{
+    is_sha256, CodingReceipt, DocKind, DocSummary, MissingTool, Outcome, StepReceipt,
+};
 use super::DevDecision;
 use crate::requirements::policy::PendingWait;
 use crate::requirements::{ReqWait, WaitChoice};
@@ -226,10 +229,29 @@ pub struct CheckState {
     pub status: String,
 }
 
+/// Why the step about to run is a run again, as `DEVRUN.RUN.STEPPED` records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rerun {
+    /// A closed code: the step's own failure code (`evidence_missing`, `receipt_unreadable`,
+    /// `tests_already_pass`, `tests_not_passing`, `red_change_rejected`, `step_failed`,
+    /// `turn_stopped`, ...), or `root_cause_given` / `person_guidance` when a person's answer
+    /// sends the step back.
+    pub reason: String,
+    /// The step whose result sent the run back, when it is not the step that runs (a failed
+    /// verify runs green again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    /// How many attempts of this step's budget have failed so far.
+    pub attempt: u32,
+}
+
 /// One run's policy state (persisted as JSON; the local engine's run token).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub stage: String,
+    /// Set when the next step runs again, and why (see [`Rerun`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<Rerun>,
     #[serde(default)]
     pub is_bug: bool,
     #[serde(default)]
@@ -284,6 +306,15 @@ pub struct State {
     /// The step count when the person last chose to go on past [`MAX_STEPS`].
     #[serde(default)]
     pub steps_base: u32,
+    /// The result the person last answered at a [`super::debug::REPEATING`] wait: got again
+    /// right after the answer, the stage is not tried again unchanged (the #479 cap survives
+    /// the answer).
+    #[serde(default)]
+    pub answered_result: Option<String>,
+    /// What the person answered about programs a step needed and could not install (in this
+    /// run and the runs of its chain): asked once, and the checks they chose to skip.
+    #[serde(default)]
+    pub tools: missing_tool::Answered,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -432,6 +463,7 @@ impl State {
     pub fn initial(labels: &[String], wait_secs: u64) -> Self {
         State {
             stage: DESIGN.into(),
+            rerun: None,
             is_bug: is_bug_task(labels),
             is_revision_run: labels
                 .iter()
@@ -465,6 +497,8 @@ impl State {
             message: None,
             last_gaps: Vec::new(),
             steps_base: 0,
+            answered_result: None,
+            tools: missing_tool::Answered::default(),
             now_ms: 0,
         }
     }
@@ -548,11 +582,15 @@ impl State {
         let mut next = self.clone();
         next.steps += 1;
         next.pending = None;
+        next.rerun = None;
         next.now_ms = now_ms;
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
         match outcome {
             Outcome::Blocked => {
+                if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
+                    return next.missing_tool(t);
+                }
                 let note = format!(
                     "The {stage} step reported it is blocked. Investigate an alternative approach and keep working."
                 );
@@ -789,6 +827,7 @@ impl State {
         }
         let mut next = self.clone();
         next.pending = None;
+        next.rerun = None;
         next.now_ms = now_ms;
         let Some(choice) = choice else {
             return self.clone();
@@ -803,11 +842,44 @@ impl State {
         if self
             .pending
             .as_ref()
+            .is_some_and(|w| w.reason_code == MISSING_TOOL)
+        {
+            // Skip the checks that need the program, or try again with the person's
+            // alternative: either way the step runs again, told what the person chose.
+            let c = choice.trim().to_ascii_lowercase();
+            match c.as_str() {
+                // The brief carries the skip note from now on.
+                missing_tool::CHOICE_PROCEED => next.tools.skip_last(),
+                CHOICE_MORE_INFO => {
+                    if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
+                        let n = format!("The person's guidance: {a}");
+                        next.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
+                    }
+                }
+                _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
+            }
+            next.steps_base = next.steps;
+            let key = Self::budget_key(&self.stage).to_owned();
+            next.attempts.insert(key.clone(), 0);
+            next.failures.remove(&key);
+            next.is_revision = true;
+            return next;
+        }
+        if self
+            .pending
+            .as_ref()
             .is_some_and(|w| w.reason_code == super::debug::REPEATING)
         {
             if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
                 next.steps_base = next.steps;
                 let key = Self::budget_key(&self.stage).to_owned();
+                // The result the person answered (when the wave got one result throughout).
+                next.answered_result = self.failures.get(&key).and_then(|codes| {
+                    codes
+                        .first()
+                        .filter(|c| codes.iter().all(|x| x == *c))
+                        .cloned()
+                });
                 next.attempts.insert(key.clone(), 0);
                 next.failures.remove(&key);
                 next.is_revision = true;
@@ -817,6 +889,11 @@ impl State {
                         MAX_NOTES_CHARS,
                     ));
                 }
+                next.rerun = Some(Rerun {
+                    reason: "person_guidance".into(),
+                    of: None,
+                    attempt: 0,
+                });
                 return next;
             }
             return next.terminal(HALT, "stopped", "Stopped by the person.");
@@ -852,8 +929,34 @@ impl State {
     }
 
     fn go(mut self, stage: &str) -> State {
+        self.rerun = None;
         self.stage = stage.into();
         self.is_revision = false;
+        self.answered_result = None;
+        self
+    }
+
+    /// A step blocked by a program it could not install: the person is asked once; blocked by
+    /// a missing program after that answer (whatever it is called), the run escalates instead
+    /// of asking again or looping.
+    fn missing_tool(mut self, t: &MissingTool) -> State {
+        if self.tools.any() {
+            let m = missing_tool::still_missing_message(&t.tool);
+            return self.terminal(ESCALATE, missing_tool::STILL_MISSING, &m);
+        }
+        self.tools.ask(t);
+        self.is_revision = true;
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: MISSING_TOOL.into(),
+            question: missing_tool::question(stage_label(&stage, false), t),
+            options: missing_tool::options(t),
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
         self
     }
 
@@ -885,12 +988,23 @@ impl State {
         let key = Self::budget_key(from).to_owned();
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
+        self.rerun = Some(Rerun {
+            reason: code.to_owned(),
+            of: (from != to).then(|| from.to_owned()),
+            attempt: used,
+        });
         // A verify or review failure spends green's budget: its code says which stage it was.
         let recorded = if from == key {
             code.to_owned()
         } else {
             format!("{from}:{code}")
         };
+        // The person answered this very result: trying the same way again would loop.
+        if self.answered_result.as_deref() == Some(recorded.as_str()) {
+            let m = missing_tool::same_after_answer_message(stage_label(from, false));
+            return self.terminal(ESCALATE, missing_tool::SAME_AFTER_ANSWER, &m);
+        }
+        self.answered_result = None;
         self.failures.entry(key.clone()).or_default().push(recorded);
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
@@ -1116,6 +1230,11 @@ impl State {
     }
 
     fn retry_green_with_root_cause(mut self, note: String) -> State {
+        self.rerun = Some(Rerun {
+            reason: "root_cause_given".into(),
+            of: None,
+            attempt: self.attempts.get(GREEN).copied().unwrap_or(0),
+        });
         self.stage = GREEN.into();
         self.is_revision = true;
         self.last_notes = Some(note);
@@ -1177,6 +1296,9 @@ impl State {
             }
             b.push('\n');
         }
+        for note in self.tools.notes() {
+            b.push_str(&format!("{note}\n\n"));
+        }
         if self.is_revision {
             let attempt = self
                 .attempts
@@ -1194,7 +1316,7 @@ impl State {
 
     fn goal(&self) -> String {
         match self.stage.as_str() {
-            DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
+            DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
                 let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.tests_written, coding.tests_failed (counted from the run output, never from what you wrote), coding.fail_reason (assertion | missing_code | test_error | environment), coding.red_tests_sha256 (sha256 over the red test files, sorted by path, path then content) and the run output as a test_report document. Do not report tests_passed.");
                 if self.is_revision_run {
@@ -1263,6 +1385,117 @@ mod tests {
                 .push(DocSummary::of(DocKind::Plan, "Design notes."));
         }
         r
+    }
+
+    fn rerun(s: &State) -> (Option<&str>, Option<&str>, u32) {
+        let r = s.rerun.as_ref().expect("the step runs again and says why");
+        (Some(r.reason.as_str()), r.of.as_deref(), r.attempt)
+    }
+
+    #[test]
+    fn a_step_that_runs_again_for_missing_evidence_says_so() {
+        let mut bare = ok(DESIGN, CodingReceipt::default());
+        bare.coding = Some(CodingReceipt::default());
+        let again = State::initial(&[], 0).advance(Some(&bare), 0);
+        assert_eq!(again.stage, DESIGN);
+        assert_eq!(rerun(&again), (Some("evidence_missing"), None, 1));
+    }
+
+    #[test]
+    fn a_step_that_runs_again_for_an_unreadable_receipt_says_so() {
+        let again = State::initial(&[], 0).advance(None, 0);
+        assert_eq!(again.stage, DESIGN);
+        assert_eq!(rerun(&again), (Some("receipt_unreadable"), None, 1));
+    }
+
+    #[test]
+    fn red_that_runs_again_because_its_new_tests_already_pass_says_so() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        assert!(s.rerun.is_none(), "moving on is not a run again");
+        let again = s.advance(Some(&red(3, 1, "assertion")), 0);
+        assert_eq!(again.stage, RED);
+        assert_eq!(rerun(&again), (Some("tests_already_pass"), None, 1));
+        // The next accepted step is a plain step again.
+        let green = again.advance(Some(&red(3, 3, "missing_code")), 0);
+        assert_eq!(green.stage, GREEN);
+        assert!(green.rerun.is_none());
+    }
+
+    #[test]
+    fn green_that_runs_again_after_a_failed_verify_names_verify() {
+        let s = at_green().advance(Some(&green(true, SHA)), 0);
+        let s = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                ..ok(
+                    REFACTOR,
+                    CodingReceipt {
+                        red_tests_sha256: Some(SHA.into()),
+                        ..CodingReceipt::default()
+                    },
+                )
+            }),
+            0,
+        );
+        assert_eq!(s.stage, VERIFY);
+        let again = s.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(false),
+                ..ok(VERIFY, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(again.stage, GREEN);
+        assert_eq!(rerun(&again), (Some("tests_not_passing"), Some(VERIFY), 1));
+    }
+
+    #[test]
+    fn green_that_runs_again_after_red_review_asks_for_changes_says_so() {
+        let s = at_green().advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                ..ok(
+                    GREEN,
+                    CodingReceipt {
+                        red_tests_sha256: Some(SHA2.into()),
+                        red_change_reason: Some("the old test was wrong".into()),
+                        ..CodingReceipt::default()
+                    },
+                )
+            }),
+            0,
+        );
+        assert_eq!(s.stage, RED_REVIEW);
+        let again = s.advance(
+            Some(&StepReceipt {
+                review_approved: Some(false),
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(again.stage, GREEN);
+        assert_eq!(rerun(&again), (Some("needs_revision"), Some(RED_REVIEW), 1));
+    }
+
+    #[test]
+    fn green_sent_back_by_the_person_says_who_sent_it() {
+        let mut s = at_green();
+        for _ in 0..s.max_green_attempts {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert!(s.pending.is_some(), "the person is asked to debug");
+        let root = s.apply_human(Some(CHOICE_RETRY), Some("the cache was stale"), 0);
+        assert_eq!(root.stage, GREEN);
+        assert_eq!(rerun(&root).0, Some("root_cause_given"));
+        // A repeating step the person sends back with guidance.
+        let mut r = State::initial(&[], 0);
+        while r.pending.is_none() {
+            r = r.advance(None, 0);
+        }
+        let guided = r.apply_human(Some(CHOICE_MORE_INFO), Some("read the README"), 0);
+        assert_eq!(rerun(&guided), (Some("person_guidance"), None, 0));
+        // An unchanged state keeps no reason across a plain answer.
+        assert!(State::initial(&[], 0).rerun.is_none());
     }
 
     #[test]
@@ -1566,12 +1799,117 @@ mod tests {
         assert!(retry.pending.is_none() && !retry.is_terminal());
         assert_eq!(retry.stage, DESIGN);
         assert!(retry.brief().contains("Write the plan as a document."));
+        // The same result right after the answer is not tried again unchanged (#479 survives
+        // the answer): the run escalates instead of starting another wave of the same.
         let again = retry.advance(Some(&no_notes()), 0);
-        assert!(again.pending.is_none(), "the budget started over");
+        assert!(again.is_terminal() && again.pending.is_none(), "{again:?}");
+        assert_eq!(
+            again.reason_code.as_deref(),
+            Some(missing_tool::SAME_AFTER_ANSWER)
+        );
+        // A different result after the answer is new work: the budget started over.
+        let moved = retry.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
+        assert!(moved.pending.is_none() && !moved.is_terminal(), "{moved:?}");
+        assert_eq!(moved.answered_result, None);
         // Stop ends the run.
         let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
         assert!(stopped.is_terminal());
         assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+    }
+
+    /// The tabby-currency loop (v0.1.44): a check needed `wrangler`, which was not installed and
+    /// could not be installed. The run asks once, says what is needed and why it could not be
+    /// installed, and the answer changes what happens next: skipping the checks that need it
+    /// reaches the next turns, and a step blocked by the same program after the answer is
+    /// neither tried again unchanged nor asked about again.
+    #[test]
+    fn a_missing_program_is_asked_about_once_and_the_answer_is_acted_on() {
+        let blocked = StepReceipt::missing("wrangler", "a global install was refused");
+        let s = State::initial(&[], 0).advance(Some(&blocked), 0);
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(MISSING_TOOL),
+            "asked at once"
+        );
+        assert!(
+            w.question.contains("needs wrangler")
+                && w.question.contains("because a global install was refused"),
+            "{}",
+            w.question
+        );
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [missing_tool::CHOICE_PROCEED, CHOICE_MORE_INFO, CHOICE_ABORT]
+        );
+
+        // Skip: the step runs again, told to report the wrangler checks as n/a.
+        let skipped = s.apply_human(Some(missing_tool::CHOICE_PROCEED), None, 0);
+        assert!(skipped.pending.is_none() && !skipped.is_terminal());
+        assert_eq!(skipped.tools.skipped, ["wrangler"]);
+        assert!(
+            skipped
+                .brief()
+                .contains("skip the checks that need wrangler"),
+            "{}",
+            skipped.brief()
+        );
+        // Blocked by wrangler again: no second question, no unchanged retry.
+        let again = skipped.advance(Some(&blocked), 0);
+        assert!(again.is_terminal() && again.pending.is_none(), "{again:?}");
+        assert_eq!(
+            again.reason_code.as_deref(),
+            Some(missing_tool::STILL_MISSING)
+        );
+        assert_eq!(again.wait_seq, 1, "asked exactly once");
+        // The same program spelled another way, or another program: still no second question.
+        for spelled in [
+            "npx wrangler",
+            "wrangler@4",
+            "./node_modules/.bin/wrangler",
+            "wrangler dev",
+            "miniflare",
+        ] {
+            let other = skipped
+                .clone()
+                .advance(Some(&StepReceipt::missing(spelled, "offline")), 0);
+            assert_eq!(
+                (other.reason_code.as_deref(), other.wait_seq),
+                (Some(missing_tool::STILL_MISSING), 1),
+                "{spelled}"
+            );
+        }
+
+        // An alternative: the person's words reach the next turn; the same block still ends it.
+        let alt = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Use node src/worker.mjs instead."),
+            0,
+        );
+        assert!(alt.brief().contains("Use node src/worker.mjs instead."));
+        assert!(alt.tools.skipped.is_empty());
+        // An alternative with no words: the step runs again with nothing more to read.
+        let silent = s.apply_human(Some(CHOICE_MORE_INFO), Some("  "), 0);
+        assert!(
+            silent.pending.is_none() && silent.last_notes.is_none(),
+            "{silent:?}"
+        );
+        let alt_again = alt.advance(Some(&StepReceipt::missing("Wrangler", "offline")), 0);
+        assert_eq!(
+            alt_again.reason_code.as_deref(),
+            Some(missing_tool::STILL_MISSING)
+        );
+
+        // Stop ends the run.
+        let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
+        assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+        // A block that names no program stays an ordinary repeated result.
+        let plain =
+            State::initial(&[], 0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
+        assert!(plain.pending.is_none() && !plain.is_terminal());
     }
 
     /// The roombook loop (v0.1.42): red refused the same way at every attempt ran 33 times.

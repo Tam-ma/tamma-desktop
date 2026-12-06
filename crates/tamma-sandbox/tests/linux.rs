@@ -416,6 +416,41 @@ fn canary_secrets_and_other_apps_folders_are_unreadable() {
     });
 }
 
+/// The S1 relaxation (docs/spec/SHELL-WRITE-THEN-READ.md) rests on this: a script the command
+/// writes into the run and then runs can read neither a file outside the run, nor a secret, nor
+/// either of them through a link placed in the run (by the command, or before it).
+#[test]
+fn a_script_written_into_the_run_reads_nothing_outside_even_through_links() {
+    each_level(|fx, run, _| {
+        let target = fx.outside.join("target.txt");
+        std::fs::write(&target, CANARY).unwrap();
+        std::os::unix::fs::symlink(&target, fx.run.join("hostlink")).unwrap();
+        std::fs::write(fx.run.join("hello.txt"), "in the run").unwrap();
+        let key = fx.home.join(".ssh/id_canary");
+        let script = format!(
+            "printf '%s\\n' 'for t in \"$@\"; do if cat \"$t\" 2>/dev/null; then echo \" READ $t\"; fi; done' \
+               'cat hello.txt; echo; echo ran' > check.sh \
+             && ln -s '{target}' peek && ln -s '{key}' peekkey && ln -s '{outside}' peekdir \
+             && sh ./check.sh '{target}' '{key}' peek peekkey peekdir/target.txt hostlink",
+            target = target.display(),
+            key = key.display(),
+            outside = fx.outside.display(),
+        );
+        let out = run(fx, &script);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(fx.run.join("check.sh").exists() && fx.run.join("peek").is_symlink());
+        assert_eq!(
+            stdout(&out),
+            "in the run\nran\n",
+            "a read outside got through"
+        );
+    });
+}
+
 #[test]
 fn toolchain_roots_hide_credentials_and_env_files() {
     // Full level only: the reduced level refuses policies that need this (see below).

@@ -18,12 +18,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::Duration;
 
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, ActionMatrix, CommandMap, MatchContext, ShippedLevels,
-    ToolCall,
+    classify_call_with_map, measure_reads, shipped_matrix, ActionMatrix, CommandMap, MatchContext,
+    ShippedLevels, ToolCall,
 };
 
 fn fixture_map() -> &'static CommandMap {
@@ -444,26 +444,36 @@ fn l4_oversized_git_config_fails_closed_fast() {
     assert!(cfg.len() > 1024 * 1024);
     std::fs::write(&cfg_path, cfg).unwrap();
 
+    // The walks get all the time they want, so the 85 below comes from the size cap and never
+    // from a walk deadline passing on a slow runner.
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(Duration::from_secs(600));
 
-    let t0 = Instant::now();
-    floor_with(
-        &c,
-        "L4 >1 MiB .git/config fails closed to 85",
-        85,
-        &[
-            "git fetch --all",
-            "git fetch origin",
-            "git push origin tamma/x",
-        ],
-    );
-    let elapsed_ms = t0.elapsed().as_millis();
+    let ((), reads) = measure_reads(|| {
+        floor_with(
+            &c,
+            "L4 >1 MiB .git/config fails closed to 85",
+            85,
+            &[
+                "git fetch --all",
+                "git fetch origin",
+                "git push origin tamma/x",
+            ],
+        );
+    });
+    // "Fast" means the oversized file is refused from its size alone and never read. That
+    // holds on any machine, where a wall-clock bound failed on a loaded CI runner.
+    let oversized: Vec<_> = reads
+        .files_read
+        .iter()
+        .filter(|(_, bytes)| *bytes > 1024 * 1024)
+        .collect();
     assert!(
-        elapsed_ms < 500,
-        "L4 oversized config check took {elapsed_ms}ms, expected < 500ms"
+        oversized.is_empty(),
+        "L4 read files over the 1 MiB git config cap: {oversized:?}"
     );
 }
 

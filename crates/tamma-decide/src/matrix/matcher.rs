@@ -184,6 +184,14 @@ pub struct MatchContext {
     /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
     /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
     pub private_tmp_mounted: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no external
+    /// diff or text conversion program (`diff.external`, `diff.<driver>.command`/`.textconv`,
+    /// `GIT_EXTERNAL_DIFF`). Defaults to `false`.
+    pub git_no_diff_program: bool,
+    /// Set by the caller after reading the run's git settings: git there starts no program
+    /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
+    /// fsmonitor hook). Defaults to `false`.
+    pub git_no_other_program: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -193,6 +201,9 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier segment in the same compound command set `npm_config_global` (or
+    /// `npm_config_location=global`), so a later `npm i x` installs for the whole computer.
+    npm_global_env: bool,
     /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
     /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
     /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
@@ -238,11 +249,14 @@ impl Default for MatchContext {
             net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
+            git_no_diff_program: false,
+            git_no_other_program: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
+            npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
@@ -486,6 +500,14 @@ impl MatchContext {
         self
     }
 
+    /// What the caller found in the run's git settings: no external diff or text conversion
+    /// program, and no other program a read may start (the `requires_no_diff_program` form guard).
+    pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
+        self.git_no_diff_program = no_diff;
+        self.git_no_other_program = no_other;
+        self
+    }
+
     pub fn with_net(mut self, net: crate::netscan::NetPolicy) -> Self {
         self.net = net;
         self
@@ -624,6 +646,52 @@ pub struct PartDecision {
     /// URL, value, header name or HMAC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<crate::netscan::NetFacts>,
+    /// The part's option names as its [`CommandShape`] reads them (no values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// The kind of each argument in order, as its [`CommandShape`] reads it: `option`,
+    /// `positional` or `double_dash` (never a value). The shape key writes each as a word
+    /// (`<option>`), beside the option names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_kinds: Vec<String>,
+}
+
+/// The normalised shape of a request, one key both the approval request and a remembered
+/// decision read: per shell part its program, subcommand, option names (sorted, once each;
+/// a count flag such as `-3` as `-<n>`), the kinds of its arguments (sorted) and its action
+/// id, parts joined with ` | `; a request with no shell parts is its action id. Names and
+/// kinds only: never a value, path or URL.
+pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
+    if parts.is_empty() {
+        return action_id.to_owned();
+    }
+    parts
+        .iter()
+        .map(|p| {
+            let mut words = vec![p.command.clone()];
+            words.extend(p.subcommand.clone());
+            // A count flag (`head -3`) is a value: every count is one shape.
+            let options: BTreeSet<&str> = p
+                .options
+                .iter()
+                .map(|o| {
+                    let count = o.len() > 1 && o[1..].bytes().all(|b| b.is_ascii_digit());
+                    if o.starts_with('-') && count {
+                        "-<n>"
+                    } else {
+                        o.as_str()
+                    }
+                })
+                .collect();
+            words.extend(options.into_iter().map(str::to_owned));
+            // The kinds as a sorted multiset, so option order makes no other shape.
+            let mut kinds: Vec<&String> = p.arg_kinds.iter().collect();
+            kinds.sort();
+            words.extend(kinds.into_iter().map(|k| format!("<{k}>")));
+            format!("{}={}", words.join(" "), p.action_id)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 impl Classification {
@@ -1884,7 +1952,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 }
             }
             while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -1915,7 +1983,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 if ctx.charge_path_budget(1, false) {
                     return Vec::new();
                 }
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     if is_last {
                         if ctx.charge_path_budget(1, true) {
                             return Vec::new();
@@ -2072,6 +2140,9 @@ fn resolve_logical_paths_ctx(
 fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
+    }
+    if cfg!(windows) && plat_path::is_verbatim(path) {
+        return path.to_path_buf();
     }
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2917,6 +2988,10 @@ fn path_is_inside_state_root(
     let Some(ref sr) = ctx.state_root else {
         return false;
     };
+    // A path that can't be placed has no canonical spelling to judge by: the one built for it
+    // (on Windows, `PathBuf::push` turns the `/` in `\\?\…\wt-1/x` into a separator) is not
+    // where the typed path leads. It is judged as outside, like every unplaceable path.
+    let canon_resolved = canon_resolved.filter(|_| !resolved.unplaceable);
     let norm_sr = normalize_path(sr);
     let in_state = plat_path::within(&resolved.path, &norm_sr)
         || canon_resolved.is_some_and(|cr| plat_path::within(&cr.path, &norm_sr));
@@ -5278,6 +5353,8 @@ fn classify_bash(
                 reason: "empty".to_owned(),
                 raised_by: None,
                 net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
             }];
             return cls;
         }
@@ -5302,6 +5379,8 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         }];
         return cls;
     }
@@ -5326,6 +5405,38 @@ fn classify_bash(
         resolver,
         0,
     );
+    // A process substitution (`<(…)`, `>(…)`) is outside the normalizer, so main's parser read
+    // the line without the run's scratch folder: a read or write "outside" it names may be only
+    // `$TMPDIR`. Such a line is opaque, and named so, at the higher of the two levels; the parts
+    // main's parser found stay in the audit. Any other reading (a secret sent out, a script
+    // fetched and run) keeps its own name, or is `unknown` below.
+    if unread
+        && strip_process_substitutions(command) != command
+        && matches!(
+            whole.action_id.as_str(),
+            "fs.write.outside" | "fs.read.outside"
+        )
+    {
+        if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.level = cls.level.max(whole.level);
+            let mut parts = vec![PartDecision {
+                command: "<process_substitution>".to_owned(),
+                subcommand: None,
+                action_id: cls.action_id.clone(),
+                level: cls.level,
+                reason: SHELL_OPAQUE.to_owned(),
+                raised_by: None,
+                net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
+            }];
+            parts.extend(whole.part_decisions);
+            cls.part_decisions = parts;
+            return cls;
+        }
+    }
     if unread && whole.level < 101 {
         let mut cls = unknown_classification(1);
         cls.part_decisions = vec![PartDecision {
@@ -5336,6 +5447,8 @@ fn classify_bash(
             reason: "unknown".to_owned(),
             raised_by: None,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         }];
         return cls;
     }
@@ -5377,6 +5490,8 @@ fn classify_bash(
                             reason: "rule".to_owned(),
                             raised_by: None,
                             net: None,
+                            options: Vec::new(),
+                            arg_kinds: Vec::new(),
                         });
                     }
                     continue;
@@ -5474,6 +5589,7 @@ fn classify_bash(
             .unwrap_or_else(|| "rule".to_owned());
         let raised_by = match whole.command_shape.as_ref().map(|s| s.rejection_reason) {
             Some(MapRejectionReason::S1WriteThenRead) => Some("write_then_read".to_owned()),
+            Some(MapRejectionReason::S1SandboxUnverified) => Some("no_sandbox".to_owned()),
             _ => raised_by(&whole),
         };
         parts.push(PartDecision {
@@ -5484,6 +5600,8 @@ fn classify_bash(
             reason,
             raised_by,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
     whole.part_decisions = parts;
@@ -6021,6 +6139,8 @@ fn redirect_parts(
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
         });
     }
 }
@@ -6172,6 +6292,8 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         reason,
         raised_by: raised,
         net: cls.net.clone(),
+        options: shape.options,
+        arg_kinds: shape.arg_kinds,
     }
 }
 
@@ -7206,6 +7328,21 @@ fn classify_bash_depth(
     // An earlier part wrote in the run folder: the confirmed test command after it runs what
     // was just written, so it counts as running code too.
     let mut prior_wrote_in_run = false;
+    // An earlier part was the confirmed check with its redirects in the run: a change only
+    // because the sandbox is not verified (docs/spec/SHELL-WRITE-THEN-READ.md). The floor it
+    // causes says so (`s1_sandbox_unverified`). The first floored part names the reason (a later
+    // floor at the same level never replaces it), and any change before the check that floors
+    // floors the check itself, so when this flag is set at the first floor the check was the only
+    // such change.
+    let mut prior_unverified_check = false;
+    // The confirmed check's redirect did not count as a change because the sandbox confines it.
+    // That holds only when the check runs nothing the line writes, and in a loop, in the
+    // background or across a pipe a write after the check in the text can run before it. So the
+    // floor such a check spared a later part (`spared_read`) is applied after the loop when any
+    // other part of the line changes files or git state (`other_change`).
+    let mut prior_spared_check = false;
+    let mut spared_read = false;
+    let mut other_change = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7272,6 +7409,7 @@ fn classify_bash_depth(
             }
             if cd_had_file_write {
                 prior_mutated_general = true;
+                other_change = true;
             }
             // H18 + Round 15: Never drop prior cwds across `||`/`;`, env-prefixed `cd`, or when the
             // target is not a verified existing readable directory inside `run_root`. On a pure
@@ -7347,13 +7485,18 @@ fn classify_bash_depth(
                     "",
                     false,
                     false,
-                    MapRejectionReason::S1WriteThenRead,
+                    if prior_unverified_check {
+                        MapRejectionReason::S1SandboxUnverified
+                    } else {
+                        MapRejectionReason::S1WriteThenRead
+                    },
                     &fb.action_id,
                     fb.level,
                 ));
                 s1_floor = Some(fb);
             }
         }
+        let spared_by_check = prior_spared_check && !segment_reads_no_files(matrix, seg_clean);
 
         part_count = part_count.saturating_add(1);
         let mut seg_max_unknown: u16 = 0;
@@ -7362,6 +7505,10 @@ fn classify_bash_depth(
         // S1 relaxation: a state change that is only a write or delete inside the run's own
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
+        // What `seg_in_run_only` would be with the sandbox verified.
+        let mut seg_in_run_only_if_sandboxed = !map.is_empty();
+        // What `seg_in_run_only` would be without the sandboxed check's redirect.
+        let mut seg_in_run_only_unsandboxed = !map.is_empty();
         let mut seg_runs_code = false;
         let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
@@ -7386,9 +7533,23 @@ fn classify_bash_depth(
                     .as_deref()
                     .is_some_and(runs_git_hooks)
                     && git_hooks_present(&current_ctx);
-            seg_in_run_only &= seg_cls.scope == ActionScope::Run
-                && !seg_cls.elevated
-                && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            let in_run = seg_cls.scope == ActionScope::Run && !seg_cls.elevated;
+            let in_run_action = S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            // Only on macOS and Linux is the verified sandbox proven to keep a script the check
+            // runs from reading outside the run, even through a link it places there
+            // (`tamma-sandbox` `a_script_written_into_the_run_reads_nothing_outside_even_through_links`):
+            // only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the
+            // floor stays, verified or not.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let check_in_run = in_run
+                && seg_cls.action_id == "test.run"
+                && redirects_write_only_in_scratch(matrix, &current_ctx, seg_clean, resolver);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let check_in_run = false;
+            seg_in_run_only &=
+                (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
+            seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
+            seg_in_run_only_unsandboxed &= in_run && in_run_action;
             // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
             // is never exempt from S1, because an earlier segment may have staged a symlink at
             // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
@@ -7409,9 +7570,17 @@ fn classify_bash_depth(
                 consider(fb);
             }
         }
+        spared_read |= spared_by_check && !seg_exempt_from_s1;
 
         prior_ran_code |= seg_runs_code;
-        match classify_s1_segment_state_role(matrix, seg_clean) {
+        let role = classify_s1_segment_state_role(matrix, seg_clean);
+        // A change, or code run, by anything but the sandboxed check's redirect: in a loop or
+        // in the background it can come before the check, which then runs what it wrote.
+        let spared_check =
+            role == SegmentStateRole::Mutates && seg_in_run_only && !seg_in_run_only_unsandboxed;
+        other_change |= !spared_check && (role != SegmentStateRole::None || seg_runs_code);
+        prior_spared_check |= spared_check;
+        match role {
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
@@ -7422,7 +7591,13 @@ fn classify_bash_depth(
             {
                 prior_wrote_in_run = true;
             }
-            SegmentStateRole::Mutates => prior_mutated_general = true,
+            SegmentStateRole::Mutates => {
+                prior_mutated_general = true;
+                // Not when the check runs what the line just wrote: that floors in the sandbox too.
+                prior_unverified_check |= seg_in_run_only_if_sandboxed
+                    && !seg_runs_code
+                    && !segment_relocates_files(matrix, seg_clean);
+            }
         }
 
         // Track side effects across compound segments:
@@ -7448,6 +7623,20 @@ fn classify_bash_depth(
         {
             active_cwds.push(outside_unknown_cwd.clone());
         }
+    }
+    if spared_read && other_change {
+        let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
+        fb.command_shape = Some(build_command_shape(
+            &[],
+            "",
+            false,
+            false,
+            MapRejectionReason::S1WriteThenRead,
+            &fb.action_id,
+            fb.level,
+        ));
+        any_opaque = true;
+        consider(fb);
     }
 
     if ctx.is_path_budget_exceeded() {
@@ -7750,6 +7939,65 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .input_targets
             .iter()
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
+
+/// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
+/// Only asked on macOS and Linux, where the check's redirect may be spared.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_other_names(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
+}
+
+/// Whether every file a segment's redirections name is a plain write in the run's scratch
+/// folder (with links followed), and it reads none
+/// (`npm test > "$TMPDIR/out.txt" 2>&1`). A write into the run's own folder is not: in a loop or
+/// in the background the check may then run what it wrote (`npm test > index.js`). Used only when
+/// the whole line runs in the verified OS sandbox: there secret paths are unreadable and writes
+/// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
+/// the confirmed check's redirect counts as a write in the run, like
+/// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn redirects_write_only_in_scratch(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    seg_clean: &str,
+    resolver: &dyn LevelResolver,
+) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    // Scratch here is only the private folder Tamma made for this run (the sandbox's `$TMPDIR`):
+    // read as if no private `/tmp` were mounted, so every spelling of the shared `/tmp` stays
+    // outside the run, as `/var/tmp` and the person's own temp folder already do.
+    let mut own_scratch_only = ctx.clone();
+    own_scratch_only.private_tmp_mounted = false;
+    parsed
+        .input_targets
+        .iter()
+        .all(|t| matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+        && parsed
+            .output_targets
+            .iter()
+            .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+            .all(|t| {
+                let c = classify_edit(matrix, &own_scratch_only, t, resolver);
+                // With links followed: a link left in scratch by an earlier line may point at a
+                // file the check runs. A hard link is the same file under a second name, which
+                // following links does not reveal, so a file with more than one name is not
+                // scratch.
+                let in_scratch = ctx.scratch_root.as_deref().is_some_and(|sc| {
+                    let r = resolve_logical_path_for_ctx(t, ctx.cwd.as_deref(), ctx);
+                    let canon = (
+                        canonicalize_with_suffix(&r.path, ctx),
+                        canonicalize_with_suffix(sc, ctx),
+                    );
+                    matches!(canon, (Some(cr), Some(cs))
+                        if plat_path::within(&cr, &cs) && !has_other_names(&cr))
+                });
+                c.action_id == "fs.write"
+                    && c.scope == ActionScope::Run
+                    && !c.elevated
+                    && in_scratch
+            })
 }
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
@@ -8088,6 +8336,31 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     else {
         return;
     };
+    // `export npm_config_global=true; npm i x` (or a bare assignment, or `&&`): every later npm
+    // install in this command installs for the whole computer.
+    let declares = matches!(
+        cmd0,
+        "export" | "declare" | "typeset" | "local" | "readonly"
+    );
+    let assigned = stripped
+        .env_assignments
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            stripped
+                .argv
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    (*i == 0 && stripped.argv.len() == 1)
+                        || (*i > 0 && declares && !a.starts_with('-'))
+                })
+                .filter_map(|(_, a)| split_env_assignment(a)),
+        )
+        .any(|(k, v)| npm_env_global(k, v));
+    if assigned {
+        current_ctx.npm_global_env = true;
+    }
     // LOW: Any assignment to `PWD`, `OLDPWD`, `HOME`, or `CDPATH` (bare `PWD=...`, `export`,
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
@@ -10376,7 +10649,7 @@ fn walk_for_escaping_symlinks(
             queue.push_back(r.raw_joined);
 
             'bfs: while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -10726,7 +10999,7 @@ fn walk_single_root_for_sensitive_files(
     queue.push_back(root_raw.to_path_buf());
 
     'bfs: while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = super::read_meter::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -12213,6 +12486,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 true
             }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
+            ArgKind::NpmPackageSpec => super::command_map::npm_package_spec_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
@@ -12350,6 +12624,25 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || (self.eff_ctx.sandbox_verified
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
+            }
+            FormGuard::RequiresNoDiffProgram => {
+                // The settings were read for the run's own repository: another git dir (a
+                // `-C` into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
+                    && argv.iter().any(|a| a == "--no-textconv");
+                same && self.eff_ctx.git_no_other_program
+                    && (self.eff_ctx.git_no_diff_program || flags_off)
             }
             FormGuard::RequiresLinkedWorktree => {
                 let Some(root) = self.eff_ctx.run_root.as_deref() else {
@@ -13251,7 +13544,18 @@ fn classify_bash_segment(
     // Structural rule B3: check value-taking path options and URL schemes on cargo, curl/wget,
     // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl (raise-only >= 85/90/101).
     {
-        let (b3_reads, b3_writes, _b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
+        let (b3_reads, mut b3_writes, _b3_floor_85) =
+            extract_b3_option_paths_and_schemes(cmd0, argv);
+        // `npm_config_prefix=DIR npm …` installs into DIR, as `--prefix DIR` does.
+        if matches!(cmd0, "npm" | "pnpm" | "yarn") {
+            b3_writes.extend(
+                stripped
+                    .env_assignments
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("npm_config_prefix"))
+                    .map(|(_, v)| v.clone()),
+            );
+        }
         for rp in b3_reads {
             let mut rcls = classify_read(matrix, eff_ctx, &rp, resolver);
             // For `xcodebuild` / `xcrun simctl` paths (`-project`, `-workspace`, `-xcconfig`,
@@ -14282,6 +14586,24 @@ fn classify_bash_segment(
         }
     }
 
+    // - A JavaScript package installed for the whole computer however it is spelled (`-g`
+    //   anywhere or in a cluster, `--global`, `--location=global`, `npm -g install`,
+    //   `npm_config_global=true npm i`, `pnpm add -g`, `bun add -g`, `yarn global add`)
+    //   -> `system.package.install` (90), never the run folder's `deps.add`.
+    if installs_globally(cmd0, argv, &stripped.env_assignments, ctx.npm_global_env) {
+        if let Some(act) = matrix.action_by_id("system.package.install") {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action: act,
+                rule_key: "Bash(npm install -g *)",
+                has_when: false,
+                level,
+            });
+        }
+    }
+
     // - `docker run` / `podman run` with outside-project bind mount (`-v ~:/h`, `--mount ...`) -> `container.run.host` (95)
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("run")
@@ -14581,6 +14903,83 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
     match a {
         Some(prev) if rank(prev) >= rank(b) => prev,
         _ => b,
+    }
+}
+
+/// Whether a JavaScript package manager installs packages for the whole computer:
+/// - `npm` with an install subcommand (or one of npm's spellings of it, `update`/`up` and
+///   `install-test`/`it` included) and `-g` (alone, as `-g=true`, or in a short-flag cluster
+///   such as `-gD`), `--global`, `--location=global` anywhere, or with `npm_config_global` /
+///   `npm_config_location=global` set in its environment or by an earlier part of the command
+///   (`earlier_global_env`);
+/// - `pnpm` / `bun` `add`, `install` or `i` with the same flags, and `pnpm` with that same
+///   environment (it reads `npm_config_*` as npm does);
+/// - `yarn global add`.
+fn installs_globally(
+    cmd0: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    earlier_global_env: bool,
+) -> bool {
+    const NPM_INSTALL: &[&str] = &[
+        "install",
+        "i",
+        "in",
+        "ins",
+        "inst",
+        "insta",
+        "instal",
+        "isnt",
+        "isnta",
+        "isntal",
+        "isntall",
+        "add",
+        "update",
+        "up",
+        "upgrade",
+        "udpate",
+        "install-test",
+        "it",
+    ];
+    let args = argv.get(1..).unwrap_or_default();
+    let has = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
+    let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
+        "--global" | "--location=global" => true,
+        "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
+        a => match a
+            .strip_prefix("--global=")
+            .or_else(|| a.strip_prefix("-g="))
+        {
+            // nopt reads `-g=true` as `-g true`, and only exactly `false` turns it off.
+            Some(v) => v != "false",
+            // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
+            None => a.strip_prefix('-').is_some_and(|c| {
+                !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
+            }),
+        },
+    });
+    let env_global = || earlier_global_env || env.iter().any(|(k, v)| npm_env_global(k, v));
+    match cmd0 {
+        "npm" => has(NPM_INSTALL) && (flag || env_global()),
+        "pnpm" => has(&["add", "install", "i"]) && (flag || env_global()),
+        "bun" => has(&["add", "install", "i"]) && flag,
+        "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
+        _ => false,
+    }
+}
+
+/// An npm environment value that turns a flag off. npm reads only these, case-sensitively:
+/// `FALSE` or `False` leave it on.
+fn npm_env_value_off(v: &str) -> bool {
+    matches!(v, "" | "false" | "0" | "null")
+}
+
+/// Whether an environment assignment makes npm install for the whole computer.
+fn npm_env_global(key: &str, value: &str) -> bool {
+    match key.to_ascii_lowercase().as_str() {
+        "npm_config_global" => !npm_env_value_off(value),
+        "npm_config_location" => value.eq_ignore_ascii_case("global"),
+        _ => false,
     }
 }
 
@@ -14900,7 +15299,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Arc::new(HashSet::new())),
         Err(_) => None,
         Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
-        Ok(_) => std::fs::read_to_string(&packed_path)
+        Ok(_) => super::read_meter::read_to_string(&packed_path)
             .ok()
             .and_then(|content| {
                 let mut refs = HashSet::new();
@@ -14979,7 +15378,7 @@ fn parse_git_config_into(
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
-    let Ok(raw_content) = std::fs::read_to_string(path) else {
+    let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
@@ -18879,6 +19278,68 @@ mod tests {
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
     }
 
+    /// Recorded on Windows CI (PR #579, efb01b85): the typed path can't be parsed (a `/` after
+    /// `\\?\`), and rebuilding it part by part turned it into `<scratch>\test.log`, because
+    /// Windows' `PathBuf::push` onto a verbatim path splits at `/`. That spelling was in Tamma's
+    /// state root while the typed one was not carved out: `fs.write.agent_permissions` (101). It
+    /// is kept as typed. The rewrite is Windows' own `push`, so this row runs there.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed() {
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpd45OF3\state\worktrees\scratch\wt-1/test.log";
+        assert_eq!(normalize_path(Path::new(typed)), PathBuf::from(typed));
+        let dotdot = r"\\?\C:\run\..\state\tamma.db";
+        assert_eq!(normalize_path(Path::new(dotdot)), PathBuf::from(dotdot));
+    }
+
+    /// Recorded on Windows CI (PR #579): `npm test > '<scratch>/test.log'` with the run's
+    /// verbatim scratch path. After `\\?\` a `/` is part of the name, so the typed path can't be
+    /// placed, but `PathBuf::push` onto its canonical parent rebuilds it as `<scratch>\test.log`.
+    /// The state-root lock took that rebuilt spelling while the scratch carve-out also needed the
+    /// typed one, so a write that is in the run's scratch (or nowhere) locked at
+    /// `fs.write.agent_permissions` (101). A path that can't be placed has no canonical spelling
+    /// to judge by here; it is judged as outside, like every unplaceable path.
+    #[test]
+    fn an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(tmp.path()).unwrap().join("state");
+        let wt = state.join("worktrees").join("wt-1");
+        let scratch = state.join("worktrees").join("scratch").join("wt-1");
+        for d in [&wt, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ctx = MatchContext::for_run(&wt)
+            .with_scratch_root(&scratch)
+            .with_state_root(&state);
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpITZ3cL\state\worktrees\scratch\wt-1/test.log";
+        let rebuilt = scratch.join("test.log");
+        let canon = ResolvedPath {
+            path: rebuilt.clone(),
+            raw_joined: rebuilt.clone(),
+            unplaceable: true,
+            expanded_raw: rebuilt.to_string_lossy().into_owned(),
+        };
+        let mut lexical = ResolvedPath {
+            path: PathBuf::from(typed),
+            raw_joined: PathBuf::from(typed),
+            unplaceable: true,
+            expanded_raw: typed.to_owned(),
+        };
+        assert!(!path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        // A placed path keeps both spellings: in Tamma's state by either, out of it only when
+        // both are in the run's own folders.
+        lexical.unplaceable = false;
+        assert!(path_is_inside_state_root(&lexical, Some(&canon), &ctx));
+        let tamma_db = state.join("tamma.db");
+        let placed = ResolvedPath {
+            path: tamma_db.clone(),
+            raw_joined: tamma_db.clone(),
+            unplaceable: false,
+            expanded_raw: tamma_db.to_string_lossy().into_owned(),
+        };
+        assert!(path_is_inside_state_root(&placed, None, &ctx));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_long_verbatim_descendant_and_verbatim_operand_match_short_root() {
@@ -19729,6 +20190,77 @@ mod tests {
         assert_eq!(step.action_id, "fs.read.secrets");
         assert_eq!(step.level, 101);
         assert_eq!(step.parts, 3);
+    }
+
+    /// A part keeps its option names and argument kinds, never the values; the shape key
+    /// groups calls by command, subcommand, sorted options, argument kinds and action.
+    #[test]
+    fn a_shape_key_names_the_shape_never_the_values() {
+        let m = shipped_matrix();
+        let parts = |command: &str| {
+            classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.into(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .part_decisions
+        };
+        let a = parts("git log --oneline -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a[0].options.contains(&"--oneline".to_owned()), "{a:?}");
+        assert!(!a[0].arg_kinds.is_empty(), "{a:?}");
+        let key = shape_key("shell.run", &a);
+        assert!(key.starts_with("git log "), "{key}");
+        assert!(key.contains(" | head "), "{key}");
+        for value in ["secret_name", "/workspace", "5", "3"] {
+            assert!(!key.contains(value), "{value} in {key}");
+        }
+        // The same shape with other values, and options in another order, has the same key.
+        let b = parts("git log -n 9 --oneline /workspace/lib/other.rs | head -7");
+        assert_eq!(shape_key("shell.run", &b), key);
+        assert!(key.contains("head -<n>"), "{key}");
+        // Another option is another shape.
+        let c = parts("git log --stat -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_ne!(shape_key("shell.run", &c), key);
+        // A call with no shell parts is keyed by its action.
+        assert_eq!(shape_key("fs.write", &[]), "fs.write");
+    }
+
+    /// A credential or a long hex string in a name position (program, subcommand, long option)
+    /// is never part of a shape or its key. Tokens are built at run time.
+    #[test]
+    fn a_shape_never_names_a_credential_or_a_hash() {
+        let m = shipped_matrix();
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let lower = token.to_ascii_lowercase();
+        let key_id = format!("{}{}", ["AK", "IA"].concat(), "QWERTYUIOPASDFGH");
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        for (command, hidden) in [
+            (format!("{token} --help"), token.clone()),
+            (format!("git {lower}"), lower.clone()),
+            (format!("git log --{key_id}"), key_id.clone()),
+            (format!("git {hex}"), hex.clone()),
+            (format!("{hex} run"), hex.clone()),
+        ] {
+            let cls = classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.clone(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            let parts = &cls.part_decisions;
+            assert!(!parts.is_empty(), "{command}");
+            let key = shape_key(&cls.action_id, parts);
+            let shown = serde_json::to_string(parts).unwrap() + &key;
+            assert!(!shown.contains(&hidden), "{command}: {shown}");
+        }
     }
 
     #[test]
