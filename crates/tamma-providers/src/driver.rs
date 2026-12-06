@@ -838,8 +838,10 @@ pub trait ProviderDriver: Send + Sync + Debug {
         false
     }
 
-    /// Account model catalog discovery. Quiet: never creates a model session,
-    /// runs hooks, opens a browser or spends. Never called by background health checks.
+    /// Account model catalog discovery. Quiet: never sends a prompt, opens a browser or
+    /// spends (an ACP agent may need a fresh session to list its models; it is deleted
+    /// afterwards when the agent can). Never called by background health checks.
+    /// `Unsupported` means the tool has no model list, never that the list call failed.
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
@@ -1022,14 +1024,24 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        /// The harness whose tool names `name` is one of, as on its approval requests
+        /// ([`ApprovalRequest::tool_set`]), so the call's act events name the action the gate
+        /// would decide for it. Never sent to clients.
+        #[serde(skip)]
+        tool_set: Option<crate::tool_actions::ToolSet>,
     },
     ToolCallCompleted {
         call_id: String,
         output: String,
         is_error: bool,
+        /// The command's exit status, when the harness reports one (Codex `exitCode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     ApprovalRequested(ApprovalRequest),
     UserQuestionRequested(UserQuestionRequest),
+    /// What the harness reported loaded for its session (names and statuses only).
+    SessionInventory(SessionInventory),
     RateLimitObserved {
         /// Harness status (`allowed`, `allowed_warning`, `rejected`, …).
         status: String,
@@ -1044,6 +1056,36 @@ pub enum TurnEvent {
     UsageUpdated(TokenUsage),
     TurnCompleted(TurnOutcome),
     TurnFailed(ProviderError),
+}
+
+/// What a harness reported loaded for its session: its MCP servers with their status, and its
+/// plugins, skills, slash commands and sub-agents by name. Names only, never their contents.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionInventory {
+    /// `(server name, status)` as the harness reports it (`connected`, `failed`, `needs-auth`…).
+    #[serde(default)]
+    pub mcp_servers: Vec<(String, String)>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    /// How many tools the harness offers the model.
+    #[serde(default)]
+    pub tools: usize,
+}
+
+impl SessionInventory {
+    /// True when the harness reported any plugin, skill, slash command or sub-agent.
+    pub fn has_extensions(&self) -> bool {
+        !(self.plugins.is_empty()
+            && self.skills.is_empty()
+            && self.slash_commands.is_empty()
+            && self.agents.is_empty())
+    }
 }
 
 /// Receives [`TurnEvent`]s as they happen. Must not block for long: it runs on the turn loop.
