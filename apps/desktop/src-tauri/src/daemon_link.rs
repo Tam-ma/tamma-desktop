@@ -22,7 +22,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tamma_core::process::Cmd;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::{mpsc, Mutex};
 
@@ -689,7 +688,7 @@ fn parent_death_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::Ow
 /// caller closes `read` once the child is spawned and keeps `write`. `None` (the service then
 /// watches the app's pid only) if no pipe can be made.
 #[cfg(unix)]
-fn pass_parent_pipe(cmd: &mut Cmd) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+fn pass_parent_pipe(cmd: &mut tamma_core::process::Cmd) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::AsRawFd as _;
     let (read, write) = match parent_death_pipe() {
         Ok(ends) => ends,
