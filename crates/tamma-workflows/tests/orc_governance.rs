@@ -431,7 +431,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
     assert_eq!(
         r["tool_results"][0]["reason"],
-        "Commands must be lists of arguments."
+        "`lint_command` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
     );
 
     h.chat.push(ChatReply {
@@ -791,4 +791,228 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
     // The run's own project gets past the check (this run already finished by itself).
     let out = call("other", "workflow.cancel", json!({"workflow_id": run}));
     assert!(!out.to_string().contains("in this project"), "{out}");
+}
+
+/// The start tool tells the Orchestrator where the checks go, and a start refused for the
+/// shape of `context` says which field and how to fix it. (A benchmark Orchestrator sent its
+/// proposed checks as an object inside `context.work_state`, since the tool named only the
+/// context fields, and got back only "invalid type: map, expected a string".)
+#[test]
+fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9",
+                "context": {"summary": "Move a booking.",
+                    "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let prompt = &h.chat.calls()[0].prompt;
+    let start = prompt
+        .lines()
+        .find(|l| l.starts_with("- workflow.start:"))
+        .unwrap();
+    assert!(
+        start.contains("test_command and lint_command")
+            && start.contains("top level")
+            && start.contains("[\"npm\",\"run\",\"test\"]")
+            && start.contains("never inside context"),
+        "{start}"
+    );
+    assert!(start.contains("work_state as plain text"), "{start}");
+    assert!(!prompt.contains("as argument arrays"), "{prompt}");
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`context.work_state` has the wrong type") && reason.contains("top level"),
+        "{reason}"
+    );
+    assert!(!reason.contains("invalid type"), "{reason}");
+    assert_eq!(result["code"], "ORC.START.BAD_ARGUMENTS", "{r}");
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert_eq!(failed.last().unwrap()["code"], "ORC.START.BAD_ARGUMENTS");
+}
+
+/// A refused `context` names the field that is wrong, never its value, and blames the checks
+/// only when a check is inside it.
+#[test]
+fn a_refused_context_names_the_bad_field() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |context: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-10", "context": context}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"issue": "SECRET-ONE"})),
+            start(json!({"summary": "ok", "findings": "SECRET-TWO"})),
+            start(
+                json!({"documents": [{"title": "A", "content": "a"}, {"content": "SECRET-THREE"}]}),
+            ),
+            start(json!({"documents": "SECRET-FOUR"})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-10 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let reasons: Vec<&str> = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            assert_eq!(t["status"], "failed", "{t}");
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.issue` is not a context field"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context.findings` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`context.documents[1]` is missing `title`"),
+        "{}",
+        reasons[2]
+    );
+    assert!(
+        reasons[3].contains("`context.documents` has the wrong type"),
+        "{}",
+        reasons[3]
+    );
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+        assert!(
+            !reason.contains("top level"),
+            "no check was inside: {reason}"
+        );
+    }
+}
+
+/// A start with no project folder is not a refused argument shape: it carries its own code.
+#[test]
+fn a_start_without_a_folder_has_its_own_code() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "brief": "Fix it."}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Fix it please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    assert_eq!(result["status"], "failed", "{r}");
+    assert_eq!(result["code"], "ORC.START.NO_FOLDER", "{r}");
+    assert_eq!(
+        h.events_of("ORC.TOOL.FAILED").last().unwrap()["code"],
+        "ORC.START.NO_FOLDER"
+    );
+}
+
+/// The rest of the refusal reasons: a document's unknown field, a `context` that is not an
+/// object, a command that is not a list, and a long list of problems cut at 16.
+#[test]
+fn every_bad_start_argument_is_named_and_the_list_is_capped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |args: serde_json::Value| {
+        let mut base = json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        ToolCall {
+            tool: "workflow.start".into(),
+            args: base,
+        }
+    };
+    let many: serde_json::Map<String, serde_json::Value> = (1..=20)
+        .map(|n| (format!("extra{n:02}"), json!("v")))
+        .collect();
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(json!({"context": {"documents": [{"title": "A", "content": "a", "note": "SECRET"}]}})),
+            start(json!({"context": "SECRET"})),
+            start(json!({"test_command": "npm test"})),
+            start(json!({"context": many})),
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    let reasons: Vec<&str> = results
+        .iter()
+        .map(|t| {
+            assert_eq!(t["code"], "ORC.START.BAD_ARGUMENTS", "{t}");
+            t["reason"].as_str().unwrap()
+        })
+        .collect();
+    assert!(
+        reasons[0].contains("`context.documents[0].note` is not a field there"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        reasons[1].contains("`context` has the wrong type"),
+        "{}",
+        reasons[1]
+    );
+    assert!(
+        reasons[2].contains("`test_command` must be a list of arguments"),
+        "{}",
+        reasons[2]
+    );
+    assert_eq!(
+        reasons[3].matches("is not a context field").count(),
+        16,
+        "{}",
+        reasons[3]
+    );
+    assert!(reasons[3].contains("and 4 more"), "{}", reasons[3]);
+    for reason in &reasons {
+        assert!(!reason.contains("SECRET"), "never a value: {reason}");
+    }
 }

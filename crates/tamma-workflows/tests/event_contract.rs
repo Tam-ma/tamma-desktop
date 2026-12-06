@@ -810,6 +810,10 @@ fn every_emitted_event_appends_to_a_real_store() {
                         "WORKFLOW.INPUT.MISSING",
                         "TASK.REVISION.CONFLICT",
                         "POLICY.AUTONOMY.CHANGED_UNUSED",
+                        // Closed codes of a refused Orchestrator start, carried in
+                        // ORC.TOOL.FAILED (see orc_governance).
+                        "ORC.START.BAD_ARGUMENTS",
+                        "ORC.START.NO_FOLDER",
                     ]
                     .contains(&ty.as_str())
                 {

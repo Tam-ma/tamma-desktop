@@ -594,7 +594,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow, optionally with structured context (summary, conversation, documents, findings, work_state).",
+        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state as plain text, findings as a list of texts, and documents [{id?, title, content}].",
     ),
     (
         "workflow.resume",
@@ -846,6 +846,26 @@ fn submitted_message_text(text: &str) -> String {
 /// the prompt, and every read-only command there asked for approval.
 pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
 
+/// What a start's `context` takes, added to every refusal of it.
+const CONTEXT_SHAPE: &str = "`context` takes summary, conversation and work_state as plain text, findings as a list of texts and documents as [{id?, title, content}], and nothing else.";
+
+/// Added to a `context` refusal only when a check sat inside `context`.
+const CHECKS_HINT: &str = " Put test_command and lint_command at the top level of the arguments, each a list of arguments.";
+
+/// The closed code of a start refused for the shape of its arguments. Tamma is told which field
+/// and resends; the desktop says the work did not start.
+const START_BAD_ARGUMENTS: &str = "ORC.START.BAD_ARGUMENTS";
+/// The closed code of a start that needs a project folder the person has not chosen.
+const START_NO_FOLDER: &str = "ORC.START.NO_FOLDER";
+
+fn bad_arguments(message: impl Into<String>) -> WorkflowError {
+    WorkflowError::coded(
+        tamma_core::ErrorCode::InvalidParams,
+        START_BAD_ARGUMENTS,
+        message,
+    )
+}
+
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
 const ORC_START_FIELDS: &[&str] = &[
     "context",
@@ -960,17 +980,90 @@ fn shown_key(key: &str) -> String {
     }
 }
 
+/// Why `context` cannot be read, naming each bad field and never a value (a serde error names
+/// no field for a wrong type, and quotes the value).
+fn context_refusal(context: &Value) -> String {
+    use tamma_providers::handoff::{ContextDocument, SuppliedContext};
+    const FIELDS: [&str; 5] = [
+        "summary",
+        "conversation",
+        "documents",
+        "findings",
+        "work_state",
+    ];
+    let Some(fields) = context.as_object() else {
+        return format!("`context` has the wrong type. {CONTEXT_SHAPE}");
+    };
+    let mut problems = Vec::new();
+    for (key, value) in fields {
+        let path = format!("context.{}", shown_key(key));
+        if !FIELDS.contains(&key.as_str()) {
+            problems.push(format!("`{path}` is not a context field"));
+            continue;
+        }
+        let one = Value::Object(serde_json::Map::from_iter([(key.clone(), value.clone())]));
+        let Err(e) = serde_json::from_value::<SuppliedContext>(one) else {
+            continue;
+        };
+        match value.as_array().filter(|_| key == "documents") {
+            Some(documents) => {
+                problems.extend(documents.iter().enumerate().filter_map(|(i, d)| {
+                    serde_json::from_value::<ContextDocument>(d.clone())
+                        .err()
+                        .map(|e| field_problem(&format!("{path}[{i}]"), &e))
+                }))
+            }
+            None => problems.push(field_problem(&path, &e)),
+        }
+    }
+    let checks_inside = fields.iter().any(|(k, v)| {
+        ["test_command", "lint_command"]
+            .iter()
+            .any(|c| k == c || v.get(c).is_some())
+    });
+    // Capped like `refused_start_keys`: a context of many bad keys stays a short reason.
+    const SHOWN: usize = 16;
+    let more = problems.len().saturating_sub(SHOWN);
+    problems.truncate(SHOWN);
+    if more > 0 {
+        problems.push(format!("and {more} more"));
+    }
+    format!(
+        "{}. {CONTEXT_SHAPE}{}",
+        problems.join("; "),
+        if checks_inside { CHECKS_HINT } else { "" }
+    )
+}
+
+/// One field's problem from its serde error, by the field names in it only.
+fn field_problem(path: &str, e: &serde_json::Error) -> String {
+    let message = e.to_string();
+    let named = |prefix: &str| {
+        message
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.split('`').next())
+            .map(shown_key)
+    };
+    if let Some(field) = named("missing field `") {
+        format!("`{path}` is missing `{field}`")
+    } else if let Some(field) = named("unknown field `") {
+        format!("`{path}.{field}` is not a field there")
+    } else {
+        format!("`{path}` has the wrong type")
+    }
+}
+
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
 /// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
 fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) -> Result<Value> {
     let normalized = normalize_start_args(args);
     let args = &normalized;
     if !args.is_object() {
-        return Err(WorkflowError::invalid("`workflow.start` takes an object"));
+        return Err(bad_arguments("`workflow.start` takes an object"));
     }
     let refused = refused_start_keys(args);
     if !refused.is_empty() {
-        return Err(WorkflowError::invalid(format!(
+        return Err(bad_arguments(format!(
             "Tamma cannot set {} on `workflow.start` (allowed: {}; inside `input`: {}; a command given both ways must be the same)",
             refused.join(", "),
             ORC_START_FIELDS.join(", "),
@@ -979,8 +1072,9 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     }
     let mut out = args.clone();
     if let Some(context) = out.get_mut("context") {
+        let raw = context.take();
         let supplied: Option<tamma_providers::handoff::SuppliedContext> =
-            crate::docs::parse(context.take())?;
+            crate::docs::parse(raw.clone()).map_err(|_| bad_arguments(context_refusal(&raw)))?;
         *context = json!(supplied.map(|context| context.sanitize_and_bound()));
     }
     out["wait"] = json!(false);
@@ -993,7 +1087,9 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     if let Some((_, path)) = root {
         out["repo_path"] = json!(path);
     } else if out["definition_id"] == "adl.issue-to-pr" {
-        return Err(WorkflowError::invalid(
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            START_NO_FOLDER,
             "Choose a project folder before starting this work.",
         ));
     }
@@ -1008,9 +1104,9 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
                     })
             });
             if !valid {
-                return Err(WorkflowError::invalid(
-                    "Commands must be lists of arguments.",
-                ));
+                return Err(bad_arguments(format!(
+                    "`{key}` must be a list of arguments, such as [\"npm\",\"run\",\"test\"]."
+                )));
             }
         }
     }
@@ -1302,7 +1398,7 @@ impl Workflows {
             let mut out = format!(
                 "You are Tamma. Speak in everyday language. Keep tool names and internal identifiers out of your replies. \
                  {flow_instruction} \
-                 The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
+                 The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
@@ -1685,7 +1781,7 @@ impl Workflows {
                 }
                 Err(e) => {
                     let refused = refused_start_keys(&normalize_start_args(&args));
-                    return json!({"tool":name,"status":"failed","reason":e.message,"refused_args":refused});
+                    return json!({"tool":name,"status":"failed","reason":e.message,"refused_args":refused,"code":e.stable_code()});
                 }
             },
             "workflow.resume" => self
@@ -2548,7 +2644,7 @@ impl Workflows {
                     } else {
                         r["flow_title"].clone()
                     };
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"], "code":r["code"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
