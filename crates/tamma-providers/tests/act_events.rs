@@ -620,14 +620,14 @@ fn web_mcp_and_session_facts_carry_targets_never_bodies() {
     assert_eq!(starts[0]["kind"], "web_fetch");
     assert_eq!(starts[0]["scheme"], "https");
     assert_eq!(starts[0]["host"], "docs.example.com");
-    assert_eq!(starts[0]["path"], "/a/b");
+    assert_eq!(starts[0]["path"], "/<arg>");
     assert_eq!(starts[0]["hostClass"], "public");
     let all =
         serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>()).unwrap();
-    for (i, part) in ["er:pw", "sig=abc", "#x"].iter().enumerate() {
+    for (i, part) in ["er:pw", "/a/b", "sig=abc", "#x"].iter().enumerate() {
         assert!(
             !all.contains(part),
-            "URL part #{i} (credentials, query, fragment) was stored"
+            "URL part #{i} (credentials, path, query, fragment) was stored"
         );
     }
     assert_eq!(starts[1]["kind"], "web_search");

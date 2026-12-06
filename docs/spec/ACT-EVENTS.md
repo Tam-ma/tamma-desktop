@@ -140,7 +140,7 @@ characters). `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` an
 | `shell` | `program` (the first program run, after env assignments and `sudo`/`env`; `null` when it isn't a plain name), `command` (the redacted command line, at most 300 characters: see below), `cwd`. A call whose input has no command field records neither. |
 | `file_write` / `file_read` | `paths` from the input's path fields (`file_path`, `path`, `notebook_path`, a patch's changed paths, ACP `locations`; never a search pattern, `target` or `destination`), relative to the checkout (outside it home folders become `~` and other absolute paths are redacted). At most 50 paths and 2 KB; `more` counts the rest. |
 | `search` | none (patterns are content) |
-| `web_fetch` | `scheme`, `host`, `path` (redacted, at most 200 characters), `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). Never the URL's credentials, query or fragment. A URL that doesn't parse records only `hostClass`. |
+| `web_fetch` | `scheme`, `host`, `path` (`/<arg>`, or `/` when the URL has none: a path can be a secret, as in command lines), `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). Never the URL's credentials, path, query or fragment. A URL that doesn't parse records only `hostClass`. |
 | `web_search` | none (the query is content) |
 | `mcp` | `server`, `tool` (Claude `mcp__server__tool`, Codex `mcp:server/tool`) |
 | `tamma` | `server: "tamma"`, `tool`, `targetThreadId` when the tool names another thread (reading another thread's history is recorded this way) |
@@ -163,9 +163,9 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   first letter (`-p<arg>`). A count given as an option (`head -20`, at most 4 digits) is shown
   whole;
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
-- URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
-  (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
-  records its `host` and redacted `path` separately.);
+- URLs as their scheme and host (and port); the path is `/<arg>` (`/` when there is none), since
+  a path can be a secret (a webhook's, a signed link's). Never credentials, query or fragment. A
+  web fetch tool call records the same host and path, in separate `host` and `path` fields;
 - these argument positions, and only when the word is plain:
 
   | program | shown |
