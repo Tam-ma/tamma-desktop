@@ -193,6 +193,7 @@ fn failed(s: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
+        // The reason of a check skipped until earlier ones pass (`done_gates::SKIPPED`).
         .filter(|c| c["ok"] != true && c["reason"] != "Skipped until earlier checks pass.")
         .map(|c| c["id"].as_str().unwrap().to_owned())
         .collect()
@@ -248,6 +249,22 @@ fn all_done(s: &Value) {
 /// Not done: held for the person, never `completed`, saying which checks failed in its
 /// status, its events and the thread. Returns the not-done question.
 fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(h, wf, s, checks, "")
+}
+
+/// [`not_done`] after a repair round that ended with the same work open: the message says
+/// the same work is still open after that round.
+fn not_done_unchanged(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(
+        h,
+        wf,
+        s,
+        checks,
+        " (the same work is still open after the last repair round)",
+    )
+}
+
+fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -> Value {
     assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
     assert_eq!(s["status"], "escalated", "{s}");
     assert_eq!(s["escalation"]["code"], "not_done", "{s}");
@@ -256,7 +273,7 @@ fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
         assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("Not done: {}", failed.join(", ")));
+    assert_eq!(message, format!("Not done: {}{suffix}", failed.join(", ")));
     let id = id_of(s);
     let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
     let last = events
@@ -678,14 +695,15 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
 
         // A note that names no criterion records nothing, nor one that says it was not checked.
         let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
-        not_done(&h, &wf, &again, &["acceptance"]);
+        // That round ended with AC-2 still open: the person hears so.
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
         let again = answer(
             &wf,
             &id_of(&s),
             "request_revision",
             "I did not check AC-2 and cannot confirm it.",
         );
-        not_done(&h, &wf, &again, &["acceptance"]);
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
         // Naming it records the manual check, kept here with who made it.
         let after = answer(
             &wf,

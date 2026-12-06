@@ -621,7 +621,7 @@ fn checking_again_repairs_landed_ask_and_task_gaps_even_without_feedback() {
                 .as_str()
                 .unwrap()
                 .contains(if failed == "tasks" {
-                    "plan tasks"
+                    "Plan tasks not finished: P1 Mutex."
                 } else {
                     "RangeError"
                 }),
@@ -2383,4 +2383,518 @@ fn landed_review_failure_resumes_with_the_original_unanswered_comment() {
         );
         assert_eq!(after["completion_check"]["verdict"], "all_done", "{after}");
     }
+}
+
+/// Wraps another completion chat's JSON the way models often answer: in a fenced block,
+/// optionally after a sentence of prose.
+#[derive(Debug)]
+struct FencedChat {
+    inner: Arc<CompletionChat>,
+    preamble: &'static str,
+}
+
+impl ChatModel for FencedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = self.inner.reply(req)?;
+        reply.text = format!("{}```json\n{}\n```", self.preamble, reply.text);
+        Ok(reply)
+    }
+}
+
+fn check_reason(check: &Value, id: &str) -> String {
+    check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} check: {check}"))["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// v0.1.42 gridcalc-sort: the work landed, every check passed and Tamma's reply said every
+/// item and plan task was done, but the reply came in a ```json fence and the run never
+/// finished.
+#[test]
+fn a_landed_run_whose_completion_reply_is_fenced_reaches_finished() {
+    for preamble in ["", "Here is the completion check:\n"] {
+        let (h, repo) = Harness::new().with_git();
+        let chat = Arc::new(FencedChat {
+            inner: CompletionChat::all_done(),
+            preamble,
+        });
+        let wf = open_with_local_forge(&h, None, Some(chat));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[
+                ("src/lib.rs", "pub fn ok() {}\n"),
+                (
+                    "tests/pagination.rs",
+                    "#[test]\nfn pagination_regression() {\n    assert_eq!(1 + 1, 2);\n}\n",
+                ),
+            ],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pagination and add a test.");
+        let check = &status["completion_check"];
+        assert_eq!(check["verdict"], "all_done", "{check}");
+        assert_eq!(status["status"], "completed", "{status}");
+        assert!(check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["ok"] == true));
+    }
+}
+
+#[test]
+fn a_fenced_reply_also_completes_a_read_only_run() {
+    let h = Harness::new();
+    let chat = Arc::new(FencedChat {
+        inner: CompletionChat::all_done(),
+        preamble: "",
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "shop", "brief": "Plan pagination fix."}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    assert_eq!(status["status"], "completed", "{status}");
+}
+
+/// A failing completion check names what it could not verify, in the check and on the card.
+#[test]
+fn a_failing_completion_check_names_each_unverified_task_and_request() {
+    // An unfinished plan task is named, not "one or more".
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CompletionChat {
+        landing_goal: "local_merge".into(),
+        missing_item: None,
+        fail_task_index: Some(1),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let check = &status["completion_check"];
+    assert_eq!(
+        check_reason(check, "tasks"),
+        "Plan tasks not finished: P2 Backoff."
+    );
+    assert_eq!(check["summary"], "Plan tasks not finished: P2 Backoff.");
+    let card = common::pending_task(&wf, status["workflow_id"].as_str().unwrap());
+    assert!(
+        card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("tasks: Plan tasks not finished: P2 Backoff."),
+        "{card}"
+    );
+
+    // A reply Tamma could not read, or no reply, names every task and request it left
+    // unverified, and why.
+    for (reply, why) in [
+        (
+            Ok("Looks good to me!".to_owned()),
+            "Tamma's completion check reply could not be read.",
+        ),
+        (
+            Err("provider offline".to_owned()),
+            "Tamma's completion check did not reply (provider offline).",
+        ),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_local_forge(&h, None, Some(Arc::new(RawChat { reply })));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.\nKeep the RangeError.");
+        let check = &status["completion_check"];
+        assert_eq!(
+            check_reason(check, "tasks"),
+            format!("{why} Not verified: P1 Mutex; P2 Backoff."),
+            "{check}"
+        );
+        assert_eq!(
+            check_reason(check, "ask_completed"),
+            format!("{why} Not verified: \"Fix pageCount.\"."),
+            "{check}"
+        );
+        let card = common::pending_task(&wf, status["workflow_id"].as_str().unwrap());
+        let summary = card["summary"].as_str().unwrap();
+        assert!(summary.contains("P1 Mutex; P2 Backoff"), "{summary}");
+        assert!(summary.contains("\"Fix pageCount.\""), "{summary}");
+    }
+}
+
+/// Tamma's chat model that says plan task P2 is unfinished, whatever the change does.
+#[derive(Debug)]
+struct NeverFinished;
+
+impl ChatModel for NeverFinished {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        CompletionChat {
+            landing_goal: "local_merge".into(),
+            missing_item: None,
+            fail_task_index: Some(1),
+        }
+        .reply(req)
+    }
+}
+
+/// A repair round that ended with the same work open is not started again on "Check again":
+/// the person hears the same work is still open, the check runs again
+/// on the landed work, and only their own direction starts another round.
+#[test]
+fn a_repair_round_that_left_the_same_work_open_is_not_started_again() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/backoff.rs", "pub fn backoff() {}\n")],
+    );
+    h.runner.outcomes(&[true; 40]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tasks"]),
+        "{first}"
+    );
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+    let fixes = |h: &Harness| {
+        h.implementer
+            .calls()
+            .iter()
+            .filter(|c| c.phase == ImplementPhase::Fix)
+            .count()
+    };
+    let card = common::pending_task(&wf, &id);
+    assert!(
+        !card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("still open after"),
+        "{card}"
+    );
+
+    // The first "Check again" starts a repair round; it lands but the check fails the same way.
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let after_repair = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1);
+    assert_eq!(fixes(&h), 1);
+    assert_eq!(after_repair["status"], "escalated", "{after_repair}");
+    assert_eq!(
+        after_repair["escalation"]["message"],
+        "Not done: tasks (the same work is still open after the last repair round)"
+    );
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("The last repair round left the same tasks, requests or criteria open"),
+        "{summary}"
+    );
+    assert!(summary.contains("P2 Backoff"), "{summary}");
+
+    // "Check again" now re-checks the landed work only: no new round, no new change.
+    let generation = after_repair["generation"].clone();
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let rechecked = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1, "a repair round was started again");
+    assert_eq!(fixes(&h), 1);
+    assert_eq!(rechecked["generation"], generation);
+    assert_eq!(rechecked["status"], "escalated", "{rechecked}");
+    let card = common::pending_task(&wf, &id);
+    assert!(
+        card["summary"]
+            .as_str()
+            .unwrap()
+            .contains("The last repair round left the same tasks, requests or criteria open"),
+        "{card}"
+    );
+
+    // The person's own direction is new: it starts another round.
+    common::respond(
+        &wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Add jitter to the backoff."}),
+    );
+    assert_eq!(fixing(&h), 2);
+    assert_eq!(fixes(&h), 2);
+}
+
+/// A test command that fails the same way after a repair round says nothing about which work
+/// is still open (the round may have fixed one test and broken another): the run is not held
+/// as unchanged, and "Check again" starts another round.
+#[test]
+fn a_test_failing_the_same_way_after_a_repair_round_is_not_held_as_unchanged() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/backoff.rs", "pub fn backoff() {}\n")],
+    );
+    // Red fails, green and the check before merge pass, the landed test fails; the repair
+    // round's own test and check before merge pass, and the landed test fails again.
+    h.runner
+        .outcomes(&[false, true, true, false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"]),
+        "{first}"
+    );
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+
+    common::respond(
+        &wf,
+        &common::pending_task(&wf, &id),
+        "request_revision",
+        json!({}),
+    );
+    let after = common::status(&wf, &id);
+    assert_eq!(fixing(&h), 1);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["message"], "Not done: tests_on_base");
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(!summary.contains("still open"), "{summary}");
+
+    common::respond(&wf, &card, "request_revision", json!({}));
+    assert_eq!(fixing(&h), 2, "no second repair round");
+}
+
+/// No plan on record (a cloud run whose plan was not saved): the tasks cannot be verified, the
+/// card says how to go on, and "Check again" re-runs the check without a repair round that
+/// could not make a plan.
+#[test]
+fn a_run_with_no_plan_on_record_names_the_way_on_and_starts_no_repair_round() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // The landed test fails first, so the run is held before its plan record goes missing.
+    h.runner.outcomes(&[false, true, true, false]);
+    let first = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = first["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["escalation"]["failed_checks"],
+        json!(["tests_on_base"])
+    );
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET accepted = json_remove(accepted, '$.plan') WHERE workflow_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    // The Orchestrator checks again (no repair round): the tests pass now, the plan is gone.
+    wf.workflow_resume(json!({"workflow_id": id}), "orc:shop:1")
+        .unwrap();
+    let held = common::status(&wf, &id);
+    assert_eq!(
+        held["escalation"]["failed_checks"],
+        json!(["tasks"]),
+        "{held}"
+    );
+    let no_plan = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+    assert_eq!(check_reason(&held["completion_check"], "tasks"), no_plan);
+    let card = common::pending_task(&wf, &id);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Check again re-runs the check; it cannot make a plan."),
+        "{summary}"
+    );
+    assert!(summary.contains(no_plan), "{summary}");
+
+    // Neither "Check again" nor written direction starts a repair round.
+    let fixing = |h: &Harness| h.events_of("WORKFLOW.RUN.FIXING").len();
+    common::respond(&wf, &card, "request_revision", json!({}));
+    let card = common::pending_task(&wf, &id);
+    common::respond(
+        &wf,
+        &card,
+        "request_revision",
+        json!({"feedback": "Finish the tasks."}),
+    );
+    assert_eq!(fixing(&h), 0);
+    let after = common::status(&wf, &id);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["failed_checks"], json!(["tasks"]));
+}
+
+/// The v0.1.42 gridcalc-sort run's shape: approved requirements with an acceptance criterion,
+/// a test named for it, a plan of two tasks, and every completion reply in a ```json fence.
+/// The landed run is verified and finishes.
+#[test]
+fn a_landed_run_with_evidenced_criteria_and_fenced_replies_reaches_completed() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(FencedChat {
+        inner: CompletionChat::all_done(),
+        preamble: "Here is the completion check:\n",
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/sort.rs",
+            "#[test]\nfn ac1_sort_labels() { assert_eq!(true, true); }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true, true]);
+    let started = start_local_adl(&wf, &repo, "shop", "Add sort controls.");
+    let id = started["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, max_rounds,
+            started_at_ms, updated_at_ms)
+         VALUES ('req-sort', 'adl.requirements', 'local', 'shop', 'orc:shop', 't', 'chat',
+            'completed', 'done', 'approve', 'none', 3, 0, 0);
+         INSERT INTO requirements_data (run_id, request, document)
+         VALUES ('req-sort', 'sort', '## Acceptance criteria
+
+         - AC-1: The Sort A to Z button has data-testid=sort-a-to-z.');",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, json!({"state": "accepted", "run_id": "req-sort", "engine": "local"}).to_string()],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for _ in 0..8 {
+        let task = common::pending_task(&wf, id);
+        if task.is_null() || task["subject"]["kind"] == "not_done" {
+            break;
+        }
+        common::respond(&wf, &task, "accept", json!({}));
+    }
+    let after = common::status(&wf, id);
+    let check = &after["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(after["status"], "completed", "{after}");
+    for id in ["tasks", "ask_completed", "acceptance"] {
+        let c = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("no {id} check: {check}"));
+        assert_eq!(c["ok"], true, "{c}");
+    }
+    let evidence = &after["outputs"]["done_evidence"];
+    assert_eq!(evidence["criteria"][0]["id"], "AC-1", "{evidence}");
+    assert_eq!(evidence["criteria"][0]["evidence"], "test", "{evidence}");
+}
+
+/// Tamma's all-done reply with one part changed.
+#[derive(Debug)]
+struct EditedChat(fn(&mut Value));
+
+impl ChatModel for EditedChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let mut reply = CompletionChat::all_done().reply(req)?;
+        let mut body: Value = serde_json::from_str(&reply.text).unwrap();
+        (self.0)(&mut body);
+        reply.text = body.to_string();
+        Ok(reply)
+    }
+}
+
+/// Changes an all-done completion reply before the engine reads it.
+type ReplyEdit = fn(&mut Value);
+
+#[test]
+fn a_reply_short_of_tasks_or_requests_names_what_it_left_out() {
+    let cases: [(ReplyEdit, &str, &str); 3] = [
+        (
+            |b| {
+                b["tasks"].as_array_mut().unwrap().pop();
+            },
+            "tasks",
+            "Tamma's completion check answered for 1 of 2 plan tasks. Not verified: P1 Mutex; P2 Backoff.",
+        ),
+        (
+            |b| b["sources"][0] = json!([]),
+            "ask_completed",
+            "Tamma's completion check gave an empty or blank item list for 1 of 1 requests. Not verified: \"Fix pageCount.\".",
+        ),
+        (
+            |b| {
+                b["sources"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!([{"text": "Extra", "done": true}]));
+            },
+            "ask_completed",
+            "Tamma's completion check answered 2 item lists for 1 request. Not verified: \"Fix pageCount.\".",
+        ),
+    ];
+    for (edit, id, reason) in cases {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_local_forge(&h, None, Some(Arc::new(EditedChat(edit))));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        let check = &status["completion_check"];
+        assert_eq!(check["verdict"], "not_finished", "{check}");
+        assert_eq!(check_reason(check, id), reason, "{check}");
+    }
+}
+
+#[test]
+fn an_unreadable_reply_on_a_read_only_run_names_the_request() {
+    let h = Harness::new();
+    let chat = Arc::new(RawChat {
+        reply: Ok("Plan looks right.".into()),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "shop", "brief": "Plan pagination fix."}),
+            "local:test",
+        )
+        .unwrap();
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(
+        check_reason(check, "ask_completed"),
+        "Tamma's completion check reply could not be read. Not verified: \"Plan pagination fix.\"."
+    );
 }
