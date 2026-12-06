@@ -644,7 +644,7 @@ pub fn prompt(
         // froze: they never saw red write them.
         if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
             context.push_str(&format!(
-                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged and report coding.red_tests_sha256 over them, sorted by path.\n{}\n",
+                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash.\n{}\n",
                 fence("tamma-red-files", &f.red_files.join("\n"))
             ));
         }
