@@ -26,7 +26,15 @@ fn open_with(dir: &std::path::Path, factory: Arc<ScriptedFactory>) -> (Arc<Provi
             .unwrap()
             .push((e.event_type.to_owned(), e.payload));
     });
-    let hub = Arc::new(
+    (open_with_sink(dir, factory, sink), events)
+}
+
+fn open_with_sink(
+    dir: &std::path::Path,
+    factory: Arc<ScriptedFactory>,
+    sink: EventSink,
+) -> Arc<ProviderHub> {
+    Arc::new(
         ProviderHub::open(
             HubConfig {
                 providers_dir: dir.join("providers"),
@@ -45,8 +53,7 @@ fn open_with(dir: &std::path::Path, factory: Arc<ScriptedFactory>) -> (Arc<Provi
             tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
-    );
-    (hub, events)
+    )
 }
 
 fn add(factory: &ScriptedFactory, hub: &Arc<ProviderHub>, id: &str, driver: &str, models: &[&str]) {
@@ -448,6 +455,43 @@ fn an_account_signed_out_since_its_last_check_is_not_counted_as_offered() {
             ranking(&view, role),
             [pair("claude-1", "opus"), pair("claude-2", "opus")],
             "{role}: {view}"
+        );
+    }
+}
+
+/// Rankings and their offers reach disk in one save: when the app is told a ranking changed,
+/// the saved file already says which accounts that role was offered. (Saved apart, a reader in
+/// between saw a ranked role with no offers and counted every known account as offered.)
+#[test]
+fn a_roles_save_records_its_offers_in_the_same_save_as_its_rankings() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("providers").join("state.json");
+    let on_disk: Events = Arc::default();
+    let seen = on_disk.clone();
+    // `emit` runs under the hub lock, so the file read here is what a racing reader would see.
+    let sink: EventSink = Arc::new(move |e| {
+        if e.event_type.contains("CHAIN") {
+            let saved: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+            seen.lock().unwrap().push((e.event_type.to_owned(), saved));
+        }
+    });
+    let factory = ScriptedFactory::new();
+    let hub = open_with_sink(dir.path(), factory.clone(), sink);
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let _ = hub.roles(spec(json!({})));
+    on_disk.lock().unwrap().clear();
+    save_all(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        &[],
+    );
+    let seen = on_disk.lock().unwrap();
+    assert!(!seen.is_empty());
+    for (event, saved) in seen.iter() {
+        assert!(
+            saved["chains"]["role_offers"]["developer"].is_array(),
+            "{event}: offers missing from the file: {}",
+            saved["chains"]
         );
     }
 }
