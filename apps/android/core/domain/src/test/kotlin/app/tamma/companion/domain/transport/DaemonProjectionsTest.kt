@@ -4,6 +4,7 @@ import app.tamma.companion.domain.surfaces.CostProvenance
 import app.tamma.companion.domain.surfaces.DecisionResponse
 import app.tamma.companion.domain.surfaces.DecisionSource
 import app.tamma.companion.domain.surfaces.LineKind
+import app.tamma.companion.domain.surfaces.OrcThread
 import app.tamma.companion.domain.surfaces.QuotaTier
 import app.tamma.companion.domain.surfaces.StageStatus
 import app.tamma.companion.domain.surfaces.SubThreadStatus
@@ -108,6 +109,23 @@ class DaemonProjectionsTest {
         assertEquals(2, merged[0].messages.size)
         assertEquals("Ship it", merged[0].messages[0].text)
         assertEquals("Tests passed", merged[0].messages[1].text)
+    }
+
+    @Test
+    fun mergesTheOutputsOfARealServerThreadReadReply() {
+        // Written by tammad's `thread_read_reply_matches_the_mobile_fixture`, so it cannot drift
+        // from what the daemon sends: `output_id` is the SQLite row id, a JSON number.
+        val text = checkNotNull(javaClass.getResource("/fixtures/saqr/thread_read_reply.json")).readText()
+        val detail = json.parseToJsonElement(text)
+        val threadId = detail.jsonObject.getValue("thread").jsonObject.getValue("thread_id").jsonPrimitive.content
+        val existing = listOf(OrcThread(threadId, "p", "Fixture thread", emptyList(), emptyList(), null))
+
+        val merged = DaemonProjections.mergeThreadDetail(existing, detail)
+
+        val output = merged[0].messages.single { it.id.startsWith("out-") }
+        assertEquals("out-1", output.id)
+        assertEquals("Tests passed", output.text)
+        assertEquals("Run the tests", merged[0].messages.single { !it.id.startsWith("out-") }.text)
     }
 
     @Test
