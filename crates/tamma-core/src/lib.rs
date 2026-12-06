@@ -11,6 +11,7 @@
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
 //! * [`spawn_retry`] — starts a program that may be busy being written (Linux `ETXTBSY`).
 
+pub mod act_events;
 pub mod agent_pids;
 pub mod check_definitions;
 pub mod command;
