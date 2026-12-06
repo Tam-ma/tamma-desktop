@@ -75,6 +75,7 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
         output_tokens: 0,
         model: None,
         reviewer_independence: None,
+        reviewer_model_listed: None,
     })
 }
 

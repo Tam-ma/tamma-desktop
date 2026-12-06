@@ -289,21 +289,145 @@ fn several_providers_review_across_providers() {
 fn one_provider_with_several_models_reviews_with_another_model() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub, events) = open(dir.path());
-    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
-    // The ranking only names the author's own model: another model is still found.
+    add(
+        &factory,
+        &hub,
+        "claude-1",
+        "claude",
+        &["opus", "haiku", "sonnet"],
+    );
+    // The ranking only names the author's own model: another model is still found, one Tamma
+    // suggests (Sonnet) before one it does not (Haiku), whatever the account lists first.
     hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
         {"instance_id": "claude-1", "model": "opus"}
     ]}]})))
     .unwrap();
     let out = review(&hub, "wf-model", "claude-1", "opus");
     assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
-    assert_eq!(out["selected"]["model"], "haiku", "{out}");
+    assert_eq!(out["selected"]["model"], "sonnet", "{out}");
     assert_eq!(out["reviewer_independence"], "cross_model");
+    assert_eq!(out["reviewer_model_listed"], true);
     let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
         .pop()
         .unwrap();
     assert_eq!(last["reviewer_independence"], "cross_model");
-    assert_eq!(last["model"], "haiku");
+    assert_eq!(last["model"], "sonnet");
+    assert_eq!(last["reviewer_model_listed"], true);
+}
+
+/// v0.1.42 benchmark: every role ran on Claude Opus, and the review went to OpenCode's
+/// default (a 7B local model) only because it is another provider. A model Tamma does not
+/// suggest never reviews while one it suggests can: here another Claude model.
+#[test]
+fn an_unknown_model_never_reviews_before_a_suggested_one_for_being_another_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-msd",
+        "claude",
+        &["claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5-5"],
+    );
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    // As offered accounts join a role: the account's default, no model named.
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "opencode", "model": ""}
+        ]),
+        None,
+    );
+    let out = review(&hub, "wf-bench", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "claude-msd", "{out}");
+    assert_eq!(out["selected"]["model"], "claude-sonnet-5-5", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model");
+    assert_eq!(out["reviewer_model_listed"], true);
+    assert!(factory.account("opencode").requests().is_empty());
+
+    // With the suggested models out of the ranking, the unknown model still reviews (a review
+    // never blocks), and the run records that it is not a model Tamma suggests.
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}]),
+        None,
+    );
+    let out = review(&hub, "wf-bench-only", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    assert_eq!(out["reviewer_model_listed"], false);
+    let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .pop()
+        .unwrap();
+    assert_eq!(last["reviewer_model_listed"], false);
+    assert_eq!(
+        of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED")
+            .pop()
+            .unwrap()["reviewer_model_listed"],
+        false
+    );
+}
+
+/// The author's own suggested model in a fresh session reviews before another model Tamma
+/// does not suggest and nobody ranked (one the account lists, added for a second opinion).
+#[test]
+fn a_fresh_session_on_a_suggested_model_reviews_before_an_unknown_other_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        None,
+    );
+    let out = review(&hub, "wf-fresh-listed", "claude-1", "opus");
+    assert_eq!(out["selected"]["model"], "opus", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    assert_eq!(out["reviewer_model_listed"], true);
+}
+
+/// A reviewer the person ranked with a named model keeps its place, even a model Tamma does
+/// not suggest (a local model chosen for privacy or cost): only an unnamed default or a model
+/// Tamma added gives way to a suggested one. The run still says it is not a suggested model.
+#[test]
+fn a_ranked_unknown_model_named_by_the_person_still_reviews_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-msd",
+        "claude",
+        &["claude-opus-5-5", "claude-sonnet-5-5"],
+    );
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"}
+        ]),
+        None,
+    );
+    let out = review(&hub, "wf-chosen", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["selected"]["model"], "ollama/qwen2.5:7b", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    assert_eq!(out["reviewer_model_listed"], false);
+    assert!(factory.account("claude-msd").requests().is_empty());
 }
 
 #[test]
@@ -488,7 +612,7 @@ fn another_model_the_rules_deny_is_never_tried_and_the_review_runs_fresh() {
 fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub, _events) = open(dir.path());
-    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
     reviewer_ranking(
         &hub,
         json!([{"instance_id": "claude-1", "model": "opus"}]),
@@ -505,7 +629,7 @@ fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
     assert_eq!(out["reviewer_independence"], "fresh_session");
     let requests = factory.account("claude-1").requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].model, "haiku", "another model was tried first");
+    assert_eq!(requests[0].model, "sonnet", "another model was tried first");
     assert!(requests[1].native_thread_id.is_none(), "fresh session");
 }
 
