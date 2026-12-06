@@ -2,6 +2,7 @@
 //!
 //! Every peer is an in-process scripted mock behind the public [`RpcLauncher`] seam, so the
 //! suite is deterministic on macOS, Linux and Windows and never spawns a vendor binary.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::VecDeque;

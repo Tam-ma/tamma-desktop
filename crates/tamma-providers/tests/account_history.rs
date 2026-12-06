@@ -1,5 +1,6 @@
 //! A removed account frees its name. A new account under that name starts clean, and a hidden
 //! history (never in any payload) still tells the two apart.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

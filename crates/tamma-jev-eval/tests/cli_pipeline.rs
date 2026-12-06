@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use std::{fs, path::Path, process::Command};
 use tamma_jev_eval::{case, metrics::Report, runner::Record};
 

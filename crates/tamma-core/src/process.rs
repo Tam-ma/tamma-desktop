@@ -8,6 +8,7 @@
 //!
 //! The act is recorded before the program runs, so a program that hangs or is killed is still
 //! recorded. Its exit is an outcome, not an act: the caller's own events carry it.
+#![allow(clippy::disallowed_types)]
 
 use std::ffi::OsStr;
 use std::io;
@@ -24,6 +25,8 @@ use crate::act_own::{self, OwnAct};
 pub struct Cmd {
     inner: Command,
     action: Option<&'static str>,
+    probe: bool,
+    runs: Option<(String, Vec<String>)>,
 }
 
 impl Cmd {
@@ -31,7 +34,23 @@ impl Cmd {
         Cmd {
             inner: Command::new(program),
             action: None,
+            probe: false,
+            runs: None,
         }
+    }
+
+    /// Marks this run as a probe (a process listing, a port check): its act may be coalesced
+    /// whatever its action id's level ([`crate::act_own`]).
+    pub fn probe(&mut self) -> &mut Cmd {
+        self.probe = true;
+        self
+    }
+
+    /// The program this command wraps (a sandbox runner around it): the act names `program`
+    /// and its subcommand, not the wrapper's.
+    pub fn records_as(&mut self, program: &str, args: &[String]) -> &mut Cmd {
+        self.runs = Some((program.to_owned(), args.to_vec()));
+        self
     }
 
     /// The action id this run is recorded as, when it isn't derived from the program (a git
@@ -129,10 +148,6 @@ impl Cmd {
         self.inner.get_args()
     }
 
-    pub fn get_current_dir(&self) -> Option<&Path> {
-        self.inner.get_current_dir()
-    }
-
     pub fn get_envs(&self) -> std::process::CommandEnvs<'_> {
         self.inner.get_envs()
     }
@@ -181,27 +196,30 @@ impl Cmd {
         spawn(&mut self.inner)
     }
 
-    /// Records the act, then replaces this process with the program (Unix `exec`). Returns only
-    /// on failure.
+    /// Records the act and waits for it to reach the store ([`act_own::flush`]): `exec` never
+    /// returns, so nothing queued would be written. Then replaces this process with the program
+    /// (Unix `exec`). Returns only on failure.
     #[cfg(unix)]
     pub fn exec(&mut self) -> io::Error {
         self.record();
+        act_own::flush();
         std::os::unix::process::CommandExt::exec(&mut self.inner)
     }
 
     fn record(&self) {
-        let args: Vec<String> = self
-            .inner
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let program = self.inner.get_program().to_string_lossy();
-        act_own::record(started(
-            &program,
-            &args,
-            self.inner.get_current_dir(),
-            self.action,
-        ));
+        let (program, args) = match &self.runs {
+            Some((program, args)) => (program.clone(), args.clone()),
+            None => (
+                self.inner.get_program().to_string_lossy().into_owned(),
+                self.inner
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            ),
+        };
+        let mut act = started(&program, &args, self.inner.get_current_dir(), self.action);
+        act.probe = self.probe;
+        act_own::record(act);
     }
 }
 
@@ -218,14 +236,15 @@ pub fn started(
     let sub = if is_git {
         git_subcommand(args)
     } else {
-        // Only a program whose first word names what it does (`cargo test`, `gh pr`).
-        args.first()
-            .map(String::as_str)
-            .filter(|a| act::SUBCOMMAND_PROGRAMS.contains(&name.as_str()) && is_word(a))
+        args.iter()
+            .find(|a| !a.starts_with('-'))
+            .and_then(|a| known_subcommand(&name, a))
     };
     let action_id = action.unwrap_or_else(|| {
         if is_git {
-            git_action(sub.unwrap_or(""), args)
+            git_action(args)
+        } else if elevated(&name, args) {
+            "shell.run.elevated"
         } else {
             "shell.run.local"
         }
@@ -246,18 +265,47 @@ pub fn started(
             shown_cwd.as_deref().unwrap_or("")
         ),
         body,
+        probe: false,
     }
 }
 
-/// The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`).
+/// A run as administrator: `sudo` and its kin, or an AppleScript that asks for administrator
+/// privileges.
+fn elevated(name: &str, args: &[String]) -> bool {
+    matches!(name, "sudo" | "doas" | "pkexec" | "runas" | "gsudo")
+        || (name == "osascript"
+            && args.iter().any(|a| {
+                a.to_ascii_lowercase()
+                    .contains("with administrator privileges")
+            }))
+}
+
+/// The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`), or `[REDACTED]` when
+/// it looks like a credential, and with any network host shown as `[HOST]`.
 fn program_name(program: &str) -> String {
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let base = base
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".EXE"))
         .unwrap_or(base);
-    // No stored event names a network host, even one a program happens to be named after.
+    if looks_secret(base) {
+        return crate::redact::REDACTED.to_owned();
+    }
     act::clip(&hostless(base), act::MAX_NAME_CHARS)
+}
+
+/// A known credential shape, or a long run of letters and digits mixed (a key, a hash).
+fn looks_secret(text: &str) -> bool {
+    if crate::redact::redact_known_tokens(text) != text {
+        return true;
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        let hex = run.len() >= 16 && run.chars().all(|c| c.is_ascii_hexdigit());
+        let mixed = run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic());
+        hex || mixed
+    })
 }
 
 /// `text` with every path segment that looks like a network host (an IP address, or a domain
@@ -276,107 +324,476 @@ fn hostless(text: &str) -> String {
         .join("/")
 }
 
-/// A subcommand-shaped word: lower case, short, no paths or values.
-fn is_word(arg: &str) -> bool {
-    let mut chars = arg.chars();
-    arg.len() <= 32
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+/// The subcommands shown for each program that has them: a closed set, so a host (`ssh prod-db`),
+/// a target (`curl localhost`) or text (`echo …`) never becomes a subcommand. Anything else is
+/// `null`.
+const SUBCOMMANDS: &[(&[&str], &[&str])] = &[
+    (
+        &["cargo"],
+        &[
+            "add",
+            "bench",
+            "build",
+            "check",
+            "clean",
+            "clippy",
+            "doc",
+            "fetch",
+            "fmt",
+            "generate-lockfile",
+            "install",
+            "metadata",
+            "nextest",
+            "publish",
+            "remove",
+            "run",
+            "test",
+            "tree",
+            "update",
+        ],
+    ),
+    (
+        &["npm", "pnpm", "yarn", "bun"],
+        &[
+            "add",
+            "audit",
+            "build",
+            "ci",
+            "create",
+            "dlx",
+            "exec",
+            "init",
+            "install",
+            "link",
+            "list",
+            "ls",
+            "outdated",
+            "pack",
+            "publish",
+            "remove",
+            "run",
+            "start",
+            "test",
+            "uninstall",
+            "update",
+            "upgrade",
+            "view",
+            "x",
+        ],
+    ),
+    (
+        &["go"],
+        &[
+            "build", "env", "fmt", "generate", "get", "install", "mod", "run", "test", "version",
+            "vet", "work",
+        ],
+    ),
+    (
+        &["docker", "podman"],
+        &[
+            "build", "compose", "exec", "images", "info", "inspect", "logs", "ps", "pull", "push",
+            "rm", "run", "start", "stop", "version",
+        ],
+    ),
+    (
+        &["kubectl"],
+        &[
+            "apply", "delete", "describe", "exec", "get", "logs", "rollout", "version",
+        ],
+    ),
+    (
+        &["gh"],
+        &[
+            "api", "auth", "browse", "gist", "issue", "label", "pr", "release", "repo", "run",
+            "search", "secret", "status", "workflow",
+        ],
+    ),
+    (
+        &["pip", "pip3", "uv", "poetry"],
+        &[
+            "add",
+            "build",
+            "download",
+            "freeze",
+            "install",
+            "list",
+            "lock",
+            "pip",
+            "publish",
+            "remove",
+            "run",
+            "show",
+            "sync",
+            "uninstall",
+            "update",
+            "venv",
+        ],
+    ),
+    (
+        &["brew", "apt", "apt-get"],
+        &[
+            "info",
+            "install",
+            "list",
+            "purge",
+            "remove",
+            "search",
+            "uninstall",
+            "update",
+            "upgrade",
+        ],
+    ),
+];
+
+/// `word` from `program`'s closed set of subcommands ([`SUBCOMMANDS`]), if it is one.
+fn known_subcommand(program: &str, word: &str) -> Option<&'static str> {
+    SUBCOMMANDS
+        .iter()
+        .find(|(programs, _)| programs.contains(&program))
+        .and_then(|(_, subs)| subs.iter().copied().find(|s| *s == word))
 }
 
-/// Git's subcommand: the first word after the global options (`-c k=v`, `-C dir`, `--no-pager`).
-fn git_subcommand(args: &[String]) -> Option<&str> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
-                it.next();
-            }
-            s if s.starts_with('-') => {}
-            s => return is_word(s).then_some(s),
+/// Git's subcommands Tamma names ([`git_action`] knows each one). Any other word (an alias, an
+/// external `git-*` program) is `null`.
+const GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "apply",
+    "blame",
+    "branch",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fetch",
+    "filter-branch",
+    "filter-repo",
+    "for-each-ref",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "help",
+    "init",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "mktree",
+    "mv",
+    "name-rev",
+    "notes",
+    "pack-refs",
+    "prune",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "version",
+    "worktree",
+    "write-tree",
+];
+
+/// Git's global options that take their value as the next argument.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-c",
+    "-C",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--exec-path",
+    "--super-prefix",
+    "--attr-source",
+    "--list-cmds",
+];
+
+/// The index of git's subcommand in `args`: the first word after the global options (`-c k=v`,
+/// `-C dir`, `--config-env=k=v`, `--no-pager`).
+fn git_subcommand_at(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if GIT_VALUE_OPTIONS.contains(&a) {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(i);
         }
     }
     None
 }
 
-/// The action id a git subcommand performs, from the shipped matrix.
-fn git_action(sub: &str, args: &[String]) -> &'static str {
-    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_str()));
+/// Git's subcommand, when it is one Tamma names ([`GIT_SUBCOMMANDS`]).
+fn git_subcommand(args: &[String]) -> Option<&'static str> {
+    let at = git_subcommand_at(args)?;
+    GIT_SUBCOMMANDS.iter().copied().find(|s| *s == args[at])
+}
+
+/// Git's options that only print information (`git --version`).
+const GIT_INFO_OPTIONS: &[&str] = &[
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+    "--exec-path",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+];
+
+/// The action id a git run performs, from the shipped matrix. Flags are matched by prefix and in
+/// clusters (`-fu` is `-f -u`), and a form it doesn't know maps to `shell.run.local`, never to a
+/// lower-risk id.
+fn git_action(args: &[String]) -> &'static str {
+    let Some(at) = git_subcommand_at(args) else {
+        // No subcommand: only `git --version` and the like read; anything else is unknown.
+        return if args.iter().all(|a| GIT_INFO_OPTIONS.contains(&a.as_str())) {
+            "git.read"
+        } else {
+            "shell.run.local"
+        };
+    };
+    let sub = args[at].as_str();
+    let after = &args[at + 1..];
+    let opts = Opts(after);
     // The words after the subcommand, without options.
-    let rest: Vec<&str> = args
+    let rest: Vec<&str> = after
         .iter()
         .map(String::as_str)
-        .skip_while(|a| *a != sub)
-        .skip(1)
         .filter(|a| !a.starts_with('-'))
         .collect();
+    let first = rest.first().copied();
     match sub {
-        // `git --version`, `git --exec-path`.
-        "" => "git.read",
         "status" | "diff" | "log" | "show" | "rev-parse" | "cat-file" | "ls-files" | "ls-tree"
         | "for-each-ref" | "merge-base" | "rev-list" | "show-ref" | "describe" | "blame"
         | "grep" | "name-rev" | "count-objects" | "check-ignore" | "check-attr" | "var"
         | "version" | "diff-tree" | "diff-index" | "diff-files" | "shortlog" | "verify-commit"
         | "check-ref-format" | "cherry" | "range-diff" | "help" | "fsck" => "git.read",
-        "hash-object" if !has(&["-w"]) => "git.read",
+        "hash-object" if opts.short('w') => "fs.write",
+        "hash-object" => "git.read",
         "fetch" | "ls-remote" | "clone" => "git.fetch",
-        "push" if has(&["--delete", "-d"]) => "git.branch.delete.remote",
-        "push" if has(&["--force", "-f", "--force-with-lease"]) => "git.push.force.own",
+        "push"
+            if opts.long("--delete")
+                || opts.short('d')
+                || opts.long("--mirror")
+                || opts.long("--prune")
+                || rest.iter().any(|r| r.starts_with(':')) =>
+        {
+            "git.branch.delete.remote"
+        }
+        "push"
+            if opts.long("--force")
+                || opts.short('f')
+                || rest.iter().any(|r| r.starts_with('+')) =>
+        {
+            "git.push.force.own"
+        }
         "push" => "git.push",
         "pull" => "git.pull",
-        "commit" if has(&["--amend"]) => "git.commit.amend",
+        "commit" if opts.long("--amend") => "git.commit.amend",
         "commit" | "commit-tree" | "revert" => "git.commit",
         "merge" => "git.merge.local",
         "rebase" => "git.rebase",
         "cherry-pick" => "git.cherry_pick",
-        "checkout" if has(&["--"]) => "git.restore.file",
-        "checkout" | "switch" => "git.branch.create",
+        "checkout" if opts.short('B') => "git.reset.hard",
+        "checkout" if opts.short('b') || opts.long("--orphan") => "git.branch.create",
+        "checkout"
+            if opts.has("--")
+                || opts.long("--force")
+                || opts.short('f')
+                || opts.long("--patch")
+                || opts.short('p')
+                || opts.long("--ours")
+                || opts.long("--theirs")
+                || opts.long("--pathspec-from-file")
+                || rest.contains(&".") =>
+        {
+            "git.restore.file"
+        }
+        "checkout" => "git.branch.create",
+        "switch" if opts.long("--discard-changes") || opts.long("--force") || opts.short('f') => {
+            "git.restore.file"
+        }
+        "switch" if opts.short('C') || opts.long("--force-create") => "git.reset.hard",
+        "switch" => "git.branch.create",
         "restore" | "checkout-index" => "git.restore.file",
-        "reset" if has(&["--hard"]) => "git.reset.hard",
+        "reset" if opts.long("--hard") || opts.long("--merge") || opts.long("--keep") => {
+            "git.reset.hard"
+        }
         "reset" => "git.restore.file",
-        "branch" if has(&["-D"]) => "git.branch.delete.local.unmerged",
-        "branch" if has(&["-d", "--delete"]) => "git.branch.delete.local",
-        "branch" if rest.is_empty() || has(&["--list", "--show-current", "--contains"]) => {
+        "branch" if opts.short('D') || (opts.long("--delete") && opts.long("--force")) => {
+            "git.branch.delete.local.unmerged"
+        }
+        "branch" if opts.short('d') || opts.long("--delete") => "git.branch.delete.local",
+        "branch"
+            if opts.short('f') || opts.long("--force") || opts.short('M') || opts.short('C') =>
+        {
+            "git.reset.hard"
+        }
+        "branch"
+            if rest.is_empty()
+                || opts.long("--list")
+                || opts.long("--show-current")
+                || opts.long("--contains") =>
+        {
             "git.read"
         }
         "branch" => "git.branch.create",
-        "update-ref" if has(&["-d"]) => "git.branch.delete.local",
+        "update-ref" if opts.short('d') => "git.branch.delete.local",
+        // Moving a branch Tamma's own refs don't use: may move an existing one.
+        "update-ref" if first.is_some_and(|r| r.starts_with("refs/heads/")) => "git.reset.hard",
         "update-ref" | "symbolic-ref" if rest.len() >= 2 => "git.branch.create",
+        // `--stdin` and other forms can move or delete any ref.
+        "update-ref" => "git.reset.hard",
         "symbolic-ref" => "git.read",
-        "tag" if rest.is_empty() || has(&["-l", "--list"]) => "git.read",
+        "tag" if rest.is_empty() || opts.short('l') || opts.long("--list") => "git.read",
         "tag" => "git.tag.local",
-        "stash" if rest.first().is_some_and(|w| matches!(*w, "list" | "show")) => "git.read",
+        "stash" if matches!(first, Some("list" | "show")) => "git.read",
         "stash" => "git.stash",
-        "worktree" => match rest.first().copied() {
+        "worktree" => match first {
             Some("add") => "worktree.create",
-            Some("remove") if has(&["--force", "-f"]) => "worktree.remove.dirty",
+            Some("remove") if opts.long("--force") || opts.short('f') => "worktree.remove.dirty",
             Some("remove" | "prune") => "worktree.remove.clean",
             Some("list") | None => "git.read",
-            Some(_) => "worktree.create",
+            Some(_) => "shell.run.local",
         },
         "init" => "git.init",
-        "config" if has(&["--global", "--system"]) && !reads_config(args) => "git.config.global",
-        "config" if reads_config(args) || rest.len() <= 1 => "git.read",
-        "config" => "git.config.local",
-        "remote" if rest.is_empty() || rest.first() == Some(&"get-url") => "git.read",
+        "config" => config_action(&opts, &rest),
+        "remote" if rest.is_empty() || matches!(first, Some("get-url" | "show")) => "git.read",
+        "remote" if matches!(first, Some("update" | "prune")) => "git.fetch",
         "remote" => "git.config.local",
         "clean" => "fs.delete.untracked",
-        "add" | "rm" | "mv" | "apply" | "am" | "read-tree" | "update-index" | "write-tree"
-        | "mktree" | "hash-object" | "notes" | "sparse-checkout" | "submodule" | "lfs" => {
-            "fs.write"
-        }
-        "gc" | "prune" | "repack" | "pack-refs" | "maintenance" | "reflog" => "fs.write",
+        "rm" if opts.long("--cached") => "fs.write",
+        "rm" => "fs.delete",
+        "submodule" if matches!(first, Some("update" | "sync" | "add")) => "git.fetch",
+        "submodule" if matches!(first, Some("status" | "summary" | "foreach") | None) => "git.read",
+        "lfs" if matches!(first, Some("push")) => "git.push",
+        "lfs" if matches!(first, Some("fetch" | "pull" | "clone")) => "git.fetch",
+        "lfs" if matches!(first, Some("ls-files" | "status" | "env" | "version")) => "git.read",
+        "reflog" if matches!(first, Some("expire" | "delete")) => "fs.delete.repo_data",
+        "reflog" if matches!(first, Some("show" | "exists") | None) => "git.read",
+        "gc" if opts.long("--prune") => "fs.delete.repo_data",
+        "prune" | "filter-branch" | "filter-repo" | "replace" => "fs.delete.repo_data",
+        "add" | "mv" | "apply" | "am" | "read-tree" | "update-index" | "write-tree" | "mktree"
+        | "notes" | "sparse-checkout" | "gc" | "repack" | "pack-refs" | "maintenance" => "fs.write",
         _ => "shell.run.local",
     }
 }
 
-fn reads_config(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+/// `git config`: a read, or a write to the repository's or the user's config.
+fn config_action(opts: &Opts<'_>, rest: &[&str]) -> &'static str {
+    const READS: &[&str] = &[
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "--list",
+        "--show-origin",
+        "--show-scope",
+    ];
+    const WRITES: &[&str] = &[
+        "--unset",
+        "--unset-all",
+        "--replace-all",
+        "--add",
+        "--rename-section",
+        "--remove-section",
+        "--edit",
+    ];
+    // `git config get|list|set|unset|…` (git 2.46 and later).
+    let verb = rest.first().copied();
+    let reads = READS.iter().any(|r| opts.long(r))
+        || opts.short('l')
+        || matches!(verb, Some("get" | "list"));
+    let writes = WRITES.iter().any(|w| opts.long(w))
+        || opts.short('e')
+        || matches!(
+            verb,
+            Some("set" | "unset" | "rename-section" | "remove-section" | "edit")
         )
-    })
+        || (!reads && rest.len() >= 2);
+    if !writes && (reads || rest.len() <= 1) {
+        "git.read"
+    } else if opts.long("--global") || opts.long("--system") {
+        "git.config.global"
+    } else {
+        "git.config.local"
+    }
+}
+
+/// The options after a git subcommand, matched by prefix and in clusters.
+struct Opts<'a>(&'a [String]);
+
+impl Opts<'_> {
+    /// The exact argument (`--`).
+    fn has(&self, arg: &str) -> bool {
+        self.0.iter().any(|a| a == arg)
+    }
+
+    /// A long option, alone or with its value or a longer form (`--force`, `--force=…`,
+    /// `--force-with-lease=main`).
+    fn long(&self, name: &str) -> bool {
+        self.0.iter().any(|a| a.starts_with(name))
+    }
+
+    /// A short option, alone or in a cluster (`-f`, `-fu`).
+    fn short(&self, flag: char) -> bool {
+        self.0.iter().any(|a| {
+            a.len() > 1
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && a[1..].contains(flag)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -388,9 +805,12 @@ mod tests {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn id(a: &[&str]) -> &'static str {
+        started("git", &args(a), None, None).action_id
+    }
+
     #[test]
     fn git_subcommands_map_to_their_action_ids() {
-        let id = |a: &[&str]| started("git", &args(a), None, None).action_id;
         assert_eq!(id(&["-c", "core.pager=cat", "status", "-z"]), "git.read");
         assert_eq!(id(&["--no-pager", "commit", "-m", "x"]), "git.commit");
         assert_eq!(id(&["commit", "--amend"]), "git.commit.amend");
@@ -430,6 +850,7 @@ mod tests {
         );
         assert_eq!(id(&["reset", "--hard", "HEAD"]), "git.reset.hard");
         assert_eq!(id(&["checkout", "--", "a"]), "git.restore.file");
+        assert_eq!(id(&["checkout", "main"]), "git.branch.create");
         assert_eq!(id(&["stash", "list"]), "git.read");
         assert_eq!(id(&["stash", "push"]), "git.stash");
         assert_eq!(id(&["tag", "v1"]), "git.tag.local");
@@ -439,38 +860,170 @@ mod tests {
     }
 
     #[test]
+    fn every_force_push_form_is_a_force_push() {
+        for form in [
+            &["push", "--force", "origin", "b"][..],
+            &["push", "-f", "origin", "b"],
+            &["push", "--force-with-lease", "origin", "b"],
+            &["push", "--force-with-lease=main", "origin", "main"],
+            &["push", "--force-if-includes", "--force-with-lease"],
+            &["push", "-fu", "origin", "b"],
+            &["push", "-uf", "origin", "b"],
+            &["push", "origin", "+main"],
+            &["push", "origin", "+HEAD:refs/heads/b"],
+        ] {
+            assert_eq!(id(form), "git.push.force.own", "{form:?}");
+        }
+    }
+
+    #[test]
+    fn every_push_that_can_delete_a_remote_ref_is_a_remote_delete() {
+        for form in [
+            &["push", "origin", ":main"][..],
+            &["push", "origin", ":refs/tags/v1"],
+            &["push", "-d", "origin", "b"],
+            &["push", "--delete", "origin", "b"],
+            &["push", "--mirror", "origin"],
+            &["push", "--prune", "origin", "refs/heads/*"],
+        ] {
+            assert_eq!(id(form), "git.branch.delete.remote", "{form:?}");
+        }
+    }
+
+    #[test]
+    fn config_writes_are_config_writes() {
+        for form in [
+            &["config", "--unset", "user.name"][..],
+            &["config", "--unset-all", "remote.origin.fetch"],
+            &["config", "--replace-all", "k", "v"],
+            &["config", "--add", "k", "v"],
+            &["config", "--remove-section", "s"],
+            &["config", "--edit"],
+            &["config", "-e"],
+            &["config", "set", "user.name", "x"],
+            &["config", "unset", "user.name"],
+        ] {
+            assert_eq!(id(form), "git.config.local", "{form:?}");
+        }
+        assert_eq!(
+            id(&["config", "--global", "--unset", "k"]),
+            "git.config.global"
+        );
+        assert_eq!(id(&["config", "--list"]), "git.read");
+        assert_eq!(id(&["config", "get", "user.name"]), "git.read");
+    }
+
+    #[test]
+    fn checkouts_and_switches_that_discard_changes_are_restores() {
+        for form in [
+            &["checkout", "."][..],
+            &["checkout", "--", "src/a.rs"],
+            &["checkout", "-f", "main"],
+            &["checkout", "--force", "main"],
+            &["checkout", "-p"],
+            &["checkout", "--theirs", "a"],
+            &["switch", "--discard-changes", "main"],
+            &["switch", "-f", "main"],
+        ] {
+            assert_eq!(id(form), "git.restore.file", "{form:?}");
+        }
+        assert_eq!(id(&["checkout", "-B", "b"]), "git.reset.hard");
+        assert_eq!(id(&["switch", "-C", "b"]), "git.reset.hard");
+        assert_eq!(id(&["switch", "-c", "b"]), "git.branch.create");
+        assert_eq!(id(&["checkout", "-b", "b"]), "git.branch.create");
+    }
+
+    #[test]
+    fn history_deletes_are_repository_deletes() {
+        for form in [
+            &["reflog", "expire", "--expire=now", "--all"][..],
+            &["reflog", "delete", "HEAD@{1}"],
+            &["gc", "--prune=now"],
+            &["gc", "--prune"],
+            &["prune"],
+            &["filter-branch", "--tree-filter", "x"],
+            &["filter-repo", "--path", "x"],
+        ] {
+            assert_eq!(id(form), "fs.delete.repo_data", "{form:?}");
+        }
+        assert_eq!(id(&["gc"]), "fs.write");
+        assert_eq!(id(&["reflog"]), "git.read");
+    }
+
+    #[test]
+    fn git_rm_is_a_delete() {
+        assert_eq!(id(&["rm", "-rf", "."]), "fs.delete");
+        assert_eq!(id(&["rm", "-r", "dir"]), "fs.delete");
+        assert_eq!(id(&["rm", "a.txt"]), "fs.delete");
+        assert_eq!(id(&["rm", "--cached", "a.txt"]), "fs.write");
+    }
+
+    #[test]
+    fn network_subcommands_are_fetches_or_pushes() {
+        assert_eq!(id(&["remote", "update"]), "git.fetch");
+        assert_eq!(id(&["submodule", "update", "--init"]), "git.fetch");
+        assert_eq!(id(&["lfs", "push", "origin"]), "git.push");
+        assert_eq!(id(&["lfs", "pull"]), "git.fetch");
+        assert_eq!(id(&["remote", "add", "o", "u"]), "git.config.local");
+    }
+
+    #[test]
+    fn global_options_are_skipped_and_an_unknown_form_maps_up() {
+        assert_eq!(id(&["--config-env", "a=B", "push", "o", "b"]), "git.push");
+        assert_eq!(
+            id(&["--config-env=a=B", "push", "-f"]),
+            "git.push.force.own"
+        );
+        assert_eq!(
+            id(&["-C", "/repo", "-c", "k=v", "reset", "--hard"]),
+            "git.reset.hard"
+        );
+        assert_eq!(
+            id(&["--git-dir", "/g", "--work-tree", "/w", "status"]),
+            "git.read"
+        );
+        // Options with no subcommand after them, or a word Tamma doesn't know: never a read.
+        assert_eq!(id(&["--bogus"]), "shell.run.local");
+        assert_eq!(id(&["-C", "/repo"]), "shell.run.local");
+        assert_eq!(id(&["my-alias"]), "shell.run.local");
+        assert_eq!(id(&["update-ref", "--stdin"]), "git.reset.hard");
+        assert_eq!(
+            id(&["update-ref", "refs/heads/main", "abc"]),
+            "git.reset.hard"
+        );
+        let alias = started("git", &args(&["my-alias", "x"]), None, None);
+        assert_eq!(alias.body["subcommand"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn administrator_runs_are_elevated() {
+        let id = |p: &str, a: &[&str]| started(p, &args(a), None, None).action_id;
+        assert_eq!(id("sudo", &["ls"]), "shell.run.elevated");
+        assert_eq!(id("/usr/bin/doas", &["ls"]), "shell.run.elevated");
+        assert_eq!(
+            id(
+                "osascript",
+                &["-e", "do shell script \"x\" with administrator privileges"]
+            ),
+            "shell.run.elevated"
+        );
+        assert_eq!(id("osascript", &["-e", "beep"]), "shell.run.local");
+    }
+
+    /// Every action id `git_action`, `started` and the sandbox wrapper can give, read from this
+    /// file's source so a new arm can't go unchecked.
+    #[test]
     fn every_derived_action_id_is_in_the_shipped_matrix() {
         let matrix = include_str!("../../tamma-decide/src/matrix/action-matrix-v2.toml");
-        let ids = [
-            "git.read",
-            "git.fetch",
-            "git.branch.delete.remote",
-            "git.push.force.own",
-            "git.push",
-            "git.pull",
-            "git.commit.amend",
-            "git.commit",
-            "git.merge.local",
-            "git.rebase",
-            "git.cherry_pick",
-            "git.restore.file",
-            "git.branch.create",
-            "git.reset.hard",
-            "git.branch.delete.local.unmerged",
-            "git.branch.delete.local",
-            "git.tag.local",
-            "git.stash",
-            "worktree.create",
-            "worktree.remove.dirty",
-            "worktree.remove.clean",
-            "git.init",
-            "git.config.global",
-            "git.config.local",
-            "fs.delete.untracked",
-            "fs.write",
-            "shell.run.local",
-        ];
-        for id in ids {
+        let source = include_str!("process.rs");
+        let body = &source[..source.find("#[cfg(test)]").unwrap()];
+        let ids = regex::Regex::new(r#""((git|fs|shell|worktree)\.[a-z_.]+)""#).unwrap();
+        let found: std::collections::BTreeSet<&str> = ids
+            .captures_iter(body)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(found.len() > 25, "{found:?}");
+        for id in found.iter().copied().chain(["shell.run.sandboxed"]) {
             assert!(
                 matrix.contains(&format!("id       = \"{id}\"")),
                 "{id} is not an action id"
@@ -480,16 +1033,10 @@ mod tests {
 
     #[test]
     fn the_act_names_the_program_never_its_arguments() {
+        let token = format!("{}_{}", "ghp", "a".repeat(36));
         let a = started(
             "/usr/local/bin/gh",
-            &args(&[
-                "pr",
-                "create",
-                "--body",
-                "secret plan",
-                "--token",
-                "ghp_abc",
-            ]),
+            &args(&["pr", "create", "--body", "secret plan", "--token", &token]),
             Some(Path::new("/srv/team/repo")),
             Some("forge.pr.create"),
         );
@@ -498,7 +1045,7 @@ mod tests {
         assert_eq!(a.body["subcommand"], "pr");
         assert_eq!(a.body["argc"], 6);
         let text = serde_json::Value::Object(a.body.clone()).to_string();
-        for leaked in ["secret", "ghp_abc", "team", "--body"] {
+        for leaked in ["secret", &token, "team", "--body"] {
             assert!(!text.contains(leaked), "{text}");
         }
         let script = started("sh", &args(&["-c", "echo hi"]), None, None);
@@ -515,6 +1062,65 @@ mod tests {
             !text.contains("example.com") && !text.contains("10.0.0.7"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_subcommand_is_from_a_closed_set_never_free_text() {
+        let sub = |p: &str, a: &[&str]| started(p, &args(a), None, None).body["subcommand"].clone();
+        let hex = "a3f9".repeat(8);
+        for (program, a) in [
+            ("ssh", &["prod-db-1", "ls"][..]),
+            ("curl", &["localhost"]),
+            ("echo", &["hunter"]),
+            ("psql", &[hex.as_str()]),
+            ("make", &["deploy-prod"]),
+            ("npx", &["some-package"]),
+            ("cargo", &["my-plugin"]),
+        ] {
+            assert_eq!(sub(program, a), serde_json::Value::Null, "{program} {a:?}");
+        }
+        assert_eq!(sub("cargo", &["test", "-q"]), "test");
+        assert_eq!(sub("npm", &["--silent", "install"]), "install");
+        assert_eq!(sub("gh", &["pr", "view"]), "pr");
+    }
+
+    #[test]
+    fn a_program_named_like_a_credential_is_redacted() {
+        let token = format!("{}_{}", "ghp", "b".repeat(36));
+        let key = format!("deploy-{}", "9f".repeat(12));
+        for program in [token.as_str(), &format!("/tmp/{token}"), &key] {
+            assert_eq!(
+                started(program, &[], None, None).body["program"],
+                crate::redact::REDACTED,
+                "{program}"
+            );
+        }
+        assert_eq!(
+            started("deploy-acme.sh", &[], None, None).body["program"],
+            "deploy-acme.sh"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_wrapper_records_the_program_it_runs() {
+        let _l = test_lock();
+        let (_g, seen) = collect();
+        let mut c = Cmd::new("act-test-wrapper");
+        c.act_as("shell.run.sandboxed")
+            .records_as("act-test-inner", &args(&["--flag"]))
+            .arg("--profile");
+        let _ = c.status();
+        flush();
+        let seen = seen.lock().unwrap();
+        let e = seen
+            .iter()
+            .find(|e| e.payload["program"] == "act-test-inner")
+            .expect("the inner program is recorded");
+        assert_eq!(e.payload["actionId"], "shell.run.sandboxed");
+        assert_eq!(e.payload["argc"], 1);
+        assert!(!seen
+            .iter()
+            .any(|e| e.payload["program"] == "act-test-wrapper"));
     }
 
     #[test]

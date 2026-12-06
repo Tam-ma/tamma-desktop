@@ -2,6 +2,7 @@
 //! account and says why, avoids a nearly-used-up account for long work, re-checks stale or
 //! expired readings (and detects early and on-schedule resets), waits when the only account is
 //! out, and posts each "out" / "back" notice once.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

@@ -2,6 +2,7 @@
 //! Chat or workflow work refuses with `ROLES.NEEDS_RANKING` (naming the project and the
 //! missing roles) until the Roles page has a ranking. The Desktop turns that into the Roles
 //! question; the CLI into an error that names Settings → Agents → Roles.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

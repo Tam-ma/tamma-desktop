@@ -99,6 +99,7 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let out = tamma_core::process::Cmd::new("lsof")
+            .probe()
             .args(["-n", "-P", "-a", "-p", &pid.to_string(), "-d", "txt", "-Fn"])
             .env_clear()
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -142,6 +143,7 @@ pub(crate) fn peer_tampered(pid: u32) -> bool {
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn peer_tampered(pid: u32) -> bool {
     let Ok(out) = tamma_core::process::Cmd::new("ps")
+        .probe()
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")

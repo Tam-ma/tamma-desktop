@@ -11,7 +11,7 @@
 //! extra copy of a listed one, or an instrumented site whose function lost its event. To list a
 //! gap: `ACT_SITES_BLESS=1 cargo test -p tamma-store --test act_sites`, then
 //! `python3 scripts/act-sites-table.py`.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod source_scan;
@@ -567,4 +567,27 @@ fn a_new_uninstrumented_spawn_fails_and_a_recorded_one_passes() {
         "pub fn new(p: &str) -> Cmd {\n    Cmd { inner: Command::new(p) }\n}\n".to_owned(),
     )];
     assert!(failures(&scan(&helper), &BTreeMap::new()).is_empty());
+}
+
+/// Every action id a call site names for its program runs (`Cmd::act_as`) is an id in the
+/// shipped matrix: a typo would record an act no level or policy knows.
+#[test]
+fn every_act_as_id_is_in_the_shipped_matrix() {
+    let root = source_scan::repo_root();
+    let matrix =
+        std::fs::read_to_string(root.join("crates/tamma-decide/src/matrix/action-matrix-v2.toml"))
+            .unwrap();
+    let act_as = Regex::new(r#"\.act_as\(\s*"([^"]+)"\s*\)"#).unwrap();
+    let mut ids = BTreeSet::new();
+    for (file, text) in repo_files() {
+        for c in act_as.captures_iter(&text) {
+            ids.insert((c[1].to_owned(), file.clone()));
+        }
+    }
+    assert!(ids.len() >= 5, "the scan finds the act_as calls: {ids:?}");
+    let unknown: Vec<_> = ids
+        .iter()
+        .filter(|(id, _)| !matrix.contains(&format!("id       = \"{id}\"")))
+        .collect();
+    assert!(unknown.is_empty(), "not action ids: {unknown:?}");
 }

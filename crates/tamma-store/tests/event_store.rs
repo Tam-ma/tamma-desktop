@@ -1,5 +1,6 @@
 //! D2-2 AC1/AC2: WAL configuration, migrations, append path, tag index, DCB concurrency,
 //! atomic projections and idempotent receipts.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

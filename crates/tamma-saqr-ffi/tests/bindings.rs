@@ -2,6 +2,7 @@
 //! bundled `uniffi-bindgen` binary and must match the copies checked in at `apps/ios/Bindings/`
 //! (Swift) and `apps/android/core/domain/src/main/kotlin/uniffi/tamma_saqr_ffi/` (Kotlin/JNA).
 //! Refresh both with `SAQR_UPDATE_BINDINGS=1 cargo test -p tamma-saqr-ffi --test bindings`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;

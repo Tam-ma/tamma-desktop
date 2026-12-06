@@ -1,5 +1,6 @@
 //! Fail closed on every OS: a backend that does not confine never yields a confined spawn, and
 //! policies that would widen the limits are refused. Neutral temporary folders only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

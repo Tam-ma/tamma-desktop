@@ -66,9 +66,6 @@ pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
 /// how many, and why. Written once the store takes events again ([`crate::act_own`]).
 pub const ACTS_DROPPED: &str = "ACT.ACTS.DROPPED";
 
-/// The act event types Tamma's own acts use ([`crate::act_own`]).
-pub const OWN_TYPES: &[&str] = &[PROCESS_STARTED, ACTS_DROPPED];
-
 /// Every act event type, for filters and the contract test.
 pub const ALL_TYPES: &[&str] = &[
     TOOL_STARTED,
@@ -206,7 +203,7 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
 }
 
 /// Programs whose first word after the options names what they do (`git commit`, `cargo test`).
-pub const SUBCOMMAND_PROGRAMS: &[&str] = &[
+const SUBCOMMAND_PROGRAMS: &[&str] = &[
     "git",
     "cargo",
     "npm",

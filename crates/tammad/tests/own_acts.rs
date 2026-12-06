@@ -1,6 +1,7 @@
 //! Tamma's own acts reach the event store: a program the daemon starts outside any agent turn
 //! (here, its own git runs when a project is added) is an `ACT.PROCESS.STARTED` event, with the
 //! action id and level from the shipped matrix and none of the program's arguments.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -28,7 +29,9 @@ async fn the_daemons_own_git_runs_are_act_events_in_the_store() {
         .unwrap();
     assert!(init.success());
 
-    let daemon = home.start().await;
+    let mut config = home.config();
+    config.record_own_acts = true;
+    let daemon = tammad::start(config).await.unwrap();
     let mut desktop = client(&daemon).await;
     let added = desktop
         .call("project.add", json!({"path": repo}))

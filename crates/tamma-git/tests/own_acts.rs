@@ -1,6 +1,6 @@
 //! Tamma's own git runs are act events: every command the runner starts records
 //! `ACT.PROCESS.STARTED` with the subcommand's action id, and never its arguments.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use tamma_core::act_events as act;

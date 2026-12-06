@@ -184,8 +184,13 @@ Call sites never record by hand; the shared helpers do:
 
 - `tamma_core::process::Cmd` is `std::process::Command` with one difference: `spawn`, `output`,
   `status`, their `_retrying` forms, `exec` and `spawn_std` (for a process group or `pre_exec`)
-  each record the act before the program starts. Production code has no other way to start a
-  program: `crates/tamma-store/tests/act_sites.rs` fails on a raw `Command::new`.
+  each record the act before the program starts (`exec` also waits for it to reach the store,
+  since it never returns). Production code has no other way to start a program: clippy's
+  `disallowed-types` (`clippy.toml`) refuses `std::process::Command` everywhere but
+  `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
+  import is caught too. `open::that` and `open::with` are refused the same way, and the site lint
+  (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
+  `tokio::process::Command`'s included.
 - The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.
 - A terminal's PTY records through the same act (`tamma_core::process::started`).
 
@@ -199,44 +204,82 @@ matrix (`null` for a plumbing id).
 
 | field | meaning |
 |---|---|
-| `program` | The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`). |
-| `subcommand` | Git's subcommand (after `-c`, `-C` and other global options), or the first argument when it is a lower-case word (`gh pr` → `pr`); else `null`. |
+| `program` | The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`), at most 200 characters, with a network host shown as `[HOST]`. A name shaped like a credential (a known token shape, or a long run of mixed letters and digits) is `[REDACTED]`. Behind a sandbox runner it is the program the sandbox runs, not the runner. |
+| `subcommand` | From a closed set per program: git's own subcommands (after `-c`, `-C`, `--config-env` and the other global options), and a fixed list for `cargo`, `npm`/`pnpm`/`yarn`/`bun`, `go`, `docker`, `kubectl`, `gh`, `pip`/`uv`/`poetry`, `brew`/`apt`. Anything else is `null`: a host (`ssh prod-db`), a target (`curl localhost`) or text (`echo …`) never becomes a subcommand. |
 | `argc` | How many arguments it got. The arguments themselves are never recorded: they can carry a prompt, a commit message, a script or a token. |
-| `cwd` | The folder it ran in, shown as paths are (home as `~`, other absolute paths redacted), or `null`. |
+| `cwd` | The folder it ran in, shown as paths are (home as `~`, other absolute paths redacted), at most 200 characters, or `null`. |
 
-The action id: a git subcommand's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
+The action id: a git run's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
 `git.commit`, `worktree add` → `worktree.create`, `push` → `git.push`, `fetch` → `git.fetch`, …;
-the map is `git_action` in `crates/tamma-core/src/process.rs`, and a test checks every id against
-the matrix). Otherwise the one the call site names (`model.turn` for an agent CLI, `test.run` for
-a project check, `preview.run`, `deps.install`, `human.channel` for a terminal the person opens),
-else `shell.run.local`. The act is recorded before the program runs, so a program that hangs or
+the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by prefix and in
+clusters: every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
+and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`) is
+`git.branch.delete.remote`. `config --unset` and the other config writes are config writes;
+`checkout .`, `checkout -f` and `switch --discard-changes` are `git.restore.file`;
+`reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
+`fs.delete`. A form the map doesn't know is `shell.run.local` or higher, never a lower-risk id.
+A test reads every id from the source and checks it against the matrix, and the site lint checks
+every `act_as` id. Otherwise the id is the one the call site names (`model.turn` for an agent
+CLI, `test.run` for a project check, `preview.run`, `deps.install`, `human.channel` for a
+terminal the person opens, `shell.run.elevated` for the CLI install's administrator prompt,
+`shell.run.sandboxed` for a sandboxed run); `sudo`, `doas` and an AppleScript run "with
+administrator privileges" are `shell.run.elevated`; else `shell.run.local`.
+
+### `ACT.ACTS.DROPPED`
+
+No dropped act is silent. An act recorded while no sink is installed, refused by a full queue,
+or in a batch the store failed to append (or the sink panicked on) is counted, and the first
+batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plumbing.events`):
+
+| field | meaning |
+|---|---|
+| `count` | Acts dropped since the last such event. |
+| `noSink` | Recorded with no sink installed (before the daemon opened its store), or queued when the sink went away. |
+| `queueFull` | Refused by a full queue. |
+| `sinkFailed` | In a batch the store failed to append, or the sink panicked on. | The act is recorded before the program runs, so a program that hangs or
 is killed is still recorded; its exit is an outcome, not an act, and stays with the caller's own
 events.
 
 ### How own acts reach the store, and what bounds them
 
 - **Never blocking.** `act_own::record` puts the event on a bounded queue (8192) and returns. One
-  writer thread appends queued events to the event store in batches (one transaction each). A
-  full queue drops the event and counts it; the next event written carries `dropped: n`.
+  writer thread appends queued events to the event store in batches (one transaction each). On a
+  full queue an act above level 40 waits up to 100 ms for room; whatever the queue still can't
+  take is counted (`ACT.ACTS.DROPPED`). A sink that panics is caught and counted, and the writer
+  carries on.
 - **No recursion.** The sink (the store's append) runs only on the writer thread, and `record`
   on that thread returns at once. So the event store's own write path (its SQLite writes, its
   blob files) never records an act, and recording can never feed itself.
-- **Coalescing.** Each act has a key: program, subcommand, action id, folder, and the run it
-  belongs to, so a storm in one checkout or run never hides acts in another. Acts whose action
-  level is above 40 (pushes, resets, removals) are never coalesced. A key passes 10 events
-  one by one per 10-minute window. Past that, the window's acts are folded into one event (the
-  latest one, with `coalesced: n`) written when the window ends, and the storm goes on in a
-  window twice as long with no new burst, up to 24 hours. A quiet window ends the storm. So a
-  poll loop that never stops writes about one event a day; ordinary acts pass one by one. At most
-  4096 keys are tracked; acts on new keys past that are counted (`overflow: n` on the next event).
-- **High-frequency sites this folds**: the checkout reads after each agent tool call (`git status`,
-  `git for-each-ref`, …, `observe.rs`), the run-ports `lsof`/`ps` snapshots, the daemon's memory
-  samples (`ps`/`tasklist`, `telemetry.rs`), the peer checks on each native-host connection
-  (`ps`/`lsof`, `ipc/native.rs`, `ipc/governance.rs`), the Desktop app's service check
-  (`daemon_service.rs`) and the terminal process table (`tamma-pty/src/process.rs`).
-- **Where no store is.** In a process without the event store (the Desktop app, the `tamma` CLI
-  and the `tamma mcp` server it runs for agents), `record` returns without recording until a
-  sink is installed there; see [ACT-SITES.md](ACT-SITES.md).
+- **Coalescing is opt-in and fails closed.** Only an act whose action id has a known level of at
+  most 3 (`git.read`, `git.fetch`, `fs.read`, `forge.read`, `model.turn`), or that its site
+  marks as a probe (`Cmd::probe`), is ever folded. Every other act, and every act whose id has no
+  level (`human.channel`), is its own event. A foldable act has a key: program, subcommand,
+  action id, folder, and the run it belongs to, so a storm in one checkout or run never hides
+  acts in another. A key passes 10 events one by one per 10-minute window. Past that, the
+  window's acts are folded into one event (the latest one, with `coalesced: n`) written when the
+  window ends, and the storm goes on in a window twice as long with no new burst, up to 24 hours.
+  A quiet window ends the storm. At most 4096 keys are tracked; acts on a new key past that are
+  recorded one by one.
+- **Nothing waits in memory at shutdown.** `act_own::flush` and closing the sink write out every
+  coalesced count still waiting for its window to end. The daemon closes the sink before the
+  store shuts down, and a failed start drops it, which does the same. If the writer doesn't
+  finish within 10 seconds, the daemon logs how many queued events were lost.
+- **Probes** (`Cmd::probe`, folded whatever their level): the run-ports `lsof`/`ps` snapshots,
+  the daemon's memory samples (`ps`/`tasklist`, `telemetry.rs`), the peer checks on each
+  native-host connection (`ps`/`lsof`, `ipc/native.rs`), the Desktop app's service check
+  (`daemon_service.rs`) and the terminal process table (`tamma-pty/src/process.rs`). The checkout
+  reads after each agent tool call (`git status`, `git for-each-ref`, …, `observe.rs`) fold as
+  `git.read`.
+- **Size.** Every field is capped (names and folders at 200 characters, subcommands from a closed
+  set). A benchmark-like run (400 git reads, 20 adds and commits, 30 test runs, 10 installs, 50
+  helpers over 30 minutes) writes 178 events of about 375 bytes, about 67 KB, most of it the
+  fields every act event carries. `a_benchmark_like_run_stays_within_its_byte_budget` in
+  `act_own.rs` fails when that grows past 68 KiB.
+- **Where no store is.** In a process without the event store (the Desktop app, the `tamma` CLI,
+  the `tamma mcp` server it runs for agents, and the sandbox probe), `record` counts the act as
+  dropped and records nothing: those sites go through `Cmd`, but their acts don't reach store A
+  until those processes forward them to the daemon (a later change). [ACT-SITES.md](ACT-SITES.md)
+  counts them separately.
 
 ## Volume
 

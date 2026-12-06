@@ -7,6 +7,7 @@
 //! registry hive. So these tests run only with `TAMMA_SANDBOX_TEST_PROFILES=1`, which CI sets on
 //! its throwaway runners; elsewhere they skip. Every profile they make is deleted: the
 //! self-test's by the backend, each run's by `revoke_run` (a guard calls it on a panic too).
+#![allow(clippy::disallowed_types)]
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 

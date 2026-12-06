@@ -30,6 +30,21 @@ Tamma starts goes through `tamma_core::process::Cmd` (std's `Command`, recording
 `ACT.PROCESS.STARTED` on every run), and the git runner (`Git::cmd`) builds on it. The
 helper's own raw site is listed under it.
 
+### Converted, but no sink yet
+
+These processes have no event store of their own. Their programs go through `Cmd`, so they
+are not sites, but `record` only counts each act as dropped there: none of these runs
+reaches store A until the process forwards its acts to the daemon (a later change). They are
+not counted as recorded. The counts are the direct calls; library code these processes run
+(the git runner, tool detection) records nothing there either.
+
+| Process | Folder | Program runs (`Cmd::new`) |
+|---|---|---:|
+| the Desktop app | `apps/desktop/src-tauri/src` | 8 |
+| the `tamma` CLI | `crates/tamma-cli/src` | 5 |
+| the `tamma mcp` server | `crates/tamma-mcp/src` | 0 |
+| the sandbox probe | `crates/tamma-sandbox/src/probe.rs` | 2 |
+
 ## What an agent does is covered whatever the site
 
 Any act an agent performs, through any tool of any provider, is recorded by the live-turn
@@ -42,10 +57,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 374 | 368 |
+| fs_write | 375 | 369 |
 | network | 101 | 101 |
 | durable_state | 573 | 215 |
-| **all** | **1051** | **684** |
+| **all** | **1052** | **685** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -108,6 +123,7 @@ acts **Tamma itself** performs outside a turn.
 | `hygiene.rs` | `apply`: 3 fs_write | none |
 | `init.rs` | `take`: 2 fs_write; `undo`: 1 fs_write | none |
 | `lib.rs` | `empty_hooks_dir`: 1 fs_write; `open_with`: 2 fs_write; `secure_dir`: 1 fs_write | none |
+| `observe.rs` | `open_no_follow`: 1 fs_write | none |
 | `registry.rs` | `save`: 3 fs_write | none |
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |

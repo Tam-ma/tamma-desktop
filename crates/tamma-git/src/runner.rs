@@ -659,7 +659,6 @@ impl<'a> GitCmd<'a> {
         let mut cmd = self.build();
         #[cfg(unix)]
         if self.timeout.is_some() {
-            use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
         let mut child = cmd

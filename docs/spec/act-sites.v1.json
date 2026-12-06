@@ -2035,6 +2035,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-git/src/observe.rs",
+      "function": "open_no_follow",
+      "kind": "fs_write",
+      "site": "let mut options = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-git/src/registry.rs",
       "function": "save",
       "kind": "fs_write",

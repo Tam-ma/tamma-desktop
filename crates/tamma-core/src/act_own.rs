@@ -8,32 +8,39 @@
 //! How an act reaches the store:
 //!
 //! 1. [`record`] returns at once when it runs on the writer thread (see below), and counts the
-//!    act as dropped when no sink is installed (tests, tools without a store, a daemon that
-//!    hasn't opened its store yet).
-//! 2. A per-key limit lets ordinary acts through one by one ([`BURST`] per [`WINDOW`]) and
-//!    folds a storm (a poll loop, a burst of `git rev-parse`) into one event per window that
-//!    carries `coalesced: n`. While the storm lasts each window is twice as long as the last, up
-//!    to [`MAX_WINDOW`], so a poller that never stops writes about one event a day; a quiet
-//!    window ends the storm. Memory is bounded by [`MAX_KEYS`].
-//! 3. The finished event goes on a bounded queue ([`QUEUE`]); a full queue drops it and counts
-//!    the drop.
+//!    act as dropped when no sink is installed (a tool without a store, a daemon that hasn't
+//!    opened its store yet).
+//! 2. Coalescing is opt-in and fails closed. Only an act whose action id has a known level of at
+//!    most [`COALESCE_MAX_LEVEL`] (a read, a fetch) or that its site marks as a probe (`ps`,
+//!    `lsof`) goes through the per-key limit; every other act, and every act whose id has no
+//!    level, is its own event. The limit lets acts through one by one ([`BURST`] per
+//!    [`WINDOW`]) and folds a storm (a poll loop, a burst of `git rev-parse`) into one event per
+//!    window that carries `coalesced: n`. While the storm lasts each window is twice as long as
+//!    the last, up to [`MAX_WINDOW`]; a quiet window ends it. Past [`MAX_KEYS`] keys, acts are
+//!    recorded one by one, never folded into nothing.
+//! 3. The finished event goes on a bounded queue ([`QUEUE`]). When it is full, an act above
+//!    [`URGENT_LEVEL`] waits up to [`URGENT_WAIT`] for room; any act the queue still can't take
+//!    is counted as dropped.
 //! 4. One writer thread hands queued events to the installed sink, in batches. A batch the sink
-//!    fails to append is counted as dropped too.
+//!    fails to append, or panics on, is counted as dropped; the writer carries on.
 //!
 //! No drop is silent: every act dropped for want of a sink, queue room or a working append is
 //! counted, and the first batch the sink takes after that starts with one
-//! [`act::ACTS_DROPPED`] event carrying the counts by reason.
+//! [`act::ACTS_DROPPED`] event carrying the counts by reason. [`flush`] and closing the sink
+//! write out every coalesced count still waiting for its window to end; closing reports, rather
+//! than hides, acts it couldn't write in time ([`SinkGuard::close`]).
 //!
 //! No recursion: the sink (the event store's append) runs only on the writer thread, and
 //! [`record`] on that thread returns without recording. Whatever the store's own write path does
 //! (its SQLite writes, its blob files) is never recorded, so recording can never feed itself.
-//! [`record`] never blocks on the store either: a caller holding a lock the store needs can't
-//! deadlock against it.
+//! [`record`] never blocks on the store either (at most [`URGENT_WAIT`] for queue room): a caller
+//! holding a lock the store needs can't deadlock against it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,14 +54,20 @@ pub const BURST: u32 = 10;
 pub const WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The longest window a storm grows to.
 pub const MAX_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
-/// Keys tracked at once. A new key past this is coalesced into one overflow count.
+/// Keys tracked at once. Acts on a new key past this are recorded one by one.
 pub const MAX_KEYS: usize = 4096;
 /// Events waiting for the writer thread. Past this, events are dropped and counted.
 pub const QUEUE: usize = 8192;
 /// Most events the writer hands the sink at once.
 pub const BATCH: usize = 256;
-/// Acts above this level are never coalesced: each one is its own event.
-pub const COALESCE_MAX_LEVEL: u8 = 40;
+/// The highest level an act may have and still be coalesced (reads and fetches).
+pub const COALESCE_MAX_LEVEL: u8 = 3;
+/// Acts above this level wait for queue room ([`URGENT_WAIT`]) before they count as dropped.
+pub const URGENT_LEVEL: u8 = 40;
+/// How long an urgent act waits for room on a full queue.
+pub const URGENT_WAIT: Duration = Duration::from_millis(100);
+/// How long [`flush`] waits for the writer.
+pub const FLUSH_WAIT: Duration = Duration::from_secs(10);
 /// How often the writer flushes the counts of coalesced storms whose window has ended.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -75,7 +88,7 @@ pub type Levels = fn(&str) -> Option<u8>;
 /// One of Tamma's own acts, before it is limited and queued.
 #[derive(Debug, Clone)]
 pub struct OwnAct {
-    /// An `ACT.*` type from [`act::OWN_TYPES`].
+    /// An `ACT.*` type Tamma's own acts use ([`act::PROCESS_STARTED`], ...).
     pub event_type: &'static str,
     /// The action id from the shipped matrix.
     pub action_id: &'static str,
@@ -83,6 +96,9 @@ pub struct OwnAct {
     pub key: String,
     /// The act's own fields (never content).
     pub body: Map<String, Value>,
+    /// The site marks this act as a probe (a process listing, a port check): it may be coalesced
+    /// whatever its action id's level.
+    pub probe: bool,
 }
 
 struct Installed {
@@ -98,6 +114,8 @@ struct Shared {
     next_id: AtomicU64,
     limiter: Mutex<Limiter>,
     drops: Drops,
+    /// Events on the queue, not yet handed to a sink.
+    queued: AtomicU64,
     tx: OnceLock<SyncSender<Msg>>,
 }
 
@@ -108,7 +126,7 @@ struct Drops {
     no_sink: AtomicU64,
     /// Not taken by the queue: it was full, or the writer thread never started.
     queue_full: AtomicU64,
-    /// In a batch the sink failed to append.
+    /// In a batch the sink failed to append, or panicked on.
     sink_failed: AtomicU64,
 }
 
@@ -145,6 +163,7 @@ fn shared() -> &'static Shared {
         next_id: AtomicU64::new(1),
         limiter: Mutex::new(Limiter::default()),
         drops: Drops::default(),
+        queued: AtomicU64::new(0),
         tx: OnceLock::new(),
     })
 }
@@ -157,8 +176,9 @@ thread_local! {
 }
 
 /// Installs the sink every own act goes to, and the level lookup. Replaces an earlier one. The
-/// returned guard uninstalls it when dropped (unless another install replaced it since).
-#[must_use = "dropping the guard uninstalls the sink"]
+/// returned guard closes it ([`SinkGuard::close`]) when dropped, unless another install
+/// replaced it since.
+#[must_use = "dropping the guard closes the sink"]
 pub fn install(sink: Sink, levels: Levels) -> SinkGuard {
     let s = shared();
     let id = s.next_id.fetch_add(1, Ordering::Relaxed);
@@ -173,35 +193,76 @@ pub fn install(sink: Sink, levels: Levels) -> SinkGuard {
     // Wakes the writer to report acts dropped before this sink came in. A full queue needs no
     // wake: the writer reports them with its next batch.
     let _ = tx.try_send(Msg::Wake);
-    SinkGuard { id }
+    SinkGuard { id, closed: false }
 }
 
-/// Uninstalls its sink when dropped.
+/// Closes its sink when dropped or [closed](SinkGuard::close).
 #[derive(Debug)]
 pub struct SinkGuard {
     id: u64,
+    closed: bool,
+}
+
+impl SinkGuard {
+    /// Writes out every act recorded so far, coalesced counts included ([`flush`]), then
+    /// uninstalls the sink. `Err(n)`: the writer didn't finish in [`FLUSH_WAIT`], and `n`
+    /// events still queued are lost (the caller logs it). A guard another install replaced
+    /// does nothing.
+    pub fn close(mut self) -> Result<(), u64> {
+        self.closed = true;
+        close(self.id)
+    }
 }
 
 impl Drop for SinkGuard {
     fn drop(&mut self) {
-        let s = shared();
-        let mut installed = lock(&s.installed);
-        if installed.as_ref().is_some_and(|i| i.id == self.id) {
-            *installed = None;
-            s.any.store(false, Ordering::Release);
+        if !self.closed {
+            if let Err(lost) = close(self.id) {
+                eprintln!("tamma: {lost} act events were still queued when their sink closed");
+            }
         }
     }
 }
 
-/// Waits until every act recorded so far on any thread has reached the sink (tests, shutdown).
-pub fn flush() {
-    let Some(tx) = shared().tx.get() else {
-        return;
+fn close(id: u64) -> Result<(), u64> {
+    let s = shared();
+    let mine = lock(&s.installed).as_ref().is_some_and(|i| i.id == id);
+    if !mine {
+        return Ok(());
+    }
+    let complete = flush();
+    let mut installed = lock(&s.installed);
+    if installed.as_ref().is_some_and(|i| i.id == id) {
+        *installed = None;
+        s.any.store(false, Ordering::Release);
+    }
+    drop(installed);
+    if complete {
+        Ok(())
+    } else {
+        Err(s.queued.load(Ordering::Relaxed))
+    }
+}
+
+/// Writes out every coalesced count still waiting for its window to end, then waits until every
+/// act recorded so far on any thread has reached the sink (tests, shutdown). `false` when the
+/// writer didn't finish within [`FLUSH_WAIT`]; what it hasn't written yet stays queued.
+pub fn flush() -> bool {
+    let s = shared();
+    let installed = lock(&s.installed).clone();
+    if let Some(installed) = &installed {
+        let waiting = lock(&s.limiter).drain();
+        for ((act, scope), n) in waiting {
+            enqueue(s, installed, act, &scope, n);
+        }
+    }
+    let Some(tx) = s.tx.get() else {
+        return true;
     };
     let (done, wait) = mpsc::channel();
-    if tx.send(Msg::Flush(done)).is_ok() {
-        let _ = wait.recv_timeout(Duration::from_secs(10));
-    }
+    // A writer that never started drops the message, and the wait ends at once with `false`.
+    let _ = tx.send(Msg::Flush(done));
+    wait.recv_timeout(FLUSH_WAIT).is_ok()
 }
 
 /// The run a thread works for: its acts carry these ids and tags until the guard drops.
@@ -235,9 +296,10 @@ impl Drop for ScopeGuard {
     }
 }
 
-/// Records one of Tamma's own acts. Never blocks, never fails: an act on the writer thread is
-/// skipped (see the module docs), and one that can't be recorded (no sink, a full queue) is
-/// counted and reported later in an [`act::ACTS_DROPPED`] event.
+/// Records one of Tamma's own acts. Never fails, and never blocks except an urgent act's short
+/// wait for queue room: an act on the writer thread is skipped (see the module docs), and one
+/// that can't be recorded (no sink, a full queue) is counted and reported later in an
+/// [`act::ACTS_DROPPED`] event.
 pub fn record(act: OwnAct) {
     if ON_WRITER.with(Cell::get) {
         return;
@@ -255,15 +317,14 @@ pub fn record(act: OwnAct) {
     let scope = SCOPE
         .with(|sc| sc.borrow().last().cloned())
         .unwrap_or_default();
+    let coalesce = coalescable(&act, installed.levels);
     let now = Instant::now();
     let mut out = Vec::new();
     {
         let mut limiter = lock(&s.limiter);
-        for (expired, n) in limiter.take_expired(now) {
-            out.push((expired, n));
-        }
-        if (installed.levels)(act.action_id).is_some_and(|l| l > COALESCE_MAX_LEVEL) {
-            out.push(((act, scope.clone()), 0));
+        out.extend(limiter.take_expired(now));
+        if !coalesce {
+            out.push(((act, scope), 0));
         } else if let Some(pending) = limiter.admit(act, &scope, now) {
             out.push((pending, 0));
         }
@@ -273,10 +334,30 @@ pub fn record(act: OwnAct) {
     }
 }
 
+/// Whether `act` may be folded into a count: a probe, or an act whose id has a known level of at
+/// most [`COALESCE_MAX_LEVEL`]. An id with no level never is.
+fn coalescable(act: &OwnAct, levels: Levels) -> bool {
+    act.probe || levels(act.action_id).is_some_and(|l| l <= COALESCE_MAX_LEVEL)
+}
+
 fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coalesced: u64) {
-    let event = finish(act, scope, installed.levels, coalesced);
-    if installed.tx.try_send(Msg::Event(event)).is_err() {
-        s.drops.queue_full.fetch_add(1, Ordering::Relaxed);
+    let urgent = (installed.levels)(act.action_id).is_some_and(|l| l > URGENT_LEVEL);
+    let deadline = Instant::now() + URGENT_WAIT;
+    let mut msg = Msg::Event(finish(act, scope, installed.levels, coalesced));
+    s.queued.fetch_add(1, Ordering::Relaxed);
+    loop {
+        match installed.tx.try_send(msg) {
+            Ok(()) => return,
+            Err(TrySendError::Full(m)) if urgent && Instant::now() < deadline => {
+                msg = m;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => {
+                s.queued.fetch_sub(1, Ordering::Relaxed);
+                s.drops.queue_full.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
     }
 }
 
@@ -342,11 +423,8 @@ fn writer(rx: &Receiver<Msg>) {
     ON_WRITER.with(|w| w.set(true));
     let s = shared();
     loop {
-        let first = match rx.recv_timeout(TICK) {
-            Ok(m) => Some(m),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
+        // The sender lives in a static, so the queue never disconnects: an error is a tick.
+        let first = rx.recv_timeout(TICK).ok();
         let mut batch = Vec::new();
         let mut flushed = Vec::new();
         let mut next = first;
@@ -360,6 +438,7 @@ fn writer(rx: &Receiver<Msg>) {
                 next = rx.try_recv().ok();
             }
         }
+        let queued = batch.len() as u64;
         let installed = lock(&s.installed).clone();
         match &installed {
             Some(installed) => write(s, installed, batch),
@@ -370,6 +449,7 @@ fn writer(rx: &Receiver<Msg>) {
                     .fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
         }
+        s.queued.fetch_sub(queued, Ordering::Relaxed);
         for done in flushed {
             let _ = done.send(());
         }
@@ -394,7 +474,9 @@ fn write(s: &Shared, installed: &Installed, mut batch: Vec<OwnEvent>) {
     if batch.is_empty() {
         return;
     }
-    if (installed.sink)(batch).is_err() {
+    // A panicking sink is a failed append: counted, and the writer carries on.
+    let appended = std::panic::catch_unwind(AssertUnwindSafe(|| (installed.sink)(batch)));
+    if !matches!(appended, Ok(Ok(()))) {
         // Reported with the next batch the sink takes.
         s.drops.restore(drops);
         s.drops.sink_failed.fetch_add(acts, Ordering::Relaxed);
@@ -413,6 +495,7 @@ fn dropped_act([no_sink, queue_full, sink_failed]: [u64; 3]) -> OwnAct {
         action_id: "plumbing.events",
         key: String::new(),
         body,
+        probe: false,
     }
 }
 
@@ -420,8 +503,6 @@ fn dropped_act([no_sink, queue_full, sink_failed]: [u64; 3]) -> OwnAct {
 #[derive(Default)]
 struct Limiter {
     keys: HashMap<String, Bucket>,
-    /// Acts past [`MAX_KEYS`] new keys, folded into the next admitted act's `coalesced`.
-    overflow: u64,
 }
 
 struct Bucket {
@@ -435,14 +516,14 @@ struct Bucket {
 
 impl Limiter {
     /// Lets `act` through (returning it) or folds it into its key's count. The key is the act's
-    /// own plus the run it belongs to, so one run's storm never hides another run's acts.
+    /// own plus the run it belongs to, so one run's storm never hides another run's acts. Past
+    /// [`MAX_KEYS`] keys a new key isn't tracked: its acts go through one by one.
     fn admit(&mut self, mut act: OwnAct, scope: &Scope, now: Instant) -> Option<(OwnAct, Scope)> {
         if let Some(w) = &scope.workflow_id {
             act.key = format!("{} {w}", act.key);
         }
         if !self.keys.contains_key(&act.key) && self.keys.len() >= MAX_KEYS {
-            self.overflow += 1;
-            return None;
+            return Some((act, scope.clone()));
         }
         let bucket = self.keys.entry(act.key.clone()).or_insert(Bucket {
             window_start: now,
@@ -453,10 +534,6 @@ impl Limiter {
         });
         if bucket.sent < BURST {
             bucket.sent += 1;
-            if self.overflow > 0 {
-                act.body.insert("overflow".into(), json!(self.overflow));
-                self.overflow = 0;
-            }
             Some((act, scope.clone()))
         } else {
             bucket.suppressed += 1;
@@ -484,6 +561,20 @@ impl Limiter {
             true
         });
         out
+    }
+}
+
+impl Limiter {
+    /// Takes every count still waiting for its window to end (shutdown, [`flush`]). The windows
+    /// go on: a storm stays a storm.
+    fn drain(&mut self) -> Vec<((OwnAct, Scope), u64)> {
+        self.keys
+            .values_mut()
+            .filter_map(|b| {
+                let sample = b.sample.take()?;
+                Some((sample, std::mem::take(&mut b.suppressed)))
+            })
+            .collect()
     }
 }
 
@@ -531,6 +622,7 @@ mod tests {
             action_id: "git.read",
             key: key.into(),
             body,
+            probe: false,
         }
     }
 
@@ -668,17 +760,105 @@ mod tests {
     }
 
     #[test]
-    fn keys_past_the_limit_are_counted_on_the_next_act() {
+    fn keys_past_the_limit_are_recorded_one_by_one() {
         let mut l = Limiter::default();
         let now = Instant::now();
         for i in 0..MAX_KEYS {
             admit_n(&mut l, &format!("k{i}"), 1, now);
         }
-        assert_eq!(admit_n(&mut l, "one too many", 1, now), 0);
-        let (next, _) = l.admit(act("k0"), &Scope::default(), now).unwrap();
-        assert_eq!(next.body["overflow"], 1);
-        let (after, _) = l.admit(act("k1"), &Scope::default(), now).unwrap();
-        assert!(after.body.get("overflow").is_none(), "counted once");
+        assert_eq!(
+            admit_n(&mut l, "one too many", BURST as usize + 5, now),
+            BURST as usize + 5
+        );
+        assert_eq!(l.keys.len(), MAX_KEYS);
+    }
+
+    #[test]
+    fn only_probes_and_known_low_level_acts_are_coalesced() {
+        let low = act("x");
+        assert!(coalescable(&low, |_| Some(COALESCE_MAX_LEVEL)));
+        assert!(!coalescable(&low, |_| Some(COALESCE_MAX_LEVEL + 1)));
+        assert!(!coalescable(&low, |_| Some(40)));
+        assert!(!coalescable(&low, |_| None), "an id with no level never is");
+        let probe = OwnAct {
+            probe: true,
+            ..act("ps")
+        };
+        assert!(coalescable(&probe, |_| Some(40)));
+        assert!(coalescable(&probe, |_| None));
+    }
+
+    #[test]
+    fn acts_with_no_level_are_each_recorded() {
+        let _l = test_lock();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let into = seen.clone();
+        lock(&shared().limiter).keys.clear();
+        let _g = install(
+            Arc::new(move |batch: Vec<OwnEvent>| {
+                lock(&into).extend(batch);
+                Ok(())
+            }),
+            |_| None,
+        );
+        for _ in 0..(BURST + 5) {
+            record(act("unknown"));
+        }
+        flush();
+        assert_eq!(mine(&seen).len(), BURST as usize + 5);
+    }
+
+    #[test]
+    fn flush_and_close_write_out_counts_still_waiting_for_their_window() {
+        let _l = test_lock();
+        let (g, seen) = collect();
+        for _ in 0..(BURST + 7) {
+            record(act("storm"));
+        }
+        assert!(flush());
+        let got = mine(&seen);
+        assert_eq!(got.len(), BURST as usize + 1, "the burst, then one count");
+        assert_eq!(got.last().unwrap().payload["coalesced"], 7);
+        // The storm goes on; closing the sink writes out what it folded since.
+        for _ in 0..3 {
+            record(act("storm"));
+        }
+        assert_eq!(g.close(), Ok(()));
+        let got = mine(&seen);
+        assert_eq!(got.last().unwrap().payload["coalesced"], 3);
+    }
+
+    #[test]
+    fn a_panicking_sink_is_counted_and_the_writer_carries_on() {
+        let _l = test_lock();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let into = seen.clone();
+        let panics = Arc::new(AtomicBool::new(true));
+        let once = panics.clone();
+        lock(&shared().limiter).keys.clear();
+        shared().drops.take();
+        let _g = install(
+            Arc::new(move |batch: Vec<OwnEvent>| {
+                if once.swap(false, Ordering::SeqCst) {
+                    panic!("the sink broke");
+                }
+                lock(&into).extend(batch);
+                Ok(())
+            }),
+            |_| None,
+        );
+        flush();
+        panics.store(true, Ordering::SeqCst);
+        record(act("lost to a panic"));
+        flush();
+        record(act("after"));
+        assert!(flush(), "the writer is still running");
+        assert_eq!(mine(&seen).len(), 1);
+        let r = reports(&seen);
+        assert!(
+            r.iter().any(|r| r["sinkFailed"].as_u64() >= Some(1)),
+            "{r:?}"
+        );
     }
 
     #[test]
@@ -806,12 +986,15 @@ mod tests {
         enqueue(s, &installed, act("q"), &Scope::default(), 0);
         assert_eq!(s.drops.queue_full.load(Ordering::Relaxed) - before, 1);
         s.drops.take();
+        // The one that fit never reaches a writer: not this test's to leave queued.
+        s.queued.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Bytes a benchmark-like run may add to the event store through Tamma's own process acts
-    /// (about 141 events of about 375 bytes, mostly the fields every act event carries). Raise it
-    /// only on purpose: growth here is growth in every run's history.
-    const RUN_BUDGET_BYTES: usize = 56 * 1024;
+    /// (178 events of about 375 bytes, mostly the fields every act event carries: only the git
+    /// reads are coalesced). Raise it only on purpose: growth here is growth in every run's
+    /// history.
+    const RUN_BUDGET_BYTES: usize = 68 * 1024;
 
     /// One workflow run over 30 minutes, as a benchmark task drives Tamma: hundreds of git
     /// reads in its worktree, a few writes, test and install runs, and one-off helpers.
@@ -868,6 +1051,13 @@ mod tests {
             thread_id: None,
             project_id: Some("p-0123456789abcdef".into()),
         };
+        // The shipped matrix's levels for the ids above.
+        let levels: Levels = |id| match id {
+            "git.read" => Some(1),
+            "fs.write" => Some(25),
+            "git.commit" | "test.run" => Some(30),
+            _ => Some(40),
+        };
         let mut l = Limiter::default();
         let t0 = Instant::now();
         let step = Duration::from_secs(30 * 60) / plan.len() as u32;
@@ -875,12 +1065,16 @@ mod tests {
         for (i, a) in plan.into_iter().enumerate() {
             let now = t0 + step * i as u32;
             written.extend(l.take_expired(now));
-            written.extend(l.admit(a, &scope, now).map(|p| (p, 0)));
+            if coalescable(&a, levels) {
+                written.extend(l.admit(a, &scope, now).map(|p| (p, 0)));
+            } else {
+                written.push(((a, scope.clone()), 0));
+            }
         }
         written.extend(l.take_expired(t0 + MAX_WINDOW * 2));
         let events: Vec<OwnEvent> = written
             .into_iter()
-            .map(|((a, sc), n)| finish(a, &sc, |_| Some(1), n))
+            .map(|((a, sc), n)| finish(a, &sc, levels, n))
             .collect();
         let bytes: usize = events
             .iter()
@@ -896,7 +1090,7 @@ mod tests {
             "{} events, {bytes} bytes, over the {RUN_BUDGET_BYTES} budget",
             events.len()
         );
-        // The storm of git reads is coalesced, not written act by act.
+        // The storm of git reads is coalesced; every other act is its own event.
         assert!(events.len() < 200, "{}", events.len());
     }
 }

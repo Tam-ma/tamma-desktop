@@ -1,4 +1,5 @@
 //! What the inbox reports when a run loses its backend or checkout.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::Harness;

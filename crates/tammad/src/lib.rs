@@ -7,7 +7,7 @@
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
 //! * [`parent_watch`] — a Desktop-launched daemon stops when its app is gone.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 mod act_sink;

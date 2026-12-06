@@ -1,4 +1,5 @@
 //! A retried outbox row must replay its store receipt after interruption.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use rusqlite::{params, Connection};

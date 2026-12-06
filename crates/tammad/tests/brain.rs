@@ -2,6 +2,7 @@
 //! zero requests, Paid mode registers the device and drives a full run with recursive
 //! sub-workflows, run status never carries directive content, and the seat value never
 //! reaches IPC responses or the event store.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

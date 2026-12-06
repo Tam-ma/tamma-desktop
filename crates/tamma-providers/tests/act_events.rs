@@ -1,7 +1,7 @@
 //! The act-event contract (`docs/spec/ACT-EVENTS.md`): every tool call of every provider and
 //! every Tamma tool emits `ACT.TOOL.STARTED` / `ACT.TOOL.COMPLETED` with the required fields and
 //! no content, and what an agent changes in its checkout is read from the checkout itself.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

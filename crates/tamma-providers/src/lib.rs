@@ -30,7 +30,7 @@
 //! * [`roles`] — the kinds of work (roles) and their ranked accounts, and how independent a
 //!   reviewer is from the author.
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 mod account_folder;

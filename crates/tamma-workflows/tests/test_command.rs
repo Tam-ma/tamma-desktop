@@ -1,6 +1,7 @@
 //! The test command stage: a run that needs a confirmed test command, in a project without
 //! one, waits on one person-only card per project. The answer is stored where the done check
 //! reads it, the project is never asked again, and a decline ends runs not done.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

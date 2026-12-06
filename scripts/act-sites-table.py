@@ -57,6 +57,34 @@ SUBSYSTEMS = [
 ]
 
 
+# Processes with no event store of their own: their programs go through `Cmd`, but `record`
+# only counts the act as dropped there until they forward acts to the daemon.
+NO_SINK = [
+    ("apps/desktop/src-tauri/src", "the Desktop app"),
+    ("crates/tamma-cli/src", "the `tamma` CLI"),
+    ("crates/tamma-mcp/src", "the `tamma mcp` server"),
+    ("crates/tamma-sandbox/src/probe.rs", "the sandbox probe"),
+]
+
+
+def no_sink_runs():
+    """`Cmd::new(` calls in production code (before any `#[cfg(test)]`) per no-sink process."""
+    import glob
+    import os
+    rows = []
+    for root, name in NO_SINK:
+        n = 0
+        full = os.path.join(ROOT, root)
+        paths = [full] if root.endswith(".rs") else glob.glob(os.path.join(full, "**", "*.rs"), recursive=True)
+        for path in paths:
+            if "/tests" in path or path.endswith("_tests.rs"):
+                continue
+            text = open(path, encoding="utf-8").read().split("#[cfg(test)]")[0]
+            n += len(re.findall(r"\bCmd::new\(", text))
+        rows.append((name, root, n))
+    return rows
+
+
 def subsystem(path):
     for prefix, what, after in SUBSYSTEMS:
         if path.startswith(prefix):
@@ -111,6 +139,18 @@ def main():
         "Tamma starts goes through `tamma_core::process::Cmd` (std's `Command`, recording",
         "`ACT.PROCESS.STARTED` on every run), and the git runner (`Git::cmd`) builds on it. The",
         "helper's own raw site is listed under it.",
+        "",
+        "### Converted, but no sink yet",
+        "",
+        "These processes have no event store of their own. Their programs go through `Cmd`, so they",
+        "are not sites, but `record` only counts each act as dropped there: none of these runs",
+        "reaches store A until the process forwards its acts to the daemon (a later change). They are",
+        "not counted as recorded. The counts are the direct calls; library code these processes run",
+        "(the git runner, tool detection) records nothing there either.",
+        "",
+        "| Process | Folder | Program runs (`Cmd::new`) |",
+        "|---|---|---:|",
+    ] + [f"| {name} | `{root}` | {n} |" for name, root, n in no_sink_runs()] + [
         "",
         "## What an agent does is covered whatever the site",
         "",

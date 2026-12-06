@@ -196,6 +196,17 @@ impl Sandbox {
         if policy.network().allowed_ports().contains(&sentinel_port) {
             return Err(Unavailable::SpawnFailed);
         }
+        // The act names the program the sandbox runs, not the runner around it.
+        let runs = match &mode {
+            Mode::Run(cmd) => cmd.split_first().map(|(program, rest)| {
+                let rest: Vec<String> = rest
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                (program.to_string_lossy().into_owned(), rest)
+            }),
+            Mode::Noop(_) => None,
+        };
         let args = ProbeArgs {
             nonce: nonce.clone(),
             canary: self.canary.clone(),
@@ -206,6 +217,10 @@ impl Sandbox {
         };
         let launch = ProbeLaunch::new(self.probe.clone(), probe::build_args(&args));
         let mut command = self.backend.wrap(policy, launch)?;
+        command.act_as("shell.run.sandboxed");
+        if let Some((program, rest)) = &runs {
+            command.records_as(program, rest);
+        }
         command.env_clear();
         // Never tammad's own stdin (its parent pipe) or stderr (its log): the caller opts in.
         command.stdin(Stdio::null()).stderr(Stdio::null());

@@ -1,4 +1,5 @@
 //! Events delivered by the adapter to the turn host, quota view, and retry gate.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use std::sync::Arc;
 use tamma_providers::driver::{CollectingSink, TurnEvent, TurnExecutionContext};

@@ -60,6 +60,10 @@ pub struct DaemonConfig {
     /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Record Tamma's own acts (every program it starts) in the store. The recorder is one per
+    /// process, so a test binary that starts many daemons leaves it off ([`DaemonConfig::new`])
+    /// and a test about own acts turns it on.
+    pub record_own_acts: bool,
     /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
     /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
     pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
@@ -272,6 +276,7 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
+            record_own_acts: !test_harness,
             decision_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
@@ -474,8 +479,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .await
             .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))??
     };
-    // From here on, every program Tamma starts is an act event in the store.
-    let act_sink = crate::act_sink::install(store.clone());
+    // From here on, every program Tamma starts is an act event in the store. A failed start
+    // drops the guard, which writes out what was recorded before the store goes.
+    let act_sink = config
+        .record_own_acts
+        .then(|| crate::act_sink::install(store.clone()));
     let reconcile = store.reconcile_report();
     if reconcile.orphans_removed + reconcile.temp_files_removed > 0
         || !reconcile.required_missing.is_empty()
@@ -1783,7 +1791,7 @@ async fn serve(
     state: Arc<ServerState>,
     mut listener: Listener,
     lock: InstanceLock,
-    act_sink: tamma_core::act_own::SinkGuard,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
     config: DaemonConfig,
 ) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
@@ -1851,12 +1859,14 @@ async fn serve(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
-    // Every act recorded so far reaches the store before it closes.
-    let _ = tokio::task::spawn_blocking(move || {
-        tamma_core::act_own::flush();
-        drop(act_sink);
-    })
-    .await;
+    // Every act recorded so far, coalesced counts included, reaches the store before it closes.
+    let closed = tokio::task::spawn_blocking(move || act_sink.map(|g| g.close())).await;
+    if let Ok(Some(Err(lost))) = closed {
+        tracing::warn!(
+            lost,
+            "act events still queued when the store closed were lost"
+        );
+    }
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();

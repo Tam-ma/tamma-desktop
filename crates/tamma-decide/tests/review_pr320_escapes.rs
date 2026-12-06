@@ -1,7 +1,7 @@
 //! Review of #320 (dial 75): one adversarial case per escape class the review found. Each
 //! command below once ran, or would have run, at dial 75 without a person; each must now ask
 //! (level above 75), next to a close command that still runs so the test shows the line.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

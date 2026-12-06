@@ -1,6 +1,7 @@
 //! Wave 13C: direct HTTP streaming API adapters against real loopback HTTP servers (no external
 //! network), and mock-peer protocol tests for the OpenCode, Pi, Cursor CLI and Gemini CLI
 //! adapters (in-process peers; no harness binaries required, so these run on every OS).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;

@@ -1,6 +1,7 @@
 //! Once Tamma is stopping, every provider-backed turn (document stages and coding steps)
 //! ends as "Tamma is stopping", never as a failed or retryable turn, and a tool that ends its
 //! own turn as cancelled is a failed turn, not Tamma's stop.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

@@ -11,7 +11,7 @@
 //!   writable.
 //! - **What the database refuses.** At run time, updates and deletes of both tables fail, and the
 //!   four triggers exist after every migration has run.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

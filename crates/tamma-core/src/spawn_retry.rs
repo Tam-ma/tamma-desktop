@@ -6,6 +6,7 @@
 //! program a tool just installed or updated, such as a CLI that updates itself while Tamma checks
 //! its health, can briefly refuse to start. [`SpawnRetry`] waits that window out: it tries again
 //! only on [`io::ErrorKind::ExecutableFileBusy`], and for at most one second in total.
+#![allow(clippy::disallowed_types)]
 
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output};

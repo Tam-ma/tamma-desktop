@@ -2,6 +2,7 @@
 //! backend) does not stop sign-in: the seat is still stored, and the failure is logged by its
 //! stable code only, never with the token. Its own test binary, because it installs the
 //! process-wide log subscriber.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;

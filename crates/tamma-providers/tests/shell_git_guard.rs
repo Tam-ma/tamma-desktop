@@ -1,6 +1,6 @@
 //! Repo-hygiene PR 5: a shell `git commit` / `git push` a person allowed runs only after the
 //! same name-only secret check as `tamma_git_commit` / `tamma_git_push`, in real repositories.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

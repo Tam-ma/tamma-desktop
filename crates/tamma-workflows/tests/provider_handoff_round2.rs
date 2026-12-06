@@ -1,4 +1,5 @@
 //! Exercise workflow-facing provider ports with the local scripted driver.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

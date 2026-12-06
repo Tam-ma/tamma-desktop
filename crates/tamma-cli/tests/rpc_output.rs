@@ -1,4 +1,5 @@
 //! Operator-visible output driven by deterministic replies over the normal IPC transport.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

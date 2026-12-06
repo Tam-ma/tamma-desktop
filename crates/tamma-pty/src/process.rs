@@ -35,6 +35,7 @@ mod imp {
     /// `(pid, ppid, zombie)` for every process.
     fn process_table() -> Vec<(i32, i32, bool)> {
         let Ok(out) = Cmd::new("ps")
+            .probe()
             .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "stat="])
             .env("LC_ALL", "C")
             .output()

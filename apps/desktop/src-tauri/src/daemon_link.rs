@@ -707,8 +707,10 @@ fn pass_parent_pipe(cmd: &mut Cmd) -> Option<(std::os::fd::OwnedFd, std::os::fd:
     Some((read, write))
 }
 
-/// Unix: keeps `fd` (the pipe's read end) open across the child's `exec`.
+/// Unix: keeps `fd` (the pipe's read end) open across the child's `exec`. Called inside
+/// `Cmd::spawn_std`, which has already recorded the run.
 #[cfg(unix)]
+#[allow(clippy::disallowed_types)]
 fn keep_open_in_child(cmd: &mut std::process::Command, fd: std::os::fd::RawFd) {
     use std::os::unix::process::CommandExt as _;
     // SAFETY: runs in the forked child before exec and only calls `fcntl`, which is
