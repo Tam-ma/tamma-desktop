@@ -134,6 +134,17 @@ pub(super) struct ActState {
     sandbox_created: bool,
     /// Configuration events left out because unchanged: their key and fingerprint.
     unchanged: BTreeMap<&'static str, String>,
+    /// Calls that went out with a local test server ticket: gate key → request id.
+    loosened: HashMap<String, String>,
+}
+
+impl ActState {
+    /// `req` went out with a local test server ticket: its completion records
+    /// `ACT.SANDBOX.LOOSENED`. Takes the state its caller already holds locked.
+    pub(super) fn loosened(&mut self, req: &ApprovalRequest) {
+        self.loosened
+            .insert(gate_key(req).to_owned(), req.request_id.clone());
+    }
 }
 
 /// The key a request's gate answer is remembered under: the tool call's id when the harness
@@ -687,6 +698,26 @@ impl LiveTurn {
                 act::SANDBOX_BYPASSED,
                 id,
                 GateFields::Full("shell.run.unsandboxed", level, decision, by),
+                body,
+            );
+        }
+        let loosened = id.and_then(|id| self.lock().act.loosened.remove(id));
+        if let Some(spent) = loosened.and_then(|r| self.sandbox.local_server_ticket_spent(&r)) {
+            let mut body = Map::new();
+            body.insert("allowance".into(), json!("local_server"));
+            // The launcher spent the ticket: not that it gave the allowance, which it does only
+            // for exactly the ticket's command from the run root.
+            body.insert("ticketSpent".into(), json!(spent));
+            let (local_level, _) = crate::approvals::local_server_action();
+            self.act_emit(
+                act::SANDBOX_LOOSENED,
+                id,
+                GateFields::Full(
+                    crate::approvals::LOCAL_SERVER_ACTION,
+                    local_level,
+                    decision,
+                    by,
+                ),
                 body,
             );
         }
