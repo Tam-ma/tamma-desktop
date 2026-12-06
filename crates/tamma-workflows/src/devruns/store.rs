@@ -470,8 +470,8 @@ pub struct Facts {
     #[serde(default)]
     pub red_files: Vec<String>,
     /// Every test file the run keeps unchanged from red on: the red files and each test file
-    /// git tracked then (helpers and fixtures too). Empty for a run recorded before this was
-    /// kept, which keeps only `red_files`. Not guarded: test settings in a manifest
+    /// git tracked then (helpers and fixtures too). A run recorded before this was kept is
+    /// loaded with its `red_files` here. Not guarded: test settings in a manifest
     /// (`[[test]] test = false` in Cargo.toml, `jest` in package.json). Hashing the whole
     /// manifest would count the dependencies green rightly adds as an edit to the tests.
     #[serde(default)]
@@ -522,9 +522,14 @@ pub struct Facts {
     #[serde(default)]
     pub shell_failures: Vec<super::shell::ShellFailure>,
     // --- both ---
-    /// Who wrote the run's turns: (provider instance, model).
-    #[serde(default)]
+    /// Who wrote the run's turns, as stored before the kinds of model were named:
+    /// (provider instance, a model of unnamed kind). Read for the accounts only; their models
+    /// are unknown. Never written now ([`Self::turn_authors`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<(String, String)>,
+    /// Who wrote the run's turns: the account and the turn's models by kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_authors: Vec<crate::ports::TurnAuthor>,
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
@@ -571,12 +576,22 @@ pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
                 request: r.get(0)?,
                 labels: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
                 worktree: r.get(2)?,
-                facts: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                facts: facts_from_json(&r.get::<_, String>(3)?),
             })
         },
     )
     .optional()?
     .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
+}
+
+/// Stored facts. A run recorded before `guarded_test_files` was kept guards its red files: red
+/// always guards at least those, so an empty list beside red files is such a run.
+fn facts_from_json(raw: &str) -> Facts {
+    let mut facts: Facts = serde_json::from_str(raw).unwrap_or_default();
+    if facts.guarded_test_files.is_empty() {
+        facts.guarded_test_files.clone_from(&facts.red_files);
+    }
+    facts
 }
 
 pub(crate) fn save_facts(conn: &Connection, run_id: &str, facts: &Facts) -> Result<()> {
@@ -696,5 +711,34 @@ mod tests {
         let f: Facts = serde_json::from_str(old).unwrap();
         assert_eq!((f.interrupted_step, f.interrupted_turns), (0, 0));
         assert_eq!(f.notes.as_deref(), Some("x"));
+    }
+
+    /// A run that red finished before `guarded_test_files` was kept, resumed at green: it
+    /// guards the red files it recorded, so green's hash is taken over the same files as the
+    /// accepted one and an unchanged test is not called an edit.
+    #[test]
+    fn a_run_recorded_before_guarded_files_guards_its_red_files() {
+        let old = r#"{"red_files":["tests/greet_test.rs"],"red_tests_sha256":"ab"}"#;
+        let f = facts_from_json(old);
+        assert_eq!(f.guarded_test_files, ["tests/greet_test.rs"]);
+        // A run red has not reached, and one that kept its list, load as stored.
+        assert!(facts_from_json("{}").guarded_test_files.is_empty());
+        let kept = r#"{"red_files":["a_test.rs"],"guarded_test_files":["a_test.rs","b_test.rs"]}"#;
+        assert_eq!(
+            facts_from_json(kept).guarded_test_files,
+            ["a_test.rs", "b_test.rs"]
+        );
+        // What red hashed then is what green hashes now.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("tests/greet_test.rs"),
+            "#[test]\nfn greets() {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::trusted::red_tests_sha256(dir.path(), &f.guarded_test_files),
+            super::super::trusted::red_tests_sha256(dir.path(), &f.red_files)
+        );
     }
 }

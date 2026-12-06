@@ -53,7 +53,8 @@ pub struct DevTurn {
 pub struct DevReply {
     pub raw: String,
     pub provider_instance_id: Option<String>,
-    pub model: Option<String>,
+    /// The turn's models by kind; only `models.reported` is the model that ran.
+    pub models: crate::ports::TurnModels,
     /// The shell commands the turn ran (see [`super::shell`]).
     pub shell: super::shell::ShellTally,
 }
@@ -306,7 +307,7 @@ impl DevAgent for ScriptedDevAgent {
         Ok(DevReply {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
-            model: None,
+            models: Default::default(),
             shell: next.shell,
         })
     }
@@ -640,6 +641,14 @@ pub fn prompt(
         }
     }
     if kind == Kind::Coding {
+        // Each step starts a fresh session, so the steps after red are told which files red
+        // froze: they never saw red write them.
+        if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
+            context.push_str(&format!(
+                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash.\n{}\n",
+                fence("tamma-red-files", &f.red_files.join("\n"))
+            ));
+        }
         if let Some(fix) = &f.debug_fix {
             context.push_str(&format!(
                 "\n### What the debug run changed and how it verified it\n{}\n",

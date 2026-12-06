@@ -149,8 +149,8 @@ pub struct Suspension {
 pub struct WorkflowRoute {
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The models `review_authors` used (same order), so a later switch back still knows
-    /// which reviewer is independent.
+    /// The models Tamma asked `review_authors`' tools for (same order; their resolved models),
+    /// so a later switch back still knows which reviewer is independent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_author_models: Vec<String>,
     /// The current entry was chosen for one turn only ([`TurnSpec::start_at`]): the next
@@ -267,6 +267,10 @@ struct HubState {
     /// not be deleted yet; retried on start and on every account change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// The person turned the local test server (`net.listen.local`) off: the confirmed test
+    /// command never gets one, and nothing asks or watches for a refused listen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_test_server_off: bool,
 }
 
 #[derive(Debug)]
@@ -508,10 +512,16 @@ pub struct TurnSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` actually used (same order; missing = the account's
-    /// default). Decides whether a same-provider reviewer is a different model.
+    /// The model Tamma asked each of `review_authors`' tools for (same order; missing = the
+    /// account's default): their resolved models. Decides whether a same-provider reviewer is a
+    /// different model when a side reported nothing.
     #[serde(default)]
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported). When every author and the reviewer reported one, independence is judged on
+    /// these instead ([`crate::roles::check_independence`]).
+    #[serde(default)]
+    pub review_author_reported_models: Vec<String>,
     /// Start this one turn at this entry of the role's ranking (a review panel member's
     /// model family, or a person's live switch). Ignored when the entry is not in the ranking
     /// or cannot run; never saved, so the next turn follows the ranking again.
@@ -550,6 +560,15 @@ pub struct TurnSpec {
     /// over `provider.turn.run`.
     #[serde(skip)]
     pub ephemeral: bool,
+    /// Start a fresh native session: never resume the route's session or hand it the route's
+    /// earlier turns. A workflow step's prompt carries everything the step needs, so resuming
+    /// only piles earlier steps' prompts into one context until the agent compacts it and
+    /// loses the inputs it was just given (a benchmark implementer lost its acceptance
+    /// criteria that way and searched its own transcript for them). The turn is still recorded
+    /// on the route, so a follow-up that names its session (`required_session`) resumes it.
+    /// Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub fresh_session: bool,
     /// Tool allowlist (`Some(vec![])` = no tools; `None` = unrestricted). Only accounts whose
     /// driver genuinely enforces it are routed to; with none available the turn fails closed
     /// (`provider_turn.restrictions_unenforced`).
@@ -746,12 +765,14 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
     }
 }
 
-/// "Your chosen account is out of quota; used Codex (personal) gpt-5 instead."
+/// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
+/// before the turn runs, so it names the account and the model Tamma asks for (requested),
+/// never a model that ran.
 fn pin_fallback_note(
     inner: &Inner,
     fallback: &Value,
-    used_instance: &str,
-    used_model: &str,
+    fallback_instance: &str,
+    requested_model: &str,
 ) -> String {
     let label = |id: &str| -> String {
         inner
@@ -774,16 +795,15 @@ fn pin_fallback_note(
     };
     let chosen = fallback["instance_id"].as_str().unwrap_or_default();
     let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
-    let used = label(used_instance);
     let mut note = format!(
-        "Your chosen account {} {}; used {}{} instead",
+        "Your chosen account {} {}; switched to {}{} instead",
         label(chosen),
         pin_fallback_phrase(reason),
-        used,
-        if used_model.is_empty() {
+        label(fallback_instance),
+        if requested_model.is_empty() {
             String::new()
         } else {
-            format!(" {used_model}")
+            format!(" {requested_model}")
         }
     );
     // Options the fallback model does not support were dropped: say which.
@@ -1628,14 +1648,14 @@ fn usage_recorded(
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, and the account
-/// and model that actually did it (and its place in the ranking). Metadata only.
+/// Run history for one completed turn: the role, the work role it belongs to, the account
+/// that did it (and its place in the ranking) and its models by kind. Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
     inst: &ProviderInstance,
-    actual_model: &str,
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    models: &crate::model_kinds::TurnModels,
+    review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
     let role = crate::turn_usage::canonical_role(spec.role.as_deref());
@@ -1648,10 +1668,14 @@ fn role_resolved_event(
             "workRole": crate::roles::work_role_of(&role).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
-            "model": actual_model,
+            "requestedModel": models.requested,
+            "resolvedModel": models.resolved,
+            "actualModel": models.reported,
             "rankPosition": d.selection.position,
             "fellBack": d.selection.position > 0,
-            "reviewer_independence": reviewer_independence,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
             "reviewer_model_listed": reviewer_model_listed,
         }),
     )
@@ -2167,20 +2191,28 @@ impl HubState {
         Ok(chain)
     }
 
-    /// How independent the selected reviewer is from the authors (`None` for other turns).
-    fn reviewer_independence(
+    /// How independent the reviewer on `account` is from the turn's authors, each side judged
+    /// on its reported model where it has one and its resolved model otherwise (`None` for
+    /// other turns).
+    fn review_check(
         &self,
-        selection: &Selection,
-        review_authors: &[String],
-        review_author_models: &[String],
-    ) -> Option<crate::roles::ReviewerIndependence> {
-        if review_authors.is_empty() {
+        account: &ProviderInstance,
+        resolved: &str,
+        reported: Option<&str>,
+        spec: &TurnSpec,
+    ) -> Option<crate::roles::IndependenceCheck> {
+        if spec.review_authors.is_empty() {
             return None;
         }
-        let account = self.registry.get(&selection.instance_id)?;
-        let authors =
-            crate::roles::Authors::resolve(&self.registry, review_authors, review_author_models);
-        Some(crate::roles::classify(account, &selection.model, &authors))
+        Some(crate::roles::check_independence(
+            &self.registry,
+            account,
+            resolved,
+            reported,
+            &spec.review_authors,
+            &spec.review_author_models,
+            &spec.review_author_reported_models,
+        ))
     }
 
     /// For a review: whether the selected reviewer runs a model Tamma suggests
@@ -2990,6 +3022,8 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
+    local_test_server_off: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -3013,8 +3047,6 @@ struct Dispatch {
     prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
-    /// For a review: how independent the selected reviewer is from the authors.
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -3103,6 +3135,7 @@ impl ProviderHub {
             tracing::warn!(error = %e.message, "ignoring the price override file");
             crate::pricing::Pricing::shipped()
         });
+        let local_test_server_off = std::sync::atomic::AtomicBool::new(state.local_test_server_off);
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -3130,6 +3163,7 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            local_test_server_off,
         };
         {
             let mut inner = hub.lock();
@@ -5985,6 +6019,45 @@ impl ProviderHub {
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
     }
 
+    /// `provider.sandbox.local_server`: whether the confirmed test command may be given a local
+    /// test server (`net.listen.local`) once the person allows it, and what one reaches on
+    /// this computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no
+    /// sandbox passed its self-test).
+    pub fn local_test_server(&self) -> Value {
+        let reach = self.sandbox().map_or("none", |sb| sb.local_server().code());
+        json!({"enabled": self.local_test_server_enabled(), "reach": reach})
+    }
+
+    /// Whether a turn whose sandbox reaches `reach` may give the confirmed test command a local
+    /// test server: the setting is on, and only where the allowance needs the person (in a
+    /// private network, bwrap, a test server already works confined).
+    fn turn_local_server(&self, reach: tamma_sandbox::LocalServerReach) -> bool {
+        self.local_test_server_enabled() && reach == tamma_sandbox::LocalServerReach::HostLoopback
+    }
+
+    fn local_test_server_enabled(&self) -> bool {
+        !self
+            .local_test_server_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.sandbox.local_server.set`: turns the local test server on or off. Off restores
+    /// the sandbox as it was before `net.listen.local`: no ticket, no card, no listen watch.
+    /// Applies from the next turn.
+    pub fn set_local_test_server(&self, enabled: bool) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let previous = inner.state.local_test_server_off;
+        inner.state.local_test_server_off = !enabled;
+        if let Err(error) = self.save(&inner) {
+            inner.state.local_test_server_off = previous;
+            return Err(error);
+        }
+        self.local_test_server_off
+            .store(!enabled, std::sync::atomic::Ordering::SeqCst);
+        drop(inner);
+        Ok(self.local_test_server())
+    }
+
     /// The daemon's startup-verified OS command sandbox, if available on this host.
     pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
         self.sandbox
@@ -6751,11 +6824,6 @@ impl ProviderHub {
                         other.clone()
                     }
                 };
-                let reviewer_independence = inner.state.reviewer_independence(
-                    &selection,
-                    &spec.review_authors,
-                    &spec.review_author_models,
-                );
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -6870,8 +6938,8 @@ impl ProviderHub {
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn).
-                let lineage = if !is_review(&spec) {
+                // authors (any reviewer-role turn). So does a turn that asks for one.
+                let lineage = if !is_review(&spec) && !spec.fresh_session {
                     match inner
                         .state
                         .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
@@ -7029,7 +7097,6 @@ impl ProviderHub {
                     prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
-                    reviewer_independence,
                     sandbox_candidate,
                 }
             };
@@ -7046,12 +7113,14 @@ impl ProviderHub {
                                     spawn_id = receipt.spawn_id(),
                                     "turn sandbox verified for dispatch"
                                 );
+                                let local_server = self.turn_local_server(sb.local_server());
                                 e.sandbox_controller().set_prepared(
                                     crate::sandbox::PreparedTurnSandbox {
                                         sandbox: sb,
                                         policy,
                                         read_only,
                                         receipt,
+                                        local_server,
                                     },
                                 );
                             }
@@ -7515,22 +7584,60 @@ impl ProviderHub {
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        completed.payload["actualModel"] = json!(record.model);
-        // Judged on the model that actually ran (a driver may resolve or change it).
-        let ran = Selection {
-            model: record.model.clone(),
-            ..d.selection.clone()
-        };
-        let reviewer_independence = inner
-            .state
-            .reviewer_independence(&ran, &spec.review_authors, &spec.review_author_models)
-            .or(d.reviewer_independence);
-        if let Some(independence) = reviewer_independence {
-            completed.payload["reviewer_independence"] = json!(independence);
+        // The three kinds of model, never filled from one another (`crate::model_kinds`).
+        // `model` (kept for older readers) and `requestedModel` are what routing chose;
+        // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
+        // how it was known (absent when nothing was: a placeholder is not a model);
+        // `actualModel` is present only when the tool reported the model it ran. `modelSource`
+        // is the source of the usage record's model (the reported model, else the resolved
+        // one or a placeholder).
+        let (resolved, resolved_source) = crate::turn_usage::resolve_model(
+            None,
+            &d.selection.model,
+            inst.default_model.as_deref(),
+            &inst.models,
+            &inst.driver.display_provider(),
+        );
+        let resolved =
+            (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
+        let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
+            .then(|| record.model.clone());
+        let models = crate::model_kinds::TurnModels::new(
+            Some(&d.selection.model),
+            resolved.as_deref(),
+            reported.as_deref(),
+        );
+        if let Some(m) = &models.requested {
+            completed.payload["requestedModel"] = json!(m);
         }
-        let reviewer_model_listed = inner
-            .state
-            .reviewer_model_listed(&ran, &spec.review_authors);
+        if let Some(m) = &models.resolved {
+            completed.payload["resolvedModel"] = json!(m);
+        }
+        completed.payload["resolvedModelSource"] = json!(resolved_source);
+        if let Some(m) = &models.reported {
+            completed.payload["actualModel"] = json!(m);
+        }
+        completed.payload["modelSource"] = json!(record.model_source);
+        let review = inner.state.review_check(
+            &inst,
+            models.resolved.as_deref().unwrap_or_default(),
+            models.reported.as_deref(),
+            spec,
+        );
+        if let Some(review) = review {
+            completed.payload["reviewer_independence"] = json!(review.independence);
+            completed.payload["reviewer_independence_basis"] = json!(review.basis);
+            completed.payload["reviewer_independence_failed"] = json!(review.failed);
+        }
+        // Whether the reviewer's model is one Tamma suggests: the reported model, else the
+        // resolved one.
+        let reviewer_model_listed = inner.state.reviewer_model_listed(
+            &Selection {
+                model: models.route().unwrap_or_default().to_owned(),
+                ..d.selection.clone()
+            },
+            &spec.review_authors,
+        );
         if let Some(listed) = reviewer_model_listed {
             completed.payload["reviewer_model_listed"] = json!(listed);
         }
@@ -7539,11 +7646,10 @@ impl ProviderHub {
             spec,
             d,
             &inst,
-            &record.model,
-            reviewer_independence,
+            &models,
+            review,
             reviewer_model_listed,
         ));
-        let record_model = record.model.clone();
         events.push(usage_recorded(&record, spec, &inst));
         if let Some((bucket, amount)) = ledger {
             let mut e = ProviderEvent::new(
@@ -7580,8 +7686,12 @@ impl ProviderHub {
             "ordinal": ordinal,
             "usage": outcome.usage,
             "handoff": d.request.handoff,
-            "model_used": record_model,
-            "reviewer_independence": reviewer_independence,
+            "model_requested": models.requested,
+            "model_resolved": models.resolved,
+            "model_reported": models.reported,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
             "reviewer_model_listed": reviewer_model_listed,
         }))
     }
@@ -9425,6 +9535,20 @@ mod account_reuse_tests {
     }
 
     #[test]
+    fn a_turn_gets_a_local_test_server_only_with_the_setting_on_and_a_shared_network() {
+        use tamma_sandbox::LocalServerReach::{HostLoopback, Private, Unsupported};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        assert!(hub.turn_local_server(HostLoopback));
+        assert!(!hub.turn_local_server(Private) && !hub.turn_local_server(Unsupported));
+        // The off switch: no turn is prepared with the files, so nothing changes from today.
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.turn_local_server(HostLoopback));
+        hub.set_local_test_server(true).unwrap();
+        assert!(hub.turn_local_server(HostLoopback));
+    }
+
+    #[test]
     fn invalid_combined_budget_edits_preserve_the_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
@@ -10174,19 +10298,19 @@ mod own_sign_in_tests {
         };
         assert_eq!(
             make(json!([])),
-            "Your chosen account a is out of quota; used b m1 instead."
+            "Your chosen account a is out of quota; switched to b m1 instead."
         );
         assert_eq!(
             make(json!(["Fast mode"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode isn't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode isn't available there."
         );
         assert_eq!(
             make(json!(["Fast mode", "Reasoning effort"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode and Reasoning effort aren't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode and Reasoning effort aren't available there."
         );
         assert_eq!(
             make(json!(["Fast mode", "Reasoning effort", "Extra"])),
-            "Your chosen account a is out of quota; used b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
         );
     }
 }

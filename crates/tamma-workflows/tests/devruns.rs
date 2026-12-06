@@ -345,6 +345,16 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
+    // Green and refactor are told which files red froze (each step starts a fresh session).
+    for call in &f.agent.calls()[2..4] {
+        assert!(
+            call.prompt.contains("### The red tests (frozen)")
+                && call.prompt.contains("tests/greet_test.rs"),
+            "{} does not name the frozen red tests:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
     // Design asks for notes in `document`, not written to `design.md` in the run folder.
     assert!(!f.agent.calls()[0].prompt.contains("design.md"));
     assert!(!f.agent.calls()[0]
@@ -393,6 +403,56 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     );
 }
 
+/// The coding run's steps get the accepted plan and test spec whole, as every other stage does
+/// (#509): a plan over the old 32 KiB fence lost its first tasks in the failing-tests step.
+#[test]
+fn coding_steps_get_the_whole_plan_and_test_spec() {
+    let f = fx();
+    let wf = f.open();
+    let tasks: Vec<Value> = (1..=40)
+        .map(|n| {
+            json!({
+                "id": format!("P{n}"),
+                "title": format!("Planned step {n}"),
+                "files": ["src/greet.rs"],
+                "testIntent": format!("Step {n} behaves as planned. {}", "t".repeat(900)),
+                "dependsOn": [],
+            })
+        })
+        .collect();
+    let plan = json!({"summary": "A long plan.", "tasks": tasks});
+    let compact = plan.to_string().len();
+    let pretty = serde_json::to_string_pretty(&plan).unwrap().len();
+    assert!(
+        pretty > 32 * 1024 && compact <= 48 * 1024,
+        "{compact} {pretty}"
+    );
+    f.h.agent
+        .push_body(tamma_workflows::documents::DocumentTypeKey::Plan, plan);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let calls = f.agent.calls();
+    for stage in ["red", "green"] {
+        let call = calls.iter().find(|c| c.stage == stage).unwrap();
+        for marker in [
+            "\"title\":\"Planned step 1\"",
+            "\"title\":\"Planned step 40\"",
+            "\"id\":\"TC-P1\"",
+            "\"id\":\"TC-P40\"",
+        ] {
+            assert!(
+                call.prompt.contains(marker),
+                "{stage} has no {marker}:\n{}",
+                call.prompt
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AcceptAndComplete;
 
@@ -414,7 +474,7 @@ impl ChatModel for AcceptAndComplete {
             text: answer.to_string(),
             tool_calls: vec![],
             provider_instance_id: Some("settler".into()),
-            model: Some("settler-model".into()),
+            models: tamma_workflows::ports::TurnModels::new(None, Some("settler-model"), None),
             output_tokens: 16,
         })
     }
@@ -3546,6 +3606,44 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
     assert_eq!(greens.len(), 2, "the edited existing test sent green back");
     assert!(
         greens[1].contains("The red tests were edited"),
+        "{}",
+        greens[1]
+    );
+}
+
+/// Verify's test runner could not start: green is told the tests could not run, not that
+/// the red tests changed (review of #553: the hash was left unset on that path, so it never
+/// matched the accepted one).
+#[test]
+fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    f.runner
+        .push_unstarted("spawn failed: operation not permitted");
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert!(greens.len() >= 2, "verify sent the run back to green");
+    assert!(
+        greens[1].contains("could not run the project's tests"),
+        "{}",
+        greens[1]
+    );
+    assert!(
+        !greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
         "{}",
         greens[1]
     );

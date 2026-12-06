@@ -36,9 +36,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Default)]
 struct Delivery {
     change: Option<Value>,
-    authors: Vec<String>,
-    /// The model each of `authors` used (same order).
-    author_models: Vec<String>,
+    /// Who wrote the delivery's steps: each account and its turn's models by kind.
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
     check_output: Zeroizing<String>,
@@ -320,6 +319,11 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
+        let review_authors = if role == Role::Reviewer {
+            tamma_providers::model_kinds::author_lists(&delivery.authors)
+        } else {
+            Default::default()
+        };
         let spec = TurnSpec {
             stage_id: None,
             required_session: None,
@@ -347,18 +351,12 @@ Return a JSON object with:
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: if role == Role::Reviewer {
-                delivery.authors.clone()
-            } else {
-                Vec::new()
-            },
-            review_author_models: if role == Role::Reviewer {
-                delivery.author_models.clone()
-            } else {
-                Vec::new()
-            },
+            review_authors: review_authors.0,
+            review_author_models: review_authors.1,
+            review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
             max_turns: Some(max_turns),
@@ -442,16 +440,12 @@ Return a JSON object with:
                     // author: a later review must not be one of them, nor resume their session.
                     if role != Role::Reviewer {
                         if let Some(author) = &provider {
-                            let model = v
-                                .get("model_used")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
                             record_author(
                                 &mut delivery.authors,
-                                &mut delivery.author_models,
-                                author,
-                                model,
+                                tamma_providers::model_kinds::TurnAuthor {
+                                    provider_instance_id: author.clone(),
+                                    models: tamma_providers::model_kinds::TurnModels::read(&v),
+                                },
                             );
                         }
                     }
@@ -1740,21 +1734,14 @@ fn read_access(
     }
 }
 
-/// Adds `(account, model)` to the authors unless that exact pair is already there: one account
-/// that wrote with two models is two authors (each model is excluded from reviewing).
+/// Adds `author` unless that exact account and models are already there: one account that
+/// wrote with two models is two authors (each model is excluded from reviewing).
 fn record_author(
-    authors: &mut Vec<String>,
-    models: &mut Vec<String>,
-    account: &str,
-    model: String,
+    authors: &mut Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author: tamma_providers::model_kinds::TurnAuthor,
 ) {
-    let known = authors
-        .iter()
-        .zip(models.iter())
-        .any(|(a, m)| a.eq_ignore_ascii_case(account) && *m == model);
-    if !known {
-        authors.push(account.to_owned());
-        models.push(model);
+    if !authors.iter().any(|a| a.same(&author)) {
+        authors.push(author);
     }
 }
 
@@ -1763,12 +1750,22 @@ mod tests {
 
     #[test]
     fn an_account_that_wrote_with_two_models_is_two_authors() {
-        let (mut authors, mut models) = (Vec::new(), Vec::new());
-        super::record_author(&mut authors, &mut models, "claude-1", "sonnet".into());
-        super::record_author(&mut authors, &mut models, "claude-1", "opus".into());
-        super::record_author(&mut authors, &mut models, "CLAUDE-1", "sonnet".into());
-        assert_eq!(authors, ["claude-1", "claude-1"]);
-        assert_eq!(models, ["sonnet", "opus"]);
+        use tamma_providers::model_kinds::{author_lists, TurnAuthor, TurnModels};
+        let author = |id: &str, resolved: &str, reported: Option<&str>| TurnAuthor {
+            provider_instance_id: id.into(),
+            models: TurnModels::new(None, Some(resolved), reported),
+        };
+        let mut authors = Vec::new();
+        super::record_author(&mut authors, author("claude-1", "sonnet", None));
+        super::record_author(
+            &mut authors,
+            author("claude-1", "opus", Some("claude-opus-4-1")),
+        );
+        super::record_author(&mut authors, author("CLAUDE-1", "sonnet", None));
+        let (ids, resolved, reported) = author_lists(&authors);
+        assert_eq!(ids, ["claude-1", "claude-1"]);
+        assert_eq!(resolved, ["sonnet", "opus"]);
+        assert_eq!(reported, ["", "claude-opus-4-1"]);
     }
     use super::*;
 
@@ -1818,6 +1815,8 @@ mod tests {
             shell(format!("cat '{}'", path(&evidence))),
             shell(format!("git diff {g} {b} {h}")),
             shell(format!("git log {g} --oneline {b}..{h}")),
+            // With no diff program configured the flags turn nothing off.
+            shell(format!("git diff {b} {h}")),
             req(
                 "Grep",
                 serde_json::json!({"pattern": "failed", "path": evidence.to_string_lossy()}),
@@ -1853,7 +1852,6 @@ mod tests {
             assert!(policy.refused(Some(&wt), r), "{:?}", r.input);
         }
         for r in [
-            shell(format!("git diff {b} {h}")),
             shell(format!("git show {g} {}", &h[..12])),
             shell(format!(
                 "git diff {g} 1234567890abcdef1234567890abcdef12345678"
@@ -1865,6 +1863,44 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
+        // Where git would start a diff program, the diff must turn it off: here the step's
+        // worktree is a repository with two real commits and `diff.external` set.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let b2 = git(&["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("checks.txt"), "0 failed").unwrap();
+        git(&["commit", "-qam", "head"]);
+        let h2 = git(&["rev-parse", "HEAD"]);
+        let real = serde_json::json!({"base_oid": b2, "head": h2});
+        let runs_in_wt = |c: String| {
+            // A new step's policy: each check reads git's config afresh.
+            let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&real));
+            super::within_bounds(&policy, Some(&wt), &shell(c))
+        };
+        assert!(runs_in_wt(format!("git diff {b2} {h2}")));
+        git(&["config", "diff.external", "false"]);
+        assert!(!runs_in_wt(format!("git diff {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-textconv {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-ext-diff {b2} {h2}")));
+        assert!(runs_in_wt(format!("git diff {g} {b2} {h2}")));
         // What the floor puts before a person is out too: a step has no one to ask. (Since
         // the fourth review of #320 the matcher's own decision for a walk over Tamma's data
         // also stands: #315's read check no longer lowers it, so either layer keeps it out.)

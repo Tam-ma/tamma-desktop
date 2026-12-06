@@ -1756,9 +1756,12 @@ impl Workflows {
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
         if let Some(id) = reply.provider_instance_id.clone() {
-            let author = (id, reply.model.clone().unwrap_or_default());
-            if !facts.authors.contains(&author) {
-                facts.authors.push(author);
+            let author = crate::ports::TurnAuthor {
+                provider_instance_id: id,
+                models: reply.models.clone(),
+            };
+            if !facts.turn_authors.iter().any(|a| a.same(&author)) {
+                facts.turn_authors.push(author);
             }
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
@@ -1944,13 +1947,10 @@ impl Workflows {
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
     ) -> Result<()> {
-        // The guarded test files; a run recorded before they were kept guards its red files.
+        // The guarded test files (a run recorded before they were kept is loaded with its red
+        // files as them).
         let red_hash = |facts: &Facts| {
-            let files = if facts.guarded_test_files.is_empty() {
-                &facts.red_files
-            } else {
-                &facts.guarded_test_files
-            };
+            let files = &facts.guarded_test_files;
             (!files.is_empty()).then(|| trusted::red_tests_sha256(root, files))
         };
         // After Tamma's own lint run rewrote the guarded tests, a step that left them as the
@@ -2131,6 +2131,11 @@ impl Workflows {
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
                 facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+                // Every step after red is checked against the red tests it was given, whether
+                // or not the tests could run: an unset hash would read as an edit.
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.red_tests_sha256 = step_hash(facts);
+                let checked_hash = c.red_tests_sha256.clone();
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;
                     receipt.tests_passed = None;
@@ -2157,10 +2162,6 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
-                // Every step after red is checked against the red tests it was given.
-                let c = receipt.coding.get_or_insert_with(Default::default);
-                c.red_tests_sha256 = step_hash(facts);
-                let checked_hash = c.red_tests_sha256.clone();
                 match stage {
                     coding::GREEN => {
                         stages::set_check(receipt, facts, stage, "red_tests_pass", passed, &output)

@@ -1756,7 +1756,7 @@ mod tests {
         assert!(!brief.contains("red_tests_sha256"), "{brief}");
     }
 
-    /// v0.1.44 gridcalc-sort: the agent spent 4 approvals (about 7 minutes) hashing the red
+    /// v0.1.44 gridcalc-sort: the agent spent 4 approvals hashing the red
     /// files with printf/cat loops, a hash Tamma overwrote with its own. No step asks for it.
     #[test]
     fn no_step_brief_asks_the_agent_for_the_red_tests_hash() {

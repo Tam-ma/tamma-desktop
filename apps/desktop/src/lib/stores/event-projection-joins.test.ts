@@ -26,7 +26,7 @@ describe("stored event consumers", () => {
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P1" });
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" }, "other");
     append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", actualModel: "actual", model: "fallback",
-      why_this_model: "Available", usage: { input_tokens: 5, output_tokens: 2, reasoning_tokens: 3,
+      resolvedModel: "actual", modelSource: "reported", why_this_model: "Available", usage: { input_tokens: 5, output_tokens: 2, reasoning_tokens: 3,
         cached_input_tokens: 4, cache_write_input_tokens: 1, cost_usd: 0.001 } });
     expect(state.usage.at(-1)).toMatchObject({ provider: "local", account: "local:test", model: "actual", input: 5,
       output: 5, cacheRead: 4, cacheWrite: 1, reportedUsd: 0.001 });
@@ -35,6 +35,61 @@ describe("stored event consumers", () => {
       confidence: { type: "score", score: 0.75, confidence: 0.9, probabilities: { high: 0.9 } },
       verdict: { type: "choice", choice: "small", confidence: 0.8, probabilities: { small: 0.8 } }, level: { type: "noul", noul: 3 },
     });
+  });
+
+  it("treats an older event's actualModel, which carries no modelSource, as unknown", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
+    // Before modelSource existed, actualModel held the resolved model from any source.
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "selected", actualModel: "account-default",
+      usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "account-default" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected" });
+  });
+
+  it("records a selection as the selected model, not as the model that ran", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected" });
+  });
+
+  it("prices usage by the resolved model but never fills the actual model from the requested or resolved one", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "requested",
+      resolvedModel: "account-default", modelSource: "account_default", why_this_model: "Available", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "account-default" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ whyThisModel: "Available" });
+  });
+
+  it("keeps a selection's model apart from the model the tool reported", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { selected_model: "selected" });
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "selected", actualModel: "reported",
+      resolvedModel: "reported", modelSource: "reported", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "reported" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected", actualModel: "reported" });
+  });
+
+  it("prices usage by the reported model when the tool ran another model than Tamma asked for", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "sonnet", requestedModel: "sonnet",
+      resolvedModel: "claude-sonnet-4-5", resolvedModelSource: "selected", actualModel: "claude-opus-4-1",
+      modelSource: "reported", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "claude-opus-4-1" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({ actualModel: "claude-opus-4-1" });
+  });
+
+  it("groups a turn with no known model under the unknown label", () => {
+    const { state, append } = timeline();
+    // Nothing reported, nothing requested and nothing resolved: no model is named.
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", resolvedModelSource: "unresolved",
+      modelSource: "unresolved", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "Default model" });
   });
 
   it("renders a proposed change only once and retains the valid entries in its diff", () => {

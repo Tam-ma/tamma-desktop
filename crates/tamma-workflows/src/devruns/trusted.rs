@@ -1287,17 +1287,44 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The part of a file that holds its tests: all of a test file; in another file (inline Rust
-/// tests), from its first `#[cfg(test)]` or test line to the end, so code above it that green
-/// must change is not guarded. A file with no test line is hashed whole.
+/// tests), from its test module (`#[cfg(test)]` on a `mod`) or its first test line to the end,
+/// so code above it that green must change is not guarded. A `#[cfg(test)]` on anything else
+/// (a `use`, a field, a helper above the production code) is not where the tests start. A file
+/// with no test line is hashed whole.
 fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
     if is_test_path(path) {
         return bytes;
     }
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+    let is_mod = |t: &str| {
+        let t = t.trim_start();
+        // Any visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
+        let t = match t.strip_prefix("pub") {
+            Some(rest) if rest.starts_with('(') => {
+                rest.find(')').map_or(rest, |at| &rest[at + 1..])
+            }
+            Some(rest) => rest,
+            None => t,
+        };
+        t.trim_start().starts_with("mod ")
+    };
     let mut at = 0;
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
+    for (i, line) in lines.iter().enumerate() {
         let text = String::from_utf8_lossy(line);
         let t = text.trim_start();
-        if t.starts_with("#[cfg(test)]") || test_markers(t) > 0 {
+        let test_module = t.strip_prefix("#[cfg(test)]").is_some_and(|rest| {
+            if !rest.trim().is_empty() {
+                return is_mod(rest);
+            }
+            // The item the attribute applies to: the next line that is not blank, another
+            // attribute or a comment.
+            lines[i + 1..]
+                .iter()
+                .map(|l| String::from_utf8_lossy(l).trim().to_owned())
+                .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
+                .is_some_and(|l| is_mod(&l))
+        });
+        if test_module || test_markers(t) > 0 {
             return &bytes[at..];
         }
         at += line.len();
@@ -1358,19 +1385,31 @@ pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
 /// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
+    let file = p.rsplit('/').next().unwrap_or_default();
+    // A test-support folder: `testutils/`, `test_helpers/`, `test-support/`.
+    let support_dir = p.split('/').rev().skip(1).any(|dir| {
+        let dir = dir.replace(['_', '-'], "");
+        dir.starts_with("test")
+            && ["util", "helper", "support"]
+                .iter()
+                .any(|w| dir.contains(w))
+    });
     p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/test/")
         || p.starts_with("test/")
-        || p.contains("/spec/")
         || p.starts_with("spec/")
+        // RSpec's folder below the top only for Ruby: `src/spec/parser.ts` is production code.
+        || (p.contains("/spec/") && p.ends_with(".rb"))
+        || matches!(file, "tests.rs" | "test.rs" | "conftest.py")
+        || support_dir
         || p.contains(".tests/")
         || p.contains("__tests__")
         || p.contains(".test.")
         || p.contains(".spec.")
         || p.contains("_test.")
         || p.contains("_spec.")
-        || p.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
+        || file.starts_with("test_")
 }
 
 pub(crate) fn is_assertion(t: &str) -> bool {
@@ -1582,6 +1621,34 @@ mod tests {
             test_part("src/lib.rs", code),
             &b"#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n"[..]
         );
+        // A `#[cfg(test)]` on a `use` above the production code is not where the tests start:
+        // a change to that code below it is not a change to the tests (review of #553; 41 of
+        // this repository's 344 inline-test files have one, e.g. tamma-decide's matcher.rs).
+        let with_use = |body: &str| {
+            format!("#[cfg(test)] use std::fmt::Debug;\n#[cfg(test)]\nstruct Probe;\npub fn a() -> u8 {{ {body} }}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {{\n    #[test]\n    fn a() {{}}\n}}\n")
+        };
+        let (one, two) = (with_use("1"), with_use("2"));
+        assert_eq!(
+            test_part("src/lib.rs", one.as_bytes()),
+            test_part("src/lib.rs", two.as_bytes())
+        );
+        assert!(
+            String::from_utf8_lossy(test_part("src/lib.rs", one.as_bytes()))
+                .starts_with("#[cfg(test)]\n#[allow(dead_code)]\nmod tests {")
+        );
+        // Whatever the module's visibility.
+        for vis in ["pub ", "pub(crate) ", "pub(super) ", "pub(in crate::a) "] {
+            let code = format!("pub fn a() {{}}\n#[cfg(test)]\n{vis}mod tests {{}}\n");
+            assert_eq!(
+                test_part("src/lib.rs", code.as_bytes()),
+                format!("#[cfg(test)]\n{vis}mod tests {{}}\n").as_bytes()
+            );
+        }
+        // On the same line too.
+        assert_eq!(
+            test_part("src/lib.rs", b"pub fn a() {}\n#[cfg(test)] mod tests;\n"),
+            &b"#[cfg(test)] mod tests;\n"[..]
+        );
         // A test file is guarded whole; a source file with no test line too.
         assert_eq!(test_part("tests/lib.rs", code), &code[..]);
         assert_eq!(
@@ -1602,6 +1669,34 @@ mod tests {
             assert!(is_test_path(p), "{p}");
         }
         assert!(!is_test_path("src/inspect.rb"), "spec inside a word");
+        // A `spec/` folder below the top is RSpec's only for Ruby (review of #553).
+        assert!(!is_test_path("src/spec/parser.ts"));
+        assert!(is_test_path("spec/parser_helper.ts"));
+        // Test modules and helpers by name, whatever their folder: a helper above a module's
+        // first test, `conftest.py` fixtures and a test-utilities crate are all guarded.
+        for p in [
+            "src/foo/tests.rs",
+            "src/foo/test.rs",
+            "conftest.py",
+            "pkg/conftest.py",
+            "src/testutils/mod.rs",
+            "src/test_helpers/fixtures.rs",
+            "crates/x/test-support/lib.rs",
+        ] {
+            assert!(is_test_path(p), "{p}");
+            assert_eq!(
+                test_part(p, b"fn fixture() {}\n#[test]\nfn a() {}\n"),
+                b"fn fixture() {}\n#[test]\nfn a() {}\n"
+            );
+        }
+        for p in [
+            "src/testing.rs",
+            "src/contest.py",
+            "src/utils/mod.rs",
+            "src/attestation/util.rs",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
     }
 
     #[test]

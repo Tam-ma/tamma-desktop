@@ -249,11 +249,19 @@ async fn streaming_turn_with_approval_and_steering_completes() {
         );
     }
     let recorded = |ty: &str| {
-        replay["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["type"] == ty && e["payload"]["workflowId"] == "wf-live")
+        replay["events"].as_array().unwrap().iter().any(|e| {
+            // A slimmed act event leaves out a `workflowId` its thread tag already names.
+            let thread = e["tags"]
+                .as_array()
+                .and_then(|tags| {
+                    tags.iter()
+                        .find(|t| t["key"] == tamma_core::act_events::TAG_THREAD)
+                })
+                .and_then(|t| t["value"].as_str());
+            e["type"] == ty
+                && tamma_core::act_events::envelope(ty, &e["payload"], thread).workflow_id
+                    == Some("wf-live")
+        })
     };
     for ty in [
         "ACT.TOOL.STARTED",

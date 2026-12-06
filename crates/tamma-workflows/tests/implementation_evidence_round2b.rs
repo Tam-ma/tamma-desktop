@@ -25,7 +25,7 @@ impl Implementer for NoReport {
             derived: true,
             provider: Some("fixture".into()),
             provider_instance_id: Some("editor".into()),
-            model: Some("model".into()),
+            models: tamma_workflows::ports::TurnModels::new(None, Some("model"), None),
             changed_files: vec![],
             summary: String::new(),
         })
