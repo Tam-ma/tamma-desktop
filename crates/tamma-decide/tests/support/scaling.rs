@@ -2,66 +2,94 @@
 //!
 //! An absolute bound ("must finish in 500 ms") fails on a loaded CI runner or under coverage
 //! instrumentation while catching nothing more than a ratio does. Here `run(n)` and `run(8n)`
-//! are timed in alternation, each sample at least 50 ms long, and the fastest large sample is
-//! compared with the fastest small one: load only ever adds time, so the fastest sample of each
-//! size is the one nearest the code's own cost. Linear work gives about 8 at most, capped work
-//! about 1, and quadratic work up to 64.
+//! are timed in alternating samples of about the same length (the small run repeated to match
+//! the large one), and the fastest large sample is compared with the fastest small one, per
+//! run. Samples are timed by the CPU this thread used, so other processes taking the core do
+//! not count; and the fastest of several equal-length samples sheds what is left (cache and
+//! scheduler effects). Linear work gives about 8 at most, capped work about 1, and quadratic
+//! work up to 64.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The input grows by this factor between the two sizes.
 pub const GROWTH: usize = 8;
 
-/// The largest ratio of large to small time that still passes: one and a half times linear
-/// growth. Clean runs stay under 5 (small inputs carry fixed costs).
+/// The largest ratio of large to small time per run that still passes: one and a half times
+/// linear growth. Clean runs stay under 5 (small inputs carry fixed costs).
 pub const MAX_RATIO: f64 = 12.0;
 
 /// How many samples of each size are timed.
-const SAMPLES: usize = 5;
-/// Each sample repeats the small run until it takes at least this long, so that timer
+const SAMPLES: usize = 3;
+/// Each large sample repeats the large run until it takes at least this long, so that timer
 /// resolution and scheduler noise are small next to it.
 const MIN_SAMPLE: Duration = Duration::from_millis(50);
 const MAX_REPEATS: u32 = 1_000;
 
+/// The CPU time this thread has used. Classification runs on the calling thread.
+#[cfg(unix)]
+fn thread_time() -> Duration {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
+        .expect("the thread CPU clock is readable")
+        .into()
+}
+
+/// Elsewhere, the wall clock: equal-length samples still meet the same load.
+#[cfg(not(unix))]
+fn thread_time() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
 fn timed(repeats: u32, run: &mut dyn FnMut()) -> Duration {
-    let t0 = Instant::now();
+    let t0 = thread_time();
     for _ in 0..repeats {
         run();
     }
-    t0.elapsed()
+    thread_time().saturating_sub(t0)
+}
+
+/// Runs of `once` that make a sample of at least `MIN_SAMPLE`.
+fn repeats_for(once: Duration) -> u32 {
+    let per = once.as_nanos().max(1);
+    u32::try_from(MIN_SAMPLE.as_nanos().div_ceil(per))
+        .unwrap_or(MAX_REPEATS)
+        .clamp(1, MAX_REPEATS)
 }
 
 /// Panics if `run(GROWTH * n)` takes more than `MAX_RATIO` times as long as `run(n)`.
 pub fn assert_no_blowup(label: &str, n: usize, mut run: impl FnMut(usize)) {
     let large = n * GROWTH;
-    // The first run warms caches and lazy statics, and says how many runs make a sample.
-    let once = timed(1, &mut || run(n));
-    let repeats = if once >= MIN_SAMPLE {
-        1
-    } else {
-        let per = once.as_nanos().max(1);
-        u32::try_from(MIN_SAMPLE.as_nanos().div_ceil(per))
-            .unwrap_or(MAX_REPEATS)
-            .min(MAX_REPEATS)
-    };
+    // One untimed run warms caches and lazy statics; timed runs then size the samples. The small
+    // run is timed twice and the faster kept: noise can only make it look slower, which would
+    // leave its samples short.
+    run(n);
+    let small_once = timed(1, &mut || run(n)).min(timed(1, &mut || run(n)));
+    let large_once = timed(1, &mut || run(large));
+    let large_repeats = repeats_for(large_once);
+    // The small run repeats as many times more as it is faster, up to GROWTH, so that a small
+    // sample lasts about as long as a large one.
+    let catch_up = (large_once.as_secs_f64() / small_once.as_secs_f64().max(f64::MIN_POSITIVE))
+        .round()
+        .clamp(1.0, GROWTH as f64) as u32;
+    let small_repeats = large_repeats.saturating_mul(catch_up);
 
     let mut small = Vec::with_capacity(SAMPLES);
     let mut large_samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        small.push(timed(repeats, &mut || run(n)));
-        large_samples.push(timed(repeats, &mut || run(large)));
+        small.push(timed(small_repeats, &mut || run(n)));
+        large_samples.push(timed(large_repeats, &mut || run(large)));
     }
-    let small_t = *small.iter().min().expect("SAMPLES > 0");
-    let large_t = *large_samples.iter().min().expect("SAMPLES > 0");
+    let small_t = *small.iter().min().expect("SAMPLES > 0") / small_repeats;
+    let large_t = *large_samples.iter().min().expect("SAMPLES > 0") / large_repeats;
     let ratio = large_t.as_secs_f64() / small_t.as_secs_f64().max(f64::MIN_POSITIVE);
     eprintln!(
-        "{label}: n={n} took {small_t:?}, n={large} took {large_t:?} (fastest of {SAMPLES}, \
-         x{repeats}), ratio {ratio:.1}"
+        "{label}: n={n} took {small_t:?} (x{small_repeats}), n={large} took {large_t:?} \
+         (x{large_repeats}), fastest of {SAMPLES}, ratio {ratio:.1}"
     );
     assert!(
         ratio <= MAX_RATIO,
-        "{label}: growing the input {GROWTH}x (n={n} -> {large}) made it {ratio:.1}x slower \
-         ({small_t:?} -> {large_t:?}, fastest of {SAMPLES}); linear work would be about \
+        "{label}: growing the input {GROWTH}x (n={n} -> {large}) made each run {ratio:.1}x \
+         slower ({small_t:?} -> {large_t:?}, fastest of {SAMPLES}); linear work would be about \
          {GROWTH}x, so this is superlinear"
     );
 }
