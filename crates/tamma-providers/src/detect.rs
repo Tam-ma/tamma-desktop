@@ -1728,7 +1728,16 @@ impl CliVersions {
     /// reading ran), current from now. A failed reading (`None`) of the build already kept
     /// leaves its good reading in place; either way it isn't asked again until it is stale.
     fn finish(&self, real: PathBuf, stamp: FileStamp, version: Option<String>) {
+        // A reading of a build that is no longer the file's isn't kept over what is there: it
+        // only ends the reading that was under way.
+        let current = Self::key(&real).1 == stamp;
         let mut kept = self.lock();
+        if !current {
+            if let Some(k) = kept.get_mut(&real).filter(|k| k.stamp == stamp) {
+                k.reading = false;
+            }
+            return;
+        }
         let version = version.or_else(|| {
             kept.get(&real)
                 .filter(|k| k.stamp == stamp)
@@ -1781,15 +1790,16 @@ impl CliVersions {
         };
         drop(kept);
         let job = due.then(|| {
-            let store = std::sync::Arc::clone(self);
+            // Finished when dropped, run or not: with `None` if `read` panics or the reading is
+            // never started.
+            let reading = Reading {
+                store: std::sync::Arc::clone(self),
+                real,
+                stamp,
+                version: None,
+            };
             Box::new(move || {
-                // Finished when dropped: with `None` if `read` panics.
-                let mut reading = Reading {
-                    store,
-                    real,
-                    stamp,
-                    version: None,
-                };
+                let mut reading = reading;
                 reading.version = read();
             }) as VersionRead
         });
@@ -3592,6 +3602,78 @@ example   small-model  16K      4K       no        no";
         assert!(
             again.is_some(),
             "a reading that panicked left the program marked as being read"
+        );
+    }
+
+    /// REVIEW: a reading handed out but never run (the thread couldn't start, `start_read` dropped
+    /// it) leaves the program marked as being read for good: the guard only exists once the
+    /// closure runs, so nothing ever asks again and the old version stands as current.
+    #[cfg(unix)]
+    #[test]
+    fn rev586r2_a_reading_that_is_dropped_unrun_does_not_stop_later_readings() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::ZERO);
+        let (_, job) = versions.known(&bin, || Some("1.0.0".into()));
+        drop(job.expect("a first reading is due"));
+        let (_, again) = versions.known(&bin, || Some("1.0.0".into()));
+        assert!(
+            again.is_some(),
+            "a reading dropped without running left the program marked as being read"
+        );
+    }
+
+    /// A reading that ends after the file changed under it, with nothing else read since, keeps
+    /// nothing but ends the reading, so the new build is read next time.
+    #[cfg(unix)]
+    #[test]
+    fn a_reading_that_outlives_its_build_lets_the_new_build_be_read() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::from_secs(3600));
+        let (_, old) = versions.known(&bin, || Some("1.0.0".into()));
+        let old = old.expect("a first reading is due");
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# the new build, a longer file\necho 2.0.0\n",
+        )
+        .unwrap();
+        old();
+        let (version, next) = versions.known(&bin, || Some("2.0.0".into()));
+        assert_eq!(
+            version, None,
+            "the old build's reading was kept for the new build"
+        );
+        assert!(next.is_some(), "the new build is never read");
+    }
+
+    /// REVIEW: a background reading started for an older build ends after detection kept the new
+    /// build's reading, and replaces it: the new build is `unknown` until read yet again.
+    #[cfg(unix)]
+    #[test]
+    fn rev586r2_a_late_reading_of_an_old_build_does_not_replace_the_new_builds() {
+        let (tmp, _env) = tool_folder();
+        let bin = tmp.path().join("codex");
+        counting_tool(&bin, Some("1.0.0"));
+        let versions = CliVersions::new(Duration::from_secs(3600));
+        let (_, old) = versions.known(&bin, || Some("1.0.0".into()));
+        let old = old.expect("a first reading is due");
+        // A new build lands, and detection reads and keeps it (as `detect_account` does).
+        tamma_core::spawn_retry::write_executable(
+            &bin,
+            "#!/bin/sh\n# the new build, a longer file\necho 2.0.0\n",
+        )
+        .unwrap();
+        let (real, stamp) = CliVersions::key(&bin);
+        versions.finish(real, stamp, Some("2.0.0".into()));
+        old();
+        let (version, _) = versions.known(&bin, || Some("2.0.0".into()));
+        assert_eq!(
+            version.as_deref(),
+            Some("2.0.0"),
+            "the old build's late reading replaced the new build's kept one"
         );
     }
 
