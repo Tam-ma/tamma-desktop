@@ -66,7 +66,7 @@ describe("task documents", () => {
     store.state.decisions = [{ ...card(id), documentId: "doc" }];
     let finish!: (value: unknown) => void;
     vi.spyOn(store, "request").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
-      .mockResolvedValueOnce({});
+      .mockResolvedValueOnce({ task: { task_id: "task-review", project_id: "project", kind: "acceptance", state: "resolved", revision: 5, response: { decision: "accept" } } });
     const reading = store.loadDecisionDocument(id);
     expect(await store.answerDecision(id, "accept")).toMatchObject({ state: "committed", settled: true });
     finish({ envelope: { body: { title: "Review" } } });
