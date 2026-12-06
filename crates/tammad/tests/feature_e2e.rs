@@ -101,6 +101,18 @@ async fn accept(c: &mut Client, task: &Value, command_id: &str) {
     .await;
 }
 
+/// The first card in a run's inbox that a test answers by accepting. The completion check's
+/// "not done" card is the person's to settle (Check again or Stop run), and accepting it is
+/// refused: a loop that saw the run running can find that card on its next inbox read, if the
+/// run was held in between.
+fn acceptable(inbox: &Value) -> Option<&Value> {
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] != "not_done")
+}
+
 async fn settled(c: &mut Client, workflow_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -462,7 +474,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+            if let Some(task) = acceptable(&inbox) {
                 assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
                 approved_merge |= task["action_key"] == "effect:forge.pr.merge";
                 accept(
@@ -575,7 +587,7 @@ async fn a_cloud_playbook_without_a_planning_step_is_not_held_for_a_missing_plan
             break run;
         }
         let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-        if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+        if let Some(task) = acceptable(&inbox) {
             accept(
                 &mut c,
                 task,
@@ -850,12 +862,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            if let Some(task) = inbox["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["subject"]["kind"] != "not_done")
-            {
+            if let Some(task) = acceptable(&inbox) {
                 merge_card |= task["action_key"] == "effect:forge.pr.merge";
                 accept(
                     &mut c,
@@ -941,13 +948,7 @@ async fn cloud_run_with_review(review: Value) -> (Value, Vec<Value>, Vec<Value>)
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            // The not-done question waits for the person; it cannot be accepted.
-            if let Some(task) = inbox["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["subject"]["kind"] != "not_done")
-            {
+            if let Some(task) = acceptable(&inbox) {
                 accept(
                     &mut c,
                     task,
