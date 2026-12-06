@@ -168,7 +168,7 @@ impl Item {
     pub fn exact_note(&self) -> String {
         let mut note = String::new();
         if !self.exact.is_empty() {
-            let list: Vec<String> = self.exact.iter().map(|e| format!("\"{e}\"")).collect();
+            let list: Vec<String> = self.exact_lines().map(|e| format!("\"{e}\"")).collect();
             note.push_str(&format!(
                 " Exact strings, compare each one character for character (the same spaces, quotes and symbols): {}.",
                 list.join(", ")
@@ -186,6 +186,12 @@ impl Item {
             ));
         }
         note
+    }
+
+    /// The item's exact strings as the checks and briefs give them: a quote the person
+    /// wrapped onto the next line reads as one line.
+    pub fn exact_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.exact.iter().map(|e| e.replace('\n', " "))
     }
 
     /// `ASK-3 (your message 01a2…): "Move a booking …"`.
@@ -388,13 +394,14 @@ fn is_question(unit: &str) -> bool {
 }
 
 /// Scans `chars` for quotes ('…', "…", `…`, “…”, ‘…’; an apostrophe inside a word is not
-/// one), leaving out the openers at `skip`: whether each character is inside a quote (the
+/// one, nor is an inch mark after a digit), leaving out the openers at `skip`: whether each character is inside a quote (the
 /// marks count as inside), and the opener of a quote still open at the end.
 fn scan_quotes(chars: &[char], skip: &BTreeSet<usize>) -> (Vec<bool>, Option<usize>) {
     let mut inside = Vec::with_capacity(chars.len());
     let mut open: Option<(usize, char)> = None;
     for (i, &c) in chars.iter().enumerate() {
         let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+        let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
         let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
         match open {
             Some((_, close)) => {
@@ -405,7 +412,9 @@ fn scan_quotes(chars: &[char], skip: &BTreeSet<usize>) -> (Vec<bool>, Option<usi
             }
             None => {
                 let opens = match c {
-                    '"' | '`' => Some(c),
+                    // After a digit, '"' is an inch mark (13" screens), not a quote.
+                    '"' if !prev_digit => Some(c),
+                    '`' => Some(c),
                     '“' => Some('”'),
                     '‘' => Some('’'),
                     '\'' if !prev_word => Some('\''),
@@ -444,6 +453,11 @@ fn in_quotes(chars: &[char]) -> Vec<bool> {
 /// ("…'€50.00 →" then "$54.25' …").
 fn ask_lines(text: &str) -> Vec<(bool, String)> {
     let fence = |t: &str| t.starts_with("```") || t.starts_with("~~~");
+    // A heading is "#"s and a space ("## Notes"); "#42 must be fixed" is not one.
+    let heading = |t: &str| {
+        let rest = t.trim_start_matches('#');
+        rest.len() < t.len() && rest.starts_with(' ')
+    };
     let mut out = Vec::new();
     let mut fenced = false;
     let mut lines = text.lines().peekable();
@@ -453,7 +467,7 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
             fenced = !fenced;
             continue;
         }
-        if fenced || t.is_empty() || t.starts_with('#') {
+        if fenced || t.is_empty() || heading(t) {
             continue;
         }
         let (listed, mut body) = match list_item(t) {
@@ -462,16 +476,17 @@ fn ask_lines(text: &str) -> Vec<(bool, String)> {
         };
         let chars: Vec<char> = body.chars().collect();
         if scan_quotes(&chars, &BTreeSet::new()).1.is_some() {
-            let next = lines.peek().map(|n| n.trim()).filter(|n| {
-                !n.is_empty() && !fence(n) && !n.starts_with('#') && list_item(n).is_none()
-            });
+            let next = lines
+                .peek()
+                .map(|n| n.trim())
+                .filter(|n| !n.is_empty() && !fence(n) && !heading(n) && list_item(n).is_none());
             if let Some(next) = next {
                 body.push('\n');
                 body.push_str(next);
                 lines.next();
             }
         }
-        if !body.is_empty() && (listed || !body.ends_with(':')) {
+        if listed || !body.ends_with(':') {
             out.push((listed, body));
         }
     }
@@ -537,33 +552,59 @@ fn push_sentence(out: &mut Vec<String>, chars: &[char]) {
     }
 }
 
-/// The clauses of a sentence, split at the commas and semicolons outside quotes, each with
-/// the separator before it (`None` for the first).
-fn clauses(sentence: &str) -> Vec<(Option<char>, String)> {
+/// The clauses of a sentence, split outside quotes at the commas, the semicolons and a
+/// " but " that turns from one thing to another ("We don't need the PDF export but please
+/// add CSV export."), each with the separator before it (`None` for the first).
+fn clauses(sentence: &str) -> Vec<(Option<&'static str>, String)> {
     let chars: Vec<char> = sentence.chars().collect();
     let inside = in_quotes(&chars);
     let mut out = Vec::new();
     let mut sep = None;
     let mut current = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if !inside[i] && matches!(c, ',' | ';') {
-            out.push((sep, std::mem::take(&mut current)));
-            sep = Some(c);
-            continue;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let at = |w: &str| {
+            w.chars().enumerate().all(|(k, w)| {
+                chars
+                    .get(i + k)
+                    .is_some_and(|c| c.to_ascii_lowercase() == w)
+            })
+        };
+        let next = if inside[i] {
+            None
+        } else if c == ',' {
+            Some((",", 1))
+        } else if c == ';' {
+            Some((";", 1))
+        } else if at(" but ") {
+            Some((" but", 4))
+        } else {
+            None
+        };
+        match next {
+            Some((s, len)) => {
+                out.push((sep, std::mem::take(&mut current)));
+                sep = Some(s);
+                i += len;
+            }
+            None => {
+                current.push(c);
+                i += 1;
+            }
         }
-        current.push(c);
     }
     out.push((sep, current));
     out
 }
 
 /// Clauses joined again as written, each but the first after its separator.
-fn join_clauses(parts: &[&(Option<char>, String)]) -> String {
+fn join_clauses(parts: &[&(Option<&'static str>, String)]) -> String {
     let mut out = String::new();
     for (sep, clause) in parts {
         match sep.filter(|_| !out.is_empty()) {
             Some(sep) => {
-                out.push(sep);
+                out.push_str(sep);
                 out.push_str(clause);
             }
             None => out.push_str(clause.trim_start()),
@@ -576,7 +617,8 @@ fn join_clauses(parts: &[&(Option<char>, String)]) -> String {
 /// `None` when every clause does.
 fn undeferred(sentence: &str) -> Option<String> {
     let parts = clauses(sentence);
-    let kept: Vec<&(Option<char>, String)> = parts.iter().filter(|(_, c)| !defers(c)).collect();
+    let kept: Vec<&(Option<&'static str>, String)> =
+        parts.iter().filter(|(_, c)| !defers(c)).collect();
     if kept.len() == parts.len() {
         return Some(sentence.to_owned());
     }
@@ -606,21 +648,28 @@ fn defers(sentence: &str) -> bool {
     DEFERS.iter().any(|d| s.contains(d))
 }
 
-/// A clause that only acknowledges ("OK", "thanks a lot", "looks good").
+/// A clause that only acknowledges: every word of it thanks, agrees or praises ("OK",
+/// "thanks a lot", "Awesome", "Looks great", "that works").
 fn is_ack(clause: &str) -> bool {
     const ACKS: &[&str] = &[
         "ok",
         "okay",
-        "ok thanks",
         "thanks",
-        "thanks a lot",
-        "many thanks",
-        "thank you",
-        "thank you very much",
-        "thanks again",
+        "thank",
+        "you",
+        "very",
+        "much",
+        "a",
+        "lot",
+        "many",
+        "again",
+        "so",
+        "really",
         "cheers",
         "yes",
-        "yes please",
+        "yep",
+        "yeah",
+        "please",
         "no",
         "sure",
         "great",
@@ -629,20 +678,38 @@ fn is_ack(clause: &str) -> bool {
         "nice",
         "cool",
         "perfect",
-        "all good",
-        "looks good",
-        "sounds good",
+        "awesome",
+        "excellent",
+        "brilliant",
+        "lovely",
+        "wonderful",
+        "amazing",
+        "fantastic",
+        "all",
+        "looks",
+        "look",
+        "sounds",
+        "that",
+        "this",
+        "it",
+        "works",
         "lgtm",
         "approved",
-        "go ahead",
+        "go",
+        "ahead",
     ];
-    let words = clause
+    clause
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ");
-    words.is_empty() || ACKS.contains(&words.as_str())
+        .all(|w| ACKS.contains(&w.to_lowercase().as_str()))
+}
+
+/// A clause that sets what is wanted against what is not ("just CSV", "CSV only"): it says
+/// something on its own, however short.
+fn contrasts(clause: &str) -> bool {
+    clause
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w.to_lowercase().as_str(), "just" | "only"))
 }
 
 /// The items of a reply on a card: every sentence (less the clauses that leave things open,
@@ -663,7 +730,7 @@ fn reply_units(text: &str) -> Vec<(String, Role)> {
         }
         let own: Vec<Option<Role>> = parts
             .iter()
-            .map(|(_, c)| (!is_ack(c) && terms(c).len() >= 2).then(|| role(c)))
+            .map(|(_, c)| (!is_ack(c) && (terms(c).len() >= 2 || contrasts(c))).then(|| role(c)))
             .collect();
         let mut last = own
             .iter()
@@ -687,7 +754,7 @@ fn reply_units(text: &str) -> Vec<(String, Role)> {
             let j = (i..parts.len())
                 .find(|&j| roles[j] != roles[i])
                 .unwrap_or(parts.len());
-            let run: Vec<&(Option<char>, String)> = parts[i..j].iter().collect();
+            let run: Vec<&(Option<&'static str>, String)> = parts[i..j].iter().collect();
             out.push((join_clauses(&run), roles[i]));
             i = j;
         }
@@ -763,13 +830,16 @@ fn role(sentence: &str) -> Role {
     }
     let spaced = format!(" {} ", words.join(" "));
     // "Don't leave out the undo button" keeps it: a negation right before the words that
-    // say "not wanted" turns them round.
+    // say "not wanted", over any adverb, turns them round ("we can't leave out", "do not
+    // ever leave out").
     let turned = |at: usize| {
-        let before = spaced[..at].trim_end();
-        NEGATIONS
-            .iter()
-            .chain(&["not", "no", "isn't", "aren't", "wasn't"])
-            .any(|n| before.ends_with(&format!(" {n}")))
+        spaced[..at]
+            .split_whitespace()
+            .rev()
+            .find(|w| !matches!(*w, "ever" | "really" | "just" | "even" | "actually"))
+            .is_some_and(|w| {
+                matches!(w, "not" | "no" | "never" | "cannot" | "dont") || w.ends_with("n't")
+            })
     };
     let found = |phrase: &str| {
         spaced
@@ -1489,8 +1559,9 @@ const RULES_OUT: &[&str] = &[
 /// Whether `lower` says one of `words` without ruling it out. A word that rules out governs
 /// only what comes right after it ("no normalising", "does not normalise", "never
 /// non-breaking", "without any whitespace normalisation"): at most three words before the
-/// mention, in the same clause, after any "but", "if", "and" or "or". "Does not check the
-/// title but normalises …" normalises.
+/// mention, in the same clause, after any "but", "if" or "and". "Does not check the title
+/// but normalises …" normalises. An "or" goes on with what is ruled out: "does not
+/// normalise or collapse whitespace" collapses nothing.
 fn says(lower: &str, words: &[&str]) -> bool {
     words.iter().any(|w| {
         lower.match_indices(w).any(|(at, _)| {
@@ -1510,7 +1581,7 @@ fn says(lower: &str, words: &[&str]) -> bool {
                 .rposition(|t| {
                     matches!(
                         *t,
-                        "but" | "if" | "and" | "or" | "though" | "although" | "when" | "then"
+                        "but" | "if" | "and" | "though" | "although" | "when" | "then"
                     )
                 })
                 .map_or(0, |i| i + 1)
@@ -1526,8 +1597,7 @@ fn says(lower: &str, words: &[&str]) -> bool {
 pub fn exact_given(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for item in ledger.live() {
-        // A quote the person wrapped onto the next line reads as one line.
-        for e in item.exact.iter().map(|e| e.replace('\n', " ")) {
+        for e in item.exact_lines() {
             if !out.iter().any(|(s, _)| *s == e) {
                 out.push((e, item.id.clone()));
             }
@@ -1573,7 +1643,7 @@ pub fn exact_changes(
             let lower = line.to_lowercase();
             exact
                 .split_whitespace()
-                .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && line.contains(t))
+                .any(|t| t.chars().any(|c| !c.is_alphanumeric()) && whole(line, t))
                 || (by_name
                     && exact
                         .chars()
@@ -1591,6 +1661,16 @@ pub fn exact_changes(
         }
     }
     out
+}
+
+/// Whether `line` holds `token` not run into a longer word: "day." is not in "today.".
+fn whole(line: &str, token: &str) -> bool {
+    let starts = token.starts_with(char::is_alphanumeric);
+    let ends = token.ends_with(char::is_alphanumeric);
+    line.match_indices(token).any(|(at, _)| {
+        !(starts && line[..at].ends_with(char::is_alphanumeric))
+            && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric))
+    })
 }
 
 /// Tokens of a test line that compares a string after changing it.
@@ -1635,10 +1715,14 @@ fn is_test_path(path: &str) -> bool {
         || name.starts_with("test_")
 }
 
-/// Each exact string the added test lines of `diff` compare only after changing it
-/// (normalised, trimmed, its spaces replaced, its case folded), with no added test line that
-/// compares the string itself: such a test passes on the wrong string. `(string, origin, the
-/// test line)`.
+/// Each exact string the added test code of `diff` compares only after changing it
+/// (normalised, trimmed, its spaces replaced, its case folded, matched by a pattern that lets
+/// other characters in), with no added test that compares the string itself: such a test
+/// passes on the wrong string. The code is read a statement at a time, however it is wrapped
+/// over lines, and the names it binds are followed through the whole of it: a name bound to
+/// the string (a constant, a row of a parameterised test) holds the string, and a name bound
+/// to a changed value (`const shown = el.textContent.trim();`) is changed. `(string, origin,
+/// the statement)`.
 pub fn loose_tests(given: &[(String, String)], diff: &str) -> Vec<(String, String, String)> {
     let mut in_test = false;
     let mut lines: Vec<&str> = Vec::new();
@@ -1651,38 +1735,196 @@ pub fn loose_tests(given: &[(String, String)], diff: &str) -> Vec<(String, Strin
             lines.push(&l[1..]);
         }
     }
-    let helpers = changing_helpers(&lines);
-    let changes = |l: &str| {
+    let code = statements(&lines);
+    let helpers = changing_helpers(&code);
+    let normalises = |l: &str| {
         let lower = l.to_lowercase();
         NORMALISERS.iter().any(|n| lower.contains(n)) || helpers.iter().any(|h| calls(l, h))
     };
+    // The names bound to a changed value, and to one of those in turn.
+    let mut changed: Vec<&str> = Vec::new();
+    loop {
+        let more: Vec<&str> = code
+            .iter()
+            .filter(|st| normalises(&st.text) || changed.iter().any(|n| mentions(&st.text, n)))
+            .filter_map(|st| bound_name(&st.text))
+            .filter(|n| !changed.contains(n))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        changed.extend(more);
+    }
+    let changes = |l: &str| normalises(l) || changed.iter().any(|n| mentions(l, n));
     let compares = |l: &str| {
         let lower = l.to_lowercase();
         COMPARES.iter().any(|c| lower.contains(c))
     };
     let mut out = Vec::new();
     for (exact, origin) in given {
-        // The names the tests give the string (`const EXPECTED = '€50.00 → $54.25';`).
-        let names: Vec<&str> = lines
+        // The names the tests give the string (`const EXPECTED = '€50.00 → $54.25';`, the
+        // `expected` of `it.each([['50', '€50.00 → $54.25']])('…', (_in, expected) => …)`).
+        let mut names: Vec<String> = Vec::new();
+        for (st, at) in code
             .iter()
-            .filter(|l| l.contains(exact.as_str()))
-            .filter_map(|l| bound_name(l))
-            .collect();
+            .filter_map(|st| st.text.find(exact.as_str()).map(|at| (st, at)))
+        {
+            names.extend(bound_name(&st.text).map(str::to_owned));
+            names.extend(row_name(&st.text, at));
+        }
         let holds = |l: &str| l.contains(exact.as_str()) || names.iter().any(|n| mentions(l, n));
-        // The string as a pattern (`/€50\.00\s*→\s*\$54\.25/`) or in another form.
-        let shapes = |l: &str| {
-            let pattern = unescaped(l);
-            pattern.contains(exact.as_str())
-                || changed_form(exact, &pattern)
-                || changed_form(exact, l)
-        };
-        let loose = lines.iter().find(|l| (holds(l) || shapes(l)) && changes(l));
-        let compared = lines.iter().any(|l| holds(l) && compares(l) && !changes(l));
-        if let (Some(l), false) = (loose, compared) {
-            out.push((exact.clone(), origin.clone(), l.trim().to_owned()));
+        let loose = code.iter().find(|st| {
+            let text = &st.text;
+            let read = pattern(text);
+            // The string as a pattern (`/€50\.00\s*→\s*\$54\.25/`) or in another form.
+            let matches = |s: &str| s.contains(exact.as_str()) || changed_form(exact, s);
+            let shapes = changed_form(exact, text)
+                || read.as_ref().is_some_and(|(relaxed, _)| matches(relaxed));
+            // A pattern that matches the string and more: anything but its characters between
+            // its tokens (`\s?`, ` ?`, `[ \t]*`).
+            let wider = read.as_ref().is_some_and(|(relaxed, written)| {
+                matches(relaxed) && !written.contains(exact.as_str())
+            });
+            ((holds(text) || shapes) && changes(text)) || wider
+        });
+        let compared = code
+            .iter()
+            .any(|st| holds(&st.text) && compares(&st.text) && !changes(&st.text));
+        if let (Some(st), false) = (loose, compared) {
+            out.push((exact.clone(), origin.clone(), st.text.clone()));
         }
     }
     out
+}
+
+/// A statement of test code: its lines joined, with the indent of its first line and how
+/// many brackets are open before and after it.
+struct Statement {
+    text: String,
+    indent: usize,
+    depth: usize,
+    after: usize,
+}
+
+/// The statements of `lines`. A statement goes on over the next line while a "(" or "[" is
+/// open (`expect(` / `  el.textContent.trim()` / `).toBe('…');`), when its line ends in "="
+/// or "=>", or when the next line starts with "." (a chained call). A "{" ends one: the
+/// block's statements are statements of their own.
+fn statements(lines: &[&str]) -> Vec<Statement> {
+    let mut out = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut current: Option<Statement> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let depth = stack.len();
+        let st = current.get_or_insert_with(|| Statement {
+            text: String::new(),
+            indent: line.len() - line.trim_start().len(),
+            depth,
+            after: depth,
+        });
+        if !st.text.is_empty() {
+            st.text.push(' ');
+        }
+        st.text.push_str(t);
+        brackets(t, &mut stack);
+        st.after = stack.len();
+        let next = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty());
+        let goes_on = matches!(stack.last(), Some('(' | '['))
+            || t.ends_with('=')
+            || t.ends_with("=>")
+            || next.is_some_and(|n| n.starts_with('.'));
+        if !goes_on {
+            out.extend(current.take());
+        }
+    }
+    out.extend(current);
+    out
+}
+
+/// Opens and closes `stack` with the brackets of `line`, outside its strings and its line
+/// comment.
+fn brackets(line: &str, stack: &mut Vec<char>) {
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+            prev = ' ';
+            continue;
+        }
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '`' => quote = Some(c),
+                // A Rust lifetime (`&'a str`, `<'a>`) is not a quote.
+                '\'' if !ident(prev)
+                    && !(matches!(prev, '&' | '<') && chars.peek().is_some_and(|n| ident(*n))) =>
+                {
+                    quote = Some(c)
+                }
+                '(' | '[' | '{' => stack.push(c),
+                ')' | ']' | '}' => {
+                    stack.pop();
+                }
+                '/' if prev == '/' => return,
+                _ => {}
+            },
+        }
+        prev = c;
+    }
+}
+
+/// The parameter a parameterised test binds the string at `at` in `text` to: the one in the
+/// string's place in its row (`it.each([['50', '€50.00 → $54.25']])('shows %s', (_in,
+/// expected) => …)` binds `expected`; `@pytest.mark.parametrize("raw,expected", [("50",
+/// "€50.00 → $54.25")])` too).
+fn row_name(text: &str, at: usize) -> Option<String> {
+    // The string's place in the innermost row around it.
+    let mut stack: Vec<usize> = Vec::new();
+    let mut quote: Option<char> = None;
+    for (_, c) in text.char_indices().take_while(|(i, _)| *i < at) {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' => stack.push(0),
+                ')' | ']' => {
+                    stack.pop();
+                }
+                ',' => {
+                    if let Some(n) = stack.last_mut() {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    let place = *stack.last()?;
+    let params: Vec<&str> = if text.contains(".each(") {
+        // The callback's parameter list: the "(…)" right before the first "=>" after the row.
+        let arrow = text[at..].find("=>")? + at;
+        let head = text[..arrow].trim_end().strip_suffix(')')?;
+        let open = head.rfind('(')?;
+        head[open + 1..].split(',').collect()
+    } else {
+        let rest = &text[text.find("parametrize(")? + "parametrize(".len()..];
+        let q = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        rest[1..].split_once(q)?.0.split(',').collect()
+    };
+    let param = params.get(place)?.trim();
+    let end = param.find(|c: char| !ident(c)).unwrap_or(param.len());
+    (end > 0).then(|| param[..end].to_owned())
 }
 
 /// Whether `c` can be part of a name in code.
@@ -1701,11 +1943,15 @@ fn mentions(line: &str, name: &str) -> bool {
     })
 }
 
-/// Whether `line` calls `name` (`clean(…)`, `.clean(…)`).
+/// Whether `line` calls `name` (`clean(…)`, `.clean(…)`); `def clean(s):` defines it.
 fn calls(line: &str, name: &str) -> bool {
     line.match_indices(name).any(|(at, _)| {
-        line[..at].chars().next_back().is_none_or(|c| !ident(c))
+        let before = &line[..at];
+        before.chars().next_back().is_none_or(|c| !ident(c))
             && line[at + name.len()..].trim_start().starts_with('(')
+            && !["def", "fn", "function"]
+                .iter()
+                .any(|k| before.trim_end().rsplit(|c: char| !ident(c)).next() == Some(*k))
     })
 }
 
@@ -1733,11 +1979,12 @@ fn bound_name(line: &str) -> Option<&str> {
     (!name.is_empty() && !after.is_empty()).then_some(name)
 }
 
-/// The helpers the added test lines define that change a string: a function whose
-/// definition (its line, and its body up to the line that closes it, ten lines at most)
-/// normalises, trims, replaces or folds case (`const clean = (s) => s.replace(/\s+/g, ' ')`,
-/// `function plain(s) { … }`, `fn norm(s: &str)`, `def clean(s):`).
-fn changing_helpers(lines: &[&str]) -> Vec<String> {
+/// The helpers the added test code defines that change a string: a function whose
+/// definition (its statement and its body: the block it opens, to the statement that closes
+/// it, or the lines indented under a Python `def …:`) normalises, trims, replaces or folds
+/// case (`const clean = (s) => s.replace(/\s+/g, ' ')`, `function plain(s) { … }`,
+/// `fn norm(s: &str)`, `def clean(s):`).
+fn changing_helpers(code: &[Statement]) -> Vec<String> {
     let defines = |l: &str| -> Option<String> {
         let t = l.trim_start();
         let t = ["export ", "pub ", "async "]
@@ -1759,22 +2006,24 @@ fn changing_helpers(lines: &[&str]) -> Vec<String> {
             .then(|| name.to_owned())
     };
     let mut out = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        let Some(name) = defines(l) else {
+    for (i, st) in code.iter().enumerate() {
+        let Some(name) = defines(&st.text) else {
             continue;
         };
-        let mut body = vec![*l];
-        for next in lines.iter().skip(i + 1).take(10) {
-            if defines(next).is_some() {
-                break;
-            }
-            body.push(next);
-            if matches!(next.trim(), "}" | "};" | "});") {
-                break;
-            }
-        }
-        let changes = body.iter().any(|b| {
-            let lower = b.to_lowercase();
+        let rest = &code[i + 1..];
+        let body: Vec<&Statement> = if st.after > st.depth {
+            let end = rest
+                .iter()
+                .position(|n| n.after <= st.depth)
+                .map_or(rest.len(), |e| e + 1);
+            rest[..end].iter().collect()
+        } else if st.text.ends_with(':') {
+            rest.iter().take_while(|n| n.indent > st.indent).collect()
+        } else {
+            Vec::new()
+        };
+        let changes = std::iter::once(st).chain(body).any(|b| {
+            let lower = b.text.to_lowercase();
             NORMALISERS.iter().any(|n| lower.contains(n))
         });
         if changes {
@@ -1784,21 +2033,92 @@ fn changing_helpers(lines: &[&str]) -> Vec<String> {
     out
 }
 
-/// A regular expression's text read as the string it matches: its escapes undone, and its
-/// whitespace classes (`\s*`, `\s+`, `\s?`, `\s`) left out.
-fn unescaped(line: &str) -> String {
-    let line = ["\\s*", "\\s+", "\\s?", "\\s"]
-        .iter()
-        .fold(line.to_owned(), |l, w| l.replace(w, ""));
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|n| !n.is_alphanumeric()) {
-            continue;
-        }
-        out.push(c);
+/// How `line` reads as a regular expression: the string it matches less what it lets vary
+/// (`\s`, `?`, `*`, `+`, `{0,3}`, `[ \t]`, ` `), and the string it matches as written
+/// (escapes undone, nothing left out); `None` when the line holds no pattern.
+/// `/€50\.00 ?→ ?\$54\.25/` reads "€50.00 → $54.25" less what varies, but "€50.00 ?→ ?$54.25"
+/// as written: it matches more than the string.
+fn pattern(line: &str) -> Option<(String, String)> {
+    let lower = line.to_lowercase();
+    let regex = [
+        "tomatch(",
+        "matches(",
+        "regex",
+        "re.compile(",
+        "re.match(",
+        "re.search(",
+        "re.fullmatch(",
+        "(/",
+        "= /",
+        ", /",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    if !regex {
+        return None;
     }
-    out
+    let chars: Vec<char> = line.chars().collect();
+    let mut relaxed = String::with_capacity(line.len());
+    let mut written = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let skip_to = match c {
+            '\\' => match chars.get(i + 1) {
+                // A class (`\s`, `\d`) or a code (` `, `\u{a0}`, `\xa0`).
+                Some(n) if n.is_alphanumeric() => {
+                    let mut j = i + 2;
+                    if matches!(n, 'u' | 'x') {
+                        if chars.get(j) == Some(&'{') {
+                            j = (j..chars.len())
+                                .find(|&k| chars[k] == '}')
+                                .map_or(j, |k| k + 1);
+                        } else {
+                            let len = if *n == 'u' { 4 } else { 2 };
+                            j += chars[j..]
+                                .iter()
+                                .take(len)
+                                .take_while(|c| c.is_ascii_hexdigit())
+                                .count();
+                        }
+                    }
+                    written.extend(&chars[i..j]);
+                    i = j;
+                    continue;
+                }
+                Some(n) => {
+                    relaxed.push(*n);
+                    written.push(*n);
+                    i += 2;
+                    continue;
+                }
+                None => None,
+            },
+            '[' => (i + 1..chars.len()).find(|&j| chars[j] == ']' && chars[j - 1] != '\\'),
+            '?' | '*' | '+' => Some(i),
+            '{' => (i + 1..chars.len())
+                .find(|&j| chars[j] == '}')
+                .filter(|&j| {
+                    j > i + 1
+                        && chars[i + 1..j]
+                            .iter()
+                            .all(|c| c.is_ascii_digit() || *c == ',')
+                }),
+            _ => None,
+        };
+        match skip_to {
+            Some(j) => {
+                written.extend(&chars[i..=j]);
+                i = j + 1;
+            }
+            None => {
+                relaxed.push(c);
+                written.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some((relaxed, written))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2342,6 +2662,30 @@ mod tests {
     /// "We don't need the PDF export" is recorded and never built, and proposes dropping
     /// the PDF item the person asked for earlier: they keep or drop it on its card.
     #[test]
+    fn a_reply_turns_from_what_is_not_wanted_to_what_is() {
+        for text in [
+            "We don't need the PDF export, PNG instead.",
+            "We don't need the PDF export, PNG rather.",
+        ] {
+            assert_eq!(
+                roles(text).last().map(|(_, r)| *r),
+                Some(Role::Ask),
+                "{text}"
+            );
+        }
+        // A "no" before the negation does not turn it round.
+        assert_eq!(
+            roles("No we don't need the PDF export.")[0].1,
+            Role::Exclusion
+        );
+        assert_eq!(
+            roles("We really can't leave out the undo button.")[0].1,
+            Role::Ask
+        );
+        assert_eq!(roles("We dont leave out the undo button.")[0].1, Role::Ask);
+    }
+
+    #[test]
     fn a_reply_that_says_something_is_not_wanted_proposes_dropping_it() {
         let mut l = build(&[message("m1", "Export invoices as CSV.")]);
         apply_reply(&mut l, "task-1", "Also export the feed as PDF.");
@@ -2528,6 +2872,17 @@ mod tests {
             .collect()
     }
 
+    /// A line is about the string only where it holds a token of it as a word of its own:
+    /// "$54.250" is another amount, and "day." is not in "today.".
+    #[test]
+    fn a_token_run_into_a_longer_word_is_not_the_string() {
+        assert!(changed("The fee of $54.250 uses non-breaking spaces.", false).is_empty());
+        assert_eq!(
+            changed("The $54.25 uses non-breaking spaces.", false).len(),
+            1
+        );
+    }
+
     /// Each line is checked on its own: the string written right in one place does not hide
     /// it written wrong in another.
     #[test]
@@ -2673,7 +3028,7 @@ mod tests {
         ] {
             assert_eq!(bound_name(line), name, "{line}");
         }
-        let helpers = changing_helpers(&[
+        let helpers = changing_helpers(&statements(&[
             "fn norm(s: &str) -> String {",
             "    s.trim().to_owned()",
             "}",
@@ -2684,7 +3039,7 @@ mod tests {
             "let g = |s: &str| s.to_lowercase();",
             "const h = (s) => s;",
             "const value = compute();",
-        ]);
+        ]));
         assert_eq!(helpers, ["norm", "clean", "plain", "f", "g"]);
     }
 
@@ -2717,6 +3072,151 @@ mod tests {
             "expect(same(el.textContent)).toBe('€50.00 → $54.25');",
         ])
         .is_empty());
+    }
+
+    /// Test code is read a statement at a time however it is written: a statement wrapped
+    /// after "=" or "=>" or before a chained call is one, a comment or an escaped bracket
+    /// does not run one statement into the next, a Rust lifetime is not a quote, and a name
+    /// bound to a changed value changes what is bound to it in turn.
+    #[test]
+    fn test_code_is_read_a_statement_at_a_time() {
+        let found = |lines: &[&str]| loose_tests(&row(), &diff("test/row.test.js", lines)).len();
+        let exact = "expect(el.textContent).toBe('€50.00 → $54.25');";
+        let loose = "expect(el.textContent.trim()).toBe('€50.00 → $54.25');";
+        for wrapped in [
+            &[
+                "const clean = (s) =>",
+                "  s.trim();",
+                "expect(clean(el.textContent)).toBe('€50.00 → $54.25');",
+            ][..],
+            &[
+                "const shown = el.textContent",
+                "  .trim();",
+                "expect(shown).toBe('€50.00 → $54.25');",
+            ],
+            &[
+                "const shown = el.textContent.trim();",
+                "const seen = shown;",
+                "expect(seen).toBe('€50.00 → $54.25');",
+            ],
+            &[
+                "const ROWS = [",
+                "  '€50.00 → $54.25',",
+                "];",
+                "expect(el.textContent.trim()).toBe(ROWS[0]);",
+            ],
+            &[
+                "fn shown(s: &str) -> &'static str {",
+                "    s.trim()",
+                "}",
+                "assert_eq!(shown(row), \"€50.00 → $54.25\");",
+            ],
+            &[
+                "fn norm(s: &'static str) -> String {",
+                "    s.trim().to_owned()",
+                "}",
+                "assert_eq!(norm(row), \"€50.00 → $54.25\");",
+            ],
+        ] {
+            assert_eq!(found(wrapped), 1, "{wrapped:?}");
+        }
+        // Compared exactly in a statement of its own: cleared.
+        assert_eq!(
+            found(&["// the text as shown (no trimming", exact, loose]),
+            0
+        );
+        assert_eq!(
+            found(&[
+                "expect(el.textContent.replace(/\\(/g, '')).toBe('€50.00 → $54.25');",
+                exact
+            ]),
+            0
+        );
+    }
+
+    /// A pattern that lets anything but the string's characters in between its tokens is a
+    /// loose comparison, whatever the test is written in.
+    #[test]
+    fn a_pattern_that_matches_more_than_the_string_is_loose() {
+        let found = |line: &str| loose_tests(&row(), &diff("tests/row_test.py", &[line])).len();
+        for line in [
+            "assert re.fullmatch(r'€50\\.00\\s?→\\s?\\$54\\.25', text)",
+            "assert re.match(r'€50\\.00\\s?→\\s?\\$54\\.25', text)",
+            "assert re.search(r'€50\\.00\\s?→\\s?\\$54\\.25', text)",
+            "PAT = re.compile(r'€50\\.00\\s?→\\s?\\$54\\.25')",
+            "let re = Regex::new(r\"€50\\.00\\s?→\\s?\\$54\\.25\").unwrap();",
+            "expect(new RegExp('€50\\.00 ?→ ?\\$54\\.25').test(t)).toBe(true);",
+            "const PAT = /€50\\.00 ?→ ?\\$54\\.25/;",
+            "expect(/€50\\.00 ?→ ?\\$54\\.25/.test(t)).toBe(true);",
+            "assert.match(t, /€50\\.00 ?→ ?\\$54\\.25/);",
+            "expect(t).toMatch(/€50\\.00\\u00a0→\\u00a0\\$54\\.25/);",
+            "expect(t).toMatch(/€50\\.00\\u{a0}→\\u{a0}\\$54\\.25/);",
+            "expect(t).toMatch(/€50\\.00\\xa0→\\xa0\\$54\\.25/);",
+            "expect(t).toMatch(/€50\\.00\\s+→\\s+\\$54\\.25/);",
+            "expect(t).toMatch('€50\\.00 ?→ ?\\$54\\.25');",
+            "assertThat(t).matches(\"€50\\.00 ?→ ?\\$54\\.25\");",
+        ] {
+            assert_eq!(found(line), 1, "{line}");
+        }
+        // Its characters exactly, escapes undone: not loose.
+        assert_eq!(found("expect(t).toMatch(/€50\\.00 → \\$54\\.25/);"), 0);
+        assert_eq!(found("expect(score + 1).toBe('€50.00 → $54.25');"), 0);
+        // A code is as long as its kind: two hex digits after "\\x", four after "\\u".
+        let digits = vec![("1 50".to_owned(), "ASK-1".to_owned())];
+        for line in [
+            "expect(t).toMatch(/1\\xa050/);",
+            "expect(t).toMatch(/1\\u00a050/);",
+        ] {
+            assert_eq!(
+                loose_tests(&digits, &diff("t.test.js", &[line])).len(),
+                1,
+                "{line}"
+            );
+        }
+    }
+
+    /// A helper's definition is not a call of it: naming the string's name as a parameter
+    /// of a helper that trims something else compares nothing.
+    #[test]
+    fn a_helper_is_not_called_where_it_is_defined() {
+        for (path, def, body) in [
+            (
+                "test/row.test.js",
+                "function shows(EXPECTED, el) {",
+                "  return el.textContent.trim();",
+            ),
+            (
+                "tests/row.rs",
+                "fn shows(EXPECTED: &str, el: &El) -> String {",
+                "    el.text().trim().to_owned()",
+            ),
+        ] {
+            let lines = ["const EXPECTED = '€50.00 → $54.25';", def, body, "}"];
+            assert!(loose_tests(&row(), &diff(path, &lines)).is_empty(), "{def}");
+        }
+    }
+
+    /// The parameter a parameterised test gives the string is the string.
+    #[test]
+    fn a_row_of_a_parameterised_test_names_the_string() {
+        let found = |lines: &[&str]| loose_tests(&row(), &diff("tests/test_row.py", lines)).len();
+        assert_eq!(
+            found(&[
+                "@pytest.mark.parametrize(\"raw,expected\", [(\"50\", \"€50.00 → $54.25\")])",
+                "def test_total(raw, expected):",
+                "    assert show(raw).strip() == expected",
+            ]),
+            1
+        );
+        // The other column is not the string.
+        assert_eq!(
+            found(&[
+                "@pytest.mark.parametrize(\"raw,expected\", [(\"€50.00 → $54.25\", \"50\")])",
+                "def test_total(raw, expected):",
+                "    assert expected.strip() == show(\"50\")",
+            ]),
+            0
+        );
     }
 
     /// A test that compares an exact string only after normalising it, with no test that
