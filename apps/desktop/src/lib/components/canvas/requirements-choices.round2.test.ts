@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../../ipc/daemon-ops";
+import { en } from "../../i18n/catalog.en";
 import { requirements, normalizeRun } from "../../requirements/requirements.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import RequirementsCard from "./RequirementsCard.svelte";
@@ -92,12 +93,13 @@ it("routes the held text back into the questions and cancels the displayed run",
   expect(ops).toContainEqual(expect.objectContaining({ op: "requirements_cancel", run_id: "req" }));
 });
 
-it("keeps a held message available after a refused route and shows the reason", async () => {
+it("keeps a held message available after a refused route and says so in plain words", async () => {
   show(false);
   const route = await screen.findByTestId("requirements-route-new");
   vi.mocked(daemon.request).mockRejectedValueOnce(new Error("Route refused"));
   await fireEvent.click(route);
-  expect(screen.getByRole("alert")).toHaveTextContent("Route refused");
+  expect(await screen.findByRole("alert")).toHaveTextContent(en["requirements.error.failed"]);
+  expect(screen.getByRole("alert")).not.toHaveTextContent("Route refused");
   await waitFor(() => expect(route).toBeEnabled());
   expect(screen.getByTestId("requirements-route")).toHaveTextContent("A clarification");
 });
