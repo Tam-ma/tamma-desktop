@@ -16,6 +16,7 @@
 //! - M11: `git fetch`, `git pull`, and `git ls-remote` reuse `is_verified_configured_git_remote`
 //!   (non-configured / inside local / URL / `ext::` -> 85; outside local path -> 101).
 //! - LOW: `git push origin tamma/x/../../main` rejects `..` in refspecs -> 85.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

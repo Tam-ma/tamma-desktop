@@ -6,6 +6,7 @@
 //!
 //! "Meant to start work" is read from the turn's structure (a start that did not run, or
 //! Jev reading the person's message as a request for work), never from the reply's words.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

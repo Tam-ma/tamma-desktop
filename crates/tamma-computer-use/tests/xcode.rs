@@ -1,5 +1,6 @@
 //! D11-4 service behavior: typed build with diagnostics + build log binding, signing
 //! escalation that never runs, and governed MCP discovery.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

@@ -12,6 +12,7 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
+tamma-core.workspace = true
 base64.workspace = true
 hex.workspace = true
 serde.workspace = true

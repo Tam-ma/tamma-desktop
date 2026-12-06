@@ -1,4 +1,5 @@
 //! Check the boundary between server JSON, the typed protocol and daemon-facing errors.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::json;
 use tamma_brain_client::{protocol::*, requirements::start_request, BrainClientError};

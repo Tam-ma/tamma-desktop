@@ -14,6 +14,7 @@
 //! - M3: conservative fact-inference audit (`git branch -d --force` / `-df` stays 55; runtime-fact-gated
 //!   rules stay at 85 without runtime facts and hit their rule levels when trusted facts are supplied).
 //! - LOW: per-root walk memoization keeps 250x repeated `rg` / `rg -L` fast.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

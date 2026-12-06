@@ -1,5 +1,6 @@
 //! With every account for a step out of usage, a workflow run waits — durably, saying for whom
 //! and until when — instead of failing, and resumes by itself once the account resets.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

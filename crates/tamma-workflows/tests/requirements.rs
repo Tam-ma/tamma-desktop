@@ -1,6 +1,7 @@
 //! The requirements stage in front of work: questions in the thread, answers, the document,
 //! the round cap, chat routing, cancel, restart at every waiting step, and what never leaves
 //! this computer. Runs against the local engine and a mock of the server workflow.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

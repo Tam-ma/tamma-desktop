@@ -1,4 +1,5 @@
 //! Restarting at a diff review needs the saved subject and the checkout it describes.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{git, Harness};

@@ -3,6 +3,7 @@
 //! exclude it is skipped, and an account the person took out of a role is never added back.
 //! An upgrade backfills signed-in accounts that are in no role yet, once. Nothing else in a
 //! saved ranking changes.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

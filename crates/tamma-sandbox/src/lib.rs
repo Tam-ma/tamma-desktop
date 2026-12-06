@@ -16,7 +16,7 @@
 //! Fails closed: no backend, a failed self-test, a policy a backend cannot express, or a
 //! spawn without a good report all mean "not confined". Errors and events carry closed codes
 //! only, never paths.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 pub mod backend;

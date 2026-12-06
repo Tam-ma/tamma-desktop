@@ -4,7 +4,7 @@
 //!
 //! Inputs are derived from labels (`SHA-256("tamma-saqr-test-vector/<label>")`), never written
 //! as literal key bytes. Regenerate with `SAQR_UPDATE_VECTORS=1 cargo test -p tamma-saqr --test vectors`.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

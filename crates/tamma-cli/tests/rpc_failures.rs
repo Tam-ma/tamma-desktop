@@ -1,4 +1,5 @@
 //! Exercise the operator's error handling when the daemon refuses a request mid-command.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 #[path = "common/scripted.rs"]

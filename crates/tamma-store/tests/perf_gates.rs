@@ -2,6 +2,7 @@
 //! bounded query latency, and WAL checkpoint self-healing. Thresholds are deliberately
 //! generous so unoptimized CI builds on shared runners stay deterministic; the measured
 //! values are printed for release evidence.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

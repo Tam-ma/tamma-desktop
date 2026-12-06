@@ -1,6 +1,7 @@
 //! End-to-end integration tests for Tamma's completion decision (`WORKFLOW.COMPLETION.CHECKED`),
 //! shared `DecisionModule` (`DecisionKind::Completion`) governance, per-project Tamma ownership,
 //! abstract-only Jev inputs, and standalone Tamma AI runs.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
