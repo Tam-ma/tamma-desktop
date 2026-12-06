@@ -3371,6 +3371,36 @@ fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
     }
 }
 
+/// v0.1.44 benchmark: the coding card said "Lint passes: Not configured" because its summary
+/// never said whether the run had a lint command. It names the command the run checks with,
+/// next to what Tamma measured, and `null` when there is none.
+#[test]
+fn the_coding_summary_names_the_lint_command_the_run_checked_with() {
+    for (lint, passed) in [
+        (
+            Some(vec!["npm".to_owned(), "run".into(), "lint".into()]),
+            json!(true),
+        ),
+        (None, Value::Null),
+    ] {
+        let f = fx();
+        let wf = f.open();
+        script_coding_design_red(&f.agent);
+        script_coding_rest(&f.agent, 1);
+        f.runner.push(0, PASS4);
+        f.runner.push(101, RED2);
+        let mut spec = coding_spec(&f);
+        spec.lint_command = lint.clone();
+        let id = wf.devrun_start(&spec).unwrap();
+        wf.devrun_drive(&id).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["summary"]["lint_command"], json!(lint), "{r}");
+        assert_eq!(r["summary"]["lint_passed"], passed, "{r}");
+        assert_eq!(r["summary"]["lint_ran"], lint.is_some(), "{r}");
+    }
+}
+
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
 /// and neither does the hand-off.
 #[test]
