@@ -6238,7 +6238,7 @@
       "site": "let changed = tx.execute("
     },
     {
-      "count": 2,
+      "count": 3,
       "events": [
         "WORKFLOW.RUN.RESUMED"
       ],
@@ -6293,6 +6293,16 @@
       "function": "settle_diff_review",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.STAGE.STARTED"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "stage_started",
+      "kind": "durable_state",
+      "site": "let inserted = conn.execute("
     },
     {
       "count": 1,
@@ -6735,6 +6745,19 @@
       "events": [],
       "file": "crates/tamma-workflows/src/issue_sources.rs",
       "function": "alert_triage_mark",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "LIFECYCLE.PROVIDER.FAILED",
+        "SUBTHREAD.STATUS.CHANGED",
+        "WORKFLOW.LIFECYCLE.STEP_RERUN",
+        "WORKFLOW.STAGE.FAILED"
+      ],
+      "file": "crates/tamma-workflows/src/lifecycle.rs",
+      "function": "call_agent",
       "kind": "durable_state",
       "site": "tx.execute("
     },
