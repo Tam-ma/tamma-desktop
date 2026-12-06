@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::decision::{
-    AbstractContext, ActionCategory, ActionEntry, ActionRef, ChoiceSet, DecisionReason,
-    LocalContext, ReasonCode, ALWAYS_HUMAN,
+    AbstractContext, ActionCategory, ActionEntry, ActionRef, ChoiceSet, DecisionKind,
+    DecisionReason, LocalContext, ReasonCode, ALWAYS_HUMAN,
 };
 use crate::matrix::PartDecision;
 
@@ -156,19 +156,6 @@ fn unknown_tools_and_actions_are_never_remembered() {
 }
 
 #[test]
-fn a_placeholder_command_is_never_remembered() {
-    for placeholder in ["<grammar_rejected>", "<script>", "<other>", "<unread>"] {
-        let mut p = shell();
-        p.action.parts[0].command = placeholder.into();
-        assert_eq!(
-            refused_because(&p),
-            NotRememberable::Opaque,
-            "{placeholder}"
-        );
-    }
-}
-
-#[test]
 fn a_raised_part_is_never_remembered() {
     for by in [
         "outside",
@@ -211,7 +198,10 @@ fn a_wildcard_or_dot_argument_is_never_remembered() {
         req
     };
     ok(&with(&["a", "sub/b.js", "-"]));
-    for word in ["*", "b*", "a?", "[ab]", ".", "..", "./", "../..", "sub/*.js"] {
+    for word in [
+        "*", "b*", "a?", "[ab]", ".", "..", "./", "../..", "sub/*.js", "{a,b}", "a{1..9}", "~",
+        "~/x", "$DIR", "${DIR}/a",
+    ] {
         assert_eq!(
             refused_because(&with(&[word])),
             NotRememberable::WideArgument,
@@ -223,9 +213,8 @@ fn a_wildcard_or_dot_argument_is_never_remembered() {
 /// `npm test` in `sub` reads `sub/package.json`: each working folder is its own key.
 #[test]
 fn the_working_folder_is_in_the_key() {
-    let at = |folder| {
-        rememberable_key(&shell(), CwdClass::Run, folder, rules_reason(&shell())).unwrap()
-    };
+    let at =
+        |folder| rememberable_key(&shell(), CwdClass::Run, folder, rules_reason(&shell())).unwrap();
     assert_ne!(at("").key, at("sub").key);
     assert_ne!(at("sub").key, at("sub/deeper").key);
     assert!(at("sub").shape.ends_with("(in sub)"), "{}", at("sub").shape);
@@ -414,13 +403,6 @@ fn memory_answers_only_an_ask_above_the_dial() {
         escalation_is_rememberable(ReasonCode::OutOfScope, &read_only),
         Ok(())
     );
-}
-
-#[test]
-fn only_tool_approvals_are_remembered() {
-    let mut req = shell();
-    req.kind = DecisionKind::PlanAcceptance;
-    assert_eq!(refused_because(&req), NotRememberable::NotToolApproval);
 }
 
 /// In-memory source: rows of (key, source, decision).

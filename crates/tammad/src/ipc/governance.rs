@@ -2016,14 +2016,18 @@ mod tests {
             user_session,
         };
         let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
-        let answer = |decision: &str| {
-            json!({"turn_id": "t", "request_id": "r", "decision": decision})
-        };
+        let answer =
+            |decision: &str| json!({"turn_id": "t", "request_id": "r", "decision": decision});
         let method = "provider.turn.approval.respond";
         for decision in ["allow_once", "deny"] {
-            enforce_if_required(&state, &peer(UserSessionKind::None), method, Some(&answer(decision)))
-                .await
-                .unwrap_or_else(|e| panic!("{decision}: {e:?}"));
+            enforce_if_required(
+                &state,
+                &peer(UserSessionKind::None),
+                method,
+                Some(&answer(decision)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{decision}: {e:?}"));
         }
         for decision in ["allow_always", "deny_always"] {
             let err = enforce_if_required(
@@ -2034,7 +2038,11 @@ mod tests {
             )
             .await
             .expect_err("only Tamma Desktop remembers");
-            assert_eq!(code(err).as_deref(), Some(CODE_USER_SESSION_REQUIRED), "{decision}");
+            assert_eq!(
+                code(err).as_deref(),
+                Some(CODE_USER_SESSION_REQUIRED),
+                "{decision}"
+            );
             enforce_if_required(
                 &state,
                 &peer(UserSessionKind::DesktopCapability),

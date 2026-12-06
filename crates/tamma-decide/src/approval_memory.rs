@@ -42,7 +42,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::decision::{DecisionKind, DecisionRequest, ReasonCode};
+use crate::decision::{DecisionRequest, ReasonCode};
 
 /// Bumped whenever what goes into a key changes, so old entries stop matching.
 pub const KEY_VERSION: u8 = 2;
@@ -73,14 +73,10 @@ impl CwdClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotRememberable {
-    /// Only tool approvals are remembered.
-    NotToolApproval,
     /// An action that always asks (level 101).
     AlwaysAsk,
     /// An action Tamma does not know (`unknown`, `tool:unknown`, `mcp.unclassified`, no level).
     UnknownAction,
-    /// A shell structure Tamma cannot reduce to known parts (`shell.opaque`, a placeholder part).
-    Opaque,
     /// A program or subcommand the command map does not know (`ACTION.MISSING`).
     ActionMissing,
     /// A part was raised above its program's usual action (`raised_by`).
@@ -113,10 +109,8 @@ pub enum NotRememberable {
 impl NotRememberable {
     pub const fn code(self) -> &'static str {
         match self {
-            Self::NotToolApproval => "not_tool_approval",
             Self::AlwaysAsk => "always_ask",
             Self::UnknownAction => "unknown_action",
-            Self::Opaque => "opaque",
             Self::ActionMissing => "action_missing",
             Self::RaisedBy => "raised_by",
             Self::ChangesDirectory => "changes_directory",
@@ -166,9 +160,12 @@ pub fn escalation_is_rememberable(
 /// The reason prefix of a part no command-map entry reads (`map.unlisted_option`, …).
 const UNMAPPED_REASON: &str = "map.";
 
-/// A word that names many files: a wildcard, or the current or parent folder.
+/// A word that may name many files, or a place the shape doesn't show: a wildcard or brace
+/// group (`*`, `a{1..9}`), the current or parent folder, or a word the shell expands (`~/x`,
+/// `$DIR`).
 pub fn names_many(word: &str) -> bool {
-    word.contains(['*', '?', '['])
+    word.contains(['*', '?', '[', '{', '}', '$'])
+        || word.starts_with('~')
         || word
             .split(['/', '\\'])
             .filter(|s| !s.is_empty())
@@ -217,9 +214,6 @@ pub fn shape_key(
     cwd: CwdClass,
     folder: &str,
 ) -> Result<ShapeKey, NotRememberable> {
-    if req.kind != DecisionKind::ToolApproval {
-        return Err(NotRememberable::NotToolApproval);
-    }
     if cwd == CwdClass::Outside
         || req
             .action
@@ -254,9 +248,6 @@ pub fn shape_key(
     for p in &req.action.parts {
         if p.raised_by.is_some() {
             return Err(NotRememberable::RaisedBy);
-        }
-        if p.command.starts_with('<') {
-            return Err(NotRememberable::Opaque);
         }
         if p.prefixed {
             return Err(NotRememberable::Prefixed);

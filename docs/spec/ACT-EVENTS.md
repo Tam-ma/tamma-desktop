@@ -547,20 +547,22 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 
 - a guard that needs the person;
 - level 101;
-- an unknown, opaque or `ACTION.MISSING` action;
+- an unknown or `ACTION.MISSING` action, or an opaque part (each opaque part is at level 101);
 - a request outside the project;
 - a request that reaches a host;
 - an option the shape can't read;
 - a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
-- a part no command-map entry reads (a `map.*` reason).
+- a part no command-map entry reads (a `map.*` reason);
+- an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.` or `..`, `~` or a `$` variable, or a folder on disk (`rm -r src`).
 
-The key holds the action's level and each part's level, so an action whose level rises no longer matches an entry made before.
+The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
 
 Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
 
 The shape and the request id stay in the table. They never go into the events. A tool call that
 a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code
-`remembered_decision` and `remembered: {entryId, decision, source}`. The answer that created an
+`remembered_decision`, `remembered: {entryId, decision, source}`, and `askReason`: why the gate
+would have asked had memory not answered (`dial`, `read_only_step`, …). The answer that created an
 entry carries `rememberedAs: "<entry id>"`. Clients can't submit `APPROVAL.MEMORY.*` events.
 `tamma watch-commands` lists the commands that can never be remembered (unknown, opaque or
 unmapped parts), by shape and count.

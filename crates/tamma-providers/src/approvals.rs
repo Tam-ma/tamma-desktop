@@ -1375,10 +1375,7 @@ impl ReadPolicy {
                 .collect();
             (!parts.is_empty()).then(|| parts.join("/"))
         };
-        if let Some(scratch) = self
-            .validated_scratch(&root)
-            .filter(|s| cwd.starts_with(s))
-        {
+        if let Some(scratch) = self.validated_scratch(&root).filter(|s| cwd.starts_with(s)) {
             (CwdClass::Scratch, relative(&scratch), Some(cwd))
         } else if cwd.starts_with(&root) {
             (CwdClass::Run, relative(&root), Some(cwd))
@@ -5862,9 +5859,11 @@ mod tests {
     }
 
     /// Every command the environment floor raises for a labelled qa, dev or staging target is
-    /// never remembered. Today the raise always rides on a part memory already refuses (ssh is
-    /// opaque, kubectl and the database clients are ACTION.MISSING); if the command map ever
-    /// learns one of them, this fails and the floor needs its own guard again.
+    /// never remembered. Today the raise always rides on a refusal memory already has: a part
+    /// the map reads as opaque or at 101 (ssh, `kubectl exec`) is an always-ask, and a client
+    /// the map doesn't know (kubectl, the database clients) is `ACTION.MISSING`. If the command
+    /// map ever learns one of them, this fails and the floor needs its own guard again.
+    /// (`sqlite3` opens a local file: the floor has no target for it, so it is not here.)
     #[test]
     fn a_command_the_environment_floor_raises_is_never_remembered() {
         let state = tamma_decide::env_floor::state_root()
@@ -5899,7 +5898,6 @@ mod tests {
             "redis-cli -h review581-qa set a b",
             "mongosh --host review581-qa --eval 'db.t.drop()'",
             "mariadb -h review581-qa -e 'drop table t'",
-            "sqlite3 review581-qa 'drop table t'",
         ] {
             let r = ApprovalRequest {
                 request_id: "id".into(),
@@ -5920,6 +5918,42 @@ mod tests {
             );
             let key = policy.memory_key_of(Some(dir.path()), &r);
             assert!(key.is_err(), "`{c}` is rememberable: {key:?}");
+        }
+    }
+
+    /// A line the map reads only in part (`eval`, `sh -c` of a variable, a process
+    /// substitution, a backtick the grammar rejects, a variable as the program) is never
+    /// remembered: each such part is at 101, so the rules make it an always-ask.
+    #[test]
+    fn a_line_the_map_reads_only_in_part_is_never_remembered() {
+        use tamma_decide::approval_memory::NotRememberable;
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for c in [
+            "eval \"$x\"",
+            "sh -c \"$X\"",
+            "$CMD a",
+            "cat <(ls) > /tmp/x",
+            "diff <(ls) <(ls a)",
+            "ls `pwd`",
+        ] {
+            let r = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({ "command": c }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            assert_eq!(
+                policy.memory_key_of(Some(dir.path()), &r).err(),
+                Some(NotRememberable::AlwaysAsk),
+                "`{c}`"
+            );
         }
     }
 

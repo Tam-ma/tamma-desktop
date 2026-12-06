@@ -869,7 +869,10 @@ fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
         false,
     );
     // The first ask is a card; the person says "always allow".
-    assert_eq!(ask(&t, &bash("first", "touch a")), ApprovalDecision::AllowOnce);
+    assert_eq!(
+        ask(&t, &bash("first", "touch a")),
+        ApprovalDecision::AllowOnce
+    );
     assert_eq!(t.cards.lock().unwrap().len(), 1, "the first one asks");
     let asked: Vec<Value> = t
         .stored
@@ -884,7 +887,10 @@ fn review581r2_a_remembered_answer_records_why_it_would_have_asked() {
         "control: the card records why it asked: {asked:#?}"
     );
     // The second is answered from memory, with no card.
-    assert_eq!(ask(&t, &bash("second", "touch b")), ApprovalDecision::AllowOnce);
+    assert_eq!(
+        ask(&t, &bash("second", "touch b")),
+        ApprovalDecision::AllowOnce
+    );
     assert_eq!(t.cards.lock().unwrap().len(), 1, "the second is remembered");
     let remembered: Vec<Value> = audits(&t)
         .into_iter()
