@@ -224,9 +224,11 @@ impl GithubHost for DaemonGithubHost {
                 }
                 _ => "Your GitHub sign-in couldn't read this repository.".to_owned(),
             })?;
-        v["repo_id"]
+        // The connector runs in this process and answers `{"repo_id": <u64>}` on success; it
+        // checks GitHub's own answer itself (`github_repo_id`).
+        Ok(v["repo_id"]
             .as_u64()
-            .ok_or_else(|| "Your GitHub sign-in couldn't read this repository.".to_owned())
+            .expect("tracker.github.repo_id always answers a u64 repo_id"))
     }
 
     fn deliver(&self, batch: &[(String, GitHubEvent)]) {

@@ -55,13 +55,23 @@ fn base_or_head(repo: &Path, base: &str) -> String {
     }
 }
 
-fn host_thread(v: &Value) -> Option<HostThread> {
-    Some(HostThread {
-        thread_id: v["thread_id"].as_str()?.to_owned(),
-        project_id: v["project_id"].as_str()?.to_owned(),
-        title: v["title"].as_str().unwrap_or_default().to_owned(),
-        work_state: v["work_state"].as_str().unwrap_or_default().to_owned(),
-    })
+/// A thread from the threads service's view of a `ThreadRow` (`tamma_threads::ThreadRow::view`).
+/// Both `thread.create` and `thread_view` answer with that view, built in this process from a
+/// row whose `thread_id`, `project_id`, `title` and `work_state` are `String`s, so every field
+/// is always there.
+fn host_thread(v: &Value) -> HostThread {
+    let field = |key: &str| {
+        v[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("a thread view always carries `{key}` as a string"))
+            .to_owned()
+    };
+    HostThread {
+        thread_id: field("thread_id"),
+        project_id: field("project_id"),
+        title: field("title"),
+        work_state: field("work_state"),
+    }
 }
 
 impl ProjectHost for ThreadsHost {
@@ -133,7 +143,7 @@ impl ProjectHost for ThreadsHost {
             .threads
             .call("thread.create", PRINCIPAL, raw)
             .map_err(err)?;
-        host_thread(&v).ok_or_else(|| WorkflowError::internal("thread.create answered no thread"))
+        Ok(host_thread(&v))
     }
 
     fn thread(&self, thread_id: &str) -> tamma_workflows::Result<Option<HostThread>> {
@@ -142,7 +152,7 @@ impl ProjectHost for ThreadsHost {
             .thread_view(thread_id)
             .map_err(err)?
             .as_ref()
-            .and_then(host_thread))
+            .map(host_thread))
     }
 
     fn project_thread(&self, project_id: &str) -> tamma_workflows::Result<Option<String>> {
