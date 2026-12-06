@@ -81,6 +81,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             cwd: None,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             sub_thread_id: format!("{WF}:plan"),
             op_id: "plan-op".into(),
             workflow_id: WF.into(),

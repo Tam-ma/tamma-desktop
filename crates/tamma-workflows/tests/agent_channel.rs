@@ -165,7 +165,7 @@ fn open_question_reply_is_written_by_the_project_chat_model_after_the_choice() {
     let run = start(&wf, "proj-a", "ISSUE-2");
     dial(&wf, 80);
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Use three retries; that matches the existing client.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -533,7 +533,7 @@ fn delegated_thread_asks_orchestrator_with_chat_context_and_continues() {
 
     // Seed project chat between person and Orchestrator in proj-a (and an unrelated secret in proj-b).
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Got it, we will use SQLite with WAL mode.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -545,7 +545,7 @@ fn delegated_thread_asks_orchestrator_with_chat_context_and_continues() {
     )
     .unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Noted for proj-b.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -605,7 +605,7 @@ fn delegated_thread_asks_orchestrator_with_chat_context_and_continues() {
     // 2. Open questions (no options) invoke the chat model with fenced/neutralized caller fields
     //    and proj-a chat context (never proj-b chat, raw secrets, or raw closing tags).
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Use SQLite with WAL mode as the person asked in project chat.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -869,7 +869,7 @@ fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_de
     };
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Answer for sibling A.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
@@ -896,7 +896,7 @@ fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_de
 
     // Sibling B filing the SAME request_id gets its own independent answer & distinct writer turn key!
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Answer for sibling B.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),
