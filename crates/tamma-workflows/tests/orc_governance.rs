@@ -803,7 +803,8 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
 /// The start tool tells the Orchestrator where the checks go, and a start refused for the
 /// shape of `context` says which field and how to fix it. (A benchmark Orchestrator sent its
 /// proposed checks as an object inside `context.work_state`, since the tool named only the
-/// context fields, and got back only "invalid type: map, expected a string".)
+/// context fields, and got back only "invalid type: map, expected a string".) Checks there are
+/// now moved to the top level; one that differs from the top-level check is still refused.
 #[test]
 fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix() {
     let h = Harness::new();
@@ -813,6 +814,7 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
             args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9",
+                "test_command": ["npm", "test"],
                 "context": {"summary": "Move a booking.",
                     "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}),
         }],
@@ -838,7 +840,10 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
             && start.contains("never inside context"),
         "{start}"
     );
-    assert!(start.contains("work_state as plain text"), "{start}");
+    assert!(
+        start.contains("work_state each as one plain-text string (never an object)"),
+        "{start}"
+    );
     assert!(!prompt.contains("as argument arrays"), "{prompt}");
     let result = &r["tool_results"][0];
     assert_eq!(result["status"], "failed", "{r}");
@@ -851,6 +856,48 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
     assert_eq!(result["code"], "ORC.START.BAD_ARGUMENTS", "{r}");
     let failed = h.events_of("ORC.TOOL.FAILED");
     assert_eq!(failed.last().unwrap()["code"], "ORC.START.BAD_ARGUMENTS");
+}
+
+/// The v0.1.44 gridcalc-sort benchmark's first start, exactly as the Orchestrator sent it
+/// (wf-01a24a21): its proposed checks in `context.work_state` as an object. It used to fail
+/// with "invalid params: invalid type: map, expected a string" and cost a turn to resend; it
+/// now starts on the first call, with the checks at the top level.
+#[test]
+fn the_benchmark_start_with_checks_inside_work_state_succeeds_first_time() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11", "context": {
+                "summary": "GRID-112: Add Sort A-Z / Z-A for the selected range.",
+                "work_state": {
+                    "proposed_test_command": ["npm", "run", "test"],
+                    "proposed_lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    // Not refused: an unconfirmed lint check waits for the person's OK, as at the top level.
+    assert_eq!(result["status"], "approval_required", "{r}");
+    assert!(h.events_of("ORC.TOOL.FAILED").is_empty(), "{r}");
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": result["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["lint_command"], json!(["npm", "run", "lint"]), "{details}");
+    assert!(
+        !details.to_string().contains("proposed_"),
+        "nothing is left inside work_state: {details}"
+    );
 }
 
 /// A refused `context` names the field that is wrong, never its value, and blames the checks

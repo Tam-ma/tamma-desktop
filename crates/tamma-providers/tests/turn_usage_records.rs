@@ -544,3 +544,68 @@ fn per_role_totals_sum_to_the_run_total() {
     );
     assert!(s.total.equivalent_cost_micros > 0);
 }
+
+/// A step's turn is recorded under the role that does the step, with its stage, step, sub-thread
+/// and live turn, and the ranking that chose its account; a plain turn adds none of those.
+/// (In the v0.1.44 benchmark every requirements and coding-design turn was recorded as
+/// `planner` / `architect`.)
+#[test]
+fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
+    let fx = Fixture::new();
+    let mut step: TurnSpec = spec(json!({
+        "workflow_id": "wf-steps", "role": "planner", "task": "requirements: assess",
+        "input": "go", "project_id": "p1", "run_id": "wf-steps"
+    }));
+    step.stage_id = Some("requirements".into());
+    step.place.step_id = Some("assess-1".into());
+    step.place.step_role = Some("product_owner".into());
+    step.place.sub_thread_id = Some("wf-steps:requirements".into());
+    step.place.live_turn_id = Some("live-1".into());
+    assert_eq!(fx.hub.run_turn(step).unwrap()["status"], "completed");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.role, "product_owner");
+    let t = &rec.trace;
+    assert_eq!(t.routing_role.as_deref(), Some("planner"));
+    assert_eq!(t.work_role.as_deref(), Some("architect"));
+    assert_eq!(t.stage_id.as_deref(), Some("requirements"));
+    assert_eq!(t.step_id.as_deref(), Some("assess-1"));
+    assert_eq!(t.sub_thread_id.as_deref(), Some("wf-steps:requirements"));
+    assert_eq!(t.live_turn_id.as_deref(), Some("live-1"));
+    assert!(!t.resumed && t.rank_position.is_none() && t.fallback_reason.is_none());
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["role"], "product_owner");
+    assert_eq!(resolved["routingRole"], "planner");
+    assert_eq!(resolved["workRole"], "architect");
+
+    // A plain turn: the record's JSON gains only its work role.
+    fx.run("orc", Some("run-1"));
+    let plain = serde_json::to_value(fx.records().pop().unwrap()).unwrap();
+    assert_eq!(plain["work_role"], "chat");
+    for key in [
+        "live_turn_id",
+        "sub_thread_id",
+        "stage_id",
+        "step_id",
+        "routing_role",
+        "requested_model",
+        "resumed",
+        "rank_position",
+        "fallback_reason",
+        "person_wait_ms",
+    ] {
+        assert!(plain.get(key).is_none(), "{key} left out: {plain}");
+    }
+    // An earlier record, stored before these fields existed, still reads.
+    let mut old = plain.clone();
+    old.as_object_mut().unwrap().remove("work_role");
+    let read: TurnUsageRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(read.trace, Default::default());
+}

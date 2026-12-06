@@ -2399,11 +2399,31 @@ mod tests {
             request_id: "req-tighten".into(),
             tool_name: "Read".into(),
             input: json!({"file_path": root.path().join("a.txt")}),
-            tool_use_id: None,
+            tool_use_id: Some("toolu-tighten".into()),
             suggestions: None,
         };
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(req.clone()));
+
+        // The card put to the person is recorded with its request id, so the wait can be
+        // measured from the store alone.
+        {
+            let requests: Vec<_> = stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == ev::APPROVAL_REQUESTED)
+                .map(|e| e.payload.clone())
+                .collect();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let r = &requests[0];
+            assert_eq!(r["requestId"], "req-tighten");
+            assert_eq!(r["turnId"], turn.turn_id.as_str());
+            assert_eq!(r["toolCallId"], "toolu-tighten");
+            assert_eq!(r["timeoutMs"], 2000);
+            assert!(r["actionId"].as_str().is_some_and(|a| !a.is_empty()), "{r}");
+            assert!(r.get("input").is_none(), "no tool input: {r}");
+        }
 
         {
             let audits: Vec<_> = stored
@@ -2448,6 +2468,8 @@ mod tests {
             assert_eq!(human["escalate"], false);
             assert_eq!(human["choice"], "allow_once");
             assert_eq!(human["reasonCode"], "human_resolved");
+            assert_eq!(human["requestId"], "req-tighten", "the same id as its request");
+            assert_eq!(human["turnId"], turn.turn_id.as_str());
             assert!(!serde_json::to_string(human)
                 .unwrap()
                 .contains(OPERATOR_SECRET));
@@ -2517,6 +2539,10 @@ mod tests {
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+        assert!(
+            summary_events[0].payload.get("requestId").is_none(),
+            "a summary of many calls answers no one request"
+        );
 
         // 2b. Read-only auto-allowed calls when fast decisions acting is ON are also aggregated
         //     into ONE per-turn summary audit event with decider=fast_decisions.

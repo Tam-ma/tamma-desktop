@@ -35,9 +35,13 @@ fn start(args: Value) -> ToolCall {
     }
 }
 
-/// The Orchestrator's start in the benchmark, with its checks inside `context.work_state`.
+/// A start Tamma refuses. The benchmark's own first start (its checks inside
+/// `context.work_state`) is now taken (see `orc_governance`), so this one also gives a top-level
+/// test command that the one inside `work_state` contradicts.
 fn refused_start() -> ToolCall {
-    start(json!({"definition_id": "adl.issue-to-pr", "context": {
+    start(json!({"definition_id": "adl.issue-to-pr",
+        "test_command": ["npm", "test"],
+        "context": {
         "summary": "Move a booking.",
         "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}))
 }

@@ -9392,6 +9392,51 @@ mod turn_directory_tests {
 }
 
 #[cfg(test)]
+mod fallback_reason_tests {
+    use super::*;
+
+    fn decision(position: usize, exclusions: Vec<Exclusion>) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: None,
+            recovery_trial: false,
+        }
+    }
+
+    #[test]
+    fn names_why_the_nearest_account_ahead_was_passed_over() {
+        let decisions = vec![
+            decision(0, vec![Exclusion::AuthRequired]),
+            decision(
+                1,
+                vec![Exclusion::QuotaExhausted {
+                    window: Some("weekly".into()),
+                    resets_at_ms: None,
+                }],
+            ),
+            decision(2, vec![]),
+            decision(3, vec![Exclusion::CircuitOpen { until_ms: 1 }]),
+        ];
+        assert_eq!(fallback_reason(&decisions, 0), None, "the first account");
+        assert_eq!(
+            fallback_reason(&decisions, 2).as_deref(),
+            Some("quota_exhausted")
+        );
+        assert_eq!(
+            fallback_reason(&decisions, 1).as_deref(),
+            Some("auth_required")
+        );
+        // Every account ahead could run: started further down on purpose, no reason.
+        assert_eq!(fallback_reason(&decisions[2..], 3), None);
+    }
+}
+
+#[cfg(test)]
 mod account_reuse_tests {
     mod login_result_tests;
     use super::*;
