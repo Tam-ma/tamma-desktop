@@ -312,8 +312,8 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     assert_eq!(run["summary"]["tests_written"], 2);
     assert_eq!(run["summary"]["tests_failed"], 2);
     assert_eq!(run["summary"]["tests_passed"], true);
-    // The red tests' hash is the files' own: path then content, sorted by path.
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    // The red tests' hash is the files' own: path, then `1` and the content, sorted by path.
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(run["summary"]["red_tests_sha256"], sha256_hex(&buf));
@@ -3424,6 +3424,260 @@ fn green_sent_back_by_verify_names_verify_on_its_step_event() {
     assert_eq!(back[0]["attempt"], 1);
 }
 
+/// Design, verify and self-review take what Tamma measures itself instead of running it again:
+/// design is told Tamma runs the baseline, verify that Tamma runs the tests and lint after it
+/// (with the latest measured run), and self-review gets verify's measured test and lint runs.
+#[test]
+fn design_verify_and_self_review_use_tammas_measured_results() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let prompt = |stage: &str| {
+        f.agent
+            .calls()
+            .iter()
+            .find(|c| c.stage == stage)
+            .map(|c| c.prompt.clone())
+            .unwrap_or_else(|| panic!("no {stage} call"))
+    };
+    let design = prompt(coding::DESIGN);
+    assert!(
+        design.contains("Run no tests here: the red step runs them."),
+        "{design}"
+    );
+    assert!(
+        design.contains("Before red, Tamma runs the test command `cargo test` itself"),
+        "{design}"
+    );
+    let verify = prompt(coding::VERIFY);
+    assert!(
+        verify.contains(
+            "Tamma runs the test command `cargo test` and the lint command `cargo clippy` itself"
+        ),
+        "{verify}"
+    );
+    assert!(verify.contains("### Tamma's own test run"), "{verify}");
+    let review = prompt(coding::SELF_REVIEW);
+    assert!(review.contains("Do not run them again"), "{review}");
+    assert!(review.contains("### Tamma's own test run"), "{review}");
+    assert!(review.contains("### Tamma's own lint run"), "{review}");
+    for stage in [coding::RED, coding::GREEN, coding::REFACTOR] {
+        assert!(
+            !prompt(stage).contains("### What Tamma measures"),
+            "{stage}"
+        );
+    }
+}
+
+/// Verify #1's lint run fails and green fixes the code: verify #2 is not shown verify #1's
+/// lint failure, which no longer describes the code. Tamma runs lint again after it.
+#[test]
+fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 3);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(101, RED2); // green #2: the tests fail
+    f.runner.push(0, PASS6); // green #3
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let calls = f.agent.calls();
+    let greens = calls.iter().filter(|c| c.stage == coding::GREEN).count();
+    assert_eq!(
+        greens, 3,
+        "the lint failure sends the run back to green, and green retries"
+    );
+    let verifies: Vec<_> = calls
+        .iter()
+        .filter(|c| c.stage == coding::VERIFY)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(verifies.len(), 2);
+    for prompt in &verifies {
+        assert!(!prompt.contains("stale_lint_marker"), "{prompt}");
+        assert!(!prompt.contains("### Tamma's own lint run"), "{prompt}");
+    }
+    // Green #2 is sent back by that lint failure and is shown it, and so is its retry after
+    // failing tests, until verify #2 runs lint again.
+    let greens: Vec<&String> = calls
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| &c.prompt)
+        .collect();
+    assert!(!greens[0].contains("stale_lint_marker"), "{}", greens[0]);
+    for prompt in &greens[1..] {
+        assert!(prompt.contains("stale_lint_marker"), "{prompt}");
+    }
+    // Self-review comes after verify #2's own lint run, which passed.
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap();
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Verify #1's lint run fails; verify #2's lint command cannot start. Self-review is not
+/// shown verify #1's failure as if it were the last lint result.
+#[test]
+fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 2);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "done", "evidence": "Tamma runs it"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // green #2
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert_eq!(
+        calls.iter().filter(|c| c.stage == coding::VERIFY).count(),
+        2,
+        "{}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
+/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
+/// #1's failure as the lint run after verify.
+#[test]
+fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "blocker": "the dev server port is taken",
+            "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
+    assert_eq!(
+        stages[first_verify + 1],
+        coding::VERIFY,
+        "verify runs again straight away: {stages:?} {}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {stages:?} {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// With no pinned test command Tamma measures nothing, so no step is told it does.
+#[test]
+fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(&f, Kind::Coding, None))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    assert!(
+        calls.iter().any(|c| c.stage == coding::DESIGN),
+        "design never ran"
+    );
+    for call in calls {
+        assert!(
+            !call.prompt.contains("### What Tamma measures"),
+            "{}",
+            call.stage
+        );
+    }
+}
+
 /// v0.1.44 gridcalc-sort: the agent hashed the red files itself with printf/cat loops, which
 /// cost 4 approvals. Tamma hashes them: a reply without a hash is accepted, a hash the agent
 /// reports anyway is ignored, and the run records Tamma's own.
@@ -3458,7 +3712,7 @@ fn tamma_hashes_the_red_tests_and_ignores_a_hash_the_agent_reports() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(r["status"], "completed", "{r}");
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
@@ -3624,7 +3878,7 @@ fn a_verify_that_weakens_a_red_test_goes_back_to_green() {
         "{}",
         greens[1]
     );
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
@@ -4683,6 +4937,134 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         ("src/lib.rs", &recoded, &weakened),
     );
     assert_sent_back_to_green(&greens, &r);
+}
+
+/// red writes a test file (`tests/greet_test.rs`) and a new module with inline unit
+/// tests (`src/extra.rs`, not tracked yet). A verify that weakens the inline tests goes back to
+/// green: both are red's tests.
+#[test]
+fn a_new_inline_test_file_beside_a_red_test_file_is_guarded() {
+    const EXTRA: &str = "pub fn extra() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_is_two() {\n        assert_eq!(super::extra(), 2);\n    }\n}\n";
+    let weakened = EXTRA.replace("assert_eq!(super::extra(), 2);", "");
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet, one for extra.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST), ("src/extra.rs", EXTRA)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        &[("src/extra.rs", &weakened)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/extra.rs", EXTRA)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    assert_sent_back_to_green(&greens, &get(&wf, &id));
+}
+
+/// red writes inline tests (`src/invoice.rs`) and a stub for the code they call
+/// (`src/stub.rs`, no test line). Green implements the stub: that is not an edit of red's tests.
+#[test]
+fn green_may_implement_a_file_red_only_stubbed() {
+    run_red_stub(true);
+}
+
+#[test]
+fn green_may_change_code_red_tests_when_red_wrote_no_stub() {
+    run_red_stub(false);
+}
+
+fn run_red_stub(with_stub: bool) {
+    const INLINE: &str = "pub fn a() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::a(), 2);\n    }\n}\n";
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "One test.", "checks": ok_checks_coding(coding::RED)}),
+        &if with_stub {
+            vec![
+                ("src/invoice.rs", INLINE),
+                ("src/stub.rs", "pub fn cents() -> u32 { 0 }\n"),
+            ]
+        } else {
+            vec![("src/invoice.rs", INLINE)]
+        },
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/stub.rs", "pub fn cents() -> u32 { 100 }\n")],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(
+        101,
+        "failures:\n    invoice::tests::greets\n\ntest result: FAILED. 4 passed; 1 failed; 0 ignored",
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    let edited = greens
+        .iter()
+        .any(|g| g.contains("The red tests were edited without a stated reason"));
+    assert!(
+        !edited,
+        "green was told it edited the red tests for implementing the stub"
+    );
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
 }
 
 /// Ruby `spec/*_spec.rb`: a self-review in a revision run that edits a spec goes back to green.

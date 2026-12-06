@@ -1278,21 +1278,28 @@ pub fn changed_between(before: &[(String, String)], after: &[(String, String)]) 
     out
 }
 
-/// The red tests' hash: the files sorted by path, each one's path then its test part with LF
-/// line ends (a missing file hashes as its path alone), each part ended by a NUL byte.
+/// The red tests' hash: the files sorted by path, each one's path, then `1` and its test part
+/// with LF line ends, or `0` alone for a missing file (so deleting an empty file is a change),
+/// each part ended by a NUL byte.
 pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
-    hash_files(root, files, |path, bytes| {
-        test_part(path, &lf_only(bytes)).to_vec()
+    hash_files(root, files, |path, bytes| match bytes {
+        Some(bytes) => [&b"1"[..], &test_part(path, &lf_only(bytes))].concat(),
+        None => b"0".to_vec(),
     })
 }
 
 /// The red tests' hash as builds before the guarded files recorded it: each whole file as read.
 /// A run recorded then is checked this way (`Facts::whole_file_red_hash`).
 pub fn whole_file_red_tests_sha256(root: &Path, files: &[String]) -> String {
-    hash_files(root, files, |_, bytes| bytes.to_vec())
+    hash_files(root, files, |_, bytes| bytes.unwrap_or_default().to_vec())
 }
 
-fn hash_files(root: &Path, files: &[String], part: impl Fn(&str, &[u8]) -> Vec<u8>) -> String {
+/// `part` gets each file's bytes, or `None` when it cannot be read.
+fn hash_files(
+    root: &Path,
+    files: &[String],
+    part: impl Fn(&str, Option<&[u8]>) -> Vec<u8>,
+) -> String {
     let mut sorted: Vec<&String> = files.iter().collect();
     sorted.sort();
     sorted.dedup();
@@ -1300,9 +1307,8 @@ fn hash_files(root: &Path, files: &[String], part: impl Fn(&str, &[u8]) -> Vec<u
     for path in sorted {
         buf.extend_from_slice(path.as_bytes());
         buf.push(0);
-        if let Ok(bytes) = std::fs::read(root.join(path)) {
-            buf.extend_from_slice(&part(path, &bytes));
-        }
+        let bytes = std::fs::read(root.join(path)).ok();
+        buf.extend_from_slice(&part(path, bytes.as_deref()));
         buf.push(0);
     }
     sha256_hex(&buf)
@@ -1323,15 +1329,15 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The part of a file that holds its tests: all of a test file; in another file (inline Rust
-/// tests), from its test module or its first test line to the end, so code above it that green
+/// tests), each `#[cfg(test)]` item above its tests (a helper, a `use`, a field) and, from its
+/// test module or its first test line, the rest of the file, so code above them that green
 /// must change is not guarded. A test module is a `mod` under a `#[cfg(…)]` whose predicate
 /// names `test` (`test`, `all(test, unix)`, `any(test, …)`; not `not(test)`), the attribute on
-/// one line or several, with other attributes and comments between it and the `mod`. A
-/// `#[cfg(test)]` on anything else (a `use`, a field, a helper above the production code) is
-/// not where the tests start. A file with no test line is hashed whole.
-fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
+/// one line or several, with other attributes and comments between it and the `mod`. A file
+/// with no test line is hashed whole.
+fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     if is_test_path(path) {
-        return bytes;
+        return bytes.to_vec();
     }
     // Offsets count the raw bytes; the lossy text (where invalid UTF-8 grows) is only read.
     let raw: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
@@ -1339,15 +1345,152 @@ fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
         .iter()
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
+    let mut items = Vec::new();
     let mut at = 0;
+    let mut covered = 0;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
         if test_module_at(&lines, i) || test_markers(t) > 0 {
-            return &bytes[at..];
+            items.extend_from_slice(&bytes[at.max(covered)..]);
+            return items;
+        }
+        if at >= covered && cfg_names_test_at(&lines, i) {
+            covered = item_end(bytes, at);
+            items.extend_from_slice(&bytes[at..covered]);
         }
         at += raw[i].len();
     }
-    bytes
+    bytes.to_vec()
+}
+
+/// Whether the item at `from`, past its attributes and visibility, is a field or a variant
+/// (`name: T,`, `Name,`) rather than an item (`fn`, `const`, `impl`, …) whose generics or
+/// `where` clause hold commas. Unreadable text counts as an item, so it is read further.
+fn is_field(bytes: &[u8], from: usize) -> bool {
+    const ITEMS: &[&str] = &[
+        "fn",
+        "const",
+        "static",
+        "struct",
+        "enum",
+        "union",
+        "impl",
+        "mod",
+        "use",
+        "type",
+        "trait",
+        "extern",
+        "unsafe",
+        "async",
+        "macro_rules",
+        "let",
+    ];
+    let end = bytes.len().min(from.saturating_add(64 * 1024));
+    let text = strip_attributes_and_comments(&String::from_utf8_lossy(&bytes[from..end]));
+    let word: String = without_visibility(&text)
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    !word.is_empty() && !ITEMS.contains(&word.as_str())
+}
+
+/// Whether line `i` starts a `#[cfg(…)]` whose predicate names `test`.
+fn cfg_names_test_at(lines: &[String], i: usize) -> bool {
+    if !lines[i].trim_start().starts_with("#[cfg(") {
+        return false;
+    }
+    let mut text = String::new();
+    for l in &lines[i..] {
+        text.push_str(l.trim_start());
+        if let Some(end) = attribute_end(&text) {
+            return names_test(&text[..end]);
+        }
+    }
+    false
+}
+
+/// The byte just past the item that starts at `from` with its attributes: past its `;`, a
+/// field's or variant's `,`, or the `}` that closes its body, at the outer depth; or where its
+/// enclosing block closes. Strings, characters and comments are skipped. An item that never
+/// ends runs to the end of the file.
+fn item_end(bytes: &[u8], from: usize) -> usize {
+    let field = is_field(bytes, from);
+    let mut depth = 0i32;
+    let mut opened = false;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i = bytes[i..]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map_or(bytes.len(), |n| i + n);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = bytes[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+                continue;
+            }
+            // A raw string (`r"…"`, `r#"…"#`, `br"…"`), not a raw identifier (`r#match`).
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) => {
+                let hashes = bytes[i + 1..].iter().take_while(|b| **b == b'#').count();
+                let open = i + 1 + hashes;
+                if bytes.get(open) == Some(&b'"') {
+                    let close: Vec<u8> = std::iter::once(b'"')
+                        .chain(std::iter::repeat_n(b'#', hashes))
+                        .collect();
+                    i = bytes[open + 1..]
+                        .windows(close.len())
+                        .position(|w| w == close.as_slice())
+                        .map_or(bytes.len(), |n| open + 1 + n + close.len());
+                    continue;
+                }
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                i = j + 1;
+                continue;
+            }
+            // A character literal (`'{'`, `'\''`), not a lifetime (`'a`).
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
+                i = bytes[i + 3..]
+                    .iter()
+                    .position(|b| *b == b'\'')
+                    .map_or(bytes.len(), |n| i + 3 + n + 1);
+                continue;
+            }
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') => {
+                i += 3;
+                continue;
+            }
+            b'(' | b'[' => depth += 1,
+            b'{' => {
+                depth += 1;
+                opened = true;
+            }
+            b')' | b']' => depth -= 1,
+            b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return i;
+                }
+                if depth == 0 && opened {
+                    return i + 1;
+                }
+            }
+            b';' if depth == 0 => return i + 1,
+            b',' if depth == 0 && field => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 /// Whether line `i` starts a `#[cfg(…)]` naming `test` that applies to a `mod`.
@@ -1359,18 +1502,14 @@ fn test_module_at(lines: &[String], i: usize) -> bool {
     let mut text = String::from("#[cfg(");
     let mut last = i;
     let mut rest = first.to_owned();
-    loop {
+    let after = loop {
         if let Some(end) = attribute_end(&format!("{text}{rest}")) {
             let joined = format!("{text}{rest}");
             let (attr, after) = joined.split_at(end);
             if !names_test(attr) {
                 return false;
             }
-            let after = strip_attributes_and_comments(after);
-            if !after.trim().is_empty() {
-                return is_mod(&after);
-            }
-            break;
+            break after.to_owned();
         }
         text.push_str(&rest);
         last += 1;
@@ -1378,12 +1517,12 @@ fn test_module_at(lines: &[String], i: usize) -> bool {
             return false;
         };
         rest = next.clone();
-    }
-    // The item the attribute applies to: the next line that is not blank, another attribute
-    // or a comment.
+    };
+    // The item the attribute applies to: the next text, on its line or the ones after, that is
+    // not blank, another attribute or a comment.
     let mut in_comment = false;
     let mut open_attr = String::new();
-    for l in &lines[last + 1..] {
+    for l in std::iter::once(&after).chain(&lines[last + 1..]) {
         let mut t = l.trim().to_owned();
         // An attribute over several lines (`#[allow(\n  a,\n  b\n)]`, as rustfmt wraps
         // one): joined until it closes.
@@ -1496,13 +1635,18 @@ fn strip_attributes_and_comments(text: &str) -> String {
 /// Whether an item is a `mod`, with any visibility (`pub`, `pub(crate)`, `pub(super)`,
 /// `pub(in path)`).
 fn is_mod(t: &str) -> bool {
+    without_visibility(t).starts_with("mod ")
+}
+
+/// `t` past its leading visibility (`pub`, `pub(crate)`, `pub(in path)`) and whitespace.
+fn without_visibility(t: &str) -> &str {
     let t = t.trim_start();
     let t = match t.strip_prefix("pub") {
         Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
         Some(rest) => rest,
         None => t,
     };
-    t.trim_start().starts_with("mod ")
+    t.trim_start()
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -1519,36 +1663,36 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The largest source file [`tracked_test_files`] reads for test lines.
-const MAX_SCANNED_BYTES: u64 = 1024 * 1024;
-
-/// Source extensions whose files [`tracked_test_files`] reads for test lines.
+/// Source extensions whose files [`holds_tests`] reads for test lines.
 const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
     "php", "ex", "exs",
 ];
 
-/// The test files git tracks in `root`, sorted: each [`is_test_path`] names, and each source
-/// file (up to [`MAX_SCANNED_BYTES`]) with a test line in it, as inline Rust tests are.
+/// Whether the file at `path` in `root` holds tests: [`is_test_path`] names it, or it is a
+/// source file with a test line in it (inline Rust tests), read whatever its size and
+/// encoding.
+pub fn holds_tests(root: &Path, path: &str) -> bool {
+    let source = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+    is_test_path(path)
+        || (source
+            && std::fs::read(root.join(path))
+                .is_ok_and(|b| test_markers(&String::from_utf8_lossy(&b)) > 0))
+}
+
+/// The test files git tracks in `root`, sorted: each one [`holds_tests`].
 pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
     let Ok(out) = git.cmd(root).args(["ls-files", "-z"]).run() else {
         return Vec::new();
-    };
-    let has_test_lines = |p: &str| {
-        let source = Path::new(p)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
-        let path = root.join(p);
-        source
-            && std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_SCANNED_BYTES)
-            && std::fs::read_to_string(&path).is_ok_and(|t| test_markers(&t) > 0)
     };
     let mut files: Vec<String> = out
         .stdout
         .split(|b| *b == 0)
         .map(|p| String::from_utf8_lossy(p).into_owned())
-        .filter(|p| !p.is_empty() && (is_test_path(p) || has_test_lines(p)))
+        .filter(|p| !p.is_empty() && holds_tests(root, p))
         .collect();
     files.sort();
     files
@@ -1970,6 +2114,7 @@ mod tests {
         // A `#[cfg(test)]` on a `use` above the production code is not where the tests start:
         // a change to that code below it is not a change to the tests (review of #553; 41 of
         // this repository's 344 inline-test files have one, e.g. tamma-decide's matcher.rs).
+        // The `#[cfg(test)]` items themselves are guarded, each one alone.
         let with_use = |body: &str| {
             format!("#[cfg(test)] use std::fmt::Debug;\n#[cfg(test)]\nstruct Probe;\npub fn a() -> u8 {{ {body} }}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {{\n    #[test]\n    fn a() {{}}\n}}\n")
         };
@@ -1978,9 +2123,9 @@ mod tests {
             test_part("src/lib.rs", one.as_bytes()),
             test_part("src/lib.rs", two.as_bytes())
         );
-        assert!(
-            String::from_utf8_lossy(test_part("src/lib.rs", one.as_bytes()))
-                .starts_with("#[cfg(test)]\n#[allow(dead_code)]\nmod tests {")
+        assert_eq!(
+            String::from_utf8_lossy(&test_part("src/lib.rs", one.as_bytes())),
+            "#[cfg(test)] use std::fmt::Debug;#[cfg(test)]\nstruct Probe;#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n"
         );
         // Whatever the module's visibility.
         for vis in ["pub ", "pub(crate) ", "pub(super) ", "pub(in crate::a) "] {
@@ -2975,5 +3120,155 @@ mod tests {
                 "Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added"
             )
         );
+    }
+
+    /// A `#[cfg(test)]` item is read to its end whatever its body holds: a brace in a comment,
+    /// a string, a raw string, a byte string or a character is not its end, and a field ends
+    /// at its comma or at the end of its struct. The production code after it stays outside
+    /// the hash; an item that never ends guards the rest of the file.
+    #[test]
+    fn a_cfg_test_item_is_read_to_its_end_past_braces_it_quotes() {
+        let code = |helper: &str, x: &str, prod: &str| {
+            let helper = helper.replace('X', x).replace('P', prod);
+            format!("pub fn a() -> u8 {{ {prod} }}\n{helper}\npub fn b() -> u8 {{ {prod} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        for helper in [
+            "#[cfg(test)]\nfn h() -> u8 { /* } */ X }",
+            "#[cfg(test)]\nfn h() -> u8 { // }\n X }",
+            "#[cfg(test)]\nfn h() -> u8 { let r#match = r#\"}\"}\"#; let s = \"\\\"}\"; X }",
+            "#[cfg(test)]\nfn h() -> &'static [u8] { br\"\\\"; X }",
+            "#[cfg(test)]\nfn h<'a>() -> char { '}'; '\\'';'}'; X }",
+            "#[cfg(test)]\nconst H: [u8; 1] = [X];",
+            "#[cfg(test)]\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\npub(crate) fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)] // a helper\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\nfn h<A>() -> u8\nwhere\n    A: Clone,\n    A: Copy,\n{\n    X\n}",
+            "#[cfg(test)]\nconst H: Vec<(u8, u8)> = vec![(1, X)];",
+            "#[cfg(test)]\nconst H: std::collections::HashMap<u8, u8> = make(X);",
+            "enum E {\n    #[cfg(test)]\n    H([u8; X]),\n    B([u8; P]),\n}",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; X],\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; X]\n}",
+        ] {
+            let part =
+                |x: &str, prod: &str| test_part("src/lib.rs", code(helper, x, prod).as_bytes());
+            assert_ne!(part("1", "1"), part("2", "1"), "{helper}");
+            assert_eq!(part("1", "1"), part("1", "2"), "{helper}");
+        }
+        let open = "#[cfg(test)]\nfn h() -> u8 { X";
+        let part = |prod: &str| test_part("src/lib.rs", code(open, "1", prod).as_bytes());
+        assert_ne!(part("1"), part("2"));
+    }
+
+    fn committed_repo(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, tamma_git::Git) {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        let root = tmp.path();
+        git.cmd(root).args(["init", "-q"]).run().unwrap();
+        for (k, v) in [("user.email", "t@example.invalid"), ("user.name", "T")] {
+            git.cmd(root).args(["config", k, v]).run().unwrap();
+        }
+        for (p, bytes) in files {
+            let at = root.join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, bytes).unwrap();
+        }
+        git.cmd(root).args(["add", "-A"]).run().unwrap();
+        git.cmd(root)
+            .args(["commit", "-q", "--no-verify", "-m", "x"])
+            .run()
+            .unwrap();
+        (tmp, git)
+    }
+
+    /// a tracked C# test file with one Windows-1252 byte in a comment (`é` as 0xE9)
+    /// is a test file, and the one `[Fact]` line names it. A revision run guards it.
+    #[test]
+    fn a_tracked_test_file_with_a_stray_byte_is_guarded() {
+        let mut cs = b"// caf\xE9\npublic class InvoiceTests {\n    [Fact]\n    public void A() { Assert.Equal(1, 1); }\n}\n".to_vec();
+        assert!(std::str::from_utf8(&cs).is_err());
+        let (tmp, git) = committed_repo(&[("Billing/InvoiceTests.cs", std::mem::take(&mut cs))]);
+        assert_eq!(
+            tracked_test_files(&git, tmp.path()),
+            vec!["Billing/InvoiceTests.cs".to_owned()]
+        );
+    }
+
+    /// a tracked source file over a megabyte with inline Rust tests is guarded.
+    #[test]
+    fn a_tracked_test_file_over_a_megabyte_is_guarded() {
+        let mut rs = String::from("pub fn a() -> u8 { 1 }\n");
+        while rs.len() <= 1024 * 1024 {
+            rs.push_str("// padding padding padding padding padding padding padding\n");
+        }
+        rs.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { assert_eq!(super::a(), 1); }\n}\n");
+        let (tmp, git) = committed_repo(&[("src/big.rs", rs.into_bytes())]);
+        assert_eq!(
+            tracked_test_files(&git, tmp.path()),
+            vec!["src/big.rs".to_owned()]
+        );
+    }
+
+    /// deleting an empty guarded test file (`tests/__init__.py`, an empty
+    /// `conftest.py`) changes the hash; a missing file and an empty one hashed the same.
+    #[test]
+    fn deleting_an_empty_guarded_file_changes_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec!["tests/__init__.py".to_owned()];
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join(&files[0]), "").unwrap();
+        let present = red_tests_sha256(dir.path(), &files);
+        std::fs::remove_file(dir.path().join(&files[0])).unwrap();
+        assert_ne!(present, red_tests_sha256(dir.path(), &files));
+    }
+
+    /// a `#[cfg(test)]` helper above the test module is test code: the tests call
+    /// it, and green changing what it returns changes what they check.
+    #[test]
+    fn a_cfg_test_helper_above_the_test_module_is_guarded() {
+        let code = |ret: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nfn expected() -> u8 {{ {ret} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn a() {{ assert_eq!(super::a(), super::expected()); }}\n}}\n")
+        };
+        assert_ne!(
+            test_part("src/lib.rs", code("1").as_bytes()),
+            test_part("src/lib.rs", code("2").as_bytes())
+        );
+    }
+
+    /// a second attribute on the cfg's own line that wraps.
+    #[test]
+    fn a_wrapped_attribute_on_the_cfg_line_is_a_test_module() {
+        let code = |body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)] #[allow(\n    clippy::unwrap_used\n)]\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        assert_ne!(
+            test_part("src/lib.rs", code("1").as_bytes()),
+            test_part("src/lib.rs", code("2").as_bytes())
+        );
+    }
+
+    /// `\"` inside a string in a wrapped attribute is not its end.
+    #[test]
+    fn an_escaped_quote_in_a_wrapped_attribute_keeps_the_string_open() {
+        let code = |body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\n#[doc = \"a \\\" ] still in it\n and [ more\"]\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        assert_ne!(
+            test_part("src/lib.rs", code("1").as_bytes()),
+            test_part("src/lib.rs", code("2").as_bytes())
+        );
+    }
+
+    /// the test roots `fixtures/` is read under.
+    #[test]
+    fn fixtures_under_each_named_test_root_are_test_data() {
+        for p in [
+            "playwright/fixtures/a.json",
+            "integration/fixtures/a.json",
+            "src/api_tests/fixtures/a.json",
+            "src/api-tests/fixtures/a.json",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
     }
 }

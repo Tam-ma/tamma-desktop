@@ -1567,23 +1567,13 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
+        let reads_lint = stages::reads_lint(kind, &stage);
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !t.trim().is_empty());
-        if reads_checks
-            && (facts
-                .last_test_output
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-                || facts
-                    .last_lint_output
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty()))
-        {
-            available.insert(InputKind::Checks);
-        }
+            .filter(|t| reads_checks && reads_lint && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
+            available.insert(InputKind::Checks);
             set.add(
                 InputKind::Checks,
                 &format!("checks-{}-{}", row.run_id, row.step_seq),
@@ -1986,13 +1976,21 @@ impl Workflows {
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
                 let changed = trusted::changed_between(&facts.dirty_before, &dirty);
-                let tests: Vec<String> = changed
+                let only_tests_changed =
+                    !changed.is_empty() && changed.iter().all(|p| trusted::is_test_path(p));
+                // Red's tests: its test files and the files it gave test lines (a new module
+                // with inline tests), not a stub it wrote for the tests to call. Only when none
+                // of its files looks like a test is every one of them guarded.
+                let with_tests: Vec<String> = changed
                     .iter()
-                    .filter(|p| trusted::is_test_path(p))
+                    .filter(|p| trusted::holds_tests(root, p))
                     .cloned()
                     .collect();
-                let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
-                facts.red_files = if tests.is_empty() { changed } else { tests };
+                facts.red_files = if with_tests.is_empty() {
+                    changed
+                } else {
+                    with_tests
+                };
                 // Guard every test file git tracks too: helpers and fixtures an earlier commit
                 // added, and in a revision that adds no tests, the existing ones.
                 let mut guarded = facts.red_files.clone();
@@ -2213,6 +2211,9 @@ impl Workflows {
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
                         let before_lint = red_hash(facts);
+                        // This verify's lint run replaces the last one, including when it
+                        // cannot start: an earlier verify's output never stands in for it.
+                        facts.last_lint_output = None;
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         // A fixing lint command (`eslint --fix`, prettier) may rewrite the
                         // guarded tests; that is Tamma's run, not the agent's edit.
