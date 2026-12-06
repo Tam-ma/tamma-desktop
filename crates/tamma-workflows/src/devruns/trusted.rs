@@ -873,8 +873,36 @@ pub struct RedInput<'a> {
     pub output_names_red_file: bool,
 }
 
-/// How many undeclared failing tests a note names before it says how many more there are.
+/// How many tests a note names before it says how many more there are.
 const NAMED_IN_NOTE: usize = 10;
+/// How many characters of one test name a note keeps.
+const NAME_CHARS_IN_NOTE: usize = 120;
+
+/// A test name as a note shows it: one line, no backticks, at most [`NAME_CHARS_IN_NOTE`]
+/// characters. A note carries test names only, never the output around them.
+fn note_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .collect();
+    let clean = clean.trim();
+    if clean.chars().count() > NAME_CHARS_IN_NOTE {
+        let cut: String = clean.chars().take(NAME_CHARS_IN_NOTE).collect();
+        format!("{cut}…")
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// The first [`NAMED_IN_NOTE`] items, then "and K more".
+fn name_list(items: Vec<String>) -> String {
+    let more = items.len().saturating_sub(NAMED_IN_NOTE);
+    let mut shown: Vec<String> = items.into_iter().take(NAMED_IN_NOTE).collect();
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    shown.join(", ")
+}
 
 /// Why red was refused, for the next attempt (the receipt says `test_error`).
 pub fn refusal_note(rc: &RedCounts) -> Option<String> {
@@ -883,20 +911,76 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
     };
     Some(match reason {
         Refusal::OldTestBroke { undeclared } => {
-            let mut names: Vec<String> = undeclared
-                .iter()
-                .take(NAMED_IN_NOTE)
-                .map(|n| format!("`{n}`"))
-                .collect();
-            let more = undeclared.len().saturating_sub(NAMED_IN_NOTE);
-            if more > 0 {
-                names.push(format!("and {more} more"));
-            }
-            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", names.join(", "))
+            let names = undeclared.iter().map(|n| format!("`{}`", note_name(n))).collect();
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", name_list(names))
         }
         Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
         Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),
     })
+}
+
+/// The note for red's next attempt, naming the tests Tamma's own runs name: for a refusal,
+/// [`refusal_note`], with the existing tests that no longer ran when fewer did; for new tests
+/// that already pass, each passing test red's run names, as a new test that passes without the
+/// change or an old test. `after_ran` is [`ran_tests`] of the run after red. Nothing is run
+/// again, and a runner that does not print the tests it ran leaves only the counts.
+pub fn red_note(rc: &RedCounts, inp: &RedInput, after_ran: &BTreeSet<String>) -> Option<String> {
+    // Which tests ran before red is known only when that run named them, or ran none.
+    let before = inp
+        .baseline_ran
+        .filter(|r| !r.is_empty() || inp.baseline.total == Some(0));
+    match rc {
+        RedCounts::Refused {
+            reason: Refusal::OldTestMissing,
+            ..
+        } => {
+            let base = refusal_note(rc)?;
+            let missing: Vec<String> = match before {
+                Some(b) if !after_ran.is_empty() => b
+                    .difference(after_ran)
+                    .map(|n| format!("`{}`", note_name(n)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            Some(if missing.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base} These existing tests ran before red and did not run after it: {}.",
+                    name_list(missing)
+                )
+            })
+        }
+        RedCounts::Refused { .. } => refusal_note(rc),
+        RedCounts::Counted {
+            written, failed, ..
+        } if failed < written => {
+            let before = before?;
+            let declared = declared_tests(inp.added_text);
+            let passing: Vec<&String> = after_ran
+                .iter()
+                .filter(|n| !inp.after_failing.contains(*n))
+                .collect();
+            let new = passing.iter().filter(|n| !before.contains(**n)).map(|n| {
+                format!(
+                    "`{}` (a new test that passes without the change)",
+                    note_name(n)
+                )
+            });
+            let old = passing
+                .iter()
+                .filter(|n| before.contains(**n) && declared.exact(n))
+                .map(|n| format!("`{}` (an old test: it ran before red too)", note_name(n)));
+            let named: Vec<String> = new.chain(old).collect();
+            (!named.is_empty()).then(|| {
+                format!(
+                    "These tests pass in Tamma's run after red, so they do not show the change is needed: {}. Make each new test fail until the task is done; add new tests rather than reusing old ones.",
+                    name_list(named)
+                )
+            })
+        }
+        RedCounts::Unread | RedCounts::Counted { .. } => None,
+    }
 }
 
 /// Why red's measured result is not accepted, with what the person is told about it.
@@ -2006,6 +2090,114 @@ mod tests {
             card(&rc).unwrap().text(),
             "2 failing tests in the run are not tests the new tests declare, so Tamma counted them as existing tests that broke"
         );
+    }
+
+    /// Red's new tests that already pass are named from Tamma's own run, each as a new test
+    /// that passes without the change or an old test red's lines declare again.
+    #[test]
+    fn already_passing_tests_are_named_new_or_old() {
+        let base = counts(Some(2), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let before_ran = names(&["tests::old_a", "tests::old_b"]);
+        let failing = names(&["tests::subtracts"]);
+        let after_ran = names(&[
+            "tests::old_a",
+            "tests::old_b",
+            "tests::adds",
+            "tests::subtracts",
+        ]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn adds() {}\nfn subtracts() {}\nfn old_a() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(card(&rc).map(|r| r.code()), Some("tests_already_pass"));
+        let note = red_note(&rc, &inp, &after_ran).unwrap();
+        assert!(
+            note.contains("`tests::adds` (a new test that passes without the change)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("`tests::old_a` (an old test: it ran before red too)"),
+            "{note}"
+        );
+        // Neither the failing new test nor an old test red did not touch is named.
+        assert!(
+            !note.contains("subtracts") && !note.contains("old_b"),
+            "{note}"
+        );
+        // A runner that does not name the tests it ran leaves the counts alone.
+        assert_eq!(red_note(&rc, &inp, &BTreeSet::new()), None);
+        let unnamed_before = RedInput {
+            baseline_ran: Some(&none),
+            ..inp
+        };
+        assert_eq!(red_note(&rc, &unnamed_before, &after_ran), None);
+    }
+
+    /// The note names at most ten tests, then how many more; each name is one capped line.
+    #[test]
+    fn a_red_note_names_ten_tests_then_how_many_more() {
+        let base = counts(Some(0), Some(0), false);
+        let after = counts(Some(14), Some(1), false);
+        let long = format!("tests::{}`x\ny", "a".repeat(200));
+        let mut ran: Vec<String> = (0..12).map(|i| format!("tests::p{i:02}")).collect();
+        ran.push(long);
+        ran.push("tests::fails".into());
+        let after_ran: BTreeSet<String> = ran.into_iter().collect();
+        let failing = names(&["tests::fails"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn fails() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        let note = red_note(&rc, &inp, &after_ran).unwrap();
+        assert_eq!(
+            note.matches("(a new test that passes without the change)")
+                .count(),
+            10,
+            "{note}"
+        );
+        assert!(note.contains(", and 3 more."), "{note}");
+        // The cut name sorts first: one line, no backtick of its own, 120 characters.
+        let shown = format!("`tests::{}…`", "a".repeat(120 - "tests::".len()));
+        assert!(note.contains(&shown), "{note}");
+        assert!(!note.contains('\n') && !note.contains("`x"), "{note}");
+    }
+
+    /// Fewer tests ran after red: the note names the existing tests that did not run.
+    #[test]
+    fn a_missing_old_test_is_named() {
+        let base = counts(Some(3), Some(0), false);
+        let after = counts(Some(2), Some(1), false);
+        let before_ran = names(&["tests::a", "tests::b", "tests::c"]);
+        let after_ran = names(&["tests::a", "tests::new_one"]);
+        let failing = names(&["tests::new_one"]);
+        let none = BTreeSet::new();
+        let inp = RedInput {
+            baseline_ran: Some(&before_ran),
+            added_text: "fn new_one() {}",
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(rc.reason(), "old_test_missing");
+        let note = red_note(&rc, &inp, &after_ran).unwrap();
+        assert!(
+            note.ends_with("These existing tests ran before red and did not run after it: `tests::b`, `tests::c`."),
+            "{note}"
+        );
+        // Without the names of the run after red, every old test would look missing: none is named.
+        assert_eq!(red_note(&rc, &inp, &BTreeSet::new()), refusal_note(&rc));
+        // Other refusals keep their own note.
+        let broke = RedCounts::Refused {
+            written: 1,
+            reason: Refusal::Unnamed,
+        };
+        assert_eq!(red_note(&broke, &inp, &after_ran), refusal_note(&broke));
     }
 
     #[test]

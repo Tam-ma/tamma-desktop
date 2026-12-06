@@ -2008,7 +2008,7 @@ impl Workflows {
                 let baseline_ran: Option<std::collections::BTreeSet<String>> =
                     facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
-                let rc = trusted::red_counts(&trusted::RedInput {
+                let red_input = trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
@@ -2018,14 +2018,16 @@ impl Workflows {
                     added_text: &added_text,
                     only_tests_changed,
                     output_names_red_file,
-                });
+                };
+                let rc = trusted::red_counts(&red_input);
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.tests_written = rc.tests_written();
                 c.tests_failed = rc.tests_failed();
-                // The receipt's reasons are a closed set; a refusal's own reason reaches the
-                // next attempt as a note.
+                // The receipt's reasons are a closed set; a refusal's own reason, and the
+                // tests the run names for it, reach the next attempt as a note.
                 c.fail_reason = Some(rc.receipt_reason().into());
-                if let Some(note) = trusted::refusal_note(&rc) {
+                let after_ran = after.as_ref().map(trusted::ran_tests).unwrap_or_default();
+                if let Some(note) = trusted::red_note(&rc, &red_input, &after_ran) {
                     facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);

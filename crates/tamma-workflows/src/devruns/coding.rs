@@ -640,7 +640,7 @@ impl State {
                     RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }) => {
                         let passing = written - failed;
                         next.red_rewrites += 1;
-                        let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done.");
+                        let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done. Tamma's notes on its run name the passing tests when the test output names them; do not run the tests again to find them.");
                         next.revise(RED, RED, Some(&note), true, "tests_already_pass")
                     }
                     RedVerdict::WrongReason => {

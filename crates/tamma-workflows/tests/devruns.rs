@@ -3570,6 +3570,54 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     assert!(done["summary"]["red_refused"].is_null(), "{done}");
 }
 
+/// A cargo run that names each test it ran: two old tests before red.
+const BEFORE_NAMED: &str = "test totals::adds ... ok\ntest totals::subtracts ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored";
+/// Red adds two tests and one of them already passes.
+const RED_ONE_PASSES: &str = "test totals::adds ... ok\ntest totals::subtracts ... ok\ntest greet_test::greets ... ok\ntest greet_test::greets_twice ... FAILED\n\nfailures:\n    greet_test::greets_twice\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored";
+
+/// In a benchmark run the agent re-ran the tests and grepped them to learn which new test
+/// already passed. The next attempt is now told, from Tamma's own run.
+#[test]
+fn red_is_told_which_new_tests_already_pass() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    }
+    f.runner.push(0, BEFORE_NAMED);
+    for _ in 0..3 {
+        f.runner.push(101, RED_ONE_PASSES);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["summary"]["red_refused"], "tests_already_pass", "{r}");
+    let prompts = red_prompts(&f.agent);
+    assert!(
+        prompts[1].contains("`greet_test::greets` (a new test that passes without the change)"),
+        "{}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains("`greet_test::greets_twice`"),
+        "{}",
+        prompts[1]
+    );
+    assert!(!prompts[1].contains("`totals::adds`"), "{}", prompts[1]);
+}
+
 /// The roombook red run itself, through the driver: `node --test` output, and a test file whose
 /// one loop title gives two names. Red is accepted on the first attempt with every new test
 /// counted (v0.1.42 refused it 33 times and counted 0).
