@@ -3292,6 +3292,60 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
     }
 }
 
+/// v0.1.44 gridcalc-sort: the agent hashed the red files itself with printf/cat loops, which
+/// cost 4 approvals. Tamma hashes them: a reply without a hash is accepted, a hash the agent
+/// reports anyway is ignored, and the run records Tamma's own.
+#[test]
+fn tamma_hashes_the_red_tests_and_ignores_a_hash_the_agent_reports() {
+    let f = fx();
+    let wf = f.open();
+    let bogus = "f".repeat(64);
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "red_tests_sha256": bogus, "coding": {"red_tests_sha256": bogus},
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    // Green reports another hash: had it been compared, green would be sent back as an edit.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "coding": {"red_tests_sha256": "e".repeat(64)}, "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n")],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    buf.extend_from_slice(RED_TEST.as_bytes());
+    buf.push(0);
+    assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(
+        stages.iter().filter(|s| *s == "green").count(),
+        1,
+        "{stages:?}"
+    );
+    assert!(!stages.contains(&"red_review".to_owned()), "{stages:?}");
+    for call in f.agent.calls() {
+        assert!(
+            !call.prompt.contains("red_tests_sha256"),
+            "{} asks for the hash",
+            call.stage
+        );
+    }
+}
+
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
 /// and neither does the hand-off.
 #[test]

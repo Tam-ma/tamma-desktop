@@ -77,6 +77,10 @@ pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "
 /// The label the issue cycle puts on a revision child.
 pub const REVISION_LABEL: &str = "tamma:revision";
 
+/// Green's note when Tamma has no hash of the red test files to compare (it hashes them after
+/// every red, green and refactor step; the agent never computes one).
+pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files after this step, so it cannot tell whether they were edited. Keep the red tests in their files and run the tests again.";
+
 /// The checklist items each stage's receipt must cover, with evidence.
 pub fn required_checks(stage: &str) -> &'static [&'static str] {
     match stage {
@@ -649,7 +653,7 @@ impl State {
                         next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
                     RedVerdict::Counted(CountedVerdict::NoNewTests) => next.revise(RED, RED, Some("Tamma's test run shows no new tests: as many tests ran as before red. Add the failing tests for this task to the project's test files."), true, "no_new_tests"),
-                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
+                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason and the run output as a test_report document."), true, "no_run_evidence"),
                     RedVerdict::Counted(CountedVerdict::Unchecked) => next.revise(RED, RED, Some("Tamma found no changed test file or no test report to check the new tests against, or more new tests failed than were added. Write the new failing tests in the project's test files and run them."), true, "no_evidence"),
                 }
             }
@@ -677,7 +681,13 @@ impl State {
                     return next.after_green();
                 };
                 let Some(sha) = c.red_tests_sha256.clone() else {
-                    return next.revise(GREEN, GREEN, Some("Report coding.red_tests_sha256 so the cell can check the red tests were not edited."), true, "red_hash_missing");
+                    return next.revise(
+                        GREEN,
+                        GREEN,
+                        Some(RED_HASH_MISSING_NOTE),
+                        true,
+                        "red_hash_missing",
+                    );
                 };
                 if sha == accepted {
                     return next.after_green();
@@ -1196,16 +1206,16 @@ impl State {
         match self.stage.as_str() {
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.tests_written, coding.tests_failed (counted from the run output, never from what you wrote), coding.fail_reason (assertion | missing_code | test_error | environment), coding.red_tests_sha256 (sha256 over the red test files, sorted by path, path then content) and the run output as a test_report document. Do not report tests_passed.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.tests_written, coding.tests_failed (counted from the run output, never from what you wrote), coding.fail_reason (assertion | missing_code | test_error | environment) and the run output as a test_report document. Do not report tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests; report coding.tests_written 0 and give the existing tests that cover the change as the acceptance evidence.");
                 }
                 g
             }
-            GREEN => "Make the red tests pass by implementing the task against the design notes. Do not edit the red tests: report coding.red_tests_sha256 computed the same way as at red. If a red test is wrong and must change, change it, and say why in coding.red_change_reason; a reviewer decides. Report tests_passed from the run.".into(),
+            GREEN => "Make the red tests pass by implementing the task against the design notes. Do not edit the red tests: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. If a red test is wrong and must change, change it, and say why in coding.red_change_reason; a reviewer decides. Report tests_passed from the run.".into(),
             RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when the test was wrong and the change keeps testing the acceptance criteria; otherwise reject it (review_approved: false). Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
-            REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (report coding.red_tests_sha256). Report tests_passed from the full run.".into(),
+            REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
             VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
             SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
             _ => String::new(),
@@ -1531,6 +1541,38 @@ mod tests {
         assert_eq!(accepted.stage, REFACTOR);
         assert_eq!(accepted.red_tests_sha256.as_deref(), Some(SHA2));
         assert!(accepted.red_tests_changed);
+    }
+
+    /// Green with no hash of the red files (Tamma could not hash them) is sent back with a note
+    /// that asks for nothing the agent would compute.
+    #[test]
+    fn green_without_tammas_red_hash_is_sent_back_without_asking_the_agent_for_one() {
+        let mut bare = green(true, SHA);
+        if let Some(c) = &mut bare.coding {
+            c.red_tests_sha256 = None;
+        }
+        let s = at_green().advance(Some(&bare), 0);
+        assert_eq!(s.stage, GREEN);
+        assert_eq!(s.failures[GREEN], ["red_hash_missing"]);
+        let brief = s.brief();
+        assert!(brief.contains(RED_HASH_MISSING_NOTE), "{brief}");
+        assert!(!brief.contains("red_tests_sha256"), "{brief}");
+    }
+
+    /// v0.1.44 gridcalc-sort: the agent spent 4 approvals (about 7 minutes) hashing the red
+    /// files with printf/cat loops, a hash Tamma overwrote with its own. No step asks for it.
+    #[test]
+    fn no_step_brief_asks_the_agent_for_the_red_tests_hash() {
+        let mut s = State::initial(&[], 0);
+        for stage in [DESIGN, RED, GREEN, REFACTOR, VERIFY, SELF_REVIEW] {
+            s.stage = stage.into();
+            let brief = s.brief();
+            assert!(!brief.contains("red_tests_sha256"), "{stage}: {brief}");
+        }
+        for stage in [RED, GREEN, REFACTOR] {
+            s.stage = stage.into();
+            assert!(s.brief().contains("do not compute"), "{stage}");
+        }
     }
 
     /// A stage that gets the same result at every attempt of a wave asks the person instead of

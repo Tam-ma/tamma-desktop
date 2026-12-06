@@ -1948,10 +1948,9 @@ impl Workflows {
                 let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
                 facts.red_files = if tests.is_empty() { changed } else { tests };
                 if facts.test_command.is_none() {
+                    // Tamma's own hash of the red files, never one the agent reported.
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    if c.red_tests_sha256.is_none() {
-                        c.red_tests_sha256 = red_hash(facts);
-                    }
+                    c.red_tests_sha256 = red_hash(facts);
                     facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                     return Ok(());
                 }

@@ -584,3 +584,32 @@ fn exit_status_reads_do_not_hide_a_write() {
 
     assert!(bash(&run, &ctx, "echo x > \"$OUT\"").level > 75);
 }
+
+/// v0.1.44 gridcalc-sort: hashing the red test files cost 4 approvals. The coding steps no
+/// longer ask the agent for that hash; reading or hashing test files in the run folder by
+/// name stays in the folder at 75, so a read inside the run's worktree is not what asks.
+/// (A loop over a variable path is #535's shape.)
+#[test]
+fn reading_and_hashing_test_files_in_the_run_folder_stays_in_the_folder() {
+    let cmds: Vec<String> = [
+        "cat test/sort.test.js",
+        "cat test/ops.test.js test/sort.test.js",
+        "shasum -a 256 test/ops.test.js test/sort.test.js",
+        "cat test/ops.test.js test/sort.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level <= 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
+}
