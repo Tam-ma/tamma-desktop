@@ -449,6 +449,18 @@ pub struct Facts {
     pub dirty_before: Vec<(String, String)>,
     #[serde(default)]
     pub red_files: Vec<String>,
+    /// Every test file the run keeps unchanged from red on: the red files and each test file
+    /// git tracked then (helpers and fixtures too). Empty for a run recorded before this was
+    /// kept, which keeps only `red_files`. Not guarded: test settings in a manifest
+    /// (`[[test]] test = false` in Cargo.toml, `jest` in package.json). Hashing the whole
+    /// manifest would count the dependencies green rightly adds as an edit to the tests.
+    #[serde(default)]
+    pub guarded_test_files: Vec<String>,
+    /// Tamma's own lint run after verify rewrote the guarded tests (a fixing formatter): the
+    /// hash after it, and verify's hash before it. A later step that left them as the linter
+    /// did reports verify's hash, so the formatter's change is not counted as the agent's.
+    #[serde(default)]
+    pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
     #[serde(default)]

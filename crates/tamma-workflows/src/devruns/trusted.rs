@@ -1144,11 +1144,44 @@ pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
         buf.extend_from_slice(path.as_bytes());
         buf.push(0);
         if let Ok(bytes) = std::fs::read(root.join(path)) {
-            buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(test_part(path, &lf_only(&bytes)));
         }
         buf.push(0);
     }
     sha256_hex(&buf)
+}
+
+/// `bytes` with each CRLF line end made LF, so a checkout or editor that changes only line
+/// ends does not count as an edit.
+fn lf_only(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut it = bytes.iter().peekable();
+    while let Some(&b) = it.next() {
+        if b == b'\r' && it.peek() == Some(&&b'\n') {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// The part of a file that holds its tests: all of a test file; in another file (inline Rust
+/// tests), from its first `#[cfg(test)]` or test line to the end, so code above it that green
+/// must change is not guarded. A file with no test line is hashed whole.
+fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
+    if is_test_path(path) {
+        return bytes;
+    }
+    let mut at = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let t = text.trim_start();
+        if t.starts_with("#[cfg(test)]") || test_markers(t) > 0 {
+            return &bytes[at..];
+        }
+        at += line.len();
+    }
+    bytes
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -1165,32 +1198,57 @@ pub fn diff_against(git: &tamma_git::Git, root: &Path, base: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a path names a test file (by the common layouts and names).
-/// The test files git tracks in `root`, sorted.
+/// The largest source file [`tracked_test_files`] reads for test lines.
+const MAX_SCANNED_BYTES: u64 = 1024 * 1024;
+
+/// Source extensions whose files [`tracked_test_files`] reads for test lines.
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "cs", "java", "kt", "swift", "rb",
+    "php", "ex", "exs",
+];
+
+/// The test files git tracks in `root`, sorted: each [`is_test_path`] names, and each source
+/// file (up to [`MAX_SCANNED_BYTES`]) with a test line in it, as inline Rust tests are.
 pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
     let Ok(out) = git.cmd(root).args(["ls-files", "-z"]).run() else {
         return Vec::new();
+    };
+    let has_test_lines = |p: &str| {
+        let source = Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
+        let path = root.join(p);
+        source
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_SCANNED_BYTES)
+            && std::fs::read_to_string(&path).is_ok_and(|t| test_markers(&t) > 0)
     };
     let mut files: Vec<String> = out
         .stdout
         .split(|b| *b == 0)
         .map(|p| String::from_utf8_lossy(p).into_owned())
-        .filter(|p| !p.is_empty() && is_test_path(p))
+        .filter(|p| !p.is_empty() && (is_test_path(p) || has_test_lines(p)))
         .collect();
     files.sort();
     files
 }
 
+/// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
+/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/test/")
         || p.starts_with("test/")
+        || p.contains("/spec/")
+        || p.starts_with("spec/")
+        || p.contains(".tests/")
         || p.contains("__tests__")
         || p.contains(".test.")
         || p.contains(".spec.")
         || p.contains("_test.")
+        || p.contains("_spec.")
         || p.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
 }
 
@@ -1348,6 +1406,49 @@ mod tests {
             output_tail: text.into(),
             full_output: None,
         }
+    }
+
+    #[test]
+    fn line_ends_alone_do_not_change_the_red_tests_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec!["tests/a_test.rs".to_owned()];
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join(&files[0]), "#[test]\nfn a() {}\n").unwrap();
+        let lf = red_tests_sha256(dir.path(), &files);
+        std::fs::write(dir.path().join(&files[0]), "#[test]\r\nfn a() {}\r\n").unwrap();
+        assert_eq!(red_tests_sha256(dir.path(), &files), lf);
+        std::fs::write(dir.path().join(&files[0]), "#[test]\r\nfn a() { b() }\r\n").unwrap();
+        assert_ne!(red_tests_sha256(dir.path(), &files), lf);
+    }
+
+    #[test]
+    fn a_source_file_is_guarded_from_its_first_test_line() {
+        let code =
+            b"pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n";
+        assert_eq!(
+            test_part("src/lib.rs", code),
+            &b"#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n"[..]
+        );
+        // A test file is guarded whole; a source file with no test line too.
+        assert_eq!(test_part("tests/lib.rs", code), &code[..]);
+        assert_eq!(
+            test_part("src/main.rs", b"fn main() {}\n"),
+            &b"fn main() {}\n"[..]
+        );
+    }
+
+    #[test]
+    fn spec_and_dotnet_test_layouts_are_test_paths() {
+        for p in [
+            "spec/greet_spec.rb",
+            "app/spec/models/user_spec.rb",
+            "lib/greet_spec.js",
+            "Greet.Tests/GreetTests.cs",
+            "src/Greet.Tests/Unit/GreetTests.cs",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+        assert!(!is_test_path("src/inspect.rb"), "spec inside a word");
     }
 
     #[test]
