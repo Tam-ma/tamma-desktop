@@ -1731,6 +1731,7 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
     };
     let spec = tamma_workflows::devruns::StartSpec {
         labels: vec!["tamma:feature".into()],
+        ..Default::default()
     };
     let spawned = brains[1].start("srv", &ctx, &spec, 0).unwrap();
     let DevDecision::Execute {
@@ -1786,7 +1787,7 @@ fn spawn_child(
         request_id: None,
         origin: "issue".into(),
     };
-    let spec = tamma_workflows::devruns::StartSpec { labels: vec![] };
+    let spec = tamma_workflows::devruns::StartSpec::default();
     let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
     let DevDecision::Execute {
         stage_id,
@@ -3730,8 +3731,9 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     };
     assert_eq!(reproduce_turns(), 3);
 
-    // Retry with guidance: the stage runs again with the person's words, and the count starts
-    // over (it asks again only after three more of the same result).
+    // Retry with guidance: the stage runs again with the person's words. The same result right
+    // after the answer is not tried again unchanged (the tabby-currency loop, v0.1.44, asked
+    // again every three turns, round after round): the run escalates after one turn.
     for _ in 0..3 {
         f.agent.on(
             Kind::Debug,
@@ -3747,7 +3749,11 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         "local:test",
     )
     .unwrap();
-    assert_eq!(reproduce_turns(), 6);
+    assert_eq!(
+        reproduce_turns(),
+        4,
+        "one turn with the guidance, no unchanged retries"
+    );
     let retried = f
         .agent
         .calls()
@@ -3759,12 +3765,84 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
         .prompt
         .contains("Run the reproduction with node --test directly."));
     let r = get(&wf, &id);
-    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
-    assert_ne!(r["wait"]["wait_id"], first_wait, "{r}");
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::SAME_AFTER_ANSWER,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
+}
 
-    // Stop: the run ends instead of looping.
-    respond(&wf, &id, "abort");
-    assert_eq!(get(&wf, &id)["status"], "cancelled");
+/// The tabby-currency run (v0.1.44): a check needed `wrangler`, which was not installed, and a
+/// global install was refused. Tamma asks once, saying what is needed and why it could not be
+/// installed; the answer (skip the checks that need it) reaches the next turn; and a step
+/// blocked by the same program after that is neither retried unchanged nor asked about again.
+#[test]
+fn a_program_that_cannot_be_installed_is_asked_about_once() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    for _ in 0..2 {
+        f.agent.on(
+            Kind::Debug,
+            debug::GATHER,
+            json!({"status": "blocked", "document": "deploy:local needs wrangler.",
+                "missing_tool": {"tool": "wrangler", "why": "npm install --no-save wrangler was refused"}}),
+        );
+    }
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(
+        r["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "asked at the first block: {r}"
+    );
+    assert_eq!(wait_options(&r), ["proceed", "more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("needs wrangler")
+            && question.contains("because npm install --no-save wrangler was refused"),
+        "{question}"
+    );
+    let gather_turns = || {
+        f.agent
+            .calls()
+            .iter()
+            .filter(|c| c.stage == debug::GATHER)
+            .count()
+    };
+    assert_eq!(gather_turns(), 1);
+    respond(&wf, &id, "proceed");
+    assert_eq!(gather_turns(), 2, "one turn after the answer, then no more");
+    let after = f
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::GATHER)
+        .nth(1)
+        .unwrap();
+    assert!(
+        after.prompt.contains("skip the checks that need wrangler"),
+        "{}",
+        after.prompt
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(
+        r["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING,
+        "{r}"
+    );
+    assert_eq!(r["waiting_for_you"], false, "not asked a second time: {r}");
 }
 
 /// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
@@ -4637,4 +4715,181 @@ fn a_fixing_lint_run_does_not_send_self_review_back() {
         .filter(|c| c.stage == coding::GREEN)
         .count();
     assert_eq!((greens, reviews), (1, 1), "{text:?}");
+}
+
+/// Stop at the missing-program question ends the run there, as Stop at any of the person's
+/// questions does (the run is cancelled): no more turns.
+#[test]
+fn stop_at_the_missing_program_question_ends_the_run() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "deploy:local needs wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "the network is off"}}),
+    );
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL
+    );
+    let turns = f.agent.calls().len();
+    respond(&wf, &id, "abort");
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["status"], "cancelled", "{r}");
+    assert_eq!(r["answered_by"], "person", "{r}");
+    assert_eq!(f.agent.calls().len(), turns, "no turn after Stop");
+}
+
+const SKIP_WRANGLER: &str = "skip the checks that need wrangler";
+
+/// Scripts a coding run whose green fails three times, so it hands off to a debug run.
+fn script_coding_to_handoff(f: &Fx) {
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+}
+
+fn green_that_passes(agent: &ScriptedDevAgent) {
+    agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+}
+
+/// Skipped in coding, the program stays skipped in the debug hand-off and back in coding: the
+/// person is not asked again (the debug run, blocked by it under another name, escalates), and
+/// every later turn of the chain is told to report its checks as n/a.
+#[test]
+fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "Checking the worker needs wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "a global install was refused"}}),
+    );
+    script_coding_to_handoff(&f);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "The logs need wrangler tail.",
+            "missing_tool": {"tool": "npx wrangler tail", "why": "offline"}}),
+    );
+    green_that_passes(&f.agent);
+    script_coding_rest(&f.agent, 0);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        get(&wf, &coding_id)["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL
+    );
+    respond(&wf, &coding_id, "proceed");
+
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["parent_run_id"], coding_id.as_str());
+    assert_eq!(child["status"], "escalated", "not asked again: {child}");
+    assert_eq!(
+        child["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING
+    );
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    let calls = f.agent.calls();
+    assert!(calls.iter().any(|c| c.kind == Kind::Debug));
+    // Every turn after the answer, coding and debug alike, carries the skip note.
+    for c in calls.iter().skip(1) {
+        assert!(
+            c.prompt.contains(SKIP_WRANGLER),
+            "{} {}: {}",
+            c.kind.as_str(),
+            c.stage,
+            c.prompt
+        );
+    }
+    assert_past_implement(&wf, &work);
+}
+
+/// Skipped in a debug hand-off, the program stays skipped in its coding run: green's retry is
+/// told so, and a later coding step blocked by it (as `wrangler@4`) escalates without asking.
+#[test]
+fn a_program_skipped_in_the_debug_hand_off_stays_skipped_in_its_coding_run() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_to_handoff(&f);
+    f.agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "blocked", "document": "The logs need wrangler.",
+            "missing_tool": {"tool": "wrangler", "why": "offline"}}),
+    );
+    script_debug_hunt(&f.agent, "ROOT CAUSE: greet returns the wrong case.");
+    green_that_passes(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "blocked", "document": "The refactor check needs wrangler.",
+            "missing_tool": {"tool": "wrangler@4", "why": "offline"}}),
+    );
+    f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    let child = run_of(&wf, "debug");
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        child["wait"]["reason_code"],
+        tamma_workflows::devruns::missing_tool::MISSING_TOOL,
+        "{child}"
+    );
+    respond(&wf, &child_id, "proceed");
+
+    assert_eq!(get(&wf, &child_id)["status"], "completed");
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(
+        coding_run["status"], "escalated",
+        "not asked again: {coding_run}"
+    );
+    assert_eq!(
+        coding_run["outcome_code"],
+        tamma_workflows::devruns::missing_tool::STILL_MISSING
+    );
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::GREEN)
+        .unwrap();
+    assert!(green.prompt.contains(SKIP_WRANGLER), "{}", green.prompt);
 }
