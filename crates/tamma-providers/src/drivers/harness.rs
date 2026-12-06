@@ -246,16 +246,23 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
 /// How far before a per-minute or per-second window its refusal word may be, in bytes.
 const REFUSAL_REACH: usize = 60;
 
-/// Whether lowercase `t` refuses a per-minute or per-second window: a refusal word (a limit,
-/// exceeded, throttled, a quota, maximum, hit, reached, or "rate above") and then, in the same
-/// clause and at most [`REFUSAL_REACH`] bytes on, a window: a count or requests, tokens or calls
-/// per minute or second ("3 / min", "1 request per second", "requests/second", "Requests per
-/// minute"), or a quota id (`requests_per_minute`, `RequestsPerMinute`). A speed line has no
-/// refusal before its window ("eval rate: 16.2 tokens per second", "16.2 tokens per second
+/// The words that refuse a window: a limit, exceeded, throttled, a quota, maximum, a cap that
+/// was hit or reached, or "rate above". A bare "hit" or "reached" is how a speed line reads
+/// ("decode hit 120 tokens per second"), so it refuses nothing.
+const REFUSAL: &str = r"\b(?:limit\w*|exceeded|throttl\w*|quota\w*|maximum|(?:hit|reached) (?:the |a )?cap|cap reached|rate above)\b";
+
+/// Whether lowercase `t` refuses a per-minute or per-second window: a window (a count or
+/// requests, tokens or calls per minute or second: "3 / min", "1 request per second",
+/// "requests/second", "Requests per minute"; or a quota id, `requests_per_minute`,
+/// `RequestsPerMinute`) with a [`REFUSAL`] word either at most [`REFUSAL_REACH`] bytes before
+/// it in the same clause ("Limit: 3 / min", "exceeded the limit of 10 requests per minute"),
+/// or right after it ("60 requests per minute exceeded", "5 requests/sec limit reached"). A
+/// speed line has neither ("eval rate: 16.2 tokens per second", "16.2 tokens per second
 /// (limit 4096 tokens)"), and "one value per sec" has no count.
 fn refused_window(t: &str) -> bool {
     static WINDOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static REFUSAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BEFORE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static AFTER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let window = WINDOW.get_or_init(|| {
         regex::Regex::new(concat!(
             r"(?:\d[\d,.]*\s*|(?:requests?|tokens|calls?)\s*)",
@@ -264,12 +271,9 @@ fn refused_window(t: &str) -> bool {
         ))
         .expect("valid pattern")
     });
-    let refusal = REFUSAL.get_or_init(|| {
-        regex::Regex::new(
-            r"\b(?:limit\w*|exceeded|throttl\w*|quota\w*|maximum|hit|reached|rate above)\b",
-        )
-        .expect("valid pattern")
-    });
+    let before = BEFORE.get_or_init(|| regex::Regex::new(REFUSAL).expect("valid pattern"));
+    let after =
+        AFTER.get_or_init(|| regex::Regex::new(&format!(r"^\s*{REFUSAL}")).expect("valid pattern"));
     window.find_iter(t).any(|m| {
         let head = &t[..m.start()];
         // The clause: after the last sentence end or line break.
@@ -281,7 +285,7 @@ fn refused_window(t: &str) -> bool {
         while !t.is_char_boundary(from) {
             from += 1;
         }
-        refusal.is_match(&t[from..m.start()])
+        before.is_match(&t[from..m.start()]) || after.is_match(&t[m.end()..])
     })
 }
 
@@ -305,8 +309,9 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ("Exceeded 60 requests per second", ErrorKind::RateLimited),
     ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
     ("Maximum 60 requests per minute", ErrorKind::RateLimited),
-    ("You hit 60 requests per minute", ErrorKind::RateLimited),
-    ("Reached 60 requests per minute", ErrorKind::RateLimited),
+    ("You hit the cap of 60 requests per minute", ErrorKind::RateLimited),
+    ("Reached a cap: 60 requests per minute", ErrorKind::RateLimited),
+    ("Cap reached: 60 requests per minute", ErrorKind::RateLimited),
     ("Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel", ErrorKind::RateLimited),
     ("Exceeded 40000 tokens per min", ErrorKind::RateLimited),
     ("Throttled at 100 calls per minute", ErrorKind::RateLimited),
@@ -2052,6 +2057,57 @@ mod r16_findings {
                 "Limited to 5 calls/sec",
             ],
             ErrorKind::RateLimited,
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r17_findings {
+    use super::*;
+
+    fn kinds(cases: &[&str], want: Option<ErrorKind>) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|t| {
+                let k = limit_kind(&t.to_lowercase());
+                (k != want).then(|| format!("{t}: {k:?}"))
+            })
+            .collect()
+    }
+
+    // r17: `refused_window` only looks BEFORE the window, so a refusal that follows its window
+    // is missed. "5 requests/sec limit reached" and "Requests per minute limit reached" fall
+    // through to rule 5 ("... limit reached" = used up): a per-second window becomes a
+    // QuotaExhausted, a long cooldown for a one-second window. "60 requests per minute
+    // exceeded" is Unknown, so the account is not put on cooldown at all.
+    #[test]
+    fn r17_a_refusal_after_its_window_is_a_rate_limit() {
+        let bad = kinds(
+            &[
+                "5 requests/sec limit reached",
+                "Requests per minute limit reached",
+                "60 requests per minute exceeded",
+                "Requests per minute exceeded",
+            ],
+            Some(ErrorKind::RateLimited),
+        );
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r17: "hit" and "reached" are refusal words, but they are also how a speed or progress
+    // line reads. A failed local-model run whose log says "decode hit 120 tokens per second"
+    // or "reached 50 tokens per second" is read as rate limited, and the account is put on
+    // cooldown for a line that reports how fast it ran.
+    #[test]
+    fn r17_a_speed_line_with_hit_or_reached_is_no_limit() {
+        let bad = kinds(
+            &[
+                "decode hit 120 tokens per second",
+                "Generation reached 50 tokens per second",
+                "reached 50 tokens per second",
+            ],
+            None,
         );
         assert!(bad.is_empty(), "{bad:#?}");
     }

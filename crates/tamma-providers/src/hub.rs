@@ -1967,6 +1967,46 @@ fn exclusion_label(e: &Exclusion) -> String {
     }
 }
 
+/// How a candidate kept out by an exclusion can come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// It passes on its own: a used-up window resets, a circuit closes, a model set aside
+    /// returns.
+    OnItsOwn,
+    /// A person clears it: signs in, raises the budget, switches the account on, installs or
+    /// repairs its tool.
+    Person,
+    /// Not for this turn: the account is gone or unknown, cannot serve the role, model, tier
+    /// or restrictions, is signing out, gives way to its vendor's subscription, or is too
+    /// small for the prompt.
+    Never,
+}
+
+/// Every exclusion kind in exactly one [`Recovery`] group. No catch-all arm: a new kind does
+/// not compile until it is placed.
+fn recovery(x: &Exclusion) -> Recovery {
+    match x {
+        Exclusion::QuotaExhausted { .. }
+        | Exclusion::OverThreshold { .. }
+        | Exclusion::CircuitOpen { .. }
+        | Exclusion::ModelUnavailable { .. } => Recovery::OnItsOwn,
+        Exclusion::AuthRequired
+        | Exclusion::BudgetDenied { .. }
+        | Exclusion::Disabled
+        | Exclusion::CannotRun { .. } => Recovery::Person,
+        Exclusion::UnknownInstance
+        | Exclusion::Removed
+        | Exclusion::SignOutPending
+        | Exclusion::UnknownDriver
+        | Exclusion::RoleDenied { .. }
+        | Exclusion::ModelNotServed
+        | Exclusion::TierIncompatible { .. }
+        | Exclusion::ActiveSubscriptionHasQuota { .. }
+        | Exclusion::RestrictionsUnenforced
+        | Exclusion::ContextTooSmall { .. } => Recovery::Never,
+    }
+}
+
 /// Whether the engine waits on this candidate to come back: it ran out or tripped, and
 /// nothing but its limits keeps it out (the accounts a suspension lists in `waiting_on`).
 fn waits_on_reset(d: &CandidateDecision) -> bool {
@@ -2010,17 +2050,8 @@ fn suspension(
     // a model set aside for a while) gives the retry time, and one that a person can also clear
     // (a sign-in, a budget raise) still holds the prompt. A too-small one is neither. With none
     // of them, the prompt is too big for every model that could run it.
-    let passes = |x: &Exclusion| {
-        matches!(
-            x,
-            Exclusion::QuotaExhausted { .. }
-                | Exclusion::CircuitOpen { .. }
-                | Exclusion::OverThreshold { .. }
-                | Exclusion::ModelUnavailable { .. }
-        )
-    };
-    let person_clears =
-        |x: &Exclusion| matches!(x, Exclusion::AuthRequired | Exclusion::BudgetDenied { .. });
+    let passes = |x: &Exclusion| recovery(x) == Recovery::OnItsOwn;
+    let person_clears = |x: &Exclusion| recovery(x) == Recovery::Person;
     let next = decisions
         .iter()
         .filter(|d| d.exclusions.iter().all(passes))
@@ -11581,6 +11612,117 @@ mod r16_findings {
             assert_ne!(
                 s.reason, CONTEXT_TOO_SMALL,
                 "{needs_person:?}: a model that fits is one fix away; detail: {}",
+                s.detail
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod r17_findings {
+    use super::*;
+
+    fn decision(position: usize, exclusions: Vec<Exclusion>) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: None,
+            recovery_trial: false,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // Every exclusion kind and its group; `recovery` has no catch-all arm, so a new kind must
+    // be placed (and added here) before it compiles.
+    #[test]
+    fn every_exclusion_kind_is_in_one_recovery_group() {
+        use Recovery::{Never, OnItsOwn, Person};
+        let table = [
+            (
+                Exclusion::QuotaExhausted {
+                    window: None,
+                    resets_at_ms: None,
+                },
+                OnItsOwn,
+            ),
+            (
+                Exclusion::OverThreshold {
+                    used_pct: 95.0,
+                    threshold_pct: 90.0,
+                },
+                OnItsOwn,
+            ),
+            (Exclusion::CircuitOpen { until_ms: 1 }, OnItsOwn),
+            (Exclusion::ModelUnavailable { until_ms: 1 }, OnItsOwn),
+            (Exclusion::AuthRequired, Person),
+            (Exclusion::BudgetDenied { detail: "d".into() }, Person),
+            (Exclusion::Disabled, Person),
+            (
+                Exclusion::CannotRun {
+                    code: "cli_missing".into(),
+                },
+                Person,
+            ),
+            (Exclusion::UnknownInstance, Never),
+            (Exclusion::Removed, Never),
+            (Exclusion::SignOutPending, Never),
+            (Exclusion::UnknownDriver, Never),
+            (Exclusion::RoleDenied { role: "dev".into() }, Never),
+            (Exclusion::ModelNotServed, Never),
+            (
+                Exclusion::TierIncompatible {
+                    required: None,
+                    actual: None,
+                },
+                Never,
+            ),
+            (
+                Exclusion::ActiveSubscriptionHasQuota { vendor: "v".into() },
+                Never,
+            ),
+            (Exclusion::RestrictionsUnenforced, Never),
+            (
+                Exclusion::ContextTooSmall {
+                    needed_tokens: 2,
+                    window_tokens: 1,
+                },
+                Never,
+            ),
+        ];
+        for (x, group) in table {
+            assert_eq!(recovery(&x), group, "{x:?}");
+        }
+    }
+
+    // r17: the fix names AuthRequired and BudgetDenied as what "a person clears", but a
+    // candidate the prompt fits that the person has switched off (Disabled), or whose tool is
+    // not installed (CannotRun), is cleared by a person the same way: enable it, install the
+    // CLI. Beside a too-small account the turn is still called `context_too_small` ("the
+    // largest available model holds 16000 tokens: shorten the prompt") and the action line
+    // (add or re-authenticate an account, ...) is dropped.
+    #[test]
+    fn r17_a_fitting_account_a_person_can_switch_on_or_install_is_not_too_small() {
+        for fix in [
+            Exclusion::Disabled,
+            Exclusion::CannotRun {
+                code: "cli_missing".into(),
+            },
+        ] {
+            let decisions = vec![decision(0, vec![fix.clone()]), decision(1, vec![small()])];
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_ne!(
+                s.reason, CONTEXT_TOO_SMALL,
+                "{fix:?}: a model that fits is one step away; detail: {}",
                 s.detail
             );
         }
