@@ -1947,7 +1947,14 @@ fn a_turn_names_the_cli_its_session_start_recorded_and_an_older_turn_has_none() 
         ),
     ];
     let t = build("wf-x", &events).unwrap();
-    let cli = |id: &str| t.turns.iter().find(|t| t.turn_id == id).unwrap().cli.clone();
+    let cli = |id: &str| {
+        t.turns
+            .iter()
+            .find(|t| t.turn_id == id)
+            .unwrap()
+            .cli
+            .clone()
+    };
     assert_eq!(
         cli("t1"),
         Some(TurnCli {

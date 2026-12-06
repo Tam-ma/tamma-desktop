@@ -1121,6 +1121,35 @@ fn change_event(
     (event_type, action_id, m)
 }
 
+/// A turn's CLI as its session start records it: `kind` `program` (name, version, and the
+/// program's place with the home folder as `~`: where it was installed matters), `bundled`
+/// (the Agent SDK's own CLI) or `none` (the account runs no CLI).
+fn cli_record(cli: crate::detect::TurnCli) -> Value {
+    match cli {
+        crate::detect::TurnCli::Program {
+            name,
+            version,
+            path,
+        } => {
+            let path = path.map(|p| {
+                let shown = tamma_core::homes::Homes::local()
+                    .scrub(&p.to_string_lossy(), tamma_core::homes::Rules::Request)
+                    .into_owned();
+                act::clip(&shown, act::MAX_NAME_CHARS)
+            });
+            json!({
+                "kind": "program",
+                "name": act::name_of(&name),
+                "version": act::name_of(&version)
+                    .unwrap_or_else(|| crate::detect::UNKNOWN_CLI_VERSION.to_owned()),
+                "path": path,
+            })
+        }
+        crate::detect::TurnCli::Bundled => json!({"kind": "bundled", "name": "claude"}),
+        crate::detect::TurnCli::None => json!({"kind": "none"}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,34 +1186,5 @@ mod tests {
             Some(act::MAX_NAME_CHARS)
         );
         assert_eq!(body["to"], Value::Null);
-    }
-}
-
-/// A turn's CLI as its session start records it: `kind` `program` (name, version, and the
-/// program's place with the home folder as `~`: where it was installed matters), `bundled`
-/// (the Agent SDK's own CLI) or `none` (the account runs no CLI).
-fn cli_record(cli: crate::detect::TurnCli) -> Value {
-    match cli {
-        crate::detect::TurnCli::Program {
-            name,
-            version,
-            path,
-        } => {
-            let path = path.map(|p| {
-                let shown = tamma_core::homes::Homes::local()
-                    .scrub(&p.to_string_lossy(), tamma_core::homes::Rules::Request)
-                    .into_owned();
-                act::clip(&shown, act::MAX_NAME_CHARS)
-            });
-            json!({
-                "kind": "program",
-                "name": act::name_of(&name),
-                "version": act::name_of(&version)
-                    .unwrap_or_else(|| crate::detect::UNKNOWN_CLI_VERSION.to_owned()),
-                "path": path,
-            })
-        }
-        crate::detect::TurnCli::Bundled => json!({"kind": "bundled", "name": "claude"}),
-        crate::detect::TurnCli::None => json!({"kind": "none"}),
     }
 }

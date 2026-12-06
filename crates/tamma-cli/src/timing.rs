@@ -321,7 +321,11 @@ pub fn human(v: &Value) -> String {
             // The CLI the turn ran: a program, the Agent SDK's own, or none (an API account).
             // A turn recorded before session starts named it: unknown.
             let c = &t["cli"];
-            let cli = match (c["kind"].as_str(), c["name"].as_str(), c["version"].as_str()) {
+            let cli = match (
+                c["kind"].as_str(),
+                c["name"].as_str(),
+                c["version"].as_str(),
+            ) {
                 (Some("none"), _, _) => "none".into(),
                 (Some("bundled"), _, _) => "claude (Agent SDK's own)".into(),
                 (_, Some(name), Some(version)) => {
@@ -581,8 +585,16 @@ mod tests {
         assert!(row("2 ").contains(" unknown "), "{}", row("2 "));
         assert!(row("3 ").contains("codex unknown"), "{}", row("3 "));
         // No CLI ran, or the Agent SDK's own: said so, never "unknown".
-        assert!(row("4 ").contains(" none ") && !row("4 ").contains("unknown"), "{}", row("4 "));
-        assert!(row("5 ").contains("claude (Agent SDK's own)"), "{}", row("5 "));
+        assert!(
+            row("4 ").contains(" none ") && !row("4 ").contains("unknown"),
+            "{}",
+            row("4 ")
+        );
+        assert!(
+            row("5 ").contains("claude (Agent SDK's own)"),
+            "{}",
+            row("5 ")
+        );
         // A run recorded before the field: its turns load and show the CLI as unknown.
         let old = human(&gridcalc());
         let review = old

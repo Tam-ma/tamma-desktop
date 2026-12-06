@@ -1082,7 +1082,10 @@ fn the_session_start_says_when_the_cli_is_the_sdk_s_own_or_none_ran() {
             tamma_providers::detect::TurnCli::Bundled,
             json!({"kind": "bundled", "name": "claude"}),
         ),
-        (tamma_providers::detect::TurnCli::None, json!({"kind": "none"})),
+        (
+            tamma_providers::detect::TurnCli::None,
+            json!({"kind": "none"}),
+        ),
     ] {
         let events = tamma_providers::turns::replay_turn_on_cli(cli, |emit| {
             emit(TurnEvent::SessionStarted {

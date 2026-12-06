@@ -359,7 +359,11 @@ fn rev586_the_lookup_reads_each_of_the_run_s_own_threads() {
     turns.sort_unstable();
     assert_eq!(turns, ["t1", "t2", "t3"]);
     // Each from its own place: without the sub-thread record, its thread isn't read.
-    let without: Vec<StoredEvent> = all.iter().filter(|e| e.event_type.as_str() != "SUBTHREAD.SPAWN.RECORDED").cloned().collect();
+    let without: Vec<StoredEvent> = all
+        .iter()
+        .filter(|e| e.event_type.as_str() != "SUBTHREAD.SPAWN.RECORDED")
+        .cloned()
+        .collect();
     let found = acts_of_threads(&store, WF, records[0].seq, &without).unwrap();
     assert!(found.iter().all(|e| e.payload["turnId"] != "t3"));
 }

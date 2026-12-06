@@ -737,8 +737,8 @@ fn cli_hub(
 /// Runs one turn on `claude-cli` and returns the CLI its dispatch recorded.
 fn cli_of_turn(hub: &ProviderHub, factory: &ScriptedFactory) -> tamma_providers::detect::TurnCli {
     let slot = tamma_providers::driver::CliSlot::default();
-    let exec = TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {})))
-        .with_cli_slot(slot.clone());
+    let exec =
+        TurnExecutionContext::new(Arc::new(FnSink(|_: TurnEvent| {}))).with_cli_slot(slot.clone());
     let mut turn = Fixture::claude_turn_spec("wf-cli");
     turn.model = Some(spec(
         json!({"instance_id": "claude-cli", "model": "claude-haiku-4-5"}),
@@ -771,8 +771,11 @@ fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut versions = Vec::new();
     loop {
-        let tamma_providers::detect::TurnCli::Program { name, version, path } =
-            cli_of_turn(&hub, &factory)
+        let tamma_providers::detect::TurnCli::Program {
+            name,
+            version,
+            path,
+        } = cli_of_turn(&hub, &factory)
         else {
             panic!("a program");
         };
@@ -783,8 +786,16 @@ fn a_dispatch_records_the_cli_it_runs_for_the_turn() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!(versions.first().map(String::as_str), Some("unknown"), "{versions:?}");
-    assert_eq!(versions.last().map(String::as_str), Some("2.1.337"), "{versions:?}");
+    assert_eq!(
+        versions.first().map(String::as_str),
+        Some("unknown"),
+        "{versions:?}"
+    );
+    assert_eq!(
+        versions.last().map(String::as_str),
+        Some("2.1.337"),
+        "{versions:?}"
+    );
 }
 
 /// On the Agent SDK, Tamma passes the SDK the `claude` it finds (the hub pins the program it

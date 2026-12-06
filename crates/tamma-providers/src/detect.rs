@@ -1677,6 +1677,7 @@ pub enum TurnCli {
 /// The size and change time of a program file: a new build of it is read again at once.
 type FileStamp = (u64, Option<std::time::SystemTime>);
 
+#[derive(Debug)]
 struct KeptVersion {
     stamp: FileStamp,
     version: Option<String>,
@@ -1689,6 +1690,7 @@ pub type VersionRead = Box<dyn FnOnce() + Send>;
 
 /// Versions read by program file (symlinks followed). A turn only looks here: reading runs in
 /// the background ([`VersionRead`]) or in detection.
+#[derive(Debug)]
 pub struct CliVersions {
     kept: std::sync::Mutex<std::collections::HashMap<PathBuf, KeptVersion>>,
     max_age: Duration,
@@ -1717,9 +1719,7 @@ impl CliVersions {
         (real, stamp)
     }
 
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, KeptVersion>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<PathBuf, KeptVersion>> {
         self.kept.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -3265,7 +3265,16 @@ example   small-model  16K      4K       no        no";
         let reads = Reads::default();
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let turn = || {
-            turn_cli_with(&versions, &reads.start(), false, &DriverKind::Codex, None, false, &env, &pids)
+            turn_cli_with(
+                &versions,
+                &reads.start(),
+                false,
+                &DriverKind::Codex,
+                None,
+                false,
+                &env,
+                &pids,
+            )
         };
         let first = turn();
         assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
@@ -3282,7 +3291,11 @@ example   small-model  16K      4K       no        no";
         for _ in 0..2 {
             assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
         }
-        assert_eq!(reads.run(), 0, "no turn asks again while the answer is current");
+        assert_eq!(
+            reads.run(),
+            0,
+            "no turn asks again while the answer is current"
+        );
         assert_eq!(calls(tmp.path()), 1);
     }
 
@@ -3303,7 +3316,16 @@ example   small-model  16K      4K       no        no";
         let reads = Reads::default();
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let turn = || {
-            turn_cli_with(&versions, &reads.start(), false, &DriverKind::Codex, None, false, &env, &pids)
+            turn_cli_with(
+                &versions,
+                &reads.start(),
+                false,
+                &DriverKind::Codex,
+                None,
+                false,
+                &env,
+                &pids,
+            )
         };
         assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
         assert_eq!(version_of(&turn()), UNKNOWN_CLI_VERSION);
@@ -3327,7 +3349,16 @@ example   small-model  16K      4K       no        no";
         let reads = Reads::default();
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let turn = || {
-            turn_cli_with(&CLI_VERSIONS, &reads.start(), false, &DriverKind::ClaudeAgent, None, false, &env, &pids)
+            turn_cli_with(
+                &CLI_VERSIONS,
+                &reads.start(),
+                false,
+                &DriverKind::ClaudeAgent,
+                None,
+                false,
+                &env,
+                &pids,
+            )
         };
         let found = detect_driver(&DriverKind::ClaudeAgent, None, &env, None, 0, &pids);
         assert_eq!(found.version.as_deref(), Some("2.1.337"));
@@ -3356,14 +3387,28 @@ example   small-model  16K      4K       no        no";
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();
         let versions = CliVersions::new(CLI_VERSION_MAX_AGE);
         let turn = |driver: &DriverKind, binary: Option<&str>, bundled: bool| {
-            turn_cli_with(&versions, &reads.start(), false, driver, binary, bundled, &env, &pids)
+            turn_cli_with(
+                &versions,
+                &reads.start(),
+                false,
+                driver,
+                binary,
+                bundled,
+                &env,
+                &pids,
+            )
         };
-        let TurnCli::Program { name, path, .. } = turn(&DriverKind::ClaudeAgent, Some(&chosen), false) else {
+        let TurnCli::Program { name, path, .. } =
+            turn(&DriverKind::ClaudeAgent, Some(&chosen), false)
+        else {
             panic!("a program");
         };
         assert_eq!((name.as_str(), path), ("claude", Some(versioned.clone())));
         // A chosen program on the Agent SDK is passed to it: that program runs.
-        assert!(matches!(turn(&DriverKind::ClaudeAgent, Some(&chosen), true), TurnCli::Program { .. }));
+        assert!(matches!(
+            turn(&DriverKind::ClaudeAgent, Some(&chosen), true),
+            TurnCli::Program { .. }
+        ));
         assert_eq!(turn(&DriverKind::ClaudeAgent, None, true), TurnCli::Bundled);
         assert_eq!(turn(&DriverKind::AnthropicApi, None, false), TurnCli::None);
         let acp = DriverKind::AcpRegistry("kimi-code".into());
@@ -3410,7 +3455,11 @@ example   small-model  16K      4K       no        no";
         assert_eq!(path_of(&shim), Some(exe.clone()));
         let (shim, script) = npm_folder(&root.join("node"), GEMINI_SHIM, true);
         assert_eq!(path_of(&shim), Some(script));
-        let (shim, _) = npm_folder(&root.join("refused"), &CLAUDE_SHIM.replace(".exe\"", ".js\""), false);
+        let (shim, _) = npm_folder(
+            &root.join("refused"),
+            &CLAUDE_SHIM.replace(".exe\"", ".js\""),
+            false,
+        );
         assert_eq!(path_of(&shim), Some(shim.clone()));
         assert_eq!(path_of(&exe), Some(exe));
     }
