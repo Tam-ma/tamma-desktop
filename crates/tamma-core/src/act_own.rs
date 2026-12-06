@@ -47,6 +47,8 @@ pub const MAX_KEYS: usize = 4096;
 pub const QUEUE: usize = 8192;
 /// Most events the writer hands the sink at once.
 pub const BATCH: usize = 256;
+/// Acts above this level are never coalesced: each one is its own event.
+pub const COALESCE_MAX_LEVEL: u8 = 40;
 /// How often the writer flushes the counts of coalesced storms whose window has ended.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -207,7 +209,9 @@ pub fn record(act: OwnAct) {
         for (expired, n) in limiter.take_expired(now) {
             out.push((expired, n));
         }
-        if let Some(pending) = limiter.admit(act, &scope, now) {
+        if (installed.levels)(act.action_id).is_some_and(|l| l > COALESCE_MAX_LEVEL) {
+            out.push(((act, scope.clone()), 0));
+        } else if let Some(pending) = limiter.admit(act, &scope, now) {
             out.push((pending, 0));
         }
     }
@@ -341,8 +345,12 @@ struct Bucket {
 }
 
 impl Limiter {
-    /// Lets `act` through (returning it) or folds it into its key's count.
-    fn admit(&mut self, act: OwnAct, scope: &Scope, now: Instant) -> Option<(OwnAct, Scope)> {
+    /// Lets `act` through (returning it) or folds it into its key's count. The key is the act's
+    /// own plus the run it belongs to, so one run's storm never hides another run's acts.
+    fn admit(&mut self, mut act: OwnAct, scope: &Scope, now: Instant) -> Option<(OwnAct, Scope)> {
+        if let Some(w) = &scope.workflow_id {
+            act.key = format!("{} {w}", act.key);
+        }
         if !self.keys.contains_key(&act.key) && self.keys.len() >= MAX_KEYS {
             self.overflow += 1;
             return None;
@@ -356,7 +364,6 @@ impl Limiter {
         });
         if bucket.sent < BURST {
             bucket.sent += 1;
-            let mut act = act;
             if self.overflow > 0 {
                 act.body.insert("overflow".into(), json!(self.overflow));
                 self.overflow = 0;
@@ -527,6 +534,40 @@ mod tests {
             admit_n(&mut l, "poller", 2, now);
         }
         assert_eq!(l.keys["poller"].window, MAX_WINDOW);
+    }
+
+    #[test]
+    fn one_runs_storm_never_hides_another_runs_acts() {
+        let mut l = Limiter::default();
+        let now = Instant::now();
+        let run = |w: &str| Scope {
+            workflow_id: Some(w.into()),
+            ..Scope::default()
+        };
+        let passed = |l: &mut Limiter, w: &str| {
+            (0..BURST + 5)
+                .filter(|_| l.admit(act("k"), &run(w), now).is_some())
+                .count()
+        };
+        assert_eq!(passed(&mut l, "wf-a"), BURST as usize);
+        assert_eq!(passed(&mut l, "wf-b"), BURST as usize);
+    }
+
+    #[test]
+    fn acts_above_the_coalescing_level_are_each_recorded() {
+        let _l = test_lock();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let into = seen.clone();
+        lock(&shared().limiter).keys.clear();
+        let _g = install(
+            Arc::new(move |batch: Vec<OwnEvent>| lock(&into).extend(batch)),
+            |_| Some(COALESCE_MAX_LEVEL + 1),
+        );
+        for _ in 0..(BURST + 5) {
+            record(act("destructive"));
+        }
+        flush();
+        assert_eq!(mine(&seen).len(), BURST as usize + 5);
     }
 
     #[test]

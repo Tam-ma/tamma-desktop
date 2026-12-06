@@ -179,7 +179,9 @@ events.
 - **No recursion.** The sink (the store's append) runs only on the writer thread, and `record`
   on that thread returns at once. So the event store's own write path (its SQLite writes, its
   blob files) never records an act, and recording can never feed itself.
-- **Coalescing.** Each act has a key (program, subcommand and action id). A key passes 10 events
+- **Coalescing.** Each act has a key: program, subcommand, action id, folder, and the run it
+  belongs to, so a storm in one checkout or run never hides acts in another. Acts whose action
+  level is above 40 (pushes, resets, removals) are never coalesced. A key passes 10 events
   one by one per 10-minute window. Past that, the window's acts are folded into one event (the
   latest one, with `coalesced: n`) written when the window ends, and the storm goes on in a
   window twice as long with no new burst, up to 24 hours. A quiet window ends the storm. So a

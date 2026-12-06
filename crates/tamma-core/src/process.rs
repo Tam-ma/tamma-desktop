@@ -227,18 +227,21 @@ pub fn started(
             "shell.run.local"
         }
     });
+    let shown_cwd = cwd.map(|c| act::without_hosts(&act::shown_path(&c.to_string_lossy(), None)));
     let mut body = Map::new();
     body.insert("program".into(), json!(name));
     body.insert("subcommand".into(), json!(sub));
     body.insert("argc".into(), json!(args.len()));
-    body.insert(
-        "cwd".into(),
-        json!(cwd.map(|c| act::shown_path(&c.to_string_lossy(), None))),
-    );
+    body.insert("cwd".into(), json!(shown_cwd));
     OwnAct {
         event_type: act::PROCESS_STARTED,
         action_id,
-        key: format!("{name} {} {action_id}", sub.unwrap_or("")),
+        // The same act in the same folder: a storm in one checkout never hides acts in another.
+        key: format!(
+            "{name} {} {action_id} {}",
+            sub.unwrap_or(""),
+            shown_cwd.as_deref().unwrap_or("")
+        ),
         body,
     }
 }
@@ -250,7 +253,8 @@ fn program_name(program: &str) -> String {
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".EXE"))
         .unwrap_or(base);
-    act::clip(base, act::MAX_NAME_CHARS)
+    // No stored event names a network host, even one a program happens to be named after.
+    act::clip(&act::without_hosts(base), act::MAX_NAME_CHARS)
 }
 
 /// A subcommand-shaped word: lower case, short, no paths or values.
@@ -481,6 +485,17 @@ mod tests {
         let script = started("sh", &args(&["-c", "echo hi"]), None, None);
         assert_eq!(script.body["subcommand"], serde_json::Value::Null);
         assert_eq!(started("git.exe", &[], None, None).body["program"], "git");
+        let hosted = started(
+            "/opt/api.example.com",
+            &[],
+            Some(Path::new("/mnt/10.0.0.7")),
+            None,
+        );
+        let text = serde_json::Value::Object(hosted.body).to_string();
+        assert!(
+            !text.contains("example.com") && !text.contains("10.0.0.7"),
+            "{text}"
+        );
     }
 
     #[test]
