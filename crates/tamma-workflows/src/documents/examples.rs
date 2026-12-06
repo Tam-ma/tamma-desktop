@@ -44,6 +44,18 @@ fn raw_valid(key: DocumentTypeKey) -> &'static str {
     }
 }
 
+/// The example a prompt shows, where it is fuller than [`raw_valid`]: it must pass every check
+/// the step producing it runs, not only the body contract. A design brief has the sections
+/// `ux_design::validate_brief` requires; a plan names a test for each acceptance criterion.
+fn raw_prompt(key: DocumentTypeKey) -> &'static str {
+    use DocumentTypeKey as K;
+    match key {
+        K::Plan => fixture!("plan/valid/acceptance-tests.json"),
+        K::UxSpec => fixture!("ux-spec/valid/design-brief.json"),
+        _ => raw_valid(key),
+    }
+}
+
 fn raw_invalid(key: DocumentTypeKey) -> &'static str {
     use DocumentTypeKey as K;
     match key {
@@ -99,7 +111,8 @@ pub fn prompt_example(key: DocumentTypeKey) -> &'static Value {
 }
 
 fn marked(key: DocumentTypeKey) -> Value {
-    let mut body = valid_example(key);
+    let plain = input(raw_prompt(key));
+    let mut body = plain.clone();
     // Puts `changed` at `at` when the body stays valid with it; says whether it did.
     let try_change = |body: &mut Value, at: &str, changed: Value| {
         let slot = body
@@ -116,7 +129,7 @@ fn marked(key: DocumentTypeKey) -> Value {
     };
     let mut strings = Vec::new();
     leaf_pointers(&body, String::new(), &mut strings, &Value::is_string);
-    for at in strings {
+    for at in strings.into_iter().filter(|at| !names_project_part(key, at)) {
         let text = body
             .pointer(&at)
             .and_then(Value::as_str)
@@ -126,7 +139,7 @@ fn marked(key: DocumentTypeKey) -> Value {
     }
     // No free text takes the mark (a sprint plan is ids and hours): one count moves by one,
     // so a copy is still told apart.
-    if body == valid_example(key) {
+    if body == plain {
         let mut counts = Vec::new();
         leaf_pointers(&body, String::new(), &mut counts, &Value::is_u64);
         for at in counts {
@@ -140,6 +153,19 @@ fn marked(key: DocumentTypeKey) -> Value {
         }
     }
     body
+}
+
+/// Whether the string at `at` names something the project must already have: a design brief's
+/// cited files, tokens and components, and the components a screen reuses, are checked against
+/// the project's files, so a mark would leave them ungrounded.
+fn names_project_part(key: DocumentTypeKey, at: &str) -> bool {
+    if key != DocumentTypeKey::UxSpec {
+        return false;
+    }
+    // `/screens/<i>/components/<j>`: a reused component's name, not a new one's fields.
+    let parts: Vec<&str> = at.split('/').collect();
+    let reused_component = parts.len() == 5 && parts[1] == "screens" && parts[3] == "components";
+    (at.starts_with("/designSystem/") && at != "/designSystem/summary") || reused_component
 }
 
 /// The JSON pointer of every leaf of `v` that `pick` takes, in document order.
@@ -206,6 +232,44 @@ mod tests {
             let plain = validate_body(*k, &valid_example(*k), &ReferenceSets::default());
             assert!(plain.violations.is_empty(), "{k}: {:?}", plain.violations);
         }
+    }
+
+    /// Each prompt example passes every check the step producing it runs, not only the body
+    /// contract: a design brief passes `validate_brief` in a project holding the files it
+    /// cites, and a plan passes the acceptance check against requirements with the criteria
+    /// it names (v0.1.46: the shown brief broke 38 brief rules, the plan had no
+    /// acceptanceTests).
+    #[test]
+    fn every_prompt_example_passes_the_checks_its_step_runs() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("public")).unwrap();
+        std::fs::write(
+            project.path().join("public/index.html"),
+            "<main class=\"inbox\"><ul id=\"rows\"></ul></main>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("public/styles.css"),
+            ".inbox { padding: 16px; }\n#rows { margin: 0; }\n",
+        )
+        .unwrap();
+        let brief = prompt_example(DocumentTypeKey::UxSpec);
+        let report = crate::ux_design::validate_brief(brief, Some(project.path()));
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+
+        let plan = prompt_example(DocumentTypeKey::Plan);
+        let criteria: Vec<String> = plan["acceptanceTests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| format!("- {}: what the test checks.", e["criterion"].as_str().unwrap()))
+            .collect();
+        assert!(!criteria.is_empty());
+        let requirements = format!("## Acceptance criteria\n{}\n", criteria.join("\n"));
+        assert_eq!(
+            crate::done_gates::plan_acceptance_violations(&requirements, plan),
+            Vec::new()
+        );
     }
 
     #[test]
