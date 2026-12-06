@@ -235,3 +235,158 @@ fn remote_devices_cannot_ask_for_a_run_s_timing() {
     assert!(tamma_saqr::allowlist::check_live(METHOD).is_err());
     assert!(tamma_saqr::allowlist::check_offline(METHOD).is_err());
 }
+
+/// Act events carry only their thread's tag: the read finds a turn's session start by the
+/// turn's thread, and the turn names the CLI it recorded.
+#[test]
+fn the_read_finds_a_turn_s_session_start_by_its_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = "01a24a4f-7631-70ce-ba70-6b337cf505a9";
+    let start = NewEvent::new(
+        EventType::parse("ACT.SESSION.STARTED").unwrap(),
+        json!({"turnId": turn, "harnessSessionId": "s-1",
+               "cli": {"kind": "program", "name": "claude", "version": "2.1.337",
+                       "path": "~/.local/bin/claude"}}),
+    )
+    .with_tag("threadId", WF)
+    .unwrap();
+    // Stored next to the turn's record (noise goes after every tenth stored event), padded
+    // with another run's events.
+    let stored: Vec<StoredEvent> = serde_json::from_str(GRIDCALC).unwrap();
+    let at = stored
+        .iter()
+        .filter(|e| !e.event_type.as_str().starts_with("DOCUMENT."))
+        .position(|e| e.payload.get("turn_id").and_then(Value::as_str) == Some(turn))
+        .unwrap();
+    let pad = NewEvent::new(
+        EventType::parse("WORKFLOW.RUN.STARTED").unwrap(),
+        json!({"workflow_id": "wf-pad"}),
+    )
+    .with_tag("workflowId", "wf-pad")
+    .unwrap();
+    let mut noise = vec![pad; at / 10];
+    noise.push(start);
+    let store = store_with(dir.path(), GRIDCALC, noise);
+    let v = call(&store, WF).unwrap();
+    let turns = v["turns"].as_array().unwrap();
+    let ran = turns.iter().find(|t| t["turn_id"] == turn).unwrap();
+    assert_eq!(
+        ran["cli"],
+        json!({"kind": "program", "name": "claude", "version": "2.1.337",
+               "path": "~/.local/bin/claude"})
+    );
+    // The run's other turns have none on record.
+    assert!(turns
+        .iter()
+        .filter(|t| t["turn_id"] != turn)
+        .all(|t| t["cli"].is_null()));
+}
+
+/// A turn record naming no thread is skipped, never a failed read.
+#[test]
+fn a_record_with_an_empty_thread_id_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_fixture(dir.path());
+    let mut events: Vec<StoredEvent> = serde_json::from_str(GRIDCALC).unwrap();
+    let seed = events[0].seq;
+    events[0].payload = json!({"agent_id": "", "sub_thread_id": "x".repeat(4096)});
+    assert!(acts_of_threads(&store, WF, seed, &events)
+        .unwrap()
+        .is_empty());
+}
+
+/// One stored event of `ty` with `payload` and one `key = value` tag.
+fn new_event(ty: &str, payload: Value, tag: (&str, &str)) -> NewEvent {
+    NewEvent::new(EventType::parse(ty).unwrap(), payload)
+        .with_tag(tag.0, tag.1)
+        .unwrap()
+}
+
+/// A store holding `events` in order, and those events as stored.
+fn stored(dir: &std::path::Path, events: Vec<NewEvent>) -> (Store, Vec<StoredEvent>) {
+    let store = Store::open_at(
+        &dir.join("t.db"),
+        &dir.join("blobs"),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    store.append(AppendRequest::events(events)).unwrap();
+    let all = read_all(&store, &EventFilter::default(), Seq::ZERO, None).unwrap();
+    (store, all)
+}
+
+/// The threads looked up are the run's own, from each place a record names one: a turn's
+/// `agent_id` and `sub_thread_id`, and a sub-thread's `subThreadId`.
+#[test]
+fn rev586_the_lookup_reads_each_of_the_run_s_own_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let act = |turn: &str, thread: &str| {
+        new_event(
+            "ACT.SESSION.STARTED",
+            json!({"turnId": turn, "harnessSessionId": "s"}),
+            ("threadId", thread),
+        )
+    };
+    let (store, all) = stored(
+        dir.path(),
+        vec![
+            new_event(
+                "COST.TURN.RECORDED",
+                json!({"agent_id": format!("{WF}:completion"), "turn_id": "t1"}),
+                ("projectId", "p"),
+            ),
+            new_event(
+                "COST.TURN.RECORDED",
+                json!({"agent_id": WF, "sub_thread_id": format!("{WF}:implement"), "turn_id": "t2"}),
+                ("projectId", "p"),
+            ),
+            new_event(
+                "SUBTHREAD.SPAWN.RECORDED",
+                json!({"subThreadId": format!("{WF}:review")}),
+                ("projectId", "p"),
+            ),
+            act("t1", &format!("{WF}:completion")),
+            act("t2", &format!("{WF}:implement")),
+            act("t3", &format!("{WF}:review")),
+        ],
+    );
+    let records: Vec<StoredEvent> = all[..3].to_vec();
+    let found = acts_of_threads(&store, WF, records[0].seq, &all).unwrap();
+    let mut turns: Vec<&str> = found
+        .iter()
+        .filter_map(|e| e.payload["turnId"].as_str())
+        .collect();
+    turns.sort_unstable();
+    assert_eq!(turns, ["t1", "t2", "t3"]);
+    // Each from its own place: without the sub-thread record, its thread isn't read.
+    let without: Vec<StoredEvent> = all
+        .iter()
+        .filter(|e| e.event_type.as_str() != "SUBTHREAD.SPAWN.RECORDED")
+        .cloned()
+        .collect();
+    let found = acts_of_threads(&store, WF, records[0].seq, &without).unwrap();
+    assert!(found.iter().all(|e| e.payload["turnId"] != "t3"));
+}
+
+/// Another run in the same project names its own threads in the read: they are not looked up.
+#[test]
+fn rev586_the_lookup_skips_another_run_s_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, all) = stored(
+        dir.path(),
+        vec![
+            new_event(
+                "COST.TURN.RECORDED",
+                json!({"agent_id": "wf-other", "turn_id": "x1"}),
+                ("projectId", "p"),
+            ),
+            new_event(
+                "ACT.TOOL.COMPLETED",
+                json!({"turnId": "x1", "toolCallId": "c1"}),
+                ("threadId", "wf-other"),
+            ),
+        ],
+    );
+    let found = acts_of_threads(&store, WF, all[0].seq, &all).unwrap();
+    assert!(found.is_empty(), "read another run's act events: {found:?}");
+}
