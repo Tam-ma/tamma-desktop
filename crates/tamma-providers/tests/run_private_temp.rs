@@ -372,9 +372,9 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     let scratch = run.scratch.display();
 
     // Benchmark #21 pattern: git status/diff + npm test redirected to temp + echo exit + grep.
-    // Because `test.run` is NOT in `S1_IN_RUN_ACTIONS`, chaining `npm test > ...; grep <file>`
-    // stays S1-guarded (asks at 85) regardless of temp path, whereas running `npm test > <temp>`
-    // without a trailing file-opening read allows with `$TMPDIR` (and with `/tmp` when mounted).
+    // Chaining `npm test > <temp>; grep <temp>` stays S1-guarded (asks at 85) without the
+    // sandbox. Inside the verified sandbox the confirmed check's write into the run's temp
+    // folder counts as an in-run write, so the read after it runs.
     let cmd21_tmp = format!(
         "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > /tmp/tabby-red3.txt 2>&1; echo exit=$?; grep -E '^ok' /tmp/tabby-red3.txt"
     );
@@ -384,10 +384,20 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     let cmd21_literal = format!(
         "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > '{scratch}/tabby-red3.txt' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/tabby-red3.txt'"
     );
+    let allows = |p: &ReadPolicy, cmd: &str| {
+        p.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd })))
+    };
+    // Without the sandbox the write-then-read floor holds for each.
     for cmd in [&cmd21_tmp, &cmd21_tmpdir, &cmd21_literal] {
-        assert!(!unsandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
-        assert!(!sandboxed_no_mount.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
-        assert!(!sandboxed_mounted.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
+        assert!(!allows(&unsandboxed, cmd), "{cmd}");
+    }
+    // Inside it the check's redirect into the run's own scratch folder (`$TMPDIR`, or its literal
+    // path), then a read of it, runs. The shared `/tmp` never counts for that rule, even where the
+    // private `/tmp` is mounted (supervisor's ruling on PR #579), so that line still asks.
+    for sandboxed in [&sandboxed_no_mount, &sandboxed_mounted] {
+        assert!(!allows(sandboxed, &cmd21_tmp));
+        assert!(allows(sandboxed, &cmd21_tmpdir));
+        assert!(allows(sandboxed, &cmd21_literal));
     }
 
     // Separate test redirect without trailing file-opening read:
