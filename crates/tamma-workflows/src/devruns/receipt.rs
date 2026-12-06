@@ -163,6 +163,14 @@ pub struct CodingReceipt {
     pub red_change_reason: Option<String>,
 }
 
+/// A program a step needs that is not installed and that it could not install in the run
+/// folder: its name and why not, in the agent's words. Local only: never sent to the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingTool {
+    pub tool: String,
+    pub why: String,
+}
+
 /// One step's receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReceipt {
@@ -185,6 +193,9 @@ pub struct StepReceipt {
     /// status is not the agent's answer. Set by the driver only; never sent to the server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_stopped: bool,
+    /// A blocked step's missing program (set by the reply reader; never sent to the server).
+    #[serde(default, skip_serializing)]
+    pub missing_tool: Option<MissingTool>,
 }
 
 impl StepReceipt {
@@ -199,6 +210,18 @@ impl StepReceipt {
             debug: None,
             coding: None,
             turn_stopped: false,
+            missing_tool: None,
+        }
+    }
+
+    /// A blocked step that needs `tool`, which it could not install because of `why`.
+    pub fn missing(tool: &str, why: &str) -> Self {
+        StepReceipt {
+            missing_tool: Some(MissingTool {
+                tool: tool.to_owned(),
+                why: why.to_owned(),
+            }),
+            ..Self::with_status(Status::Blocked)
         }
     }
 

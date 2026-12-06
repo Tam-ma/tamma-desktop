@@ -524,7 +524,7 @@ fn fence(tag: &str, text: &str) -> String {
 
 /// The reply contract of a stage (the JSON object the model returns).
 fn reply_contract(kind: Kind, stage: &str) -> String {
-    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\"";
+    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\", \"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => ", \"environment\": \"local\" | \"target_runtime\" | \"staging\" | \"prod\", \"verdict\": \"ready\" | \"clarify\", \"questions\": [{\"text\": \"...\", \"options\": [\"...\"]}]",
         (Kind::Debug, debug::GATHER) => ", \"evidence\": \"enough\" | \"thin\", \"checks\": [{\"check\": \"logs\", \"status\": \"done\" | \"failed\" | \"unavailable\" | \"not_applicable\", \"commands\": [\"the commands you ran\"]}]",
@@ -725,7 +725,7 @@ pub fn prompt(
         p.push_str(&context);
     }
     p.push_str(&format!(
-        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. Reply with ONLY one JSON object:\n{}\n",
+        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage)
     ));
     if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
@@ -733,6 +733,9 @@ pub fn prompt(
     }
     crate::role_prompts::compose(role_prompt, p)
 }
+
+/// What a stage does when a command needs a program that is not installed.
+const MISSING_PROGRAM: &str = "If a command needs a program that is not installed, install it into this folder with the project's own package manager (for npm: `npm install --no-save --ignore-scripts <package>`, a package from the registry by name; Tamma asks the person when it must), never for the whole computer (no `-g`, `--global`, `brew`, `sudo`). Run its install scripts only when the person approved them. Only when it cannot be installed here, reply with status \"blocked\" and `missing_tool` naming the program and why it could not be installed: Tamma asks the person once how to go on.";
 
 /// A reply read into what the driver records and sends.
 #[derive(Debug, Clone)]
@@ -791,6 +794,12 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         return out;
     };
     let mut r = StepReceipt::with_status(status_of(&v));
+    if r.status == Status::Blocked {
+        r.missing_tool = super::missing_tool::read(
+            v["missing_tool"]["tool"].as_str(),
+            v["missing_tool"]["why"].as_str(),
+        );
+    }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
@@ -1098,6 +1107,43 @@ mod tests {
         assert!(!wire.contains("rm -rf"), "{wire}");
         assert_eq!(r.debug.and_then(|d| d.checks).map(|c| c.len()), Some(1));
         assert_eq!(p.documents.len(), 1);
+    }
+
+    /// A blocked reply names the program it needs and why it could not install it; that stays on
+    /// this computer (it is not in the receipt sent out). The prompt says to install locally first.
+    #[test]
+    fn a_blocked_reply_names_its_missing_program_and_the_prompt_says_install_locally() {
+        let raw = json!({
+            "status": "blocked",
+            "missing_tool": {"tool": "wrangler", "why": "npm install --no-save needs the network, which is off"}
+        })
+        .to_string();
+        let p = read_reply(Kind::Debug, debug::FIX, 1, &raw, &Facts::default());
+        let t = p.receipt.missing_tool.clone().expect("a missing program");
+        assert_eq!(t.tool, "wrangler");
+        assert!(t.why.contains("network"));
+        let wire = serde_json::to_value(&p.receipt).unwrap_or_default();
+        assert!(wire.get("missing_tool").is_none(), "{wire}");
+        // Only a blocked reply names one.
+        let ok = json!({"status": "succeeded", "missing_tool": {"tool": "wrangler"}}).to_string();
+        assert!(
+            read_reply(Kind::Coding, coding::GREEN, 0, &ok, &Facts::default())
+                .receipt
+                .missing_tool
+                .is_none()
+        );
+        let text = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            "# Coding: verify",
+            &PromptInputs::default(),
+        );
+        assert!(
+            text.contains("`npm install --no-save --ignore-scripts <package>`")
+                && text.contains("no `-g`, `--global`"),
+            "{text}"
+        );
     }
 
     #[test]

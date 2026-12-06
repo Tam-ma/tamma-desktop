@@ -25,6 +25,7 @@
 pub mod coding;
 pub mod debug;
 pub(crate) mod driver;
+pub mod missing_tool;
 pub mod receipt;
 pub mod shell;
 pub mod stages;
@@ -214,6 +215,10 @@ pub struct StartSpec {
     /// The task's labels (`tamma:<kind>` and the like).
     #[serde(default)]
     pub labels: Vec<String>,
+    /// What the person already answered about missing programs (a debug hand-off starts with
+    /// its coding run's). Local only: the server's policy keeps its own.
+    #[serde(default, skip_serializing)]
+    pub answered_tools: missing_tool::Answered,
 }
 
 /// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
@@ -250,6 +255,16 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
         now_ms: i64,
     ) -> Result<DevAdvance>;
     fn cancel(&self, token: &str) -> Result<DevAdvance>;
+    /// What the person answered about missing programs in the run `token` holds. The server's
+    /// policy keeps its own and hands none over.
+    fn answered_tools(&self, _token: &str) -> missing_tool::Answered {
+        missing_tool::Answered::default()
+    }
+    /// `token` with `tools` added to what its run was answered (a debug hand-off's answers back
+    /// in its coding run). The server's run is left as it is.
+    fn add_answered_tools(&self, token: &str, _tools: &missing_tool::Answered) -> Result<String> {
+        Ok(token.to_owned())
+    }
     /// Whether new runs can start here now (the Brain backend: signed in with a seat).
     fn available(&self) -> bool {
         true
@@ -310,11 +325,40 @@ impl DevBackend for LocalBackend {
 
     fn start(&self, _: &str, _: &RunContext, spec: &StartSpec, _: i64) -> Result<DevAdvance> {
         match self.kind {
-            Kind::Debug => Self::advance_debug(&debug::State::initial(self.wait_secs)),
+            Kind::Debug => {
+                let mut s = debug::State::initial(self.wait_secs);
+                s.tools = spec.answered_tools.clone();
+                Self::advance_debug(&s)
+            }
             Kind::Coding => {
-                Self::advance_coding(&coding::State::initial(&spec.labels, self.wait_secs))
+                let mut s = coding::State::initial(&spec.labels, self.wait_secs);
+                s.tools = spec.answered_tools.clone();
+                Self::advance_coding(&s)
             }
         }
+    }
+
+    fn answered_tools(&self, token: &str) -> missing_tool::Answered {
+        let tools = match self.kind {
+            Kind::Debug => serde_json::from_str::<debug::State>(token).map(|s| s.tools),
+            Kind::Coding => serde_json::from_str::<coding::State>(token).map(|s| s.tools),
+        };
+        tools.unwrap_or_default()
+    }
+
+    fn add_answered_tools(&self, token: &str, tools: &missing_tool::Answered) -> Result<String> {
+        Ok(match self.kind {
+            Kind::Debug => {
+                let mut s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                s.tools.merge(tools);
+                serde_json::to_string(&s)?
+            }
+            Kind::Coding => {
+                let mut s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
+                s.tools.merge(tools);
+                serde_json::to_string(&s)?
+            }
+        })
     }
 
     fn next_step(
@@ -360,7 +404,7 @@ impl DevBackend for LocalBackend {
                 let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        Self::advance_debug(&s.apply_human(Some(choice)))
+                        Self::advance_debug(&s.apply_human(Some(choice), answer))
                     }
                     _ => Self::advance_debug(&s),
                 }
