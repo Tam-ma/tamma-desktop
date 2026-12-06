@@ -32,9 +32,11 @@ pub const EXEC_MARKER: &str = "tamma-sandbox-exec";
 /// `<launcher> tamma-sandbox-exec --forward-stderr <refused marker>`: copies stdin (a watched
 /// command's stderr) to stderr, and at its end records a refused listen. A process, not a thread,
 /// so a background child that outlives the command keeps its stderr after the launcher returns.
+#[cfg(unix)]
 const FORWARD_STDERR_FLAG: &str = "--forward-stderr";
 
 /// The stderr forwarder's exit code when it saw (and recorded) a refused listen.
+#[cfg(unix)]
 const FORWARD_SAW_REFUSAL: i32 = 10;
 
 /// How long the launcher waits, after its command ended, for the stderr forwarder to finish. A
