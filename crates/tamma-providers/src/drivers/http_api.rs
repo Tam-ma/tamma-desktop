@@ -861,6 +861,27 @@ fn mentions_quota(lc: &str) -> bool {
     .any(|m| lc.contains(m))
 }
 
+/// A key or token the provider refused, reported as a 400 (Gemini's `API_KEY_INVALID`).
+fn mentions_bad_credentials(lc: &str) -> bool {
+    [
+        "api_key_invalid",
+        "api key not valid",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "incorrect api key",
+    ]
+    .iter()
+    .any(|m| lc.contains(m))
+}
+
+/// A model this account cannot use, reported as a 400: another model may take the work.
+fn mentions_unknown_model(lc: &str) -> bool {
+    ["model_not_found", "does not exist", "unknown model"]
+        .iter()
+        .any(|m| lc.contains(m))
+}
+
 fn quota_error(msg: &str) -> ProviderError {
     let mut e = ProviderError::new(ErrorKind::QuotaExhausted, msg);
     e.window_kind = Some(WindowKind::Other);
@@ -881,6 +902,13 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
+        // A 400 about this account (credit, key, model), not the request itself.
+        400 | 422 if mentions_quota(&lc) => quota_error(&msg),
+        400 | 422 if mentions_bad_credentials(&lc) => {
+            ProviderError::new(ErrorKind::AuthExpired, &msg)
+        }
+        400 | 422 if mentions_unknown_model(&lc) => ProviderError::new(ErrorKind::Unknown, &msg),
+        400 | 422 => ProviderError::new(ErrorKind::InvalidRequest, &msg),
         408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
         _ => ProviderError::new(ErrorKind::Unknown, &msg),
     };
@@ -1797,7 +1825,44 @@ mod tests {
             .kind,
             ErrorKind::ContextOverflow
         );
-        assert_eq!(classify_http(400, &[], "bad").kind, ErrorKind::Unknown);
+        assert_eq!(
+            classify_http(400, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            classify_http(422, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(classify_http(404, &[], "bad").kind, ErrorKind::Unknown);
+        // A 400 about this account, not the request: it fails over or stops as quota or
+        // sign-in, and a model this account lacks lets another model take the work.
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+            )
+            .kind,
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
+            )
+            .kind,
+            ErrorKind::AuthExpired
+        );
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","code":"model_not_found"}}"#
+            )
+            .kind,
+            ErrorKind::Unknown
+        );
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
     }
