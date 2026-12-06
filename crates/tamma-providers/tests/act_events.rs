@@ -264,6 +264,8 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
         (Some("main"), Some("feat"))
     );
     assert_eq!(switched[0]["toolCallId"], "t-sw");
+    assert_eq!(switched[0]["actionId"], "git.switch.ref");
+    assert_eq!(switched[0]["level"], 20);
 
     // Nothing else: no stray git or file events, one session start and end.
     let types: Vec<&str> = acts(&events).iter().map(|e| e.event_type).collect();

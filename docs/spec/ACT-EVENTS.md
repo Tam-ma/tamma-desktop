@@ -241,7 +241,7 @@ change is a deletion. Files committed in the same tool call are named by the com
 | `ACT.GIT.COMMITTED` | `sha`, `parents`, `branch`, `via` (`commit`, `amend`, `merge`, `cherry-pick`, `revert`, `rebase`, `pull`). One event per new commit, oldest first, at most 50 per moved branch; when more were made, the first listed carries `truncated: true`. No message. | `git.commit`, `git.commit.amend`, `git.merge.local`, `git.cherry_pick`, `git.rebase`, `git.pull` |
 | `ACT.GIT.BRANCH_CREATED` | `branch`, `sha` | `git.branch.create` |
 | `ACT.GIT.BRANCH_DELETED` | `branch`, `sha` | `git.branch.delete.local` |
-| `ACT.GIT.BRANCH_SWITCHED` | `from`, `to` (`null` = detached), `sha` | the tool call's (no action id names a switch) |
+| `ACT.GIT.BRANCH_SWITCHED` | `from`, `to` (`null` = detached), `sha` | `git.switch.ref` |
 | `ACT.GIT.MERGED` | `branch`, `from`, `sha`, `fastForward` | `git.merge.local` |
 | `ACT.GIT.REBASED` | `branch`, `from`, `sha` | `git.rebase` |
 | `ACT.GIT.RESET` | `branch`, `from`, `sha` (a branch moved to a commit that doesn't descend from where it was, or a reflog `reset`) | the tool call's |
@@ -321,14 +321,18 @@ the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by p
 own abbreviations, down to one letter (`--del` is `--delete`, `--m` is `--mirror`, `--h` is
 `--hard`; an abbreviation git would find ambiguous takes the riskier reading), and in clusters.
 An option that would lower the id (`rm --cached`, `branch --list`, `config --get`) counts only
-written in full. every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
+written in full. Every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
 and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`) is
 `git.branch.delete.remote`. `config --unset` and the other config writes are config writes;
 `checkout .`, `checkout -f` and `switch --discard-changes` are `git.restore.file`;
 `reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
 `fs.delete`; `branch -df` and `symbolic-ref -d` are `git.branch.delete.local.unmerged`;
-`checkout <commit> <path>`, a one-word `checkout <word>` (a path as well as a branch) and
-`checkout -f -b` are `git.restore.file`; `switch -C`/`--force-create` is `git.reset.hard`;
+`checkout <commit> <path>` and `checkout -f -b` are `git.restore.file`. Moving HEAD to an
+existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout <ref>`,
+`checkout -`, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
+`git.branch.create`. A one-word `checkout <word>` is a ref when nothing by that name is in the
+folder git runs in (the act's `cwd`, moved by `-C`), and `git.restore.file` when something is,
+or when there is no folder to look in. `switch -C`/`--force-create` is `git.reset.hard`;
 `update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
 `git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
 refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
@@ -339,7 +343,9 @@ the subcommand other than a folder (`-C`, `--git-dir`, `--work-tree`) or no page
 setting that isn't known (a fixed list of keys, each with the values it may take: an "off"
 value counts only for the key it turns off, so `core.fsmonitor=false` is known and
 `core.pager=false` is not; filter drivers turned off; the runner's `core.pager=cat`; and
-`core.hooksPath` only at the null device or Tamma's own empty `.no-hooks` folder), `-u`, `-c` and `--template=<folder>`
+`core.hooksPath` only at this platform's null device (`/dev/null` on Unix, `NUL` on Windows)
+or at an absolute path ending in `.no-hooks` or `.no-hooks/none`, Tamma's own empty hooks
+folders; a relative one resolves inside the checkout, which can ship hooks there), `-u`, `-c` and `--template=<folder>`
 on `clone`, `fetch`, `pull`, `ls-remote`, `init`, `submodule` and `lfs`, and
 `submodule foreach`. Every argument is read, past a `--` too: a `--` may be an option's value
 (`commit -m -- --amend`), so the riskier reading wins.

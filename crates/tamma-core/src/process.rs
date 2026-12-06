@@ -242,7 +242,7 @@ pub fn started(
     };
     let action_id = action.unwrap_or_else(|| {
         if is_git {
-            git_action(args)
+            git_action(args, cwd)
         } else if elevated(&name, args) {
             "shell.run.elevated"
         } else {
@@ -599,9 +599,10 @@ const GIT_INFO_OPTIONS: &[&str] = &[
 /// doesn't fully know never maps below `shell.run.local`: an option outside [`KNOWN_LONG`] /
 /// [`KNOWN_SHORT`] after the subcommand, or a global option before it that isn't
 /// [`known_global`], lifts any lower id to it. Every argument is looked at, past a `--` too: a
-/// `--` may be an option's value (`commit -m -- --amend`), so the risky reading wins.
-fn git_action(args: &[String]) -> &'static str {
-    let id = classify_git(args);
+/// `--` may be an option's value (`commit -m -- --amend`), so the risky reading wins. `cwd` is
+/// where it runs, to tell a path from a ref in `checkout <word>`.
+fn git_action(args: &[String], cwd: Option<&Path>) -> &'static str {
+    let id = classify_git(args, cwd);
     if !LOW_GIT_IDS.iter().any(|(low, _)| *low == id) {
         return id;
     }
@@ -653,18 +654,31 @@ fn known_globals(globals: &[String]) -> bool {
     true
 }
 
+/// This platform's null device.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Tamma's own empty hooks folder: an absolute path ending in `.no-hooks` (the run folder's),
+/// or in `.no-hooks/none` (a restack's: a path below a file, so nothing can be there). A
+/// relative path resolves inside the checkout, which can ship hooks there, so it isn't one.
+fn own_hooks_folder(value: &str) -> bool {
+    let path = Path::new(value);
+    let mut names = path.components().rev().map(|c| c.as_os_str());
+    let last = names.next();
+    path.is_absolute()
+        && (last == Some(".no-hooks".as_ref())
+            || (last == Some("none".as_ref()) && names.next() == Some(".no-hooks".as_ref())))
+}
+
 /// A `-c key=value` setting that can't make git run a program it wouldn't run anyway: one of
 /// [`KNOWN_CONFIG`] with a value it allows (an "off" value counts only for the key it turns off:
 /// `core.fsmonitor=false` is known, `core.pager=false` is not), a filter driver turned off, or
-/// `core.hooksPath` at the null device or at Tamma's own empty hooks folder (`.no-hooks`). Keys
-/// are matched without case, as git does.
+/// `core.hooksPath` at this platform's null device or at Tamma's own empty hooks folder
+/// ([`own_hooks_folder`]). Keys are matched without case, as git does.
 fn known_config(setting: &str) -> bool {
     let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
     let key = key.to_ascii_lowercase();
     if key == "core.hookspath" {
-        let folder = value.trim_end_matches(['/', '\\']);
-        return matches!(value, "/dev/null" | "NUL")
-            || folder.rsplit(['/', '\\']).next() == Some(".no-hooks");
+        return value == NULL_DEVICE || own_hooks_folder(value);
     }
     if let Some(driver) = key.strip_prefix("filter.") {
         return match driver.rsplit_once('.') {
@@ -725,6 +739,7 @@ const LOW_GIT_IDS: &[(&str, u8)] = &[
     ("git.read", 1),
     ("git.fetch", 3),
     ("git.branch.create", 20),
+    ("git.switch.ref", 20),
     ("worktree.create", 20),
     ("fs.write", 25),
     ("git.stash", 25),
@@ -751,6 +766,7 @@ const KNOWN_LONG: &[&str] = &[
     "cached",
     "contains",
     "count",
+    "create",
     "date",
     "decorate",
     "depth",
@@ -874,7 +890,7 @@ fn known_option(arg: &str, sub: &str) -> bool {
 }
 
 /// [`git_action`] before unknown options lift it.
-fn classify_git(args: &[String]) -> &'static str {
+fn classify_git(args: &[String], cwd: Option<&Path>) -> &'static str {
     let Some(at) = git_subcommand_at(args) else {
         // No subcommand: only `git --version` and the like read; anything else is unknown.
         return if args.iter().all(|a| GIT_INFO_OPTIONS.contains(&a.as_str())) {
@@ -955,15 +971,21 @@ fn classify_git(args: &[String]) -> &'static str {
                 || opts.short('p')
                 || opts.long("--ours")
                 || opts.long("--theirs")
-                || opts.long("--pathspec-from-file")
-                || rest.contains(&".") =>
+                || opts.long("--pathspec-from-file") =>
         {
             "git.restore.file"
         }
-        // `checkout <tree-ish> <path>…` overwrites files from another commit, and one word may
-        // be a path as well as a branch: the riskier reading wins.
-        "checkout" if !rest.is_empty() => "git.restore.file",
-        "checkout" => "git.branch.create",
+        // `checkout <tree-ish> <path>…` overwrites files from another commit.
+        "checkout" if rest.len() >= 2 => "git.restore.file",
+        // Moving HEAD to a commit or the previous branch.
+        "checkout" if opts.exact("--detach") || opts.has("-") => "git.switch.ref",
+        // One word is a path when it names something where git runs, else a ref; with no
+        // folder to look in, the riskier reading.
+        "checkout" if rest.len() == 1 => match work_dir(args, cwd) {
+            Some(dir) if std::fs::symlink_metadata(dir.join(rest[0])).is_err() => "git.switch.ref",
+            _ => "git.restore.file",
+        },
+        "checkout" => "git.switch.ref",
         // `-C`/`--force-create`, before `--force`. An exact `--force` is git's own option (an
         // exact name wins over an abbreviation); `--force-…` is only `--force-create`, and a
         // shorter prefix (`--f` … `--forc`) is ambiguous, so the riskier reading.
@@ -979,7 +1001,10 @@ fn classify_git(args: &[String]) -> &'static str {
         "switch" if opts.long("--discard-changes") || opts.long("--force") || opts.short('f') => {
             "git.restore.file"
         }
-        "switch" => "git.branch.create",
+        "switch" if opts.short('c') || opts.long("--create") || opts.long("--orphan") => {
+            "git.branch.create"
+        }
+        "switch" => "git.switch.ref",
         "restore" | "checkout-index" => "git.restore.file",
         "reset" if opts.long("--hard") || opts.long("--merge") || opts.long("--keep") => {
             "git.reset.hard"
@@ -998,12 +1023,7 @@ fn classify_git(args: &[String]) -> &'static str {
         {
             "git.reset.hard"
         }
-        "branch"
-            if rest.is_empty()
-                || opts.exact("--list")
-                || opts.exact("--show-current")
-                || opts.exact("--contains") =>
-        {
+        "branch" if rest.is_empty() || opts.exact("--list") || opts.exact("--contains") => {
             "git.read"
         }
         "branch" => "git.branch.create",
@@ -1057,6 +1077,29 @@ fn classify_git(args: &[String]) -> &'static str {
         | "notes" | "sparse-checkout" | "gc" | "repack" | "pack-refs" | "maintenance" => "fs.write",
         _ => "shell.run.local",
     }
+}
+
+/// The folder git runs in: `cwd`, moved by each global `-C <dir>` before the subcommand.
+fn work_dir(args: &[String], cwd: Option<&Path>) -> Option<std::path::PathBuf> {
+    let mut dir = cwd.map(Path::to_path_buf);
+    let end = git_subcommand_at(args).unwrap_or(args.len());
+    let mut i = 0;
+    while i < end {
+        if GIT_VALUE_OPTIONS.contains(&args[i].as_str()) {
+            if args[i] == "-C" {
+                let to = Path::new(args.get(i + 1)?);
+                dir = if to.is_absolute() {
+                    Some(to.to_path_buf())
+                } else {
+                    dir.map(|d| d.join(to))
+                };
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    dir
 }
 
 /// The ref `git update-ref` names: its first word, skipping the `-m <reason>` value.
@@ -1168,6 +1211,17 @@ mod tests {
 
     fn id(a: &[&str]) -> &'static str {
         started("git", &args(a), None, None).action_id
+    }
+
+    /// [`id`] for a run in `cwd`.
+    fn id_in(cwd: &Path, a: &[&str]) -> &'static str {
+        started("git", &args(a), Some(cwd), None).action_id
+    }
+
+    /// `core.hooksPath` at Tamma's own empty hooks folder, an absolute path on this platform.
+    fn own_hooks(tail: &str) -> String {
+        let root = if cfg!(windows) { "C:\\state" } else { "/state" };
+        format!("core.hooksPath={root}{}{tail}", std::path::MAIN_SEPARATOR)
     }
 
     #[test]
@@ -1461,10 +1515,8 @@ mod tests {
         }
         // Settings that turn something off, or never name a program, keep the id.
         assert_eq!(id(&["-c", "core.fsmonitor=false", "status"]), "git.read");
-        assert_eq!(
-            id(&["-c", "core.hooksPath=/dev/null", "-C", "/p", "status"]),
-            "git.read"
-        );
+        let null = format!("core.hooksPath={NULL_DEVICE}");
+        assert_eq!(id(&["-c", &null, "-C", "/p", "status"]), "git.read");
         assert_eq!(
             id(&["-c", "core.quotePath=false", "--no-pager", "diff"]),
             "git.read"
@@ -1480,7 +1532,29 @@ mod tests {
     /// The forms Tamma's own runner and checkout reads use stay at their ids.
     #[test]
     fn tammas_own_git_forms_keep_their_ids() {
+        let null = format!("core.hooksPath={NULL_DEVICE}");
+        let hooks = own_hooks(".no-hooks");
+        let restack = own_hooks(&format!(".no-hooks{}none", std::path::MAIN_SEPARATOR));
         for (form, want) in [
+            // Back to a checkpoint's commit (`worktrees.rs`).
+            (
+                &["checkout", "--quiet", "--detach", "1a2b3c4d"][..],
+                "git.switch.ref",
+            ),
+            // A restack's worktree, with its hooks folder below a file (`tamma-connectors`).
+            (
+                &[
+                    "-c",
+                    &restack,
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--end-of-options",
+                    "/s/r",
+                    "HEAD",
+                ],
+                "worktree.create",
+            ),
             (
                 &[
                     "status",
@@ -1561,7 +1635,7 @@ mod tests {
             (
                 &[
                     "-c",
-                    "core.hooksPath=/dev/null",
+                    &null,
                     "-c",
                     "init.templateDir=",
                     "init",
@@ -1587,7 +1661,7 @@ mod tests {
             "-c",
             "core.pager=cat",
             "-c",
-            "core.hooksPath=/state/.no-hooks",
+            &hooks,
             "-c",
             "log.showSignature=false",
             "--git-dir=/p/.git",
@@ -1693,36 +1767,104 @@ mod tests {
     }
 
     /// An "off" value is known only for the key it turns off, and only Tamma's own hooks
-    /// folder keeps a low id.
+    /// folder (absolute) or this platform's null device keeps a low id.
     #[test]
     fn config_settings_are_known_per_key() {
-        for setting in [
-            "core.hooksPath=/tmp/evil",
-            "core.hooksPath=",
-            "core.pager=false",
-            "core.sshCommand=false",
-            "core.editor=0",
-            "protocol.allow=always",
-            "filter.lfs.clean=/tmp/x",
-        ] {
+        let other_null = if cfg!(windows) { "/dev/null" } else { "NUL" };
+        let lifted = [
+            "core.hooksPath=/tmp/evil".to_owned(),
+            "core.hooksPath=".to_owned(),
+            // Relative: resolves inside the checkout, which can ship hooks there.
+            "core.hooksPath=.no-hooks".to_owned(),
+            "core.hooksPath=sub/.no-hooks/none".to_owned(),
+            format!("core.hooksPath={other_null}"),
+            own_hooks("evil"),
+            "core.pager=false".to_owned(),
+            "core.sshCommand=false".to_owned(),
+            "core.editor=0".to_owned(),
+            "protocol.allow=always".to_owned(),
+            "filter.lfs.clean=/tmp/x".to_owned(),
+        ];
+        for setting in &lifted {
             assert_eq!(
                 id(&["-c", setting, "status"]),
                 "shell.run.local",
                 "{setting}"
             );
         }
-        for setting in [
-            "core.hooksPath=/state/root/.no-hooks",
-            "core.hooksPath=/state/root/.no-hooks/",
-            "core.hooksPath=C:\\state\\.no-hooks",
-            "core.hooksPath=/dev/null",
-            "core.fsmonitor=false",
-            "filter.lfs.clean=",
-            "filter.lfs.required=false",
-            "protocol.ext.allow=never",
-        ] {
+        let sep = std::path::MAIN_SEPARATOR;
+        let known = [
+            own_hooks(".no-hooks"),
+            own_hooks(&format!("root{sep}.no-hooks{sep}")),
+            own_hooks(&format!(".no-hooks{sep}none")),
+            format!("core.hooksPath={NULL_DEVICE}"),
+            "core.fsmonitor=false".to_owned(),
+            "filter.lfs.clean=".to_owned(),
+            "filter.lfs.required=false".to_owned(),
+            "protocol.ext.allow=never".to_owned(),
+        ];
+        for setting in &known {
             assert_eq!(id(&["-c", setting, "status"]), "git.read", "{setting}");
         }
+    }
+
+    /// Moving HEAD to an existing branch or commit is `git.switch.ref`; making a branch, forcing
+    /// one, or overwriting files is not. A one-word `checkout` is told apart by what's in its
+    /// folder.
+    #[test]
+    fn ref_switches_have_their_own_id() {
+        for (form, want) in [
+            (&["switch", "main"][..], "git.switch.ref"),
+            (&["switch", "--detach", "1a2b3c4"], "git.switch.ref"),
+            (&["switch", "-"], "git.switch.ref"),
+            (&["checkout", "-"], "git.switch.ref"),
+            (&["checkout", "--detach", "1a2b3c4"], "git.switch.ref"),
+            (&["switch", "-c", "x"], "git.branch.create"),
+            (&["switch", "--create", "x"], "git.branch.create"),
+            (&["checkout", "-b", "x"], "git.branch.create"),
+            (&["checkout", "-B", "x"], "git.reset.hard"),
+            (&["switch", "-C", "x"], "git.reset.hard"),
+            // No folder to look in: a word may be a path.
+            (&["checkout", "main"], "git.restore.file"),
+        ] {
+            assert_eq!(id(form), want, "{form:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("b.txt"), "x").unwrap();
+        let cwd = dir.path();
+        assert_eq!(id_in(cwd, &["checkout", "main"]), "git.switch.ref");
+        assert_eq!(id_in(cwd, &["checkout", "HEAD~2"]), "git.switch.ref");
+        assert_eq!(id_in(cwd, &["checkout", "a.txt"]), "git.restore.file");
+        assert_eq!(id_in(cwd, &["checkout", "."]), "git.restore.file");
+        assert_eq!(id_in(cwd, &["checkout", "sub"]), "git.restore.file");
+        // `-C` moves where the word is looked for.
+        assert_eq!(
+            id_in(cwd, &["-C", "sub", "checkout", "b.txt"]),
+            "git.restore.file"
+        );
+        assert_eq!(
+            id_in(cwd, &["-C", "sub", "checkout", "a.txt"]),
+            "git.switch.ref"
+        );
+    }
+
+    /// An option that lowers the id counts only written in full: `--get-a` might be another
+    /// option than `--get-all`, so `config --get-a k v` stays a config write, where `long`'s
+    /// abbreviation matching would have made it a read (and then lifted it).
+    #[test]
+    fn a_lowering_option_counts_only_in_full() {
+        let opts = Opts(&[]);
+        assert!(!opts.exact("--cached"));
+        let given = args(&["--get-a"]);
+        let opts = Opts(&given);
+        assert!(opts.long("--get-all") && !opts.exact("--get-all"));
+        assert_eq!(
+            id(&["config", "--get-a", "user.name", "x"]),
+            "git.config.local"
+        );
+        assert_eq!(id(&["config", "--get-all", "user.name", "x"]), "git.read");
     }
 
     /// [`LOW_GIT_IDS`] is complete: every id `classify_git` can give whose shipped level is

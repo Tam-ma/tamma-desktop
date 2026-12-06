@@ -82,6 +82,7 @@ AFTER = [
     ("git.stash", "ACT.GIT.STASHED"),
     ("git.branch.create.remote", "ACT.GIT.PUSHED"),
     ("git.branch.create", "ACT.GIT.BRANCH_CREATED"),
+    ("git.switch.ref", "ACT.GIT.BRANCH_SWITCHED"),
     ("git.branch.delete.remote", "ACT.GIT.PUSHED (deleted)"),
     ("git.branch.delete", "ACT.GIT.BRANCH_DELETED"),
     ("git.init", "ACT.FILES.CHANGED"),

@@ -402,6 +402,8 @@ pub async fn connector_connect_gh_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Unix timeout tests start a program.
+    #[cfg(unix)]
     use tamma_core::process::Cmd as Command;
 
     #[test]
