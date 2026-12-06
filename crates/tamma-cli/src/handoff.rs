@@ -218,13 +218,16 @@ pub async fn attach(
     let point = resolve(&mut s, workflow_id).await?;
     drop(s);
     let at = match cursor {
-        Some(c) if c > point.head.get() => {
-            return Err(CliError::usage(format!(
-                "--cursor {c} is beyond the committed head {}",
-                point.head
-            )))
-        }
-        Some(c) => Seq::new(c).map_err(|e| CliError::usage(e.to_string()))?,
+        // The head is a valid `Seq`, so any cursor at or below it is one too.
+        Some(c) => match Seq::new(c) {
+            Ok(at) if at <= point.head => at,
+            _ => {
+                return Err(CliError::usage(format!(
+                    "--cursor {c} is beyond the committed head {}",
+                    point.head
+                )))
+            }
+        },
         None => point.cursor,
     };
     let lease = match pty {
