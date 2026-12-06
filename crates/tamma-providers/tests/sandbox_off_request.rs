@@ -21,6 +21,7 @@ fn bash(input: serde_json::Value) -> ApprovalRequest {
         input,
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     }
 }
 

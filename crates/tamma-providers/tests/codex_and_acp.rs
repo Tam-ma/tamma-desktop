@@ -1153,7 +1153,7 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     );
     let events = sink.events();
     assert!(events.contains(&TurnEvent::ThinkingDelta { text: "hmm".into() }));
-    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "t1" && name == "Read file")));
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::ToolCallStarted { call_id, name, .. } if call_id == "t1" && name == "read: Read file")));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "fn main() {}".into(),

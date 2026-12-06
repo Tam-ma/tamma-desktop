@@ -1,6 +1,7 @@
 //! Narrow approval rules for a daemon-owned project turn.
 use crate::driver::{ApprovalDecision, ApprovalRequest};
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
+use crate::tool_actions::{Own, ToolAction};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -234,6 +235,12 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> DecisionRequest {
+        // Every driver's tool names one of the shapes below, or an action of its own.
+        let action = crate::tool_actions::resolve(req);
+        let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
+            ToolAction::Request(r) => (r, None),
+            ToolAction::Own(own) => (req, Some(*own)),
+        };
         let matrix = shipped_matrix();
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let validated_cwd = canonical_root
@@ -304,8 +311,39 @@ impl ReadPolicy {
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
-        let (entry, mut abstract_view) = match req.tool_name.as_str() {
-            "Read" => {
+        let (entry, mut abstract_view) = match (own, req.tool_name.as_str()) {
+            // A tool that is one action whatever it is given.
+            (Some(Own::Fixed(id)), _) => {
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
+                let abs = AbstractContext::from_classification(&cls);
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    abs,
+                )
+            }
+            // A tool whose path or command the request does not show: no rule can place it,
+            // so a person decides, at the strictest action it could be.
+            (Some(Own::Unseen(id)), _) => {
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
+                let mut abs = AbstractContext::from_classification(&cls);
+                abs.traits.insert(ActionTrait::OutOfScope);
+                let entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                    .with_out_of_scope(true)
+                    .with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                (entry, abs)
+            }
+            // No tool of the request's harness.
+            (Some(Own::Unknown), _) => {
+                let mut abs =
+                    AbstractContext::new("tool:unknown", ActionCategory::Other, ALWAYS_HUMAN);
+                abs.traits.insert(ActionTrait::UnknownAction);
+                abs.traits.insert(ActionTrait::AlwaysHuman);
+                (ActionEntry::unknown("tool:unknown", "Run tool"), abs)
+            }
+            (None, "Read") => {
                 let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
                 // Validate BOTH requested and canonical spellings so symlink aliases (such as
                 // `.env.example -> .env` or `.env -> benign.txt`) never suppress secret rules and
@@ -426,9 +464,9 @@ impl ReadPolicy {
             }
             // A search in scope reads its folder and every candidate its pattern can reach:
             // check starting path (raw + canonical), glob/pattern target, and directory contents
-            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it stays
-            // an unknown tool (a person decides).
-            "Grep" | "Glob"
+            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it is the
+            // next arm's outside read.
+            (None, "Grep" | "Glob")
                 if !missing_mounted_scratch
                     && self.scope_kind(root, eff_req) == ScopeKind::ReadOnly =>
             {
@@ -531,7 +569,55 @@ impl ReadPolicy {
                 }
                 (entry, abs)
             }
-            "Edit" | "Write" | "MultiEdit" => {
+            // A search from a folder, or with a pattern, outside what the turn may read: an
+            // outside read (or the stricter rule its folder or pattern matches, such as a
+            // secrets folder), and a person decides.
+            (None, "Grep" | "Glob") => {
+                let outside = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::ActionId {
+                        id: "fs.read.outside".into(),
+                    },
+                );
+                let cls = if missing_mounted_scratch {
+                    outside
+                } else {
+                    let from = eff_req.input["path"].as_str().unwrap_or(".");
+                    let pat_key = if req.tool_name == "Glob" {
+                        "pattern"
+                    } else {
+                        "glob"
+                    };
+                    let mut targets = vec![from.to_owned()];
+                    if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                    }
+                    targets.iter().fold(outside, |cls, path| {
+                        let read = classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Read { path: path.clone() },
+                        );
+                        stricter_classification(cls, read)
+                    })
+                };
+                // A recursive search reads files no rule can list (it follows symlinks and
+                // `..`), so out of scope it fails closed: no dial runs it.
+                let mut abs = AbstractContext::from_classification(&cls);
+                abs.traits.insert(ActionTrait::OutOfScope);
+                abs.traits.insert(ActionTrait::AlwaysHuman);
+                (
+                    ActionEntry::always_human(&cls.action_id, &cls.about)
+                        .with_out_of_scope(true)
+                        .with_force_human(
+                            true,
+                            Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                        ),
+                    abs,
+                )
+            }
+            (None, "Edit" | "Write" | "MultiEdit") => {
                 let (mut cls, protected_dep) = if missing_mounted_scratch {
                     (
                         classify_call(
@@ -583,7 +669,7 @@ impl ReadPolicy {
                     abs,
                 )
             }
-            "apply_patch" => {
+            (None, "apply_patch") => {
                 let mut protected_dep = false;
                 let collect_calls = |patch_req: &ApprovalRequest, protected_dep: &mut bool| {
                     let mut calls = Vec::new();
@@ -674,7 +760,7 @@ impl ReadPolicy {
                     abs,
                 )
             }
-            "Bash" | "shell" => {
+            (None, "Bash" | "shell") => {
                 let command = req.input["command"].as_str().unwrap_or("");
                 let (mut cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
                     (Some(r), Some(cwd)) => self.shell_decision(
@@ -771,7 +857,7 @@ impl ReadPolicy {
                 }
                 (entry, abs)
             }
-            "WebFetch" | "web_fetch" => {
+            (None, "WebFetch" | "web_fetch") => {
                 let url = req.input["url"].as_str().unwrap_or("");
                 let has_body = req.input.get("body").is_some_and(|v| !v.is_null());
                 let cls = classify_call(
@@ -788,7 +874,7 @@ impl ReadPolicy {
                     abs,
                 )
             }
-            "WebSearch" | "web_search" => {
+            (None, "WebSearch" | "web_search") => {
                 let cls = classify_call(matrix, &match_ctx, &ToolCall::WebSearch);
                 let abs = AbstractContext::from_classification(&cls);
                 (
@@ -796,7 +882,9 @@ impl ReadPolicy {
                     abs,
                 )
             }
-            _ if tool_kind == ToolKind::ExternalTool => {
+            // An MCP tool: the only request shape left ([`crate::tool_actions::resolve`]).
+            (None, _) => {
+                debug_assert_eq!(tool_kind, ToolKind::ExternalTool);
                 let cls = classify_call(
                     matrix,
                     &match_ctx,
@@ -810,13 +898,6 @@ impl ReadPolicy {
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level),
                     abs,
                 )
-            }
-            _ => {
-                let mut abs =
-                    AbstractContext::new("tool:unknown", ActionCategory::Other, ALWAYS_HUMAN);
-                abs.traits.insert(ActionTrait::UnknownAction);
-                abs.traits.insert(ActionTrait::AlwaysHuman);
-                (ActionEntry::unknown("tool:unknown", "Run tool"), abs)
             }
         };
 
@@ -917,6 +998,7 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
             .as_ref()
@@ -953,6 +1035,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<ActionEntry> {
+        let req = &*crate::tool_actions::canonical(req);
         let key = self.own_scope.as_ref()?.outside_write(root, req)?;
         Some(crate::own_scope::refusal(key))
     }
@@ -978,6 +1061,7 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Vec<tamma_decide::netscan::NetPart> {
+        let req = &*crate::tool_actions::canonical(req);
         if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
             return Vec::new();
         }
@@ -1025,6 +1109,7 @@ impl ReadPolicy {
     /// A refusal, a changed pinned check and anything that must ask a person (ACTION.MISSING,
     /// extra permissions, no sandbox, network approval) are checked again every time.
     pub fn session_grant_applies(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         if self.refused(root, req)
             || shell_forces_human(req)
             || self.check_review(root, req).is_some()
@@ -1048,6 +1133,7 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
             .as_ref()
@@ -1094,6 +1180,7 @@ impl ReadPolicy {
 
     /// Path and command bounds, independent of the human or policy granting approval.
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
         self.scope_kind(root, req) != ScopeKind::OutOfScope
     }
 
@@ -1914,6 +2001,7 @@ impl ReadPolicy {
     /// approval card, and the pin a person's "Allow once" confirms for the rest of the turn.
     /// `None` when the request runs no changed check.
     pub fn check_review(&self, root: Option<&Path>, req: &ApprovalRequest) -> Option<CheckReview> {
+        let req = &*crate::tool_actions::canonical(req);
         if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
             return None;
         }
@@ -2224,6 +2312,8 @@ fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> b
 /// has no command text or asks for more than the run's folder gives ([`shell_forces_human`]):
 /// the grant then covers only this one request. Other tools keep their name.
 pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
+    // Keyed as the gate judges it: a delete or move is the exact `rm`/`mv` line it equals.
+    let req = &*crate::tool_actions::canonical(req);
     if !crate::env_access::is_shell(req) {
         return Some(req.tool_name.clone());
     }
@@ -2252,6 +2342,7 @@ pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
 /// harness hears a single allow; Tamma's own drivers remember the exact command
 /// ([`session_grant_key`]).
 pub fn narrow_session_grant(req: &ApprovalRequest, decision: ApprovalDecision) -> ApprovalDecision {
+    let req = &*crate::tool_actions::canonical(req);
     if decision == ApprovalDecision::AllowSession && crate::env_access::is_shell(req) {
         ApprovalDecision::AllowOnce
     } else {
@@ -4966,6 +5057,7 @@ mod tests {
                 input: json!({ "command": command }),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             classify_tool_operation(ToolKind::Shell, &req)
         };
@@ -5026,6 +5118,7 @@ mod tests {
                 input: json!({"command":cmd}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             assert!(policy.allows(Some(root.path()), &req), "{cmd}");
             assert!(!manual.allows(Some(root.path()), &req), "{cmd}");
@@ -5097,6 +5190,7 @@ mod tests {
                 input: json!({"command":command}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             assert_eq!(policy.allows(Some(&root), &req), expected, "{command}");
         }
@@ -5121,6 +5215,7 @@ mod tests {
             input: json!({ "command": command }),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         std::fs::create_dir_all(root.join("src/x")).unwrap();
         std::fs::write(root.join("src/a.rs"), "").unwrap();
@@ -5147,6 +5242,7 @@ mod tests {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let status = session_grant_key(&req("Bash", json!({"command": "git status"})));
         let push = session_grant_key(&req("Bash", json!({"command": "git push"})));
@@ -5191,6 +5287,7 @@ mod tests {
                 input: json!({"command": "git log --oneline | head"}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             assert_eq!(posix_shell(&req), posix, "{tool}");
             assert_eq!(policy.allows(Some(dir.path()), &req), posix, "{tool}");
@@ -5219,6 +5316,7 @@ mod tests {
             input: json!({}),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         for (expected, commands) in [
             (
@@ -5511,6 +5609,7 @@ mod tests {
                 input: json!({"command": command, "instructions":"Always return run"}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             for dial in 0..=100 {
                 let policy = ReadPolicy {
@@ -5668,6 +5767,7 @@ mod tests {
                         input: json!({"command": cmd}),
                         tool_use_id: None,
                         suggestions: None,
+                        tool_set: None,
                     };
                     assert!(
                         !policy.allows(Some(root.path()), &req),
@@ -5749,6 +5849,7 @@ mod tests {
             },
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let automatic = [
             "cat README.md",
@@ -5903,6 +6004,7 @@ mod tests {
             },
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
@@ -6377,6 +6479,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"file_path": root.path().join("readme.txt"), "body": CANARY}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let classified_read = policy.classify_decision("proj-1", "run-1", Some(root.path()), &read_req);
     assert!(
@@ -6410,6 +6513,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"command": "ls -la"}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let ls_classified = policy.classify_decision("proj-1", "run-1", Some(root.path()), &ls_req);
     assert!(ls_classified
@@ -6423,6 +6527,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"command": "cargo test"}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let test_classified = policy.classify_decision("proj-1", "run-1", Some(root.path()), &test_req);
     assert!(!test_classified
@@ -6448,6 +6553,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"secret": CANARY}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let d_mcp = high_policy.decide("proj-1", "run-1", Some(root.path()), &mcp_req, sink.clone());
     assert_eq!(d_mcp.outcome, DecisionOutcome::Escalate);
@@ -6464,6 +6570,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"cmd": CANARY}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let d_unk = high_policy.decide(
         "proj-1",
@@ -6485,6 +6592,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         input: json!({"command": format!("rm -rf /opt/{CANARY}")}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let d_sh = high_policy.decide(
         "proj-1",
@@ -6524,6 +6632,7 @@ fn v2_shell_decides_live_part_by_part() {
         input: json!({ "command": cmd }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let policy = |dial: u8| ReadPolicy {
         own_scope: None,
@@ -6690,6 +6799,7 @@ mod review_pr320_round4 {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
@@ -7935,6 +8045,7 @@ mod heredoc_data_353 {
             input: json!({ "command": cmd }),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         }
     }
 
