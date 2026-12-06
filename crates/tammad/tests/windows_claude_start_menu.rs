@@ -8,8 +8,8 @@
 //! reads its version, and writes one `provider lookup` entry to the daemon's log naming each
 //! place tried. Then a real turn on the account: the daemon starts Claude Code exactly as for
 //! any run (the Claude driver's `spawn_peer`, with the account's environment built from the
-//! daemon's), and Claude Code answers. The runner isn't signed in, so its answer is that it
-//! needs a sign-in, which only a started Claude Code can give.
+//! daemon's), and Claude Code answers. The runner isn't signed in, so its answer is its own
+//! "Not logged in · Please run /login" (`auth_expired`), which only a started Claude Code gives.
 //!
 //! What each install leg proves: `native` and `npm` are found through the install folders
 //! Tamma knows (`%USERPROFILE%\.local\bin`, `%APPDATA%\npm`) even with no `PATH` read at all;
@@ -253,30 +253,21 @@ async fn claude_is_found_and_runs_from_a_start_menu_environment() {
     )
     .await
     .expect("the turn ended");
-    let answer = match &turn {
-        Ok(v) => v.to_string(),
-        Err(e) => e.to_string(),
-    };
-    println!("turn: {answer}");
-    let lower = answer.to_ascii_lowercase();
+    let turn = turn.unwrap_or_else(|e| panic!("the turn wasn't run: {e}"));
+    println!("turn: {turn}");
+    // Claude Code started and answered for itself: signed out, its own "Not logged in · Please
+    // run /login", which the driver reports as `auth_expired`. A start that failed would be
+    // `unavailable` ("not installed on the isolated PATH", "could not start the Claude peer").
+    let attempt = turn["attempts"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["instance_id"] == "win"))
+        .unwrap_or_else(|| panic!("no attempt on the account: {turn}"));
+    let error = &attempt["error"];
+    assert_eq!(error["kind"], "auth_expired", "{turn}");
     assert!(
-        !lower.contains("not installed on the isolated path")
-            && !lower.contains("could not start the claude peer"),
-        "Claude Code wasn't started: {answer}"
-    );
-    // Claude Code's own answer: signed out, it asks for a sign-in (or, signed in, it replied).
-    assert!(
-        turn.is_ok()
-            || [
-                "log in",
-                "login",
-                "sign in",
-                "api key",
-                "auth",
-                "credential"
-            ]
-            .iter()
-            .any(|w| lower.contains(w)),
-        "not an answer from Claude Code: {answer}"
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("/login")),
+        "not Claude Code's own answer: {turn}"
     );
 }

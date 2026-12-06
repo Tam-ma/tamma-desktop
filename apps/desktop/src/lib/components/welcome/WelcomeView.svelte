@@ -19,8 +19,8 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui, type ThemePref } from "../../stores/ui.svelte";
   import { safeDetail, startErrorCode, startErrorCopy } from "../../welcome/start-error";
-  import { accountItems, cliItems, daemonItem, loadProgress, PROVIDER_CLI_DRIVERS, repoItems, resumeStep, saveProgress, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
-  import { probeAllDrivers } from "../settings/providers/providerStore.svelte";
+  import { accountItems, cliItems, daemonItem, loadProgress, PROVIDER_CLI_DRIVERS, repoItems, resumeStep, saveProgress, toolDetections, WELCOME_STEPS, type DiscoveryItem, type DiscoveryState, type WelcomeStep, type WorktreeRow } from "../../welcome/discovery";
+  import { probeAllDrivers, probeProviderCli, providerSettingsStore } from "../settings/providers/providerStore.svelte";
   import type { ProviderDetection } from "../settings/providers/providerStatus";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
 
@@ -55,15 +55,25 @@
    * Each coding tool's own check (by driver): run once when the providers step shows while
    * Tamma is connected, again after a reconnect, and on "Check again". Re-rendering or coming
    * back to the step doesn't run it again. A check that fails leaves no result for that tool
-   * ("unavailable", never "Not found").
+   * ("unavailable", never "Not found"). An account whose program was chosen by its file
+   * ("Choose the file…") is checked as that account, so the file chosen counts.
    */
   let cliCheck = $state<"idle" | "running" | "done">("idle");
   let detections = $state<Record<string, ProviderDetection> | null>(null);
   function checkTools(): void {
     cliCheck = "running";
-    void probeAllDrivers(PROVIDER_CLI_DRIVERS, true)
-      .then((rows) => {
-        detections = rows.length ? Object.fromEntries(rows.map((d) => [d.driver, d])) : null;
+    const chosen = providerSettingsStore.instances.filter((i) => i.binaryPath?.trim());
+    void Promise.all([
+      probeAllDrivers(PROVIDER_CLI_DRIVERS, true),
+      Promise.all(
+        chosen.map(async (i) => ({
+          driver: i.driver,
+          detection: await probeProviderCli({ instanceId: i.instanceId, driver: i.driver, binary: i.binaryPath, daemonOnline: true }),
+        })),
+      ),
+    ])
+      .then(([byDriver, byAccount]) => {
+        detections = toolDetections(byDriver, byAccount);
       })
       .catch(() => {
         detections = null;

@@ -2124,54 +2124,19 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_written_two_ways_is_one_path_entry() {
-        // Windows: a separator at the end and letter case don't make another folder.
-        assert_eq!(
-            trim_end_separators(r"C:\Program Files\dotnet\", true),
-            r"C:\Program Files\dotnet"
-        );
-        assert_eq!(trim_end_separators(r"C:\Tools//", true), r"C:\Tools");
-        assert_eq!(trim_end_separators(r"C:\", true), r"C:\");
-        assert_eq!(trim_end_separators(r"C:\\", true), r"C:\");
-        assert_eq!(trim_end_separators(r"C:", true), r"C:");
-        assert!(same_entry_text(
-            r"c:\program files\dotnet",
-            r"C:\Program Files\DotNet",
-            true
-        ));
-        assert!(same_entry_text(r"C:\Ünïcode\BIN", r"c:\ünïcode\bin", true));
-        assert!(!same_entry_text(r"C:\Tools", r"C:\Tools2", true));
-        // Elsewhere case matters, and `/` is the root.
-        assert_eq!(
-            trim_end_separators("/usr/local/bin/", false),
-            "/usr/local/bin"
-        );
-        assert_eq!(trim_end_separators("/", false), "/");
-        assert_eq!(trim_end_separators("//", false), "/");
-        assert!(!same_entry_text("/opt/Bin", "/opt/bin", false));
-    }
-
-    #[test]
     fn merge_keeps_each_folder_once_whatever_its_trailing_separator() {
         let tmp = tempfile::tempdir_in(neutral_temp_root().unwrap()).unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let tools = dir.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let slash = std::path::MAIN_SEPARATOR;
-        let with_slash = format!("{}{slash}", tools.display());
+        let with_slash = format!("{}/", tools.display());
         let merged = merge(
             Some(&with_slash),
-            Some(&format!("{}{sep}{with_slash}", tools.display())),
+            Some(&format!("{}:{with_slash}", tools.display())),
             std::slice::from_ref(&tools),
             &[],
         );
         assert_eq!(merged, vec![tools.clone()]);
-        #[cfg(windows)]
-        {
-            let upper = tools.display().to_string().to_uppercase();
-            assert_eq!(merge(Some(&upper), Some(&with_slash), &[], &[]).len(), 1);
-        }
     }
 
     #[test]
@@ -2646,6 +2611,55 @@ mod tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn a_folder_written_two_ways_is_one_path_entry() {
+        // Windows: a separator at the end and letter case don't make another folder.
+        assert_eq!(
+            trim_end_separators(r"C:\Program Files\dotnet\", true),
+            r"C:\Program Files\dotnet"
+        );
+        assert_eq!(trim_end_separators(r"C:\Tools//", true), r"C:\Tools");
+        assert_eq!(trim_end_separators(r"C:\", true), r"C:\");
+        assert_eq!(trim_end_separators(r"C:\\", true), r"C:\");
+        assert_eq!(trim_end_separators(r"C:", true), r"C:");
+        assert!(same_entry_text(
+            r"c:\program files\dotnet",
+            r"C:\Program Files\DotNet",
+            true
+        ));
+        assert!(same_entry_text(r"C:\Ünïcode\BIN", r"c:\ünïcode\bin", true));
+        assert!(!same_entry_text(r"C:\Tools", r"C:\Tools2", true));
+        // Elsewhere case matters, and `/` is the root.
+        assert_eq!(
+            trim_end_separators("/usr/local/bin/", false),
+            "/usr/local/bin"
+        );
+        assert_eq!(trim_end_separators("/", false), "/");
+        assert_eq!(trim_end_separators("//", false), "/");
+        assert!(!same_entry_text("/opt/Bin", "/opt/bin", false));
+    }
+
+    /// On Windows a folder written with another letter case or a separator at the end is the
+    /// same `PATH` entry: kept once, in the spelling seen first.
+    #[cfg(windows)]
+    #[test]
+    fn merge_keeps_a_windows_folder_once_whatever_its_case_or_trailing_separator() {
+        let tmp = tempfile::tempdir_in(neutral_temp_root().unwrap()).unwrap();
+        let tools = dunce::canonicalize(tmp.path()).unwrap().join("Tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let written = tools.display().to_string();
+        let upper_with_slash = format!("{}\\", written.to_uppercase());
+        let lower_with_slashes = format!("{}//", written.to_lowercase());
+        let merged = merge(
+            Some(&upper_with_slash),
+            Some(&format!("{written};{lower_with_slashes}")),
+            std::slice::from_ref(&tools),
+            &[],
+        );
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0], PathBuf::from(written.to_uppercase()));
+    }
 
     fn env(name: &str) -> Option<String> {
         match name.to_ascii_uppercase().as_str() {

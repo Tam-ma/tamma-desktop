@@ -14,7 +14,7 @@ import { exportMarkdown, generations, normalizeLineage, typeCoverage } from "./l
 import { affectedWorkflows, effectSummary, nextUnlock, stepDial, ticksFor } from "./policy/dial";
 import { REDACTED, redactSecrets, redactValue } from "./redact";
 import { normalizeHandoff, switchKind, timeline } from "./usage/handoff";
-import { cliItems, daemonItem, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STORAGE_KEY } from "./welcome/discovery";
+import { cliItems, daemonItem, toolDetections, loadProgress, repoItems, resumeStep, saveProgress, WELCOME_STORAGE_KEY } from "./welcome/discovery";
 
 const fakeToken = (prefix: string[]) => `${prefix.join("-")}-${"A1b2C3d4E5".repeat(3)}`;
 
@@ -226,6 +226,12 @@ describe("first-run discovery (D6-1)", () => {
     const items = cliItems([], { claudeAgent: det("claudeAgent", true), codex: det("codex", false) }, false);
     expect(items.find((c) => c.id === "cli:claude")).toMatchObject({ state: "ready", detail: "v2.1.337" });
     expect(items.find((c) => c.id === "cli:codex")).toMatchObject({ state: "missing", detail: "" });
+    // A program chosen by its file for an account counts where the check by name found nothing.
+    const chosen = { ...det("codex", true), binaryPath: "D:\\Tools\\codex.exe" };
+    const merged = toolDetections([det("claudeAgent", true), det("codex", false)], [{ driver: "codex", detection: chosen }]);
+    expect(merged?.["codex"]).toBe(chosen);
+    expect(toolDetections([det("codex", true)], [{ driver: "codex", detection: det("codex", false) }])?.["codex"]?.installed).toBe(true);
+    expect(toolDetections([], [{ driver: "codex", detection: null }])).toBeNull();
   });
 
   it("resumes at the first unfinished step and remembers completion", () => {

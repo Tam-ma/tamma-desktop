@@ -4,6 +4,8 @@ import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import { providerSettingsStore } from "../settings/providers/providerStore.svelte";
+import type { ProviderInstance } from "../settings/providers/providerStatus";
 import { loadProgress, WELCOME_STORAGE_KEY } from "../../welcome/discovery";
 import WelcomeView from "./WelcomeView.svelte";
 
@@ -211,4 +213,54 @@ it("checks again on request and offers Choose the file for a tool not found", as
   expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "providers", "accounts"]);
   expect(ui.pendingProviderAdd).toBe("codex");
   ui.pendingProviderAdd = null;
+});
+
+it("counts a program chosen by its file for an account as found", async () => {
+  daemon.state.accounts = [];
+  const before = providerSettingsStore.instances;
+  providerSettingsStore.instances = [
+    { instanceId: "work-codex", driver: "codex", binaryPath: "D:\\Tools\\codex.exe" } as unknown as ProviderInstance,
+  ];
+  const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = detectOp(args) as (DetectOp & { instance_id?: string; binary?: string }) | undefined;
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    // By name it isn't found; as the account, at the file chosen, it is.
+    if (op.instance_id === "work-codex") return { ...detection("codex", true), binary_path: op.binary };
+    return detection(op.driver ?? "", false);
+  });
+  try {
+    render(WelcomeView);
+    await click("welcome-step-providers");
+    const codex = screen.getByTestId("discovery-cli:codex");
+    await vi.waitFor(() => expect(codex).toHaveAttribute("data-state", "ready"));
+    expect(screen.queryByTestId("welcome-choose-cli:codex")).toBeNull();
+    expect(screen.getByTestId("discovery-cli:claude")).toHaveAttribute("data-state", "missing");
+    const byAccount = request.mock.calls
+      .map(([, args]) => detectOp(args) as (DetectOp & { instance_id?: string; binary?: string }) | undefined)
+      .filter((op) => op?.instance_id === "work-codex");
+    expect(byAccount).toEqual([expect.objectContaining({ instance_id: "work-codex", binary: "D:\\Tools\\codex.exe" })]);
+  } finally {
+    providerSettingsStore.instances = before;
+  }
+});
+
+it("checks again after Tamma reconnects", async () => {
+  daemon.state.accounts = [];
+  let claudeInstalled = false;
+  const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    const op = detectOp(args);
+    if (op?.op !== "provider_detect") return { worktrees: [] };
+    return detection(op.driver ?? "", op.driver === "claudeAgent" && claudeInstalled);
+  });
+  render(WelcomeView);
+  await click("welcome-step-providers");
+  await vi.waitFor(() => expect(screen.getByTestId("discovery-cli:claude")).toHaveAttribute("data-state", "missing"));
+  expect(detectCalls(request)).toBe(8);
+  claudeInstalled = true;
+  daemon.connection.phase = "connecting";
+  await vi.waitFor(() => expect(screen.getByTestId("welcome-check-tools")).toBeDisabled());
+  expect(detectCalls(request)).toBe(8);
+  daemon.connection.phase = "connected";
+  await vi.waitFor(() => expect(screen.getByTestId("discovery-cli:claude")).toHaveAttribute("data-state", "ready"));
+  expect(detectCalls(request)).toBe(16);
 });

@@ -90,6 +90,23 @@ export function cliItems(
   });
 }
 
+/**
+ * Each tool's result for Welcome (by driver): its own check by name (`byDriver`), unless an
+ * account set up with a program chosen by its file found it (`byAccount`, keyed by the
+ * account's driver). A file the person chose then counts even where the check by name finds
+ * nothing. `null` when no check answered.
+ */
+export function toolDetections(
+  byDriver: readonly ProviderDetection[],
+  byAccount: readonly { driver: string; detection: ProviderDetection | null }[],
+): Record<string, ProviderDetection> | null {
+  const out: Record<string, ProviderDetection> = Object.fromEntries(byDriver.map((d) => [d.driver, d]));
+  for (const { driver, detection } of byAccount) {
+    if (detection?.installed && !out[driver]?.installed) out[driver] = detection;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 /** Account health: active/standby → ready; exhausted/cooldown → unavailable with the reason. */
 export function accountItems(accounts: readonly ProviderAccount[]): DiscoveryItem[] {
   return accounts.map((a) => ({

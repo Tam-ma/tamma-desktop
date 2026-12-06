@@ -508,6 +508,12 @@ pub fn log_detection(
     true
 }
 
+/// What a person is told when a provider's program isn't found, by name or at the path set:
+/// short, with how to choose it. Where Tamma looked is in the log ([`log_detection`]).
+pub fn not_found_detail(program: &str) -> String {
+    format!("`{program}` wasn't found on this computer. If it's installed, choose the file.")
+}
+
 /// Why a program chosen by path can't be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChosenProgramError {
@@ -1412,9 +1418,7 @@ pub fn detect_account(
             )
         } else if path_override {
             match chosen_error {
-                Some(ChosenProgramError::NotRunnable) | None => {
-                    format!("`{binary_name}` was not found.")
-                }
+                Some(ChosenProgramError::NotRunnable) | None => not_found_detail(&binary_name),
                 Some(e) => e.message(cfg!(windows)).to_owned(),
             }
         } else if let Some(open) = found_in_open_folder(&binary_name, env, cfg!(windows)) {
@@ -1427,7 +1431,7 @@ pub fn detect_account(
                 "The desktop app is installed, but not its command-line tool `{binary_name}`, which Tamma runs. Install the command-line tool, then check again."
             )
         } else {
-            format!("`{binary_name}` wasn't found on this computer. If it's installed, choose the file.")
+            not_found_detail(&binary_name)
         };
         return DriverDetection {
             driver: driver.wire(),
