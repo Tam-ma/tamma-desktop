@@ -75,7 +75,13 @@ jobs:
             cat p95-summary.txt 2>/dev/null || echo "(no measurement: the build or test did not run)"
             echo '```'
           } > body.md
-          gh issue create \
-            --title "Approval delay over 100 ms at p95 (nightly, $(date -u +%Y-%m-%d))" \
-            --label bug \
-            --body-file body.md
+          # One open issue for this check: a later failure comments on it instead of filing
+          # another.
+          title="Approval delay over 100 ms at p95 (nightly)"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body.md
+          else
+            gh issue create --title "$title" --label bug --body-file body.md
+          fi

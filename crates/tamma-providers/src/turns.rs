@@ -731,7 +731,6 @@ impl LiveTurn {
         if orchestrator_disposition(&routing).is_none() {
             return Err(Box::new((audit, routing)));
         }
-        self.net_flagged_to_warned(policy, req);
         self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
         let mut meta = decision_meta(&classified.request);
         meta.routing = Some(routing);
@@ -949,6 +948,12 @@ impl LiveTurn {
             slot.consumed |= consume;
             (slot.review.clone(), policy)
         };
+        // H6: flagged data to a site on the warn list moves the site to the block list, before
+        // the request is checked and classified (the classifier refuses such a send by itself
+        // too). Once per request.
+        if entry.get().is_none() {
+            self.net_flagged_to_warned(&policy, req);
+        }
         let refused = policy.refused(self.cwd.as_deref(), req);
         let (local_level, local_label) = crate::approvals::local_server_action();
         let mut local = if refused {
@@ -1023,8 +1028,6 @@ impl LiveTurn {
             // Why it asks: the rules' guard. No model tightens a call the rules would run.
             let ask_reason = baseline_reason;
 
-            // H6: flagged data to a site on the warn list moves the site to the block list.
-            self.net_flagged_to_warned(&policy, req);
             let mut decision_req = classify().request.clone();
             let mut meta = if local.asks() {
                 // A person answering this card answers `net.listen.local`.
@@ -4699,6 +4702,15 @@ mod tests {
             "a blocked site is refused"
         );
         assert!(hosts.lists().blocked.iter().any(|k| k.host == NET_HOST));
+        // Refused when asked, not only at dispatch: no person is shown a card for it.
+        assert!(
+            !cards
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| { kind_of(c) == "approval_requested" && c["request_id"] == "flagged" }),
+            "the flagged send was carded before the block"
+        );
         // An auth challenge from another site (curl -v output): block.
         run(
             "challenge",
