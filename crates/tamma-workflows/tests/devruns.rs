@@ -3356,7 +3356,7 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
     let f = fx();
     let wf = f.open();
     script_coding_design_red(&f.agent);
-    script_coding_rest(&f.agent, 2);
+    script_coding_rest(&f.agent, 3);
     f.agent.on(
         Kind::Coding,
         coding::REFACTOR,
@@ -3381,6 +3381,8 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
     f.runner.push(0, PASS6); // refactor
     f.runner.push(0, PASS6); // verify #1: tests
     f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(101, RED2); // green #2: the tests fail
+    f.runner.push(0, PASS6); // green #3
     let mut spec = coding_spec(&f);
     spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
     let id = wf.devrun_start(&spec).unwrap();
@@ -3389,7 +3391,10 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
     assert_eq!(r["status"], "completed", "{r}");
     let calls = f.agent.calls();
     let greens = calls.iter().filter(|c| c.stage == coding::GREEN).count();
-    assert_eq!(greens, 2, "the lint failure sends the run back to green");
+    assert_eq!(
+        greens, 3,
+        "the lint failure sends the run back to green, and green retries"
+    );
     let verifies: Vec<_> = calls
         .iter()
         .filter(|c| c.stage == coding::VERIFY)
@@ -3400,17 +3405,17 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
         assert!(!prompt.contains("stale_lint_marker"), "{prompt}");
         assert!(!prompt.contains("### Tamma's own lint run"), "{prompt}");
     }
-    // Green #2 is sent back by that lint failure and is shown it; it then clears it, so
-    // verify #2 (above) is not.
-    let green2 = calls
+    // Green #2 is sent back by that lint failure and is shown it, and so is its retry after
+    // failing tests, until verify #2 runs lint again.
+    let greens: Vec<&String> = calls
         .iter()
-        .rposition(|c| c.stage == coding::GREEN)
-        .unwrap();
-    assert!(
-        calls[green2].prompt.contains("stale_lint_marker"),
-        "{}",
-        calls[green2].prompt
-    );
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| &c.prompt)
+        .collect();
+    assert!(!greens[0].contains("stale_lint_marker"), "{}", greens[0]);
+    for prompt in &greens[1..] {
+        assert!(prompt.contains("stale_lint_marker"), "{prompt}");
+    }
     // Self-review comes after verify #2's own lint run, which passed.
     let review = calls
         .iter()
@@ -3421,8 +3426,7 @@ fn a_second_verify_is_not_shown_the_first_verifys_stale_lint_failure() {
 }
 
 /// Verify #1's lint run fails; verify #2's lint command cannot start. Self-review is not
-/// shown verify #1's failure as if it were the last lint result: green #2, which fixed it,
-/// cleared it.
+/// shown verify #1's failure as if it were the last lint result.
 #[test]
 fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
     const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
@@ -3469,6 +3473,52 @@ fn a_lint_run_that_cannot_start_clears_the_last_lint_failure() {
         .find(|c| c.stage == coding::SELF_REVIEW)
         .map(|c| c.prompt.clone())
         .unwrap_or_else(|| panic!("no self-review: {}", get(&wf, &id)));
+    assert!(!review.contains("stale_lint_marker"), "{review}");
+}
+
+/// Round-2 review: verify #1 replies blocked and its lint run fails, so verify runs again with
+/// no green between; verify #2's lint command cannot start. Self-review is not shown verify
+/// #1's failure as the lint run after verify.
+#[test]
+fn a_verify_run_twice_in_a_row_does_not_pass_on_the_first_ones_lint_output() {
+    const PASS6: &str = "test result: ok. 6 passed; 0 failed; 0 ignored";
+    const LINT_FAIL: &str = "error: unused variable `stale_lint_marker`";
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "blocked", "blocker": "the dev server port is taken",
+            "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // baseline before red
+    f.runner.push(101, RED2); // red
+    f.runner.push(0, PASS6); // green
+    f.runner.push(0, PASS6); // refactor
+    f.runner.push(0, PASS6); // verify #1: tests
+    f.runner.push(1, LINT_FAIL); // verify #1: lint
+    f.runner.push(0, PASS6); // verify #2: tests
+    f.runner.push_unstarted("clippy: command not found"); // verify #2: lint
+    let mut spec = coding_spec(&f);
+    spec.lint_command = Some(vec!["cargo".into(), "clippy".into()]);
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    let first_verify = stages.iter().position(|s| *s == coding::VERIFY).unwrap();
+    assert_eq!(
+        stages[first_verify + 1],
+        coding::VERIFY,
+        "verify runs again straight away: {stages:?} {}",
+        get(&wf, &id)
+    );
+    let review = calls
+        .iter()
+        .find(|c| c.stage == coding::SELF_REVIEW)
+        .map(|c| c.prompt.clone())
+        .unwrap_or_else(|| panic!("no self-review: {stages:?} {}", get(&wf, &id)));
     assert!(!review.contains("stale_lint_marker"), "{review}");
 }
 

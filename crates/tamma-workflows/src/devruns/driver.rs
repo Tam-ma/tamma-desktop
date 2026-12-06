@@ -1541,12 +1541,16 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
-        // Only lint output that still describes the code is kept: green and refactor clear it
-        // (see `measure_coding`), so a verify is never shown the last verify's lint run.
+        // A coding run's only lint run is the last verify's (verify clears it before each run,
+        // see `measure_coding`). It is shown to green, which that run sends back and which keeps
+        // it through its own retries, and to self-review, which follows it. Red review,
+        // refactor and verify itself (which runs lint again) are not shown it.
+        let reads_lint =
+            kind != Kind::Coding || stage == coding::GREEN || stage == coding::SELF_REVIEW;
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !t.trim().is_empty());
+            .filter(|t| reads_checks && reads_lint && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
             available.insert(InputKind::Checks);
             set.add(
@@ -2046,12 +2050,6 @@ impl Workflows {
                 );
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                if matches!(stage, coding::GREEN | coding::REFACTOR) {
-                    // The last lint run (verify's) was shown to this step, which changes the
-                    // code: it no longer describes it, so no later step is shown it. The next
-                    // verify runs lint again.
-                    facts.last_lint_output = None;
-                }
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
@@ -2096,6 +2094,9 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        // This verify's lint run replaces the last one, including when it
+                        // cannot start: an earlier verify's output never stands in for it.
+                        facts.last_lint_output = None;
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {

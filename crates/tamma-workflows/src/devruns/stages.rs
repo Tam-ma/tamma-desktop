@@ -731,30 +731,45 @@ fn measured_note(stage: &str, f: &Facts, has_test_run: bool) -> Option<String> {
     Some(note)
 }
 
-/// A pinned command as one line for a prompt: each argument's whitespace collapsed, a long
-/// argument clipped, and the whole line clipped, in backticks.
+/// A pinned command as one line for a prompt: credentials removed, each argument's whitespace
+/// collapsed, a long word clipped, and the whole line clipped, in backticks.
 fn shown_command(argv: &[String]) -> String {
-    const MAX_ARG: usize = 60;
+    const MAX_WORD: usize = 60;
     const MAX_LINE: usize = 160;
-    let clip = |text: String, max: usize| {
+    static URL: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).ok()
+    });
+    let clip = |text: &str, max: usize| {
         if text.chars().count() <= max {
-            text
+            text.to_owned()
         } else {
             format!("{}…", text.chars().take(max).collect::<String>())
         }
     };
-    // Redacted before clipping: a clipped token no longer matches the token patterns.
-    let line = argv
+    let joined = argv
         .iter()
-        .map(|arg| {
-            let arg = arg.split_whitespace().collect::<Vec<_>>().join(" ");
-            clip(tamma_core::redact::redact(&arg), MAX_ARG)
-        })
+        .map(|arg| arg.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
+    // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
+    // Both run before clipping, since a clipped secret no longer matches.
+    let unlinked = match URL.as_ref() {
+        Some(url) => url
+            .replace_all(&joined, |m: &regex::Captures<'_>| {
+                tamma_computer_use::redact::strip_url_credentials(&m[0])
+            })
+            .into_owned(),
+        None => joined,
+    };
+    let line = tamma_core::redact::redact(&unlinked)
+        .split(' ')
+        .map(|word| clip(word, MAX_WORD))
         .collect::<Vec<_>>()
         .join(" ")
         .replace('`', "'");
-    format!("`{}`", clip(line, MAX_LINE))
+    format!("`{}`", clip(&line, MAX_LINE))
 }
 
 /// A reply read into what the driver records and sends.
@@ -1196,6 +1211,37 @@ mod tests {
         );
         let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
         assert!(!shown.contains("hunter2"), "{shown}");
+        // The round-2 review's inputs, each with the secret built here.
+        let secret = format!("S3cr{}tVa1ue", 'e');
+        let url = format!("https://user:{secret}@host.example/r.git");
+        let database = format!("DATABASE_URL=postgres://u:{secret}@db/x npm test");
+        let bearer = format!("Bearer {secret}");
+        for (args, kept) in [
+            (
+                vec!["git", "clone", url.as_str()],
+                "https://host.example/r.git",
+            ),
+            (
+                vec!["sh", "-c", database.as_str()],
+                "postgres://db/x npm test",
+            ),
+            (
+                vec!["npm", "test", "--", "--token", secret.as_str()],
+                "npm test -- --token",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", bearer.as_str()],
+                "curl -H Authorization:",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", "Bearer", secret.as_str()],
+                "curl -H Authorization:",
+            ),
+        ] {
+            let shown = shown_command(&argv(&args));
+            assert!(!shown.contains(&secret), "{args:?} → {shown}");
+            assert!(shown.contains(kept), "{args:?} → {shown}");
+        }
     }
 
     #[test]
