@@ -22,9 +22,9 @@ it.each([true, false])("offers the file picker in compact=%s mode and respects i
 it.each([new Error("Browser refused"), "Browser refused"])("reports an external-opening error and clears it on a successful retry", async error => {
   daemon.connection.platform = "linux";
   vi.spyOn(external, "openExternal").mockRejectedValueOnce(error).mockResolvedValueOnce(null);
-  render(ToolInstallHelp, { props: { tool: "bun", searched: ["/tools"] } });
+  render(ToolInstallHelp, { props: { tool: "bun" } });
   expect(screen.queryByTestId("tool-install-commands-bun")).toBeNull();
-  expect(screen.getByTitle("/tools")).toBeVisible();
+  expect(screen.queryByText(/Tamma looked in/)).toBeNull();
   await fireEvent.click(screen.getByTestId("tool-install-docs-bun"));
   expect(screen.getByRole("alert")).toHaveTextContent("Browser refused");
   await fireEvent.click(screen.getByTestId("tool-install-docs-bun"));
