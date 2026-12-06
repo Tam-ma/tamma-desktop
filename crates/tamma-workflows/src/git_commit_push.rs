@@ -110,6 +110,7 @@ pub const REASONS: &[&str] = &[
     "unavailable",
     "unsafe-config",
     "detached",
+    "off-branch",
     "nothing-to-commit",
     "secret",
     "declined",
@@ -622,6 +623,9 @@ impl Workflows {
         if hy::current_branch(&co.git, &co.repo).is_err() {
             return failed("detached");
         }
+        if !Self::cp_on_run_branch(&co) {
+            return failed("off-branch");
+        }
         Ok(done(match hy::staged(&co.git, &co.repo) {
             Err(_) => json!({"outcome": "failed"}),
             Ok(set) if set.is_empty() => json!({"outcome": "nothing-to-commit"}),
@@ -1052,6 +1056,9 @@ impl Workflows {
         let Ok(branch) = hy::current_branch(&co.git, &co.repo) else {
             return failed("detached");
         };
+        if !Self::cp_on_run_branch(&co) {
+            return failed("off-branch");
+        }
         let Ok(before) = hy::head_commit(&co.git, &co.repo) else {
             return failed("unavailable");
         };
@@ -1081,6 +1088,19 @@ impl Workflows {
                 self.cp_after_failure(wf, &co, &empty, &branch, before, hooks_run)
             }
         }
+    }
+
+    /// Whether a run's worktree is on the run's own branch, as the merge step checks: an agent
+    /// may move `HEAD` to another local branch (`git.switch.ref`), and a commit there would land
+    /// on a branch the run does not own. A checkout that is no run's worktree has no run branch.
+    fn cp_on_run_branch(co: &Checkout) -> bool {
+        let Some(rec) = co.ws.worktree_containing(&co.repo) else {
+            return true;
+        };
+        let current = hy::current_branch(&co.git, &co.repo).ok();
+        rec.branch
+            .as_deref()
+            .is_some_and(|b| Some(b.strip_prefix("refs/heads/").unwrap_or(b)) == current.as_deref())
     }
 
     /// The branch's tip now, if `HEAD` is still on `branch` (`Err` otherwise: touch nothing).
