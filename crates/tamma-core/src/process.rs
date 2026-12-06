@@ -958,7 +958,10 @@ fn classify_git(args: &[String]) -> &'static str {
         // `-b` with `-f` also discards local changes, so it falls through to the arm below.
         "checkout"
             if (opts.short('b') || opts.exact("--orphan"))
-                && !(opts.long("--force") || opts.short('f')) =>
+                && !(opts.long("--force")
+                    || opts.short('f')
+                    || opts.long("--merge")
+                    || opts.short('m')) =>
         {
             "git.branch.create"
         }
@@ -1855,6 +1858,11 @@ mod tests {
                 "git.restore.file",
             ),
             (&["checkout", "--merge", "main"], "git.restore.file"),
+            (&["checkout", "-m", "-b", "x", "main"], "git.restore.file"),
+            (
+                &["checkout", "--merge", "--orphan", "x", "main"],
+                "git.restore.file",
+            ),
             // An orphan switch removes every tracked file from the work tree.
             (&["switch", "--orphan", "x"], "git.restore.file"),
         ] {
