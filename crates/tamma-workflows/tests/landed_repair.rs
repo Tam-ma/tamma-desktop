@@ -25,7 +25,7 @@ impl ChatModel for ConfirmDelivered {
         Ok(ChatReply {
             text: json!({"landing_goal":"local_merge","sources":items,"tasks":tasks}).to_string(),
             tool_calls: vec![],
-            model: None,
+            models: Default::default(),
             provider_instance_id: None,
             output_tokens: 1,
         })
