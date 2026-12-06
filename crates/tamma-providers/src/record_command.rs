@@ -15,6 +15,9 @@ use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
 
 use crate::record_text::clip_chars;
 
+/// A heredoc delimiter no line matches (a trimmed line holds no newline).
+const NO_LINE: &str = "\n";
+
 /// An unquoted word as the shell reads it: each backslash removed, the character after it kept.
 fn unescaped(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
@@ -57,13 +60,16 @@ fn tokens(command: &str) -> Vec<Token> {
                 let text = std::mem::take(&mut self.word);
                 if std::mem::take(&mut self.want_delim) {
                     // Unquoted, each backslash escapes the next character (`<<\EOF` ends at a
-                    // line `EOF`, `<<E\\OF` at `E\OF`). Quoted, the shell's reading can't be
-                    // told from the word, so it is kept as written: if no line matches, the
-                    // body runs to the end of the input (fail closed).
-                    self.heredocs.push(if self.quoted {
-                        text.clone()
-                    } else {
+                    // line `EOF`, `<<E\\OF` at `E\OF`). Quoted without a backslash, it reads
+                    // as written. Quoted with one, the shell's reading can't be told from the
+                    // word (inside `"…"` only some backslashes escape), so no line ends it:
+                    // the body runs to the end of the input (fail closed).
+                    self.heredocs.push(if !self.quoted {
                         unescaped(&text)
+                    } else if text.contains('\\') {
+                        NO_LINE.to_owned()
+                    } else {
+                        text.clone()
                     });
                 }
                 self.out.push(Token::Word {
@@ -1042,6 +1048,14 @@ mod tests {
                 format!("cat <<'E\\OF'\nEOF\n{pw}"),
                 "cat << <arg>",
             ),
+            // Inside double quotes only some backslashes escape: a body line spelled like the
+            // delimiter as written never ends the body early.
+            (
+                format!("cat <<\"E\\$F\"\nE\\$F\n{pw}\nE$F\nls"),
+                "cat << <arg>",
+            ),
+            // A quoted delimiter without a backslash ends at its line.
+            (format!("cat <<'EOF'\n{pw}\nEOF\nls"), "cat << EOF ; ls"),
             // A URL holding a backslash is never parsed: one would end its authority early.
             (
                 format!("curl https://bot:{pin}\\@h.example/x"),
