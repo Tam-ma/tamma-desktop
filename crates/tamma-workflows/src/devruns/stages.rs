@@ -1190,7 +1190,10 @@ mod tests {
         assert!(!shown.contains("a1a1"), "{shown}");
         assert!(shown.contains(tamma_core::redact::REDACTED), "{shown}");
         let shown = shown_command(&argv(&["npm", "test", "--", &token]));
-        assert_eq!(shown, format!("`npm test -- {}`", tamma_core::redact::REDACTED));
+        assert_eq!(
+            shown,
+            format!("`npm test -- {}`", tamma_core::redact::REDACTED)
+        );
         let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
         assert!(!shown.contains("hunter2"), "{shown}");
     }

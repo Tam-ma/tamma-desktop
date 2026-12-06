@@ -1541,13 +1541,12 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
-        // Verify gets no lint output: the only lint run there is is the last verify's, from
-        // before green changed the code again, and Tamma runs lint itself after this verify.
-        let stale_lint = kind == Kind::Coding && stage == coding::VERIFY;
+        // Only lint output that still describes the code is kept: green and refactor clear it
+        // (see `measure_coding`), so a verify is never shown the last verify's lint run.
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !stale_lint && !t.trim().is_empty());
+            .filter(|t| reads_checks && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
             available.insert(InputKind::Checks);
             set.add(
@@ -2100,9 +2099,7 @@ impl Workflows {
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {
-                            // No lint result for this code: an earlier run's no longer applies.
                             facts.lint_passed = None;
-                            facts.last_lint_output = None;
                         }
                         if let Some(lint) = lint_run.filter(ran) {
                             let ok = lint.passed();
