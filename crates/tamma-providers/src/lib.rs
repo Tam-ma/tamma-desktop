@@ -77,6 +77,7 @@ mod shell_reach;
 mod shell_tally;
 pub mod sign_ins;
 pub mod suggestions;
+pub mod tool_actions;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;

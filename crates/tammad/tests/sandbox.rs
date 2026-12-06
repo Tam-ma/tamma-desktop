@@ -540,6 +540,7 @@ fn confined_claude_turn_marks_sandbox_verified_and_enforces_seatbelt_limits() {
         input: json!({"command": format!("cat '{}'", f.state.join("sandbox").join("canary").display())}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     let verified_policy = ReadPolicy {
         dial: 75,

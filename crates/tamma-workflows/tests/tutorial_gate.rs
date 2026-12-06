@@ -762,6 +762,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             tool_use_id: None,
             input: json!({ "file_path": "src/lib.rs" }),
             suggestions: None,
+            tool_set: None,
         },
         ApprovalRequest {
             request_id: "r2".into(),
@@ -769,6 +770,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             tool_use_id: None,
             input: json!({ "file_path": "src/lib.rs" }),
             suggestions: None,
+            tool_set: None,
         },
         ApprovalRequest {
             request_id: "r3".into(),
@@ -776,6 +778,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             tool_use_id: None,
             input: json!({ "command": "ls src" }),
             suggestions: None,
+            tool_set: None,
         },
         ApprovalRequest {
             request_id: "r4".into(),
@@ -783,6 +786,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             tool_use_id: None,
             input: json!({ "command": "npm test" }),
             suggestions: None,
+            tool_set: None,
         },
         ApprovalRequest {
             request_id: "r5".into(),
@@ -790,6 +794,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             tool_use_id: None,
             input: json!({ "url": "https://example.com" }),
             suggestions: None,
+            tool_set: None,
         },
     ];
     for req in &sample_calls {

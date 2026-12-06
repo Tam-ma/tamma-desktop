@@ -957,6 +957,21 @@ pub fn codex_usage_reported(breakdown: &Value) -> crate::driver::UsageReported {
     )
 }
 
+/// The app server's approval requests and the tool each one is for the gate.
+pub(crate) const APPROVAL_TOOLS: &[(&str, &str)] = &[
+    ("item/commandExecution/requestApproval", "shell"),
+    ("item/fileChange/requestApproval", "apply_patch"),
+    ("item/permissions/requestApproval", "permissions"),
+];
+
+/// The tool an app-server approval request is for, when `method` is one.
+fn approval_tool(method: &str) -> Option<&'static str> {
+    APPROVAL_TOOLS
+        .iter()
+        .find(|(m, _)| *m == method)
+        .map(|(_, tool)| *tool)
+}
+
 const TOOL_ITEMS: &[&str] = &[
     "commandExecution",
     "fileChange",
@@ -1168,6 +1183,7 @@ impl CodexTurn {
                             call_id: id,
                             name,
                             input,
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 } else if str_at(item, "type") == Some("agentMessage") {
@@ -1195,6 +1211,7 @@ impl CodexTurn {
                                     call_id: id.clone(),
                                     name,
                                     input,
+                                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                                 });
                             }
                             if self.tools_done.insert(id.clone()) {
@@ -1701,14 +1718,8 @@ impl CodexDriver {
         exec: &TurnExecutionContext,
     ) {
         match method {
-            "item/commandExecution/requestApproval"
-            | "item/fileChange/requestApproval"
-            | "item/permissions/requestApproval" => {
-                let tool_name = match method {
-                    "item/commandExecution/requestApproval" => "shell",
-                    "item/fileChange/requestApproval" => "apply_patch",
-                    _ => "permissions",
-                };
+            m if approval_tool(m).is_some() => {
+                let tool_name = approval_tool(m).unwrap_or_default();
                 let mut input = params.clone();
                 if tool_name == "apply_patch"
                     && !st.foreign(params)
@@ -1729,7 +1740,9 @@ impl CodexDriver {
                     input,
                     tool_use_id: str_at(params, "itemId").map(str::to_owned),
                     suggestions: None,
+                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                 };
+                crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
                 let decision = if interrupted_at.is_some() || st.foreign(params) {
@@ -1913,6 +1926,7 @@ impl CodexDriver {
                             call_id: item_id,
                             name: item_ty.to_owned(),
                             input: item.clone(),
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 }

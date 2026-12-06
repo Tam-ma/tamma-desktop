@@ -143,16 +143,10 @@ fn gate_key(req: &ApprovalRequest) -> &str {
 }
 
 /// Which act a tool call is: its kind and target, never its content.
-fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> {
+fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
+    let (name, input) = (req.tool_name.as_str(), &req.input);
     let lower = name.to_ascii_lowercase();
     let mut m = Map::new();
-    let req = ApprovalRequest {
-        request_id: String::new(),
-        tool_name: name.to_owned(),
-        input: input.clone(),
-        tool_use_id: None,
-        suggestions: None,
-    };
     let mcp = name
         .strip_prefix("mcp__")
         .and_then(|r| r.split_once("__"))
@@ -171,7 +165,7 @@ fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> 
         if let Some(id) = target {
             m.insert("targetThreadId".into(), json!(act::name_of(id)));
         }
-    } else if crate::env_access::is_shell(&req) {
+    } else if crate::env_access::is_shell(req) {
         m.insert("kind".into(), json!("shell"));
         // Only the command fields themselves: a shell tool without one records no command.
         if let Some(command) = act_command(input) {
@@ -527,8 +521,15 @@ impl LiveTurn {
         }
     }
 
-    /// `ACT.TOOL.STARTED`.
-    pub(super) fn act_tool_started(&self, call_id: &str, name: &str, input: &Value) {
+    /// `ACT.TOOL.STARTED`. `tool_set` is the harness's, as on its approval requests, so the
+    /// action id is the one the gate decides for the same call.
+    pub(super) fn act_tool_started(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+        tool_set: Option<crate::tool_actions::ToolSet>,
+    ) {
         self.act_sandbox_created();
         let req = ApprovalRequest {
             request_id: call_id.to_owned(),
@@ -536,11 +537,12 @@ impl LiveTurn {
             input: input.clone(),
             tool_use_id: Some(call_id.to_owned()),
             suggestions: None,
+            tool_set,
         };
         let (action_id, level) = self.act_classify(&req);
         // An identifier, or null: an ACP harness's free-text title is never recorded.
         let tool_name = act::name_of(name);
-        let mut body = act_of(name, input, self.cwd.as_deref());
+        let mut body = act_of(&req, self.cwd.as_deref());
         body.insert("toolName".into(), json!(tool_name));
         // The stage and step the call ran in, when the turn has them (a workflow's turn), for
         // timing: ids only. COMPLETED pairs with this event on `turnId` and `toolCallId`.

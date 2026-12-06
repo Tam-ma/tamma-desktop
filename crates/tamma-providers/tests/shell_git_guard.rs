@@ -458,6 +458,7 @@ fn the_check_reads_git_commands_across_shell_request_shapes() {
             input,
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         assert!(matches!(
             check_request(Some(&r.dir), &req),

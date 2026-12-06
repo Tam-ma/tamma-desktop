@@ -22,6 +22,7 @@ use tamma_providers::drivers::{
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::tool_actions::ToolSet;
 
 /// A fake bound credential; it must never appear in any error, event or debug output.
 const CANARY: &str = "canary-bound-value-7f3a9c";
@@ -1119,6 +1120,18 @@ fn tools(sink: &CollectingSink) -> ToolLog {
     (started, done)
 }
 
+/// Every started call names the harness's tool set, the one its approval requests carry.
+fn assert_tool_set(sink: &CollectingSink, want: Option<ToolSet>) {
+    let mut seen = 0;
+    for e in sink.events() {
+        if let TurnEvent::ToolCallStarted { tool_set, .. } = e {
+            assert_eq!(tool_set, want);
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "no tool call started");
+}
+
 const HOSTILE: &str = "--dangerously-skip-permissions rm -rf";
 
 // --- OpenCode --------------------------------------------------------------------------------
@@ -1188,6 +1201,7 @@ fn opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread() {
     assert_eq!(out.usage.cache_write_input_tokens, 2);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::OpenCode));
     assert_eq!(started, vec![("call_1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("call_1".to_owned(), false)]);
 }
@@ -1349,6 +1363,7 @@ fn pi_rpc_streams_tools_approvals_steering_and_reports_the_session_file() {
     assert_eq!(out.usage.cache_write_input_tokens, 4);
     assert_eq!(out.reported_cost_micros, Some(2000));
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, Some(ToolSet::Pi));
     assert_eq!(started, vec![("tc1".to_owned(), "bash".to_owned())]);
     assert_eq!(done, vec![("tc1".to_owned(), false)]);
     let approval = sink.events().into_iter().find_map(|e| match e {
@@ -1491,6 +1506,7 @@ fn cursor_stream_json_parses_deltas_tools_and_resume() {
     assert_eq!(out.usage.input_tokens, 50);
     assert_eq!(out.usage.cached_input_tokens, 20);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(
         started,
         vec![
@@ -1578,6 +1594,7 @@ fn gemini_stream_json_parses_deltas_tools_usage_and_resume() {
     assert_eq!(out.usage.cached_input_tokens, 25);
     assert_eq!(out.usage.output_tokens, 30);
     let (started, done) = tools(&sink);
+    assert_tool_set(&sink, None);
     assert_eq!(started.len(), 2);
     assert_eq!(
         done,

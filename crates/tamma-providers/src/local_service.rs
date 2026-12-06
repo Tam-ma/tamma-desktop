@@ -1155,6 +1155,7 @@ mod tests {
             }),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let decision = policy.classify_decision("p", "r", Some(&wt_alias), &edit_req);
         assert_eq!(
@@ -1201,6 +1202,7 @@ mod tests {
                 }),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             };
             let scratch_decision =
                 scratch_policy.classify_decision("p", "r", Some(&wt), &scratch_edit_req);

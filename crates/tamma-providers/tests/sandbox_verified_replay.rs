@@ -94,6 +94,7 @@ fn bash(cmd: &str) -> ApprovalRequest {
         input: json!({ "command": cmd }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn read_req(path: &Path) -> ApprovalRequest {
         input: json!({ "file_path": path.to_string_lossy() }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     }
 }
 
@@ -270,6 +272,7 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
                 input: json!({"command": "ls", "cwd": "/proc/self/cwd/../.."}),
                 tool_use_id: None,
                 suggestions: None,
+                tool_set: None,
             },
         ),
         (parent, bash("rg secret")),
@@ -332,6 +335,7 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
             input: input.clone(),
             tool_use_id: None,
             suggestions: None,
+            tool_set: None,
         };
         let d = p75.classify_decision("p", "r", Some(&f.wt), &no_sandbox_req);
         assert_ne!(
