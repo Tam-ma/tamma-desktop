@@ -6208,6 +6208,27 @@ impl Workflows {
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+        // The same check as the merge step: a worktree moved off the run's branch (an agent may
+        // move `HEAD` to another local branch) gets no commit, so none builds on that branch.
+        if let Some(branch) = rec.branch.as_deref() {
+            // Only reads which branch `HEAD` names; it changes nothing, so it records no act.
+            let head = git
+                .cmd(&root)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .run_allow_fail()
+                .map_err(git_err)?
+                .text();
+            if head.is_empty() {
+                return Err(WorkflowError::conflict(
+                    "implementation worktree is on a detached HEAD, not the run's branch",
+                ));
+            }
+            if head != branch {
+                return Err(WorkflowError::conflict(
+                    "implementation worktree switched branches",
+                ));
+            }
+        }
         let cp = ws
             .checkpoint_for_turn(&rec.worktree_id, turn)
             .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
