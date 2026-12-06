@@ -579,7 +579,7 @@ describe("ProvidersSettingsPanel", () => {
     expect(screen.queryByTestId("inherited-folder-notice")).toBeNull();
   });
 
-  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools under Show more", async () => {
+  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools further down the list", async () => {
     vi.mocked(loadInheritedFolders).mockResolvedValueOnce([
       { variable: "QWEN_HOME", folder: "~/.qwen_other", defaultFolder: "~/.qwen" },
       { variable: "PI_CODING_AGENT_DIR", folder: "~/pi_other", defaultFolder: "~/.pi/agent" },

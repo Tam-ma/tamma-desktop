@@ -24,7 +24,7 @@
   import { t } from "../../i18n/i18n.svelte";
   import { refreshTools, TOOLS_REFRESHED_EVENT } from "./providers/toolRefresh";
   import type { AccountHome } from "../../ipc/daemon-ops";
-  import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
+  import { getDriverMeta, type ProviderDriverKind, ALL_CLI_DRIVERS } from "./providers/providerDriverMeta";
   import {
     resolveSelectedInstanceId,
     sortProviderInstances,
@@ -96,7 +96,7 @@
   const existingIds = $derived(new Set(providerSettingsStore.instances.map((i) => i.instanceId)));
   const checkedLabel = $derived(formatRelativeChecked(lastCheckedAtMs, nowTick));
   const detectedOnMachine = $derived(
-    FEATURED_DRIVERS.map((meta) => ({
+    ALL_CLI_DRIVERS.map((meta) => ({
       meta,
       detection: providerSettingsStore.detectionsByDriver[meta.driverKind],
     })).filter((entry) => entry.detection?.installed),
@@ -122,9 +122,9 @@
     }
   }
 
-  async function detectFeaturedDrivers(): Promise<void> {
+  async function detectAllDrivers(): Promise<void> {
     const results = await probeAllDrivers(
-      FEATURED_DRIVERS.map((d) => d.driverKind),
+      ALL_CLI_DRIVERS.map((d) => d.driverKind),
       !daemonOffline,
     );
     for (const det of results) {
@@ -167,7 +167,7 @@
       if (current.length > 0) {
         await Promise.all(current.map((inst) => detectForInstance(inst)));
       } else {
-        await detectFeaturedDrivers();
+        await detectAllDrivers();
       }
       if (lastCheckedAtMs === null) {
         lastCheckedAtMs = Date.now();
