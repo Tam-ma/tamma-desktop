@@ -16,7 +16,6 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 async function choosePi() {
-  await fireEvent.click(screen.getByTestId("wizard-show-more"));
   const pi = screen.getByTestId("wizard-driver-pi");
   await fireEvent.click(pi);
   expect(pi).toHaveAttribute("aria-checked", "true");

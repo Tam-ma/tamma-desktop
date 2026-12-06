@@ -8,6 +8,7 @@
   render of the projection.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import { copyText } from "../../shell/handoff";
   import { exportMarkdown, generations, normalizeLineage, ringPhase, typeCoverage, typeName, type DocumentLineage, type RingPhase } from "../../lineage/model";
@@ -90,7 +91,7 @@
 
 <div class="flex flex-col gap-4 p-5" data-testid="lineage-view">
   <form class="flex flex-wrap items-center gap-2" onsubmit={(e) => { e.preventDefault(); docs = null; void load(); }}>
-    <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("lineage.issue")}</span><input class="field !h-7 !w-40 font-mono" bind:value={issueId} /></label>
+    <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("lineage.issue")}</span><input {...plainText} class="field !h-7 !w-40 font-mono" bind:value={issueId} /></label>
     <button type="submit" class="btn btn-sm"><Icon name="refresh" size={13} />{i18n.t("lineage.load")}</button>
     <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => void exportChain()} disabled={!docs?.length}><Icon name="upload" size={13} />{i18n.t("lineage.export")} <span class="kbd">⌘E</span></button>
   </form>

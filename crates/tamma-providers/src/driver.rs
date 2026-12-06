@@ -35,6 +35,9 @@ pub enum ErrorKind {
     Unavailable,
     /// The request does not fit the model's context window.
     ContextOverflow,
+    /// The provider refused the request itself as malformed (HTTP 400/422): another account
+    /// would refuse the same request, so it never goes to the next one.
+    InvalidRequest,
     /// A provider-side or local spend cap refused the request.
     BudgetExceeded,
     /// The driver does not support the requested operation (no effect happened).

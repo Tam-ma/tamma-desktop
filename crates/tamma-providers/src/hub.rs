@@ -367,6 +367,18 @@ pub struct LoginTerminalLaunch {
     pub env: Vec<(String, String)>,
 }
 
+/// What `provider.cli.install` starts: the provider's documented command (shown to the person),
+/// and exactly the program, arguments and environment that run it.
+#[derive(Debug, Clone)]
+pub struct CliInstallLaunch {
+    pub command: String,
+    /// Installing is agreeing to the provider's terms (the person always confirms).
+    pub terms_on_install: bool,
+    pub cwd: PathBuf,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// `provider.detect` params: probe either a registered `instance_id` (inside its isolated
 /// profile) or a bare `driver` (against the host environment, e.g. in the Add Provider wizard).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -707,7 +719,10 @@ fn pin_error_reason(err: &ProviderError) -> String {
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
         ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Cancelled | ErrorKind::CannotRun | ErrorKind::Unknown => "error",
+        ErrorKind::Cancelled
+        | ErrorKind::CannotRun
+        | ErrorKind::InvalidRequest
+        | ErrorKind::Unknown => "error",
     }
     .to_owned()
 }
@@ -811,7 +826,11 @@ fn pin_option_name(id: &str) -> &'static str {
 /// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
 /// fold key).
 fn entry_key(inst: &ProviderInstance, model: &str) -> String {
-    format!("{}\u{0}{model}", inst.instance_id.fold_key())
+    entry_key_of(inst.instance_id.as_str(), model)
+}
+
+fn entry_key_of(instance_id: &str, model: &str) -> String {
+    format!("{}\u{0}{model}", instance_id.to_ascii_lowercase())
 }
 
 /// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
@@ -819,6 +838,78 @@ fn entry_key(inst: &ProviderInstance, model: &str) -> String {
 fn is_review(spec: &TurnSpec) -> bool {
     !spec.review_authors.is_empty()
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+}
+
+/// How many failed reviewers the "no reviewer is left" message names, and how long each one's
+/// account id and error may be (bytes), so the message stays short however long the ranking.
+const NO_REVIEWER_NAMED: usize = 4;
+const NO_REVIEWER_ID_BYTES: usize = 40;
+const NO_REVIEWER_ERROR_BYTES: usize = 100;
+
+/// A review turn that stopped because every reviewer it could use was set aside by its own
+/// failure in this turn (an error the hub could not name, or one that cannot take the review):
+/// a failed turn saying no reviewer is left and why. `None` when any reviewer stopped for
+/// something a person or a reset fixes (signed out, over budget, out of usage); that
+/// suspension stands.
+fn no_reviewer_left(
+    spec: &TurnSpec,
+    suspended: &Value,
+    attempts: &[Value],
+    excluded: &BTreeSet<String>,
+) -> Option<Value> {
+    let last = attempts.last()?;
+    let only_review_failures = is_review(spec)
+        && attempts.iter().all(|a| a["outcome"] == "failed")
+        && suspended["suspension"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|d| {
+                let id = d["instance_id"].as_str().unwrap_or_default();
+                let model = d["model"].as_str().unwrap_or_default();
+                excluded.contains(&entry_key_of(id, model))
+                    && !excluded.contains(&id.to_ascii_lowercase())
+            });
+    if !only_review_failures {
+        return None;
+    }
+    let mut why: Vec<String> = attempts
+        .iter()
+        .take(NO_REVIEWER_NAMED)
+        .map(|a| {
+            format!(
+                "{}: {}",
+                tamma_core::redact::sanitize(
+                    a["instance_id"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ID_BYTES
+                ),
+                tamma_core::redact::sanitize(
+                    a["error"]["message"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ERROR_BYTES
+                )
+            )
+        })
+        .collect();
+    if let Some(more) = attempts
+        .len()
+        .checked_sub(NO_REVIEWER_NAMED)
+        .filter(|n| *n > 0)
+    {
+        why.push(format!("and {more} more"));
+    }
+    let mut error = last["error"].clone();
+    error["message"] = json!(format!(
+        "No reviewer is left to take the review; every ranked reviewer failed ({}).",
+        why.join("; ")
+    ));
+    Some(json!({
+        "workflow_id": spec.workflow_id,
+        "status": "failed",
+        "error": error,
+        "selected": Value::Null,
+        "attempts": attempts,
+        "reconcile_required": false,
+    }))
 }
 
 /// One ranked entry a single turn starts at (see [`TurnSpec::start_at`]).
@@ -5210,19 +5301,20 @@ impl ProviderHub {
 
     /// `provider.routing.chain.set`.
     pub fn set_chain(&self, spec: ChainSetSpec) -> Result<Value, HubError> {
-        self.write_chains(spec, |_, _| {})
+        self.write_chains(|_| Ok(spec), |_, _| {})
     }
 
-    /// Saves `spec` as [`Self::set_chain`] does, after `also` has changed the same new routing
-    /// config: under one lock and in one save, so nothing reads or writes the rankings between
-    /// the two.
+    /// Saves the chains `plan` makes from the current state as [`Self::set_chain`] does, after
+    /// `also` has changed the same new routing config: planned, changed and saved under one
+    /// lock and in one save, so nothing reads or writes the rankings in between.
     fn write_chains(
         &self,
-        spec: ChainSetSpec,
+        plan: impl FnOnce(&Inner) -> Result<ChainSetSpec, HubError>,
         also: impl FnOnce(&Inner, &mut crate::chains::ChainConfig),
     ) -> Result<Value, HubError> {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let spec = plan(inner)?;
         let chain_id = spec.chain.id.clone();
         let mut updated = inner.state.chains.clone();
         updated.upsert(
@@ -5445,6 +5537,23 @@ impl ProviderHub {
             return;
         }
         let mut inner = self.lock();
+        let events = self.offer_accounts_locked(&mut inner, signed_in);
+        drop(inner);
+        self.emit(events);
+    }
+
+    /// [`Self::offer_accounts`] under the caller's lock, returning the events to send once it
+    /// is released.
+    ///
+    /// `signed_in` was checked without the lock, so each is offered only as it stands here:
+    /// still here, choosable, and known to be signed in on its current credentials
+    /// ([`Self::known_signed_in`]). One that signed out or was disabled since is not offered
+    /// (and so not counted as offered): it is offered once it can be.
+    fn offer_accounts_locked(
+        &self,
+        inner: &mut Inner,
+        signed_in: &[ProviderInstance],
+    ) -> Vec<ProviderEvent> {
         let known: Vec<ProviderInstance> = inner
             .state
             .registry
@@ -5452,14 +5561,13 @@ impl ProviderHub {
             .into_iter()
             .cloned()
             .collect();
-        // Only accounts still here with the credentials that were checked.
         let live: Vec<ProviderInstance> = signed_in
             .iter()
-            .filter(|i| {
-                known.iter().any(|k| {
-                    k.instance_id == i.instance_id
-                        && k.credential_generation == i.credential_generation
-                })
+            .filter_map(|i| known.iter().find(|k| k.instance_id == i.instance_id))
+            .filter(|k| {
+                k.admissible()
+                    && k.billing == Billing::Subscription
+                    && Self::known_signed_in(inner, k)
             })
             .cloned()
             .collect();
@@ -5478,12 +5586,12 @@ impl ProviderHub {
             },
         );
         if inner.state.chains == before {
-            return;
+            return Vec::new();
         }
-        if self.save(&inner).is_err() {
+        if self.save(inner).is_err() {
             tracing::warn!("could not save the roles an account was added to");
             inner.state.chains = before;
-            return;
+            return Vec::new();
         }
         let chains = &inner.state.chains;
         let mut events: Vec<ProviderEvent> = chains
@@ -5504,8 +5612,7 @@ impl ProviderHub {
             )
             .tag(ev::TAG_INSTANCE, a.instance_id.as_str())
         }));
-        drop(inner);
-        self.emit(events);
+        events
     }
 
     /// After an account is added or signs in: when it is signed in, offers it to the saved
@@ -5517,24 +5624,19 @@ impl ProviderHub {
     /// Roles page next reads the view.
     ///
     /// Only for the credentials `(generation, nonce)` the caller worked on: an account changed
-    /// or replaced meanwhile is left for its own check.
+    /// or replaced meanwhile is left for its own check. Checked and offered under one lock.
     fn offer_account(&self, id: &str, generation: u64, nonce: &str) {
-        let inst = {
-            let inner = self.lock();
-            let Ok(inst) = inner.state.registry.live(id) else {
-                return;
-            };
-            if inst.credential_generation != generation
-                || inst.instance_nonce != nonce
-                || !inst.admissible()
-                || inst.billing != Billing::Subscription
-                || !Self::known_signed_in(&inner, inst)
-            {
-                return;
-            }
-            inst.clone()
+        let mut inner = self.lock();
+        let Ok(inst) = inner.state.registry.live(id) else {
+            return;
         };
-        self.offer_accounts(std::slice::from_ref(&inst));
+        if inst.credential_generation != generation || inst.instance_nonce != nonce {
+            return;
+        }
+        let inst = inst.clone();
+        let events = self.offer_accounts_locked(&mut inner, std::slice::from_ref(&inst));
+        drop(inner);
+        self.emit(events);
     }
 
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
@@ -5791,49 +5893,50 @@ impl ProviderHub {
         if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
             return Err(HubError::invalid("choose a ranking for 1-8 roles"));
         }
-        let mut chains = Vec::new();
-        {
-            let inner = self.lock();
-            for ranking in &spec.roles {
-                let work = crate::roles::work_role(&ranking.role)
-                    .ok_or_else(|| HubError::invalid(format!("unknown role `{}`", ranking.role)))?;
-                if chains
-                    .iter()
-                    .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(work.routing_roles[0]))
-                {
-                    return Err(HubError::invalid("each role can be ranked once"));
-                }
-                // A first ranking takes the switching settings already chosen.
-                let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
-                    Some(inner.state.chains.chains.get(id).map_or_else(
-                        || inner.state.chains.default_policy.clone(),
-                        |c| c.policy.clone(),
-                    ))
-                });
-                if let Some(rules) = &ranking.rules {
-                    let any = !rules.allow.is_empty() || !rules.deny.is_empty();
-                    for chain in &mut written {
-                        chain.policy.role_models = any.then(|| rules.clone());
-                    }
-                }
-                chains.extend(written);
-            }
-        }
-        let first = chains.remove(0);
         // The person has now chosen their roles: the setup notice has done its job, and every
         // account they could choose from counts as offered (left out on purpose stays out).
         // One they could not choose yet (not signed in, disabled, set aside for its sign-in)
         // is offered once it can be: it was never left out.
         //
-        // Recorded with the rankings, under the same lock: a role saved without its offers
-        // would be seen for the first time by an account appended meanwhile (a sign-in check
-        // or a catalog refresh finishing), which counts every account there as offered.
+        // Planned from, and recorded with the rankings in, one locked state: switching
+        // settings read under an earlier lock would overwrite any changed since, and a role
+        // saved without its offers would be seen for the first time by an account appended
+        // meanwhile (a sign-in check or a catalog refresh finishing), which counts every
+        // account there as offered.
         self.write_chains(
-            ChainSetSpec {
-                chain: first,
-                additional_chains: chains,
-                tiers: None,
-                expected_revision: spec.expected_revision,
+            |inner| {
+                let mut chains = Vec::new();
+                for ranking in &spec.roles {
+                    let work = crate::roles::work_role(&ranking.role).ok_or_else(|| {
+                        HubError::invalid(format!("unknown role `{}`", ranking.role))
+                    })?;
+                    if chains.iter().any(|c: &ProviderChain| {
+                        c.scope.role.as_deref() == Some(work.routing_roles[0])
+                    }) {
+                        return Err(HubError::invalid("each role can be ranked once"));
+                    }
+                    // A first ranking takes the switching settings already chosen.
+                    let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
+                        Some(inner.state.chains.chains.get(id).map_or_else(
+                            || inner.state.chains.default_policy.clone(),
+                            |c| c.policy.clone(),
+                        ))
+                    });
+                    if let Some(rules) = &ranking.rules {
+                        let any = !rules.allow.is_empty() || !rules.deny.is_empty();
+                        for chain in &mut written {
+                            chain.policy.role_models = any.then(|| rules.clone());
+                        }
+                    }
+                    chains.extend(written);
+                }
+                let first = chains.remove(0);
+                Ok(ChainSetSpec {
+                    chain: first,
+                    additional_chains: chains,
+                    tiers: None,
+                    expected_revision: spec.expected_revision,
+                })
             },
             |inner, config| {
                 let choosable: Vec<String> = inner
@@ -6566,6 +6669,9 @@ impl ProviderHub {
                 });
                 let switched_pin = pending_here
                     .map(|p| (p.selection.instance_id.as_str(), p.selection.model.as_str()));
+                // A review left with no reviewer is a failed turn, not a suspension: the route
+                // goes back to how it stood before this round.
+                let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
                 let (mut e, dispatched_switch) = match inner.state.episode(
                     now,
                     &episode_input!(switched_pin
@@ -6601,9 +6707,21 @@ impl ProviderHub {
                 }
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
+                    let mut v = e.view();
+                    if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
+                        match route_before {
+                            Some(before) => {
+                                inner.state.routes.insert(spec.workflow_id.clone(), before);
+                            }
+                            None => {
+                                inner.state.routes.remove(&spec.workflow_id);
+                            }
+                        }
+                        self.save(inner)?;
+                        return Ok(failed);
+                    }
                     self.save(inner)?;
                     self.emit(events);
-                    let mut v = e.view();
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
                         if let Some(q) = inner.state.episode_quota_notice(&e, now) {
@@ -7791,18 +7909,16 @@ impl ProviderHub {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
-                // Another model of the author's provider that cannot take the review (often one
-                // added only for a single-provider review) gives way to the next reviewer, down
-                // to the same model in a fresh session; the review never stops there.
-                ErrorKind::Unsupported | ErrorKind::Unknown
-                    if is_review(spec)
-                        && d.reviewer_independence
-                            == Some(crate::roles::ReviewerIndependence::CrossModel) =>
-                {
+                // A reviewer that cannot take the review (a model the upstream says is
+                // unavailable, one added only for a single-provider review) gives way to the
+                // next ranked reviewer, down to the same model in a fresh session; one failing
+                // reviewer never ends the review.
+                ErrorKind::Unsupported | ErrorKind::Unknown if is_review(spec) => {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
                 ErrorKind::ContextOverflow
+                | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
                 | ErrorKind::Unknown => false,
@@ -8951,6 +9067,79 @@ impl ProviderHub {
         let result =
             crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
+    }
+
+    /// `provider.cli.install.plan`: the reviewed install command for `driver` on this computer,
+    /// shown to the person before anything runs (see [`crate::cli_install`]).
+    pub fn cli_install_plan(
+        &self,
+        driver: &str,
+    ) -> Result<crate::cli_install::InstallPlan, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let node = self.cli_install_node(recipe, &env);
+        Ok(crate::cli_install::InstallPlan::new(
+            recipe,
+            recipe.launch(&env),
+            crate::cli_install::running_elevated(),
+            node,
+        ))
+    }
+
+    /// [`crate::cli_install::Recipe::node_shortfall`], reading `node --version` the way tool
+    /// versions are read.
+    fn cli_install_node(
+        &self,
+        recipe: &crate::cli_install::Recipe,
+        env: &[(String, String)],
+    ) -> Option<crate::cli_install::NodeShortfall> {
+        recipe.node_shortfall(env, |node| {
+            let out = crate::detect::run_probe_command(
+                &node.display().to_string(),
+                &["--version".to_owned()],
+                env,
+                None,
+                crate::detect::VERSION_PROBE_TIMEOUT,
+                &self.agent_pids.for_quiet_checks(),
+            )
+            .ok()?;
+            crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+        })
+    }
+
+    /// What `provider.cli.install` starts for `driver`: the reviewed command in the person's own
+    /// environment (with the latest tool PATH), from their home folder.
+    pub fn cli_install_launch(&self, driver: &str) -> Result<CliInstallLaunch, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let launch = recipe
+            .launch(&env)
+            .map_err(|e| HubError::not_found(e.message()))?;
+        if let Some(short) = self.cli_install_node(recipe, &env) {
+            return Err(HubError::not_found(short.message()));
+        }
+        let home = env
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            })
+            .map(|(_, v)| PathBuf::from(v))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.layout.root().to_path_buf());
+        Ok(CliInstallLaunch {
+            command: recipe.documented.to_owned(),
+            terms_on_install: recipe.terms_on_install,
+            cwd: home,
+            argv: launch.argv,
+            env: launch.env,
+        })
+    }
+
+    fn cli_install_recipe(driver: &str) -> Result<&'static crate::cli_install::Recipe, HubError> {
+        let driver = crate::ids::DriverKind::parse(driver)?;
+        crate::cli_install::Platform::current()
+            .and_then(|p| crate::cli_install::recipe(&driver, p))
+            .ok_or_else(crate::cli_install::no_recipe)
     }
 
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.

@@ -544,8 +544,8 @@ pub(crate) fn create_task(
     require_task(conn, &task_id)
 }
 
-/// A task's subject as an event carries it. Requirements content and diff-settle free text
-/// (raw reviewer issues and model reasons) stay on this computer: the card reads them from the
+/// A task's subject as an event carries it. Requirements content, diff-settle free text
+/// (raw reviewer issues and model reasons) and a not-done run's open work stay on this computer: the card reads them from the
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
@@ -554,6 +554,14 @@ fn event_subject(subject: &Value) -> Value {
         if let Some(o) = out.as_object_mut() {
             o.remove("hook_files");
             o.remove("hook_commands");
+        }
+        return out;
+    }
+    if subject["kind"] == crate::done_gates::NOT_DONE {
+        // The open tasks, requests and criteria stay on the card; this copy leaves them out.
+        let mut out = subject.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.remove("open");
         }
         return out;
     }

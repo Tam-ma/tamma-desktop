@@ -69,10 +69,22 @@ pub struct Counters {
     pub discoveries: u32,
 }
 
+/// A queued turn: a fixed outcome, or one built from the request it answers.
+enum Queued {
+    Fixed(Result<TurnOutcome, ProviderError>),
+    From(Box<dyn FnOnce(&TurnRequest) -> TurnOutcome + Send>),
+}
+
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Queued")
+    }
+}
+
 #[derive(Debug)]
 struct Script {
     capabilities: Capabilities,
-    turn_queue: VecDeque<Result<TurnOutcome, ProviderError>>,
+    turn_queue: VecDeque<Queued>,
     probe: Option<Result<UsageSnapshot, ProviderError>>,
     credits: BTreeSet<String>,
     spent: BTreeSet<String>,
@@ -119,6 +131,7 @@ pub struct ScriptedAccount {
     instance_id: String,
     script: Mutex<Script>,
     during_call: DuringCall,
+    during_auth: DuringCall,
 }
 
 fn default_caps() -> Capabilities {
@@ -148,6 +161,7 @@ impl ScriptedAccount {
         ScriptedAccount {
             instance_id: instance_id.to_owned(),
             during_call: DuringCall::default(),
+            during_auth: DuringCall::default(),
             script: Mutex::new(Script {
                 capabilities: default_caps(),
                 turn_queue: VecDeque::new(),
@@ -183,14 +197,25 @@ impl ScriptedAccount {
         *self.during_call.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
     }
 
+    /// Runs `f` while the next sign-in check is out (before it answers).
+    pub fn during_next_auth_check(&self, f: impl FnOnce() + Send + 'static) {
+        *self.during_auth.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
+    }
+
     /// Queues an error for the next turn.
     pub fn fail_next_turn(&self, error: ProviderError) {
-        self.lock().turn_queue.push_back(Err(error));
+        self.lock().turn_queue.push_back(Queued::Fixed(Err(error)));
     }
 
     /// Queues an explicit outcome for the next turn.
     pub fn next_turn(&self, outcome: TurnOutcome) {
-        self.lock().turn_queue.push_back(Ok(outcome));
+        self.lock().turn_queue.push_back(Queued::Fixed(Ok(outcome)));
+    }
+
+    /// Queues the next turn's outcome, built from that turn's request (an answer that names
+    /// what the request names, such as a review's subject).
+    pub fn next_turn_from(&self, f: impl FnOnce(&TurnRequest) -> TurnOutcome + Send + 'static) {
+        self.lock().turn_queue.push_back(Queued::From(Box::new(f)));
     }
 
     /// Sets what quiet usage probes return.
@@ -372,6 +397,7 @@ impl ProviderDriver for ScriptedDriver {
     }
 
     fn auth_status(&self, _ctx: &DriverContext) -> AuthStatus {
+        self.account.during_auth.run();
         self.account
             .lock()
             .auth
@@ -498,6 +524,10 @@ impl ProviderDriver for ScriptedDriver {
             ));
         }
         if let Some(next) = s.turn_queue.pop_front() {
+            let next = match next {
+                Queued::Fixed(outcome) => outcome,
+                Queued::From(answer) => Ok(answer(req)),
+            };
             if next.is_ok() {
                 s.counters.sessions_started += 1;
             }

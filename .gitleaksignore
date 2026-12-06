@@ -7,3 +7,13 @@ b2e6ab715b905b08b0a6177399078c3a8c4eb8ec:crates/tamma-store/tests/secret_guard.r
 ef06128f2b0e8c0bc4154f5c9e2bd5af8c5d3eda:crates/tamma-decide/tests/command_map_entries.rs:generic-api-key:491
 # Fake key thumbprint (not a real key) in the account-state test of #269's branch commit.
 2de7f442a520e0a35fae298357e0c686e74437cb:apps/desktop/src/lib/components/__tests__/account-state.test.ts:generic-api-key:52
+# Fake token fixture (not a real key) in #524's lookup log test (branch commit); replaced with a runtime-built value in a later commit. Listed on main because gitleaks scans every fetched branch.
+db1f303fb46236891977ebbb1559ab0e28e5d873:crates/tamma-providers/src/hub/tool_lookup_tests.rs:github-pat:266
+# Fake token and fake Bearer header (not real keys) in #532's redaction tests of act_events.rs (branch commits); to be built at runtime in a later commit.
+2815a2045415aea958f912ce21e8b9b76fcfa939:crates/tamma-core/src/act_events.rs:github-pat:361
+8aeb0565096abcd1d9f8dbe934653072776143ba:crates/tamma-core/src/act_events.rs:curl-auth-header:298
+# Fake basic-auth CLI examples (not real credentials) in #532's redaction test and spec (branch commit); to be replaced in a later commit.
+711c867fc36dd5263a28e390607139558e22626d:crates/tamma-core/src/act_events.rs:curl-auth-user:666
+711c867fc36dd5263a28e390607139558e22626d:docs/spec/ACT-EVENTS.md:curl-auth-user:119
+# This file's own earlier comment line (commit c8a3419, since reworded) matched the basic-auth rule; no credential.
+c8a3419b7aa5a8ba50fd2f7e7d275a08a68e51b0:.gitleaksignore:curl-auth-user:15

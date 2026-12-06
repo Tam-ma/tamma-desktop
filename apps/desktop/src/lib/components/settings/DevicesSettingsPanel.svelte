@@ -7,6 +7,7 @@
   and receives live updates via the single app-level event subscription (no polling).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import {
     formatCountdown,
@@ -535,7 +536,7 @@
                 <label for="peer-pairing-uri" class="text-xs font-medium text-fg">
                   {i18n.t("devices.computer.uriLabel")}
                 </label>
-                <input
+                <input {...plainText}
                   id="peer-pairing-uri"
                   type="text"
                   class="field w-full font-mono text-xs"
@@ -549,7 +550,7 @@
                 <label for="peer-computer-name" class="text-xs font-medium text-fg">
                   {i18n.t("devices.computer.nameLabel")}
                 </label>
-                <input
+                <input {...plainText}
                   id="peer-computer-name"
                   type="text"
                   class="field w-full text-xs"
@@ -752,7 +753,7 @@
               {i18n.t("devices.transport.relayUrlLabel")}
             </label>
             <div class="flex flex-wrap items-center gap-2">
-              <input
+              <input {...plainText}
                 id="remote-relay-url"
                 type="url"
                 class="field min-w-0 flex-1 font-mono text-xs"

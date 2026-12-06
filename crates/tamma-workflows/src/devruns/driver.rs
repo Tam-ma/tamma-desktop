@@ -467,6 +467,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         Kind::Coding => json!({
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
+            "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
             "tests_ran": facts.tests_ran.unwrap_or(false),
@@ -1396,6 +1397,9 @@ impl Workflows {
             facts.baseline_failing = before
                 .as_ref()
                 .map(|o| trusted::failing_tests(o).into_iter().collect());
+            facts.baseline_ran = before
+                .as_ref()
+                .map(|o| trusted::ran_tests(o).into_iter().collect());
             facts.dirty_before = git
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
@@ -1998,11 +2002,14 @@ impl Workflows {
                     .baseline_failing
                     .clone()
                     .map(|v| v.into_iter().collect());
+                let baseline_ran: Option<std::collections::BTreeSet<String>> =
+                    facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
                 let rc = trusted::red_counts(&trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
+                    baseline_ran: baseline_ran.as_ref(),
                     after_failing: &after_failing,
                     added_markers: added,
                     added_text: &added_text,
@@ -2010,21 +2017,18 @@ impl Workflows {
                     output_names_red_file,
                 });
                 let c = receipt.coding.get_or_insert_with(Default::default);
-                c.tests_written = rc.tests_written;
-                c.tests_failed = rc.tests_failed;
-                // The receipt's reasons are a closed set; the specific one reaches the next
-                // attempt as a note.
-                match trusted::refusal_note(rc.fail_reason) {
-                    Some(note) => {
-                        c.fail_reason = Some("test_error".into());
-                        facts.notes = Some(note.to_owned());
-                    }
-                    None => c.fail_reason = Some(rc.fail_reason.into()),
+                c.tests_written = rc.tests_written();
+                c.tests_failed = rc.tests_failed();
+                // The receipt's reasons are a closed set; a refusal's own reason reaches the
+                // next attempt as a note.
+                c.fail_reason = Some(rc.receipt_reason().into());
+                if let Some(note) = trusted::refusal_note(&rc) {
+                    facts.notes = Some(note);
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
-                facts.tests_written = rc.tests_written;
-                facts.tests_failed = rc.tests_failed;
+                facts.tests_written = rc.tests_written();
+                facts.tests_failed = rc.tests_failed();
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
@@ -2038,6 +2042,14 @@ impl Workflows {
                         docs.push((DocKind::TestReport, report));
                     }
                 }
+                // The card says what the agent's next attempt is told, on this receipt (its
+                // documents are these `docs`).
+                facts.red_refused = trusted::red_refusal(
+                    &rc,
+                    c.red_tests_sha256.is_some(),
+                    docs.iter()
+                        .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
+                );
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
@@ -2256,6 +2268,12 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
+                    // Red runs again because Tamma did not accept its result: the event says why.
+                    let red_refused = (kind == Kind::Coding
+                        && row.stage == coding::RED
+                        && stage_id == coding::RED)
+                        .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
+                        .flatten();
                     if row.engine == "local" {
                         data.facts.brief = brief;
                         row.round = round;
@@ -2269,13 +2287,21 @@ impl Workflows {
                             row.round += 1;
                         }
                     }
+                    // Past red (accepted, or a revision that adds no tests), nothing is refused.
+                    if stage_id != coding::RED {
+                        data.facts.red_refused = None;
+                    }
                     row.stage = stage_id;
                     row.step_seq = step_seq;
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
                     if moved || recovered {
-                        event(tx, "DEVRUN.RUN.STEPPED", &row, json!({}))?;
+                        let payload = match red_refused {
+                            Some(code) => json!({"redRefused": code}),
+                            None => json!({}),
+                        };
+                        event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }
                 }
                 DevDecision::Await(mut w) => {
@@ -2294,6 +2320,15 @@ impl Workflows {
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
                         w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
+                    }
+                    // Red stopped repeating a refused result: the person reads why it was refused.
+                    if let Some(why) = data.facts.red_refused.as_ref().map(trusted::RedRefusal::text).filter(|_| {
+                        fresh
+                            && kind == Kind::Coding
+                            && w.stage_id == coding::RED
+                            && w.reason_code.as_deref() == Some(debug::REPEATING)
+                    }) {
+                        w.question = format!("The failing tests were not accepted: {why}. {}", w.question);
                     }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();

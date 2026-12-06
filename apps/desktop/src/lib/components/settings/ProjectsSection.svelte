@@ -4,6 +4,7 @@
   separate pages); without it both render.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { thisComputer } from "../../shell/add-project-target.svelte";
   import { addProjectError } from "../../shell/new-project.svelte";
   import { openExternal } from "../../shell/open-external";
@@ -257,7 +258,7 @@
         <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
           {#if editing === project.id}
             <form class="flex gap-2" onsubmit={(e) => {e.preventDefault(); void change({op:"project_rename",project_id:project.id,name});}}>
-              <input class="field" aria-label="Project name" maxlength="200" bind:value={name} data-testid="project-rename-input-{project.id}"/>
+              <input {...plainText} class="field" aria-label="Project name" maxlength="200" bind:value={name} data-testid="project-rename-input-{project.id}"/>
               <button class="btn" disabled={!name.trim()} data-testid="project-rename-save-{project.id}">Save</button>
               <button type="button" onclick={() => editing=null} data-testid="project-rename-cancel-{project.id}">Cancel</button>
             </form>
