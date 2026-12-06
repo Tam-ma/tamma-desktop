@@ -98,9 +98,15 @@ export interface DebugSummary {
   fixSha256: string | null;
 }
 
+/** Why Tamma did not accept red's measured result (tammad's closed codes). */
+export const RED_REFUSALS = ["no_new_tests", "tests_already_pass", "old_test_broke", "old_test_missing", "unnamed", "test_error", "no_evidence"] as const;
+export type RedRefusal = (typeof RED_REFUSALS)[number];
+
 export interface CodingSummary {
   testsWritten: number | null;
   testsFailed: number | null;
+  /** Why the last red result was not accepted; `null` once it is. */
+  redRefused: RedRefusal | null;
   redTestsSha256: string | null;
   testsPassed: boolean | null;
   /** Whether Tamma ran the tests and saw them end (`false`: they did not run; `null`: not said). */
@@ -258,6 +264,7 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
   return {
     testsWritten: nOrNull(o["tests_written"]),
     testsFailed: nOrNull(o["tests_failed"]),
+    redRefused: RED_REFUSALS.find((c) => c === o["red_refused"]) ?? null,
     redTestsSha256: sha(o["red_tests_sha256"]),
     testsPassed: boolOrNull(o["tests_passed"]),
     testsRan: boolOrNull(o["tests_ran"]),
