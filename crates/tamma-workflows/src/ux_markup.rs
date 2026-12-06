@@ -688,18 +688,33 @@ impl CitedMarkup {
     }
 
     /// The values a cited stylesheet declares for a `selector property` token name, or `None`
-    /// when no cited rule with exactly that selector sets that property.
+    /// when no cited rule with exactly that selector sets that property. A selector list
+    /// (`select, input, button padding`) is grounded when every selector in it sets the
+    /// property, with the values they all share.
     pub(crate) fn declared_values(&self, token: &str) -> Option<BTreeSet<String>> {
         let (selector, property) = split_token_name(token)?;
         let property = property.to_ascii_lowercase();
-        if property.starts_with("--") || split_top_level(selector).len() != 1 {
+        if property.starts_with("--") {
             return None;
         }
+        let mut shared: Option<BTreeSet<String>> = None;
+        for part in split_top_level(selector) {
+            let values = self.values_for(&part, &property)?;
+            shared = Some(match shared {
+                None => values,
+                Some(before) => before.intersection(&values).cloned().collect(),
+            });
+        }
+        shared
+    }
+
+    /// The values the cited stylesheets declare for `property` on one `selector`.
+    fn values_for(&self, selector: &str, property: &str) -> Option<BTreeSet<String>> {
         let canonical = canonical_selector(selector, &mut SelectorNames::default());
         let mut values: Option<BTreeSet<String>> = None;
         for sheet in &self.sheets {
             for &rule in sheet.by_selector.get(&canonical).into_iter().flatten() {
-                if let Some(declared) = sheet.rules[rule].declarations.get(&property) {
+                if let Some(declared) = sheet.rules[rule].declarations.get(property) {
                     values
                         .get_or_insert_with(BTreeSet::new)
                         .extend(declared.iter().cloned());
@@ -914,6 +929,27 @@ mod tests {
         assert_eq!(values(&sheet, ".three color"), Some(vec!["red".into()]));
         assert_eq!(values(&sheet, ":is(.one color"), None);
         assert_eq!(values(&sheet, ".one, .three color"), None);
+    }
+
+    /// A token may name a selector list as a cited rule writes it (the roombook-move run's
+    /// `select, input, button padding`): it is grounded when every selector in the list sets
+    /// the property, with the values they all share.
+    #[test]
+    fn a_selector_list_is_grounded_when_every_selector_sets_the_property() {
+        let sheet = css("select, input, button { font: inherit; padding: .4rem .6rem; }\n.a { color: red; }\n.b { color: blue; }\n.c { color: red; }");
+        assert_eq!(
+            values(&sheet, "select, input, button padding"),
+            Some(vec![".4rem .6rem".into()])
+        );
+        assert_eq!(
+            values(&sheet, "button, select padding"),
+            Some(vec![".4rem .6rem".into()])
+        );
+        // One selector in the list sets no such property: not grounded.
+        assert_eq!(values(&sheet, "select, .a padding"), None);
+        // Each sets it, to different values: grounded, but no value matches.
+        assert_eq!(values(&sheet, ".a, .b color"), Some(vec![]));
+        assert_eq!(values(&sheet, ".a, .c color"), Some(vec!["red".into()]));
     }
 
     #[test]

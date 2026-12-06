@@ -227,6 +227,22 @@ pub fn needs_person(body: &Value) -> Option<String> {
     Some(text[..end].to_owned())
 }
 
+/// How a repair turn treats the rest of its rejected reply: only the parts a violation names
+/// change. (A repair that rewrote the whole reply dropped valid parts with the invalid one.)
+const KEEP_WHAT_PASSED: &str = "Fix each violation listed next at the place it points to, and keep every other part of your previous reply as it was: each token, component, finding, task or issue that no violation names stays, unchanged.\n";
+
+/// The contract's reply shape, restated after everything else for a step whose role prompt
+/// names a reply format of its own.
+fn reply_shape_reminder(key: DocumentTypeKey) -> String {
+    // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
+    let example =
+        serde_json::to_string(examples::prompt_example(key)).expect("a JSON value serializes");
+    format!(
+        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content; a copy of this example is sent back):\n{example}\n",
+        key.wire()
+    )
+}
+
 impl AgentRequest {
     /// The prompt sent to a model: contract, brief, pinned inputs and repair context. Which
     /// inputs are given whole and which are capped is said where they are added.
@@ -314,12 +330,25 @@ impl AgentRequest {
             out.push_str(&format!("Review note: {n}\n"));
         }
         out.push_str("Reply with only the JSON object.\n");
+        // A role prompt comes first and may name its own reply format; the contract's shape is
+        // restated here so it is the last shape the model reads before replying (the stop rule
+        // after it still closes the contract).
+        if self
+            .role_prompt
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            out.push_str(&reply_shape_reminder(self.document_type));
+        }
         if self.may_ask_person {
             out.push_str(NEEDS_PERSON_RULE);
         }
         // The role prompts' shared rules read repair notes from a closing section with this
         // heading, so the violations go last, under it.
+        // The section holds only the violations, so how to treat the rest of the reply comes
+        // just before it.
         if !self.violations.is_empty() {
+            out.push_str(&format!("\n{KEEP_WHAT_PASSED}"));
             out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
             for v in &self.violations {
                 out.push_str(&format!(
@@ -398,6 +427,64 @@ pub fn extract_json_object(raw: &str) -> Option<Value> {
         .then(|| serde_json::from_str::<Value>(&raw[start..=end]).ok())
         .flatten()
         .filter(Value::is_object)
+}
+
+/// What is wrong with a reply [`extract_json_object`] found no object in, said so the repair
+/// turn can fix that one place. v0.1.46 gridcalc-sort: a ux-spec repair closed `designSystem`
+/// one brace early, so the object ended after a stray top-level `components` and the rest of
+/// the body followed it; the repair was told only that the reply "did not contain a JSON object".
+pub fn json_reply_problem(raw: &str) -> String {
+    const NO_OBJECT: &str = "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it.";
+    const AROUND: usize = 60;
+    // From the first `{`, which always starts one value to read, right or wrong.
+    let Some((text, first, end)) = raw.find('{').and_then(|start| {
+        let text = &raw[start..];
+        let mut stream =
+            serde_json::Deserializer::from_str(text).into_iter::<serde_json::Map<String, Value>>();
+        let first = stream.next()?;
+        Some((text, first, stream.byte_offset()))
+    }) else {
+        return NO_OBJECT.into();
+    };
+    let before = |at: usize| -> String {
+        let head = &text[..at];
+        let skip = head.chars().count().saturating_sub(AROUND);
+        head.chars().skip(skip).collect()
+    };
+    let after = |at: usize| -> String { text[at..].trim_start().chars().take(AROUND).collect() };
+    match first {
+        Ok(object) => {
+            let members: Vec<String> = object.keys().map(|k| format!("`{k}`")).collect();
+            format!(
+                "The reply's JSON object closes before the reply ends: it ends at `…{}` and then `{}…` follows. A brace or bracket before that point closed too early, so the object holds only {}. Reply with the whole body as one JSON object: put each member back inside the object it belongs to, and close each `{{` and `[` only where its object or list ends.",
+                before(end),
+                after(end),
+                members.join(", ")
+            )
+        }
+        Err(e) if e.is_eof() => "The reply ends before its JSON object closes: it was cut off, or a closing brace or bracket is missing. Reply with the whole body as one complete JSON object.".into(),
+        Err(e) => {
+            let at = byte_at(text, e.line(), e.column());
+            format!(
+                "The reply's JSON breaks at `…{}` ← here ({e}). Reply with the whole body as one valid JSON object.",
+                before(at)
+            )
+        }
+    }
+}
+
+/// The byte offset of 1-based `line` and `column` (serde_json's position) in `text`.
+fn byte_at(text: &str, line: usize, column: usize) -> usize {
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum();
+    let mut at = (line_start + column).min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// Provider-backed agent: one fenced `tamma-providers` turn per request, routed by role.
@@ -2176,6 +2263,82 @@ mod tests {
         assert!(cut.len() <= 2000 && cut.chars().all(|c| c == 'é'));
     }
 
+    /// The roombook-move diff review (Sonnet) replied in the shape its role prompt
+    /// `senior_developer/code-review.md` names (`file/line/issue/fix`, `summary` as an object),
+    /// which came first in the prompt. The contract's shape is now the last one it reads, and a
+    /// repair keeps what passed.
+    #[test]
+    fn a_review_step_reads_the_contract_shape_last() {
+        let role_prompt = "Reply with one JSON object of this shape:\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}";
+        let mut request = AgentRequest {
+            stage_id: None,
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "senior_developer".into(),
+            action: "code-review".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: Vec::new(),
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: Some(Subject {
+                kind: "diff".into(),
+                id: "wt-1".into(),
+                revision: "abc".into(),
+            }),
+            attempt: 0,
+            round: 1,
+            role_prompt: Some(role_prompt.into()),
+            may_ask_person: false,
+            env_facts: None,
+        };
+        let prompt = request.render_prompt();
+        let role_at = prompt.find("\"issue\": \"what\"").unwrap();
+        let contract_at = prompt.find("Produce a `review`").unwrap();
+        let reminder_at = prompt.rfind("## Reply shape").unwrap();
+        assert!(
+            role_at < contract_at && contract_at < reminder_at,
+            "{prompt}"
+        );
+        // The restated shape is the contract's own example.
+        let shape = prompt[reminder_at..].lines().nth(2).unwrap();
+        let example: Value = serde_json::from_str(shape).unwrap();
+        assert_eq!(&example, examples::prompt_example(DocumentTypeKey::Review));
+        // Nothing after it names a reply shape when there is no repair.
+        assert!(!prompt[reminder_at..].contains("\"fix\""), "{prompt}");
+
+        // A repair keeps the shape reminder, then the violations last, and keeps what passed.
+        request.violations = vec![Violation::new(
+            "SHAPE.UNRECOGNIZED_KEYS",
+            "/issues/0".into(),
+            "unrecognized keys: file, fix, issue, line",
+            true,
+        )];
+        let repair = request.render_prompt();
+        let reminder_at = repair.rfind("## Reply shape").unwrap();
+        let heading_at = repair.rfind(REPAIR_HEADING).unwrap();
+        assert!(reminder_at < heading_at, "{repair}");
+        let keep_at = repair.rfind(KEEP_WHAT_PASSED).expect("keep what passed");
+        assert!(keep_at < heading_at, "{repair}");
+        assert!(repair[heading_at..]
+            .lines()
+            .skip(1)
+            .all(|l| l.starts_with("Violation ")));
+
+        // A step with no role prompt gets no reminder: the contract is already its only shape.
+        request.role_prompt = None;
+        assert!(!request.render_prompt().contains("## Reply shape"));
+    }
+
     #[test]
     fn the_document_under_review_is_given_whole() {
         let input = |id: &str, document_type, tail: &str| AgentInput {
@@ -2436,6 +2599,37 @@ mod tests {
         );
         assert_eq!(extract_json_object("no json here"), None);
         assert_eq!(extract_json_object("[1,2]"), None);
+    }
+
+    /// v0.1.46 gridcalc-sort, ux-spec repair: `designSystem` closed one brace early, so the
+    /// object ended after a stray top-level `components` and the rest of the body followed it.
+    /// The repair is told where the object ends, what it holds and what follows.
+    #[test]
+    fn a_reply_whose_object_closes_early_is_told_where_and_what_it_holds() {
+        let early = r#"{"screens":[{"id":"sheet"}],"designSystem":{"tokens":[{"name":".grid td max-width","value":"160px"}]},"components":["button","grid"]},"accessibility":{"contrast":"ok"},"avoid":[]}"#;
+        assert_eq!(extract_json_object(early), None);
+        let problem = json_reply_problem(early);
+        assert!(
+            problem.contains("the object holds only `components`, `designSystem`, `screens`"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains(r#"it ends at `…ax-width","value":"160px"}]},"components":["button","grid"]}` and then `,"accessibility":{"contrast":"ok"},"avoid":[]}…` follows"#),
+            "{problem}"
+        );
+        assert!(
+            json_reply_problem(r#"{"screens":[{"id":"sheet""#).contains("it was cut off"),
+            "truncated"
+        );
+        let broken = json_reply_problem("Here it is:\n{\"screens\": [1 2]}");
+        assert!(
+            broken.starts_with(r#"The reply's JSON breaks at `…{"screens": [1 2` ← here ("#),
+            "{broken}"
+        );
+        assert_eq!(
+            json_reply_problem("The design is not JSON."),
+            "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it."
+        );
     }
 
     #[test]

@@ -769,11 +769,15 @@ pub(crate) fn project_context(cwd: Option<&Path>) -> String {
     let mut files = discover_project_evidence(root);
     let mut notes = String::new();
     if project_components(&files).is_empty() {
-        notes.push_str("This project has no component files. In designSystem.components, name existing elements by the CSS class, id or element name they use in a cited .html or .css file (for example `card` for `.card`), or leave designSystem.components empty and mark new elements {\"new\":true} with a reason.\n");
+        notes.push_str("This project has no component files. In designSystem.components, name existing elements by the CSS class, id or element name they use in a cited .html or .css file (for example `card` for `.card`), or leave designSystem.components empty and mark new elements {\"new\":true} with a reason. Each entry is one name: a class (`card` or `.card`), an id (`#rows`) or an element (`button`), never a selector of several parts (`grid td.selected` is sent back).\n");
+    } else {
+        notes.push_str("Name each existing component in designSystem.components after a component file you cite.\n");
     }
     if design_tokens(&files).is_empty() {
-        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty.\n");
+        notes.push_str("This project declares no CSS custom properties or theme tokens. A token may instead name a selector and property from a cited stylesheet, such as `body background` for `body { background: … }`, with the declared value; or leave designSystem.tokens empty. The name is a selector and one real CSS property, written as the cited rule writes them (`.bar background` for `.bar { background: #fff }`); a made-up property such as `size` is sent back. Each token is one property with its one value: `.sep width` = `1px` and `.sep height` = `22px` are two tokens, never `.sep width/height` = `1px / 22px`. A selector list (`select, input, button padding` for `select, input, button { padding: .4rem .6rem }`) counts only when every selector in it sets that property.\n");
     }
+    notes.push_str("Copy each token's value exactly as the cited file declares it, with nothing added: `#6b7380`, not `#6b7380 (font-size 12px)`.\n");
+    notes.push_str("In screens[].components, a string must be a name listed in designSystem.components; anything else is {\"name\": …, \"new\": true, \"reason\": …}.\n");
     files.sort_by_key(|file| {
         let style = Path::new(&file.relative)
             .extension()
@@ -936,6 +940,17 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
     } else {
         CitedMarkup::default()
     };
+    // A selector/property token is a rule of the project's own stylesheets: one the reply did
+    // not cite grounds it too (v0.1.46 tabby-currency: `input, select padding` was sent back).
+    let project_markup = if plain_tokens {
+        CitedMarkup::from_files(
+            available
+                .iter()
+                .map(|file| (file.relative.as_str(), file.content.as_str())),
+        )
+    } else {
+        CitedMarkup::default()
+    };
     let tokens = body["designSystem"]["tokens"]
         .as_array()
         .cloned()
@@ -957,7 +972,11 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
             .join(" ");
         let declared = cited_tokens.get(&name).cloned().or_else(|| {
             plain_tokens
-                .then(|| cited_markup.declared_values(&name))
+                .then(|| {
+                    cited_markup
+                        .declared_values(&name)
+                        .or_else(|| project_markup.declared_values(&name))
+                })
                 .flatten()
         });
         match declared {
@@ -965,7 +984,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 format!("/designSystem/tokens/{index}/name"),
                 if plain_tokens {
-                    "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and property from a cited stylesheet, such as `body background`, or leave designSystem.tokens empty."
+                    "Every token name must be declared in the project's files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a project stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property."
                 } else {
                     "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key."
                 },
@@ -1873,6 +1892,56 @@ mod vanilla_markup_tests {
         out
     }
 
+    /// The notes a vanilla project's UX step gets state each grounding rule; a body that
+    /// follows them passes on the first try, and the gridcalc-sort run's first draft (compound
+    /// selectors, a made-up property, values with notes added) breaks exactly those rules.
+    #[test]
+    fn a_first_draft_that_follows_the_notes_passes_grounding() {
+        let root = vanilla();
+        let notes = project_context(Some(root.path()));
+        for rule in [
+            "never a selector of several parts",
+            "a made-up property such as `size` is sent back",
+            "never `.sep width/height` = `1px / 22px`",
+            "Copy each token's value exactly",
+            "a string must be a name listed in designSystem.components",
+        ] {
+            assert!(notes.contains(rule), "{rule}: {notes}");
+        }
+        let mut body = retry_brief();
+        body["designSystem"]["tokens"] = json!([
+            {"name": "body background", "value": "#f7f7f2"},
+            {"name": ".card padding", "value": "16px"}
+        ]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+
+        let mut broken = body.clone();
+        broken["designSystem"]["components"] = json!(["card", "rows .del"]);
+        broken["designSystem"]["tokens"] = json!([
+            {"name": ".card size", "value": "16px"},
+            {"name": ".card padding", "value": "16px (inner)"}
+        ]);
+        // v0.1.46 gridcalc-sort: several properties and values joined into one token.
+        let mut joined = body.clone();
+        joined["designSystem"]["tokens"] = json!([
+            {"name": "body background/color", "value": "#f7f7f2 / #222"}
+        ]);
+        assert_eq!(
+            codes(root.path(), &joined),
+            ["UX_DESIGN.TOKEN_NOT_GROUNDED"]
+        );
+        broken["screens"] = json!([{"components": ["card", "rows .del"]}]);
+        assert_eq!(
+            codes(root.path(), &broken),
+            [
+                "UX_DESIGN.TOKEN_NOT_GROUNDED",
+                "UX_DESIGN.TOKEN_VALUE_MISMATCH",
+                "UX_DESIGN.COMPONENT_NOT_GROUNDED",
+                "UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED",
+            ]
+        );
+    }
+
     #[test]
     fn css_classes_ids_and_elements_from_cited_files_ground_components() {
         let root = vanilla();
@@ -1990,15 +2059,69 @@ mod vanilla_markup_tests {
             assert_eq!(codes(root.path(), &body), vec![code.to_owned()], "{name}");
         }
 
-        // The same pair from a stylesheet that is not cited is not grounded.
+        // The same pair from a project stylesheet that is not cited is grounded too, and its
+        // value is still checked.
         body["designSystem"]["sourceFiles"] = json!(["public/index.html"]);
         body["designSystem"]["components"] = json!(["card"]);
         body["screens"] = json!([]);
         body["designSystem"]["tokens"] = json!([{"name": "body background", "value": "#f7f7f2"}]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+        body["designSystem"]["tokens"] = json!([{"name": "body background", "value": "#000000"}]);
         assert_eq!(
             codes(root.path(), &body),
-            vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]
+            vec!["UX_DESIGN.TOKEN_VALUE_MISMATCH".to_owned()]
         );
+    }
+
+    /// v0.1.46 tabby-currency: `input, select padding` = `.45rem` was sent back as not
+    /// grounded, though the template's stylesheet has `input, select { … padding: .45rem; … }`.
+    /// Grouped selectors, descendants, `>` and `:hover` ground like any other selector.
+    #[test]
+    fn grouped_and_combined_selectors_ground_tokens() {
+        let root = vanilla();
+        std::fs::write(
+            root.path().join("public/styles.css"),
+            "* { box-sizing: border-box; }\n\
+             header h1 { margin: 0; font-size: 1.6rem; }\n\
+             .card { background: #fff; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1rem;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }\n\
+             input, select { display: block; width: 100%; padding: .45rem; margin-top: .2rem; font: inherit; }\n\
+             button:hover { opacity: .9; }\n\
+             .rows > li { gap: 1rem; }\n\
+             .rows li { display: flex; padding: .4rem 0;\n  border-bottom: 1px solid #eef0f3; }\n",
+        )
+        .unwrap();
+        let mut body = retry_brief();
+        body["designSystem"]["components"] = json!(["card", "rows"]);
+        for (name, value) in [
+            ("input, select padding", ".45rem"),
+            ("select, input padding", ".45rem"),
+            ("input padding", ".45rem"),
+            ("header h1 font-size", "1.6rem"),
+            ("button:hover opacity", ".9"),
+            (".rows > li gap", "1rem"),
+            (".rows li padding", ".4rem 0"),
+            (".card box-shadow", "0 1px 3px rgba(0, 0, 0, .08)"),
+        ] {
+            body["designSystem"]["tokens"] = json!([{"name": name, "value": value}]);
+            assert_eq!(codes(root.path(), &body), Vec::<String>::new(), "{name}");
+        }
+        // A project stylesheet the reply does not cite grounds the pair too.
+        body["designSystem"]["sourceFiles"] = json!(["public/index.html"]);
+        body["designSystem"]["tokens"] =
+            json!([{"name": "input, select padding", "value": ".45rem"}]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+        body["designSystem"]["sourceFiles"] = json!(["public/styles.css", "public/index.html"]);
+        // Not over-lenient: a selector the rule does not have, or a property it does not set.
+        for (name, value) in [
+            ("input, textarea padding", ".45rem"),
+            ("input, select color", "#fff"),
+            ("button opacity", ".9"),
+        ] {
+            body["designSystem"]["tokens"] = json!([{"name": name, "value": value}]);
+            let found = messages(root.path(), &body);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_eq!(found[0].code, "UX_DESIGN.TOKEN_NOT_GROUNDED", "{name}");
+        }
     }
 
     #[test]

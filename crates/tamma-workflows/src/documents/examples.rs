@@ -4,9 +4,12 @@
 //! (the SaaS-exported parity fixtures), so examples cannot drift from the contract. Used for
 //! prompt contracts, registry drift gates and the deterministic scripted agent.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde_json::Value;
 
-use super::DocumentTypeKey;
+use super::{DocumentTypeKey, ReferenceSets};
 
 macro_rules! fixture {
     ($path:literal) => {
@@ -78,6 +81,86 @@ pub fn valid_example(key: DocumentTypeKey) -> Value {
     input(raw_valid(key))
 }
 
+/// What a prompt marks an example's text with.
+pub const EXAMPLE_MARK: &str = "(example) ";
+
+/// The example body a prompt shows for `key`: [`valid_example`] with [`EXAMPLE_MARK`] before
+/// every string that keeps the body valid with it. It still passes every check, and a reply
+/// that copies it is told apart from one written for the task (`DOCUMENT.EXAMPLE_COPIED`)
+/// without rejecting the plain example the scripted agents reply with.
+pub fn prompt_example(key: DocumentTypeKey) -> &'static Value {
+    static MARKED: OnceLock<HashMap<DocumentTypeKey, Value>> = OnceLock::new();
+    &MARKED.get_or_init(|| {
+        DocumentTypeKey::ALL
+            .iter()
+            .map(|k| (*k, marked(*k)))
+            .collect()
+    })[&key]
+}
+
+fn marked(key: DocumentTypeKey) -> Value {
+    let mut body = valid_example(key);
+    // Puts `changed` at `at` when the body stays valid with it; says whether it did.
+    let try_change = |body: &mut Value, at: &str, changed: Value| {
+        let slot = body
+            .pointer_mut(at)
+            .expect("the pointer was read from this body");
+        let plain = std::mem::replace(slot, changed);
+        let valid = super::body_violations(key, body, &ReferenceSets::default()).is_empty();
+        if !valid {
+            *body
+                .pointer_mut(at)
+                .expect("the pointer was read from this body") = plain;
+        }
+        valid
+    };
+    let mut strings = Vec::new();
+    leaf_pointers(&body, String::new(), &mut strings, &Value::is_string);
+    for at in strings {
+        let text = body
+            .pointer(&at)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let marked = Value::String(format!("{EXAMPLE_MARK}{text}"));
+        try_change(&mut body, &at, marked);
+    }
+    // No free text takes the mark (a sprint plan is ids and hours): one count moves by one,
+    // so a copy is still told apart.
+    if body == valid_example(key) {
+        let mut counts = Vec::new();
+        leaf_pointers(&body, String::new(), &mut counts, &Value::is_u64);
+        for at in counts {
+            let n = body
+                .pointer(&at)
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            if try_change(&mut body, &at, Value::from(n + 1)) {
+                break;
+            }
+        }
+    }
+    body
+}
+
+/// The JSON pointer of every leaf of `v` that `pick` takes, in document order.
+fn leaf_pointers(v: &Value, at: String, out: &mut Vec<String>, pick: &dyn Fn(&Value) -> bool) {
+    match v {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                leaf_pointers(item, format!("{at}/{i}"), out, pick);
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                let k = k.replace('~', "~0").replace('/', "~1");
+                leaf_pointers(item, format!("{at}/{k}"), out, pick);
+            }
+        }
+        leaf if pick(leaf) => out.push(at),
+        _ => {}
+    }
+}
+
 /// An invalid example body for `key` with the violation code it must produce.
 pub fn invalid_example(key: DocumentTypeKey) -> (Value, String) {
     let raw = raw_invalid(key);
@@ -95,7 +178,35 @@ pub fn invalid_example(key: DocumentTypeKey) -> (Value, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::documents::{validate_body, ReferenceSets};
+    use crate::documents::validate_body;
+
+    /// Every type's prompt example differs from the plain example, passes every check but the
+    /// copy check, and is sent back for repair when a reply copies it.
+    #[test]
+    fn a_reply_that_copies_the_prompt_example_is_sent_back() {
+        for k in DocumentTypeKey::ALL {
+            let shown = prompt_example(*k);
+            assert_ne!(shown, &valid_example(*k), "{k}: nothing marked");
+            // Free text carries the mark wherever a type has any that takes it; a sprint plan,
+            // ids and hours only, has one count moved instead.
+            let marked = shown.to_string().contains(EXAMPLE_MARK);
+            assert_eq!(marked, *k != DocumentTypeKey::SprintPlan, "{k}");
+            assert!(
+                crate::documents::body_violations(*k, shown, &ReferenceSets::default()).is_empty(),
+                "{k}"
+            );
+            let report = validate_body(*k, shown, &ReferenceSets::default());
+            let codes: Vec<(&str, bool)> = report
+                .violations
+                .iter()
+                .map(|v| (v.code.as_str(), v.repairable))
+                .collect();
+            assert_eq!(codes, vec![("DOCUMENT.EXAMPLE_COPIED", true)], "{k}");
+            // The plain example the scripted agents reply with still passes.
+            let plain = validate_body(*k, &valid_example(*k), &ReferenceSets::default());
+            assert!(plain.violations.is_empty(), "{k}: {:?}", plain.violations);
+        }
+    }
 
     #[test]
     fn every_type_has_a_valid_and_an_invalid_example() {

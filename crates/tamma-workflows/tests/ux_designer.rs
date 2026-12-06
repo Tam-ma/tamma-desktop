@@ -764,10 +764,16 @@ fn non_json_replies_request_plain_repairs_until_valid() {
     fixture_project(&repo);
     let wf = h.open();
     pause_at_design(&h, &wf);
-    for _ in 0..2 {
-        h.agent
-            .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
-    }
+    // v0.1.46: a reply whose object closed early, then a reply with no JSON at all.
+    h.agent.push(
+        K::UxSpec,
+        Scripted::Raw(
+            r#"{"screens":[],"designSystem":{"tokens":[]},"components":["button"]},"avoid":[]}"#
+                .into(),
+        ),
+    );
+    h.agent
+        .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
@@ -789,6 +795,17 @@ fn non_json_replies_request_plain_repairs_until_valid() {
         .filter(|call| call.document_type == K::UxSpec)
         .collect();
     assert_eq!(calls.len(), 3);
+    let first_repair: Vec<&str> = calls[1]
+        .violations
+        .iter()
+        .map(|v| v.message.as_str())
+        .collect();
+    assert!(
+        first_repair
+            .iter()
+            .any(|m| m.contains("the object holds only `components`, `designSystem`, `screens`")),
+        "{first_repair:?}"
+    );
     for retry in &calls[1..] {
         let msg = retry
             .violations
@@ -797,7 +814,8 @@ fn non_json_replies_request_plain_repairs_until_valid() {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            msg.contains("not contain a JSON object") || msg.contains("not valid JSON"),
+            msg.contains("JSON object closes before the reply ends")
+                || msg.contains("The reply has no JSON object"),
             "{msg}"
         );
         assert!(!msg.contains("Fix: ."), "{msg}");
