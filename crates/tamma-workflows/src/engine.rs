@@ -1067,6 +1067,7 @@ pub(crate) fn start_completion_remediation(
         "source_generation": source_generation(wf),
         "settled_reviews": settlements,
         "target": stage.id(),
+        "trigger": crate::done_gates::failure_signature(check),
     });
     if matches!(stage, StageDef::Implement { .. }) {
         let merge = wf.outputs.get("merge").cloned().unwrap_or_default();
@@ -6169,8 +6170,20 @@ impl Workflows {
         )
     }
 
+    /// Records that a `tamma-ai.*` run's playbook reached a planning step, before it runs: its
+    /// tasks are then verified against the plan that step saves. A playbook without one (such
+    /// as `bugfix-fast`) has no plan to verify.
+    pub fn expect_cloud_plan(&self, wf: &WorkflowRow, stage_id: &str) -> Result<()> {
+        self.save_stage_state(
+            &wf.workflow_id,
+            "cloud_plan_expected",
+            &json!({"stage": stage_id}),
+        )
+    }
+
     /// Records the local plan task list for a `tamma-ai.*` workflow run.
     pub fn record_cloud_plan(&self, wf: &WorkflowRow, tasks: Vec<String>) -> Result<()> {
+        self.cfg.faults.hit("cloud_plan.record")?;
         self.save_stage_state(&wf.workflow_id, "cloud_plan", &json!({"tasks": tasks}))
     }
 
@@ -7821,7 +7834,7 @@ impl Workflows {
             .as_array()
             .is_some_and(|a| !a.is_empty());
         let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some("Skipped until earlier checks pass.") {
+            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
                 return false;
             }
             match c.id.as_str() {
