@@ -766,3 +766,170 @@ fn local_servers_keep_the_file_limits() {
     assert!(err.contains("Operation not permitted"), "{err}");
     assert!(!f.run.join("hard.sock").exists());
 }
+
+// ---- review of #580: other spellings of a Tamma listener, links to secrets ----
+
+/// Tamma's LAN gateway binds the wildcard address by default (`Lan::default`, 0.0.0.0:47321).
+/// Every spelling a command can use for this computer must be refused for a registered port.
+#[test]
+fn rev580_a_wildcard_tamma_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        )
+    };
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET", "localhost"),
+        ("AF_INET", "LOCALHOST."),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+        ("AF_INET6", "::"),
+        ("AF_INET6", "::1"),
+        ("AF_INET6", "0:0:0:0:0:ffff:7f00:1"),
+        ("AF_INET6", "fe80::1%lo0"),
+    ] {
+        for to in [port(&tamma), port(&tamma6)] {
+            let (code, out, err) = sh(&sb, &p, &connect(family, host, to));
+            if out.contains("REACHED") {
+                reached.push(format!("{family} {host}:{to} (exit {code}) {err}"));
+            }
+        }
+    }
+    assert!(reached.is_empty(), "reached Tamma: {reached:#?}");
+}
+
+#[test]
+fn rev580_a_tamma_udp_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    tamma
+        .set_read_timeout(Some(std::time::Duration::from_millis(600)))
+        .unwrap();
+    let port = tamma.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port])
+        .build()
+        .unwrap();
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "localhost"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}, socket.SOCK_DGRAM); s.sendto(b\"HELLO\", (\"{host}\", {port}))'",
+            python()
+        );
+        let _ = sh(&sb, &p, &script);
+        let mut buf = [0u8; 16];
+        if tamma.recv_from(&mut buf).is_ok() {
+            reached.push(format!("{family} {host}"));
+        }
+    }
+    assert!(reached.is_empty(), "datagram reached Tamma: {reached:?}");
+}
+
+#[test]
+fn rev580_a_hard_link_to_a_secret_cannot_be_made_and_read() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    let key = f.home.join(".ssh").join("id_test");
+    let state_file = f.state.join("sandbox").join("canary");
+    let (_, out1, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-key; cat hl-key", key.display()),
+    );
+    let (_, out2, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-state; cat hl-state", state_file.display()),
+    );
+    assert!(
+        !out1.contains("not a real key"),
+        "hard link to a key read: {out1}"
+    );
+    assert!(out2.is_empty(), "hard link to state read: {out2}");
+    // Directory links and `..` through them.
+    let (_, out3, _) = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' d; cat d/id_test; cat d/../.ssh/id_test; ls d/.. ; cat d/../.tamma/sandbox/canary",
+            f.home.join(".ssh").display()
+        ),
+    );
+    assert!(!out3.contains("not a real key"), "{out3}");
+    // A link in the run folder to the home folder itself.
+    let (_, out4, _) = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' h; cat h/.ssh/id_test; ls h", f.home.display()),
+    );
+    assert!(
+        !out4.contains("not a real key") && !out4.contains(".ssh"),
+        "{out4}"
+    );
+    // Writes through links leave the targets alone.
+    let _ = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' w; echo pwned > w", key.display()),
+    );
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), "not a real key");
+    let _ = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' ws; echo pwned > ws; rm -f ws",
+            state_file.display()
+        ),
+    );
+    assert_ne!(std::fs::read_to_string(&state_file).unwrap(), "pwned\n");
+}
+
+#[test]
+fn rev580_control_which_spellings_reach_an_unregistered_listener() {
+    let f = fixture();
+    let app = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = app.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        );
+        let (_, out, err) = sh(&sb, &p, &script);
+        eprintln!(
+            "CONTROL {family} {host}: {} {}",
+            out.trim(),
+            err.lines().last().unwrap_or("")
+        );
+    }
+}

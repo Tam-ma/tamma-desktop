@@ -1711,6 +1711,9 @@ impl ProviderDriver for ClaudeDriver {
                     prepared.local_server,
                 ) {
                     Ok(guard) => {
+                        if let Some(code) = guard.local_servers_unavailable() {
+                            exec.sandbox_controller().local_servers_unavailable(code);
+                        }
                         if let Some(bypass) = mcp_bypass {
                             tamma_bypass_token = Some(bypass.token);
                         }

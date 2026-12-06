@@ -31,6 +31,8 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
             pgids_dir,
             scratch: scratch.clone(),
             local_servers: LocalServers::Off,
+            local_servers_unavailable: None,
+            _tamma_ports: None,
             _network: None,
         };
         assert_eq!(guard.scratch(), scratch.as_path());

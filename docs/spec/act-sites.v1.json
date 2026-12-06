@@ -1841,6 +1841,38 @@
       "site": "std::fs::write(path, contents)"
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-core/src/tamma_ports.rs",
+      "function": "drop",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&self.path);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-core/src/tamma_ports.rs",
+      "function": "publish",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(path);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-core/src/tamma_ports.rs",
+      "function": "write_ports",
+      "kind": "fs_write",
+      "site": "let mut options = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-core/src/tamma_ports.rs",
+      "function": "write_ports",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&next, path)"
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-core/src/unattended.rs",

@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 381 | 371 |
+| fs_write | 385 | 375 |
 | network | 100 | 100 |
 | durable_state | 596 | 235 |
-| **all** | **1080** | **706** |
+| **all** | **1084** | **710** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -323,6 +323,7 @@ acts **Tamma itself** performs outside a turn.
 | `paths.rs` | `open`: 2 fs_write; `secure_dir`: 1 fs_write | none |
 | `private_dir.rs` | `ensure_real_root`: 1 fs_write; `remove_private_dir`: 1 fs_write | none |
 | `spawn_retry.rs` | `write_executable`: 2 fs_write | none |
+| `tamma_ports.rs` | `drop`: 1 fs_write; `publish`: 1 fs_write; `write_ports`: 2 fs_write | none |
 | `unattended.rs` | `create_private`: 2 fs_write; `init_with`: 5 fs_write; `remove_if_present`: 1 fs_write; `restrict_dir`: 1 fs_write; `seal`: 1 fs_write; `write_atomic`: 3 fs_write | none |
 
 ## Terminals

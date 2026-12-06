@@ -43,6 +43,9 @@ pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
 #[cfg(unix)]
 const LAUNCHERS_DIR: &str = "launchers";
+/// Under `<state>/sandbox`: the loopback ports Tamma listens on now, for commands to deny.
+#[cfg(unix)]
+const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
 
 /// Environment variables forwarded (if present) from the launcher into a confined command.
 /// Credentials, `CLAUDE_CODE_SHELL_PREFIX`, `LD_*`/`DYLD_*` and Tamma session secrets are never
@@ -107,21 +110,21 @@ impl CommandSandbox {
     /// What a turn's commands get for local servers when the setting is `on`, and the turn's
     /// network to keep alive for them (Linux bwrap).
     #[cfg(unix)]
-    fn turn_local_servers(
-        &self,
-        on: bool,
-    ) -> Result<(LocalServers, Option<TurnNetwork>), Unavailable> {
+    fn turn_local_servers(&self, on: bool) -> TurnLocalServers {
         use tamma_sandbox::LocalServerReach;
         match self.sandbox.local_server() {
-            _ if !on => Ok((LocalServers::Off, None)),
-            LocalServerReach::HostLoopback => Ok((LocalServers::HostLoopback, None)),
+            _ if !on => TurnLocalServers::off(),
+            LocalServerReach::HostLoopback => TurnLocalServers {
+                local_servers: LocalServers::HostLoopback,
+                network: None,
+                unavailable: None,
+            },
             #[cfg(target_os = "linux")]
             LocalServerReach::Private => {
-                let network = self.sandbox.start_run_network()?;
-                Ok((LocalServers::RunNetwork(network.id()), Some(network)))
+                TurnLocalServers::own_network_or_off(self.sandbox.start_run_network())
             }
             // Nothing to give (Landlock alone): commands run as without the setting.
-            _ => Ok((LocalServers::Off, None)),
+            _ => TurnLocalServers::off(),
         }
     }
 
@@ -231,9 +234,23 @@ impl CommandSandbox {
         }
         #[cfg(unix)]
         {
-            let (local_servers, network) = self.turn_local_servers(local_servers)?;
+            let TurnLocalServers {
+                local_servers,
+                network,
+                unavailable: local_servers_unavailable,
+            } = self.turn_local_servers(local_servers);
             let launchers_dir = self.state_root.join("sandbox").join(LAUNCHERS_DIR);
             ensure_private_dir(&launchers_dir)?;
+            // Tamma's own listeners, kept current for every command of a turn on this
+            // computer's loopback (each command reads the file when it starts).
+            let tamma_ports_path = self.state_root.join("sandbox").join(TAMMA_PORTS_FILE);
+            let tamma_ports = match local_servers {
+                LocalServers::HostLoopback => Some(
+                    tamma_core::tamma_ports::publish_to(&tamma_ports_path)
+                        .map_err(|_| Unavailable::StateDir)?,
+                ),
+                _ => None,
+            };
             let id = random_hex(16)?;
             let seen_nonce = random_hex(32)?;
             let config_path = launchers_dir.join(format!("{id}.json"));
@@ -276,7 +293,7 @@ impl CommandSandbox {
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
                 local_servers,
-                tamma_ports: tamma_ports_for(local_servers),
+                tamma_ports_file: tamma_ports.as_ref().map(|_| tamma_ports_path.clone()),
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
@@ -325,6 +342,8 @@ impl CommandSandbox {
                 pgids_dir,
                 scratch: policy.scratch().to_path_buf(),
                 local_servers,
+                local_servers_unavailable,
+                _tamma_ports: tamma_ports,
                 _network: network,
             })
         }
@@ -397,9 +416,13 @@ pub struct LauncherGuard {
     pgids_dir: PathBuf,
     scratch: PathBuf,
     local_servers: LocalServers,
+    /// Why the turn's commands got no local servers although the setting is on.
+    local_servers_unavailable: Option<&'static str>,
     /// The turn's network (Linux bwrap): it ends after the turn's process groups, as fields
     /// drop after [`Drop::drop`].
     _network: Option<TurnNetwork>,
+    /// Keeps [`TAMMA_PORTS_FILE`] current while the turn's commands may read it.
+    _tamma_ports: Option<tamma_core::tamma_ports::PublishedPorts>,
 }
 
 /// What the turn's commands get for local servers (`net.listen.local`).
@@ -422,10 +445,58 @@ type TurnNetwork = tamma_sandbox::linux::RunNetwork;
 #[cfg(not(target_os = "linux"))]
 type TurnNetwork = std::convert::Infallible;
 
+/// What [`CommandSandbox::turn_local_servers`] gives a turn.
+#[cfg(unix)]
+struct TurnLocalServers {
+    local_servers: LocalServers,
+    network: Option<TurnNetwork>,
+    unavailable: Option<&'static str>,
+}
+
+#[cfg(unix)]
+impl TurnLocalServers {
+    fn off() -> Self {
+        Self {
+            local_servers: LocalServers::Off,
+            network: None,
+            unavailable: None,
+        }
+    }
+
+    /// The turn's own network, or, when it can't start, the plain sandbox (no local servers)
+    /// with the reason: the turn's commands stay confined either way.
+    #[cfg(target_os = "linux")]
+    fn own_network_or_off(started: Result<TurnNetwork, Unavailable>) -> Self {
+        match started {
+            Ok(network) => Self {
+                local_servers: LocalServers::RunNetwork(network.id()),
+                network: Some(network),
+                unavailable: None,
+            },
+            Err(e) => {
+                tracing::warn!(
+                    code = e.code(),
+                    "the turn's network could not start; its commands run without local servers"
+                );
+                Self {
+                    unavailable: Some(e.code()),
+                    ..Self::off()
+                }
+            }
+        }
+    }
+}
+
 impl LauncherGuard {
     /// What the turn's commands get for local servers.
     pub fn local_servers(&self) -> LocalServers {
         self.local_servers
+    }
+
+    /// Why the turn's commands run without local servers although the setting is on (the turn's
+    /// network could not start): its closed code, for the person's notice.
+    pub fn local_servers_unavailable(&self) -> Option<&'static str> {
+        self.local_servers_unavailable
     }
 
     pub fn script_path(&self) -> &Path {
@@ -589,6 +660,16 @@ impl TurnSandboxController {
         let mut inner = self.lock();
         inner.profile = Some(profile);
         inner.prepared = Some(prepared);
+    }
+
+    /// The turn's commands run without local servers although the setting is on (`code`: why).
+    /// The turn's act event says so, so the person sees it.
+    pub fn local_servers_unavailable(&self, code: &'static str) {
+        let mut inner = self.lock();
+        if let Some(profile) = inner.profile.as_mut().and_then(|p| p.as_object_mut()) {
+            profile.insert("localServers".into(), "off".into());
+            profile.insert("localServersUnavailable".into(), code.into());
+        }
     }
 
     /// What the turn's sandbox allows, for its act event: backend, purpose, network rule and
@@ -946,26 +1027,10 @@ struct LauncherConfig {
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
     local_servers: LocalServers,
-    /// Tamma's own loopback listeners when the turn started, which its commands never reach.
+    /// The file listing Tamma's own loopback listeners now ([`TAMMA_PORTS_FILE`]), which each
+    /// command reads when it starts and never reaches.
     #[serde(default)]
-    tamma_ports: Vec<u16>,
-}
-
-/// The loopback ports Tamma itself listens on, from its registry (`register_tamma_port` and
-/// the registered providers), for a turn whose commands share this computer's loopback. A turn
-/// with its own network (Linux) or without local servers can't reach them anyway.
-#[cfg(unix)]
-fn tamma_ports_for(local_servers: LocalServers) -> Vec<u16> {
-    match local_servers {
-        LocalServers::HostLoopback => {
-            tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
-                None,
-                &tamma_decide::matrix::risky_services::TammaEndpoints::default(),
-            )
-            .ports
-        }
-        _ => Vec::new(),
-    }
+    tamma_ports_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1315,7 +1380,14 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         builder = match cfg.local_servers {
             LocalServers::Off => builder,
             LocalServers::HostLoopback => {
-                builder.local_servers().tamma_ports(cfg.tamma_ports.clone())
+                // Missing or unreadable: the turn is over or its list is stale; refuse.
+                let file = cfg
+                    .tamma_ports_file
+                    .as_ref()
+                    .ok_or(Unavailable::PolicyInvalid)?;
+                let ports = tamma_core::tamma_ports::read_published(file)
+                    .map_err(|_| Unavailable::PolicyInvalid)?;
+                builder.local_servers().tamma_ports(ports)
             }
             #[cfg(target_os = "linux")]
             LocalServers::RunNetwork(id) => builder.run_network(id),
@@ -2004,6 +2076,36 @@ fn write_private_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The turn's network failing to start leaves the turn on the plain sandbox, with its reason;
+    /// the turn still gets its launcher, so its commands stay confined.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_turn_whose_network_cannot_start_gets_the_plain_sandbox_and_says_why() {
+        let given = TurnLocalServers::own_network_or_off(Err(Unavailable::SpawnFailed));
+        assert_eq!(given.local_servers, LocalServers::Off);
+        assert!(given.network.is_none());
+        assert_eq!(given.unavailable, Some(Unavailable::SpawnFailed.code()));
+    }
+
+    #[test]
+    fn the_turns_act_event_says_its_commands_got_no_local_servers() {
+        let controller = TurnSandboxController::new();
+        controller.local_servers_unavailable("spawn_failed");
+        assert!(
+            controller.profile().is_none(),
+            "no sandbox, nothing to amend"
+        );
+        controller.lock().profile = Some(serde_json::json!({"localServers": "private"}));
+        controller.local_servers_unavailable("spawn_failed");
+        assert_eq!(
+            controller.profile(),
+            Some(serde_json::json!({
+                "localServers": "off",
+                "localServersUnavailable": "spawn_failed",
+            }))
+        );
+    }
 
     #[cfg(unix)]
     #[test]

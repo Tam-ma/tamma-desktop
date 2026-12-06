@@ -835,6 +835,8 @@ impl GithubApp {
             .map(|a| a.port())
             .filter(|p| *p >= 1024);
         let listener = listener.filter(|_| port.is_some());
+        // Tamma's own port while it listens: a turn starting meanwhile keeps commands off it.
+        let registered = port.map(tamma_core::tamma_ports::register_tamma_port);
         let install = match self.client_for(&a) {
             Ok(c) => self.guarded(&a, c.github_install(port)).await,
             Err(e) => Err(e),
@@ -885,6 +887,7 @@ impl GithubApp {
         let wait = self.cfg.connect_timeout;
         let me = self.clone();
         self.tasks.spawn(async move {
+            let _registered = registered;
             me.await_ticket(listener, connect_id, cancel, wait, a).await;
         });
         to_json(&view)

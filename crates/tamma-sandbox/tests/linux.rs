@@ -1029,3 +1029,154 @@ except OSError:
         .and_then(|c| c.spawn())
         .is_err());
 }
+
+/// Two turns' networks are separate: a server in one turn's network is not reachable from a
+/// command of the other turn, while a command of its own turn reaches it.
+#[test]
+fn two_turns_networks_do_not_reach_each_other() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    let first = sb.start_run_network().expect("the first turn's network");
+    let second = sb.start_run_network().expect("the second turn's network");
+    assert_ne!(first.id().net_ns, second.id().net_ns);
+    let policy = |id| {
+        Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: fx.run.clone(),
+                scratch: fx.scratch.clone(),
+                home: fx.home.clone(),
+                state_root: fx.state.clone(),
+            },
+        )
+        .run_network(id)
+        .build()
+        .unwrap()
+    };
+    std::fs::write(
+        fx.run.join("server2.py"),
+        "import socket\n\
+         s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
+         open('port2', 'w').write(str(s.getsockname()[1]))\n\
+         a, _ = s.accept(); a.sendall(b'hello')\n",
+    )
+    .unwrap();
+    let mut server = sb
+        .command(
+            &policy(first.id()),
+            Path::new("/bin/sh"),
+            ["-c", "exec python3 server2.py"],
+        )
+        .unwrap();
+    server.current_dir(&fx.run);
+    let server = server.spawn().expect("confined server");
+    let port_file = fx.run.join("port2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !port_file.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let port = std::fs::read_to_string(&port_file).unwrap();
+    let client = format!(
+        "python3 -c \"
+import socket
+try:
+    print(socket.create_connection(('127.0.0.1', {port}), 5).recv(5).decode())
+except OSError as e:
+    print(type(e).__name__)
+\""
+    );
+    let run = |id| {
+        let mut cmd = sb
+            .command(&policy(id), Path::new("/bin/sh"), ["-c", &client])
+            .unwrap();
+        cmd.current_dir(&fx.run).stderr(Stdio::piped());
+        let out = cmd
+            .spawn()
+            .expect("confined client")
+            .wait_with_output()
+            .unwrap();
+        stdout(&out).trim().to_owned()
+    };
+    assert_eq!(run(second.id()), "ConnectionRefusedError");
+    assert_eq!(run(first.id()), "hello");
+    assert!(server.wait_with_output().unwrap().status.success());
+}
+
+/// Set by [`a_turns_network_ends_when_tamma_is_killed`] for the copy of this test binary it
+/// starts and kills: the folder to write the network's identity to.
+const HOLDER_HELPER_ENV: &str = "TAMMA_TEST_RUN_NETWORK_HELPER";
+
+/// Not a test on its own: the process [`a_turns_network_ends_when_tamma_is_killed`] kills.
+#[test]
+fn run_network_helper_holds_a_network_until_killed() {
+    let Some(dir) = std::env::var_os(HOLDER_HELPER_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let fx = Fx::new();
+    let sb = full_sandbox(&fx).expect("the full level");
+    let network = sb.start_run_network().expect("the turn's network");
+    let id = network.id();
+    std::fs::write(
+        dir.join("id.next"),
+        format!("{} {} {}", id.pid, id.user_ns, id.net_ns),
+    )
+    .unwrap();
+    std::fs::rename(dir.join("id.next"), dir.join("id")).unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Tamma killed with SIGKILL (no cleanup runs) still leaves no turn network behind: the holder
+/// ends when its input closes, which the kernel does for the killed process.
+#[test]
+fn a_turns_network_ends_when_tamma_is_killed() {
+    let fx = Fx::new();
+    if full_sandbox(&fx).is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "run_network_helper_holds_a_network_until_killed",
+        "--nocapture",
+    ])
+    .env(HOLDER_HELPER_ENV, dir.path())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let mut helper = cmd.spawn().unwrap();
+    let id_file = dir.path().join("id");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !id_file.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the helper never started its network"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let text = std::fs::read_to_string(&id_file).unwrap();
+    let n: Vec<u64> = text.split(' ').map(|v| v.parse().unwrap()).collect();
+    let id = tamma_sandbox::linux::RunNetworkId {
+        pid: u32::try_from(n[0]).unwrap(),
+        user_ns: n[1],
+        net_ns: n[2],
+    };
+    assert!(id.is_running());
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while id.is_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn's network outlived the killed process"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

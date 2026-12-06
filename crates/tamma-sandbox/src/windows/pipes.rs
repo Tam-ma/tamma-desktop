@@ -13,7 +13,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
-use super::ffi::{own, wide, wide_z, OsError};
+use super::ffi::{wide, wide_z, OsError};
 use super::spawn::{inheritable, AttrList};
 use crate::winplan;
 
@@ -37,12 +37,17 @@ pub struct PipedChild {
     process: OwnedHandle,
     pid: u32,
     status: Option<ExitStatus>,
+}
+
+/// Tamma's ends of a [`spawn_with_pipes`] program's pipes.
+#[derive(Debug)]
+pub struct PipeEnds {
     /// What Tamma writes; the program reads it from the first handle in its switch.
-    pub to_child: Option<File>,
+    pub to_child: File,
     /// What the program writes to the second handle in its switch.
-    pub from_child: Option<File>,
+    pub from_child: File,
     /// The program's standard error.
-    pub stderr: Option<File>,
+    pub stderr: File,
 }
 
 fn os(e: OsError) -> io::Error {
@@ -60,10 +65,13 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    match (own(read), own(write)) {
-        (Some(r), Some(w)) => Ok((r, w)),
-        _ => Err(io::Error::other("create_pipe")),
-    }
+    // SAFETY: CreatePipe succeeded, so both are open handles that only this process holds.
+    Ok(unsafe {
+        (
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        )
+    })
 }
 
 /// Starts `program` with `args`, then the switch `switch(read, write)` builds from the handle
@@ -74,7 +82,7 @@ pub fn spawn_with_pipes(
     program: &Path,
     args: &[String],
     switch: impl FnOnce(usize, usize) -> String,
-) -> io::Result<PipedChild> {
+) -> io::Result<(PipedChild, PipeEnds)> {
     let (child_reads, to_child) = pipe()?;
     let (from_child, child_writes) = pipe()?;
     let (stderr, child_stderr) = pipe()?;
@@ -137,16 +145,26 @@ pub fn spawn_with_pipes(
     drop(attrs);
     // The program has its own copies now; ours would keep its pipes open after it exits.
     drop(ends);
-    drop(own(pi.hThread));
-    let process = own(pi.hProcess).ok_or_else(|| io::Error::other("create_process_handle"))?;
-    Ok(PipedChild {
-        process,
-        pid: pi.dwProcessId,
-        status: None,
-        to_child: Some(File::from(to_child)),
-        from_child: Some(File::from(from_child)),
-        stderr: Some(File::from(stderr)),
-    })
+    // SAFETY: CreateProcessW succeeded, so both are open handles this process owns.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(pi.hProcess),
+            OwnedHandle::from_raw_handle(pi.hThread),
+        )
+    };
+    drop(thread);
+    Ok((
+        PipedChild {
+            process,
+            pid: pi.dwProcessId,
+            status: None,
+        },
+        PipeEnds {
+            to_child: File::from(to_child),
+            from_child: File::from(from_child),
+            stderr: File::from(stderr),
+        },
+    ))
 }
 
 impl PipedChild {
@@ -218,7 +236,7 @@ mod tests {
         let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let args = ["-NoProfile", "-NonInteractive", "-Command"].map(String::from);
-        let mut child = spawn_with_pipes(&powershell, &args, |read, write| {
+        let (mut child, ends) = spawn_with_pipes(&powershell, &args, |read, write| {
             format!(
                 "$h = {{ param($v, $a) [IO.FileStream]::new([Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]$v, $true), $a) }}; \
                  $r = & $h {read} 'Read'; $w = & $h {write} 'Write'; \
@@ -228,23 +246,15 @@ mod tests {
         })
         .unwrap();
         assert!(child.id() > 0);
-        let mut input = child.to_child.take().unwrap();
+        let mut input = ends.to_child;
         input.write_all(b"over the pipe").unwrap();
         let mut echoed = String::new();
-        child
-            .from_child
-            .take()
-            .unwrap()
-            .read_to_string(&mut echoed)
-            .unwrap();
+        let mut from_child = ends.from_child;
+        from_child.read_to_string(&mut echoed).unwrap();
         assert_eq!(echoed, "over the pipe");
         let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        let mut child_stderr = ends.stderr;
+        child_stderr.read_to_string(&mut stderr).unwrap();
         assert!(stderr.contains("stderr-mark"), "{stderr}");
         assert!(child.wait().unwrap().success());
         assert!(child.try_wait().unwrap().unwrap().success());
@@ -258,7 +268,7 @@ mod tests {
         let ping = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join(r"System32\PING.EXE");
         let args = ["-n", "30", "127.0.0.1"].map(String::from);
-        let mut child = spawn_with_pipes(&ping, &args, |_, _| "-4".to_owned()).unwrap();
+        let (mut child, _ends) = spawn_with_pipes(&ping, &args, |_, _| "-4".to_owned()).unwrap();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));

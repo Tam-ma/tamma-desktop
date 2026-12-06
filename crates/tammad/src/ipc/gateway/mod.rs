@@ -134,8 +134,10 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
         return;
     };
     let mut previous = None;
+    let mut lan_port = reserve_lan_port(None, &Lan::default());
     loop {
         let cfg = read_config(&state).await.unwrap_or_default();
+        lan_port = reserve_lan_port(Some(lan_port), &cfg.lan);
         host.set_relay_base(cfg.relay.enabled.then(|| cfg.relay.url.clone()));
         if previous.as_ref() != Some(&cfg) {
             tasks.shutdown().await;
@@ -174,6 +176,19 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
         tokio::select! {()=state.shutdown.cancelled()=>break,()=host.settings_changed.notified()=>{},()=sleep(30*SECOND)=>{}}
     }
     tasks.shutdown().await;
+}
+
+/// The LAN gateway's configured port stays one of Tamma's own (denied to agent commands)
+/// whether or not the gateway is on: it can start listening in the middle of a turn (switched on
+/// in Settings, or its retry binding a port that was busy), after a command already started.
+fn reserve_lan_port(
+    held: Option<tamma_decide::matrix::risky_services::TammaPortGuard>,
+    lan: &Lan,
+) -> tamma_decide::matrix::risky_services::TammaPortGuard {
+    match held {
+        Some(guard) if guard.port() == lan.port => guard,
+        _ => tamma_decide::matrix::risky_services::register_tamma_port(lan.port),
+    }
 }
 
 struct Published(Arc<Saqr>, RouteKind);
@@ -516,6 +531,31 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    /// The configured port is Tamma's own while the gateway is off, follows a port change, and
+    /// has no gap between the old port and the new one.
+    #[test]
+    fn the_configured_lan_port_is_tammas_own_whether_or_not_the_gateway_is_on() {
+        use tamma_core::tamma_ports::registered_tamma_ports;
+        let off = super::Lan {
+            enabled: false,
+            port: 47_991,
+            ..super::Lan::default()
+        };
+        let held = super::reserve_lan_port(None, &off);
+        assert!(registered_tamma_ports().contains(&47_991));
+        let held = super::reserve_lan_port(Some(held), &off);
+        assert!(registered_tamma_ports().contains(&47_991));
+        let moved = super::Lan {
+            port: 47_992,
+            ..off
+        };
+        let held = super::reserve_lan_port(Some(held), &moved);
+        let now = registered_tamma_ports();
+        assert!(now.contains(&47_992) && !now.contains(&47_991), "{now:?}");
+        drop(held);
+        assert!(!registered_tamma_ports().contains(&47_992));
+    }
 
     #[test]
     fn a_wildcard_listener_publishes_the_bound_port_on_a_reachable_interface() {

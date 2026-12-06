@@ -31,6 +31,7 @@ pub mod protocol;
 pub mod redact;
 pub mod seq;
 pub mod spawn_retry;
+pub mod tamma_ports;
 pub mod tool_folders;
 pub mod tool_path;
 pub mod unattended;

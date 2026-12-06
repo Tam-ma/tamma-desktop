@@ -11,9 +11,7 @@
 //! - [`NetTargetEvent`] contains closed codes and built-in table IDs only — never a URL, host,
 //!   path, query, port number, PID, executable path/name, cwd, or socket path.
 
-use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -664,44 +662,7 @@ pub struct TammaEndpoints {
     pub state_root: Option<PathBuf>,
 }
 
-static TAMMA_RUNTIME_PORTS: OnceLock<Mutex<BTreeMap<u16, usize>>> = OnceLock::new();
-
-fn runtime_ports_map() -> &'static Mutex<BTreeMap<u16, usize>> {
-    TAMMA_RUNTIME_PORTS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// RAII guard holding one in-memory Tamma port registration (gateway `lan.port`, peer relay,
-/// connector listener, etc.) until the listener stops.
-#[derive(Debug)]
-pub struct TammaPortGuard {
-    port: u16,
-}
-
-impl Drop for TammaPortGuard {
-    fn drop(&mut self) {
-        let mut map = runtime_ports_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = map.get_mut(&self.port) {
-            if *count <= 1 {
-                map.remove(&self.port);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
-
-/// Registers an in-memory port owned by Tamma until the returned guard is dropped.
-pub fn register_tamma_port(port: u16) -> TammaPortGuard {
-    if port != 0 {
-        let mut map = runtime_ports_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *map.entry(port).or_insert(0) += 1;
-    }
-    TammaPortGuard { port }
-}
+pub use tamma_core::tamma_ports::{register_tamma_port, TammaPortGuard};
 
 /// Snapshots Tamma's current in-memory ports and merges them with `extra` and `state_root`.
 pub fn runtime_tamma_endpoints(
@@ -709,12 +670,7 @@ pub fn runtime_tamma_endpoints(
     extra: &TammaEndpoints,
 ) -> TammaEndpoints {
     let mut ports: Vec<u16> = extra.ports.clone();
-    {
-        let map = runtime_ports_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ports.extend(map.keys().copied());
-    }
+    ports.extend(tamma_core::tamma_ports::registered_tamma_ports());
     ports.sort_unstable();
     ports.dedup();
     TammaEndpoints {

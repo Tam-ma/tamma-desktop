@@ -16,8 +16,10 @@
 //!   the confined probe's checks run as for any spawn: every namespace still differs from the
 //!   host's, and the host's loopback (the sentinel) stays out of reach.
 //!
-//! The network lasts while the [`RunNetwork`] lives: dropping it kills the holder, and the
-//! holder also ends when its stdin closes (Tamma exits) or its parent dies (`--die-with-parent`).
+//! The network lasts while the [`RunNetwork`] lives: the holder ends when its stdin closes, which
+//! happens when the [`RunNetwork`] drops and when Tamma exits or is killed (only Tamma holds the
+//! other end). Not `--die-with-parent`: that ends bwrap when the *thread* that started it exits,
+//! and a turn starts its network on whichever worker thread is running it.
 //!
 //! A server detached with `&` still ends with its own command: each command keeps its own pid
 //! namespace, and the kernel ends every process in it when its first process exits. A command
@@ -78,7 +80,7 @@ impl RunNetwork {
         let bwrap = super::trusted_bwrap(Path::new(super::BWRAP_PATH))?;
         let mut cmd = Cmd::new(bwrap);
         cmd.act_as("shell.run.sandboxed");
-        cmd.args(["--unshare-user", "--unshare-net", "--die-with-parent"])
+        cmd.args(["--unshare-user", "--unshare-net"])
             .args(["--new-session", "--ro-bind", "/", "/", "--"])
             .arg(probe)
             .args([MARKER, VERSION, HOLD])
@@ -128,8 +130,7 @@ impl Drop for RunNetwork {
     fn drop(&mut self) {
         // Tamma's own holder process, not an agent act. Closing its stdin ends the probe
         // (`hold_main` returns at end of input), and bwrap exits once its only child has, so the
-        // network is gone when `wait` returns. Killing bwrap instead would leave the probe to
-        // `--die-with-parent`, which the kernel delivers later.
+        // network is gone when `wait` returns.
         drop(self.holder.stdin.take());
         let _ = self.holder.wait();
     }
@@ -229,6 +230,39 @@ mod tests {
             net_ns: 2
         }
         .is_running());
+    }
+
+    /// A holder is used only once it names its own pid, as the bwrap just started's child,
+    /// in another network: anything else is stopped and the turn gets no network.
+    #[test]
+    fn a_holder_that_does_not_identify_itself_is_refused() {
+        let me = std::process::id();
+        for script in [
+            "exit 0".to_owned(),
+            "echo not-a-pid; cat".to_owned(),
+            "echo 1; cat".to_owned(),
+            format!("echo {me}; cat"),
+            // Not its child.
+            "echo $$; cat".to_owned(),
+            // Its child, but in this process's network.
+            "sleep 5 & echo $!; cat".to_owned(),
+        ] {
+            let mut cmd = Cmd::new("/bin/sh");
+            cmd.args(["-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            assert_eq!(RunNetwork::identify(&mut child), None, "{script}");
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+        // bwrap around a program that is not the holder: refused, and nothing is left running.
+        if super::super::trusted_bwrap(Path::new(super::super::BWRAP_PATH)).is_ok() {
+            assert_eq!(
+                RunNetwork::start(Path::new("/bin/true")).map(|n| n.id()),
+                Err(Unavailable::SpawnFailed)
+            );
+        }
     }
 
     #[test]

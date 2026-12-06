@@ -182,10 +182,10 @@ impl Backend for LinuxBwrap {
         if !policy.network().allowed_ports().is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        // Local servers need the turn's own network, which only the full level has.
+        // Local servers need the turn's own network (only the full level gets here with them:
+        // `Sandbox::command` refuses them where this backend can't give them).
         let run_network = policy.network().run_network;
-        if policy.network().local_server && (self.level == Level::Reduced || run_network.is_none())
-        {
+        if policy.network().local_server && run_network.is_none() {
             return Err(Unavailable::PolicyNotExpressible);
         }
         // A link where a write-denied path should be would make bwrap mount whatever it

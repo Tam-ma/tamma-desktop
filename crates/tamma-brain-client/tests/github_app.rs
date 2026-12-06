@@ -232,6 +232,8 @@ async fn connect_confirms_the_ticket_from_the_loopback_redirect() {
     assert_eq!(again["connect_id"], v["connect_id"]);
     let port = fx.mock.github_install_ports()[0].expect("install called with a port");
     assert!(port >= 1024);
+    // Tamma's own port while it listens: a turn starting now keeps commands off it.
+    assert!(tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
 
     // Something else on the port is refused and does not end the attempt.
     let http = reqwest::Client::new();

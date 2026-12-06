@@ -277,6 +277,12 @@ jobs:
           TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
+          # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
+          # setns) and the agent's commands through the real launcher must work as they come.
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
           # The agent's commands through the real launcher under bubblewrap, including local
@@ -359,6 +365,9 @@ jobs:
       - run: cargo test --locked -p tamma-saqr --test lifecycle
       - run: cargo test --locked -p tamma-connectors --lib juice::oauth
       - run: cargo test --locked -p tamma-brain-client --test github_app
+      # No OS sandbox for agent commands on Windows: the shell suite asserts it (local servers
+      # unsupported, no verified turn, no launcher) rather than skipping.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
 
   sandbox-macos:
     name: Command Sandbox (macOS)

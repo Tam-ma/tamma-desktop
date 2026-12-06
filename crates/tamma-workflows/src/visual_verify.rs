@@ -1011,12 +1011,17 @@ pub enum AppUnderTest {
         stop: Arc<AtomicBool>,
         addr: std::net::SocketAddr,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Tamma's own port while it serves: a turn starting meanwhile keeps commands off it.
+        _registered: tamma_core::tamma_ports::TammaPortGuard,
     },
 }
 
 impl Drop for AppUnderTest {
     fn drop(&mut self) {
-        if let AppUnderTest::StaticServer { stop, addr, handle } = self {
+        if let AppUnderTest::StaticServer {
+            stop, addr, handle, ..
+        } = self
+        {
             stop.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect_timeout(addr, Duration::from_millis(100));
             if let Some(h) = handle.take() {
@@ -1213,16 +1218,19 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// The project's folder of built pages, as its real path, never one outside the project (a
+/// `dist` linked elsewhere is skipped): a command of the turn can reach the preview server.
 fn find_static_index_dir(inspect_root: Option<&Path>) -> Option<PathBuf> {
-    let root = inspect_root?;
+    let root = std::fs::canonicalize(inspect_root?).ok()?;
     [
-        root.to_path_buf(),
+        root.clone(),
         root.join("dist"),
         root.join("build"),
         root.join("public"),
     ]
     .into_iter()
-    .find(|candidate| candidate.join("index.html").is_file())
+    .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
+    .find(|candidate| candidate.starts_with(&root) && candidate.join("index.html").is_file())
 }
 
 fn describe_interactions_for_gate(interactions: &[VisualInteraction]) -> String {
@@ -2721,6 +2729,9 @@ fn probe_loopback_ready(url: &str) -> bool {
 }
 
 fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTest), String> {
+    // Fixed now: a folder swapped for a link later can't move what is served.
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("static preview folder unavailable: {e}"))?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to bind static preview server: {e}"))?;
     let addr = listener
@@ -2760,6 +2771,7 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
             stop,
             addr,
             handle: Some(handle),
+            _registered: tamma_core::tamma_ports::register_tamma_port(addr.port()),
         },
     ))
 }
@@ -2794,13 +2806,10 @@ fn serve_static_request(mut stream: TcpStream, root: &Path) {
     } else {
         path_only.trim_start_matches('/')
     };
-    let candidate = root.join(rel);
-    let canon_root = std::fs::canonicalize(root).ok();
-    let canon_file = std::fs::canonicalize(&candidate).ok();
-    let allowed = match (canon_root, canon_file) {
-        (Some(r), Some(f)) if f.starts_with(&r) && f.is_file() => Some(f),
-        _ => None,
-    };
+    // `root` is the served folder's real path, taken when the server started.
+    let allowed = std::fs::canonicalize(root.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(root) && f.is_file());
     let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
         Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
         None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
@@ -2844,6 +2853,21 @@ fn content_type_for(path: &Path) -> &'static str {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_static_preview_server_is_tammas_own_port_while_it_serves() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let port: u16 = url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        assert!(tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+        drop(app);
+        assert!(!tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+    }
 
     #[test]
     fn detects_web_and_desktop_ui_projects() {
@@ -3256,5 +3280,57 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rev580 {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn get(url: &str, path: &str) -> String {
+        let addr = url
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut body = String::new();
+        let _ = s.read_to_string(&mut body);
+        body
+    }
+
+    #[test]
+    /// A project whose `dist` is a link (any command may make one, on every platform) to a folder
+    /// outside the project that has an `index.html`: the screen-check preview server must not
+    /// serve what is outside the project, since a command of the turn can now reach its port.
+    fn a_linked_dist_outside_the_project_is_never_served() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        let other = base.path().join("other-project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(other.join(".env"), "SECRET=1").unwrap();
+        std::os::unix::fs::symlink(&other, project.join("dist")).unwrap();
+        assert_eq!(find_static_index_dir(Some(&project)), None);
+
+        // A real `dist` swapped for that link after the server started.
+        std::fs::remove_file(project.join("dist")).unwrap();
+        std::fs::create_dir(project.join("dist")).unwrap();
+        std::fs::write(project.join("dist/index.html"), "<p>own</p>").unwrap();
+        let dir = find_static_index_dir(Some(&project)).unwrap();
+        let (url, app) = start_static_server(dir).unwrap();
+        assert!(get(&url, "/").contains("<p>own</p>"));
+        std::fs::remove_dir_all(project.join("dist")).unwrap();
+        std::os::unix::fs::symlink(&other, project.join("dist")).unwrap();
+        let body = get(&url, "/.env");
+        drop(app);
+        assert!(
+            !body.contains("SECRET=1"),
+            "served outside the project: {body}"
+        );
+        assert!(body.starts_with("HTTP/1.1 404"), "{body}");
     }
 }

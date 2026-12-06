@@ -477,12 +477,23 @@ pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callba
     }
 }
 
+/// The loopback redirect's listener, registered as Tamma's own port while it listens, so a turn
+/// that starts meanwhile denies it to the agent's commands.
+pub(crate) struct Loopback {
+    pub(crate) listener: TcpListener,
+    _registered: tamma_core::tamma_ports::TammaPortGuard,
+}
+
 /// Binds the loopback redirect on a free port.
-pub(crate) fn bind_loopback() -> std::io::Result<(TcpListener, String)> {
+pub(crate) fn bind_loopback() -> std::io::Result<(Loopback, String)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+    let loopback = Loopback {
+        listener,
+        _registered: tamma_core::tamma_ports::register_tamma_port(port),
+    };
+    Ok((loopback, format!("http://127.0.0.1:{port}/callback")))
 }
 
 fn request_target(stream: &mut TcpStream) -> Option<String> {
@@ -1095,13 +1106,21 @@ mod tests {
         Arc<AtomicBool>,
         std::thread::JoinHandle<Result<String, SignInError>>,
     ) {
-        let (listener, redirect) = bind_loopback().unwrap();
+        let (loopback, redirect) = bind_loopback().unwrap();
         let port = Url::parse(&redirect).unwrap().port().unwrap();
         assert_eq!(redirect, format!("http://127.0.0.1:{port}/callback"));
+        // Tamma's own port while it listens: a turn starting now keeps commands off it.
+        assert!(tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let handle = std::thread::spawn(move || {
-            wait_for_code(&listener, Instant::now() + timeout, &flag, "st", &server())
+            wait_for_code(
+                &loopback.listener,
+                Instant::now() + timeout,
+                &flag,
+                "st",
+                &server(),
+            )
         });
         (port, cancel, handle)
     }
