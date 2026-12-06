@@ -1226,6 +1226,12 @@ fn an_ordinary_acp_text_query_runs() {
         // A bare secret suffix after a backslash is an escaped extension.
         r"\bself\.key\b",
         r"\bcert\.PEM\b",
+        r"\bself\.key.\b",
+        // A secret suffix after a regex part is an extension to find.
+        r"\w+\.pem",
+        // A doubled backslash before an escape letter is a backslash to find, not a share.
+        r"\\n\\t",
+        r"\\n\n",
     ] {
         // Text, never a target: the rule itself, not only the decision the gate makes.
         if names_a_place(query) {
@@ -1434,6 +1440,30 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\Users\x\bob\b.*", "path": "src"}),
         json!({"query": r"\Users\b\bob\b.*", "path": "src"}),
         json!({"query": r"\Users\b.*\Documents\b.*", "path": "src"}),
+        // A name before the first operator is not a word between two operators.
+        json!({"query": r"\bfoo\bar\bx.*", "path": "src"}),
+        json!({"query": r"\bfoo\bar\bx|y", "path": "src"}),
+        // After a plain root, a bare secret suffix is a file name, and a glob that can match a
+        // secret name is a name.
+        json!({"query": r"\Users\.key", "path": "src"}),
+        json!({"query": r"\Users\.pem", "path": "src"}),
+        json!({"query": r"\Users\.KEY", "path": "src"}),
+        json!({"query": r"\Users\.p12", "path": "src"}),
+        json!({"query": r"\home\.kdbx", "path": "src"}),
+        json!({"query": r"\\\Users\.key", "path": "src"}),
+        json!({"query": r"\Users\.s*", "path": "src"}),
+        json!({"query": r"\Users\.en?", "path": "src"}),
+        json!({"query": r"\Users\.[s]sh", "path": "src"}),
+        json!({"query": r"\Users\.*", "path": "src"}),
+        json!({"query": r"\Users\s*", "path": "src"}),
+        // A share whose server is named like an escape letter.
+        json!({"query": r"\\s\share", "path": "src"}),
+        json!({"query": r"\\d\.env", "path": "src"}),
+        json!({"query": r"\\b\x", "path": "src"}),
+        // A dot-folder and the file the shared lists hold secret in it.
+        json!({"query": r"\.docker\config.json", "path": "src"}),
+        json!({"query": r"\.kube\config", "path": "src"}),
+        json!({"query": r"\.config\gcloud", "path": "src"}),
         // A `globPattern` the text rule passes but the gate cannot prove relative.
         json!({"globPattern": "*.[!a]x", "path": "src"}),
         json!({"globPattern": "{a", "path": "src"}),

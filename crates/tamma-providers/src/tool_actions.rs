@@ -846,10 +846,18 @@ fn secret_names() -> impl Iterator<Item = &'static str> {
 /// name itself (`.env`).
 fn secret_dot_name(segment: &str) -> bool {
     let name = name_run(segment).trim_end_matches(['.', ' ']);
-    let named = |list: &[&str]| list.iter().any(|n| name.eq_ignore_ascii_case(n));
     secret_names().any(|n| name.eq_ignore_ascii_case(n))
-        || (!named(tamma_sensitive_paths::SECRET_SUFFIXES)
+        || (!bare_secret_suffix(segment)
             && tamma_sensitive_paths::is_secret_path(std::path::Path::new(name)))
+}
+
+/// Whether a segment opens with a bare secret suffix (`.key`, `.PEM`): an extension to find
+/// after a regex part, a file name after a plain root (`\Users\.key`).
+fn bare_secret_suffix(segment: &str) -> bool {
+    let name = name_run(segment).trim_end_matches(['.', ' ']);
+    tamma_sensitive_paths::SECRET_SUFFIXES
+        .iter()
+        .any(|x| name.eq_ignore_ascii_case(x))
 }
 
 /// The run of name characters a segment starts with.
@@ -910,6 +918,13 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     if matches!((slashes, first), (2, "." | "?") | (1, "??")) {
         return true;
     }
+    // A dot-folder and the file the shared lists hold secret in it (`\.kube\config`,
+    // `\.docker\config.json`).
+    if first.starts_with('.')
+        && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&rest.replace('\\', "/")))
+    {
+        return true;
+    }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
     // A regex operator after an escape letter: a lone escape then an operator no glob uses
     // (`\s+`, `\d{4}`), or a `|` or `.*` (`\b|`, `\bar|baz`, `\b.*`); never inside an extglob
@@ -937,8 +952,9 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
                         && i.checked_sub(1).is_some_and(|p| operator(later[p])))
             })
     };
-    // Read as a glob, a part that can match a secret name is a name whatever else it reads as
-    // (`\ProgramData\secrets.*`).
+    // Read as a glob, a later part that names a folder and can match a secret name is a name
+    // whatever else it reads as (`\ProgramData\secrets.*`). After a plain root, so is any part
+    // that can (`\Users\.s*`, `\Users\s*`), below.
     let secret = |s: &str| secret_names().any(|n| crate::shell_reach::glob_match(s, n, true));
     let names = (0..later.len())
         .filter(|&i| {
@@ -955,13 +971,23 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     } else if regex_first {
         false
     } else if lone_escape(first) {
-        glob_next || names >= 2
+        // `\\s\share` is a share, though `s` is an escape letter; `\\n\\t` is a regex.
+        (slashes == 2 && later.first().is_some_and(|s| names_a_folder(s)))
+            || glob_next
+            || names >= 2
     } else if escaped_punctuation(first) {
         names >= 2
     } else {
         // `\\server\` is a share whatever follows (`\\fileserver\d`); a trailing separator
         // names the folder itself (`\etc\`).
-        slashes == 2 || glob_next || names >= 1 || later.iter().all(|s| s.is_empty())
+        // After a plain root (an escape letter may open a regex), a bare secret suffix is a
+        // file name (`\Users\.key`), and a glob that can match a secret name is a name
+        // (`\Users\.s*`).
+        slashes == 2
+            || glob_next
+            || names >= 1
+            || later.iter().all(|s| s.is_empty())
+            || (!escape_letter(first) && later.iter().any(|s| bare_secret_suffix(s) || secret(s)))
     }
 }
 
