@@ -843,13 +843,15 @@ pub(crate) fn bare_name_ok(value: &str) -> bool {
 
 /// Whether an npm install argument names a package from the registry: an optional `@scope/`,
 /// a lowercase name and an optional `@version` or tag. A URL, `git+…`, `github:`, `file:`,
-/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.tar`) or folder (`../pkg`, `./pkg`) is not one: installing those reaches
-/// what the registry does not review, so they are never a run folder's plain add.
+/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.TAR`) or folder (`../pkg`, `./pkg`) is not one:
+/// installing those reaches what the registry does not review, so they are never a run
+/// folder's plain add.
 pub(crate) fn npm_package_spec_ok(value: &str) -> bool {
-    // npm reads a spec ending like a tarball as a local file, with or without a name.
+    // npm reads a spec ending like a tarball (any case) as a local file, with or without a name.
+    let lower = value.to_ascii_lowercase();
     if [".tgz", ".tar.gz", ".tar"]
         .iter()
-        .any(|ext| value.ends_with(ext))
+        .any(|ext| lower.ends_with(ext))
     {
         return false;
     }

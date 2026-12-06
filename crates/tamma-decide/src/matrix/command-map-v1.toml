@@ -1770,7 +1770,7 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler", "npm i --no-save x@y.tar"] }
+examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler", "npm i --no-save x@y.tar", "npm i --no-save x@y.TGZ"] }
 
 [[form]]
 id = "curl.local"
