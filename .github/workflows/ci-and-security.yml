@@ -279,6 +279,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          # The agent's commands through the real launcher under bubblewrap, including local
+          # servers and local connections across a turn's commands.
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
 
   connectors-windows:
     name: Connector HTTPS (Windows)

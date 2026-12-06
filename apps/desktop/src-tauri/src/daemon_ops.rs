@@ -801,10 +801,10 @@ pub enum DaemonOp {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
-    /// Whether a confirmed test command may run a local test server, and what this computer's
-    /// sandbox can give it.
+    /// Whether agent commands may run local servers (on by default, never asked), and what this
+    /// computer's sandbox gives them.
     SandboxLocalServerGet,
-    /// The person turns local test servers on or off (off restores the plain sandbox).
+    /// The person turns local servers on or off (off restores the plain sandbox).
     SandboxLocalServerSet {
         enabled: bool,
     },
