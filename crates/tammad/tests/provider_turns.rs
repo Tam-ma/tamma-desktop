@@ -690,6 +690,26 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
         assert!(review.native_thread_id.is_none(), "fresh session");
         assert!(review.handoff.is_none(), "no handoff of the author's turns");
         assert_ne!(run["status"], "failed", "{run}");
+        // The failed reviewer is on record, handing the turn on rather than ending it.
+        let replay = client
+            .call("events.replay", json!({"after_seq":"0","limit":512}))
+            .await
+            .unwrap();
+        let failed: Vec<&Value> = replay["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["type"] == tamma_providers::events::TURN_FAILED
+                    && e["payload"]["accountId"] == "b"
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["payload"]["failover"], true, "{failed:?}");
+        assert_eq!(
+            failed[0]["payload"]["error"]["message"],
+            "Review fixture stopped after dispatch"
+        );
         daemon.shutdown().await;
     }
 }

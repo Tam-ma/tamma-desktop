@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::ProviderError;
+use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
@@ -641,10 +641,15 @@ fn plan_review(hub: &ProviderHub, wf: &str) -> Value {
     .unwrap()
 }
 
-#[test]
-fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
-    let dir = tempfile::tempdir().unwrap();
-    let (factory, hub, _events) = open(dir.path());
+const UNAVAILABLE: &str = "Upstream request failed: Model is unavailable.";
+
+fn failing(kind: ErrorKind, message: &str) -> ProviderError {
+    ProviderError::new(kind, message)
+}
+
+/// Reviewers ranked as in the tabby-currency benchmark: an opencode local model, then Claude.
+fn opencode_then_claude(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>, Events) {
+    let (factory, hub, events) = open(dir);
     add(
         &factory,
         &hub,
@@ -652,7 +657,7 @@ fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
         "opencode",
         &["ollama/qwen2.5:7b"],
     );
-    add(&factory, &hub, "claude-1", "claude", &["sonnet"]);
+    add(&factory, &hub, "claude-1", "claude", &["sonnet", "opus"]);
     reviewer_ranking(
         &hub,
         json!([
@@ -661,16 +666,29 @@ fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
         ]),
         None,
     );
+    (factory, hub, events)
+}
+
+fn stored_route(dir: &std::path::Path, wf: &str) -> Value {
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("providers/state.json")).unwrap()).unwrap();
+    state["routes"][wf].clone()
+}
+
+#[test]
+fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
     // As opencode reports it: no kind the hub knows, only the upstream's words.
     factory
         .account("opencode")
-        .fail_next_turn(ProviderError::new(
-            tamma_providers::driver::ErrorKind::Unknown,
-            "Upstream request failed: Model is unavailable.",
-        ));
-    let out = plan_review(&hub, "wf-plan-review");
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    // Claude Opus wrote the work: the next reviewer is another Claude model.
+    let out = review(&hub, "wf-plan-review", "claude-1", "opus");
     assert_eq!(out["status"], "completed", "{out}");
     assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["selected"]["model"], "sonnet", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model", "{out}");
     assert_eq!(out["attempts"][0]["instance_id"], "opencode", "{out}");
     assert_eq!(out["attempts"][0]["outcome"], "failed", "{out}");
 }
@@ -678,28 +696,11 @@ fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
 #[test]
 fn when_every_reviewer_fails_the_review_says_no_reviewer_is_left() {
     let dir = tempfile::tempdir().unwrap();
-    let (factory, hub, _events) = open(dir.path());
-    add(
-        &factory,
-        &hub,
-        "opencode",
-        "opencode",
-        &["ollama/qwen2.5:7b"],
-    );
-    add(&factory, &hub, "claude-1", "claude", &["sonnet"]);
-    reviewer_ranking(
-        &hub,
-        json!([
-            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
-            {"instance_id": "claude-1", "model": "sonnet"}
-        ]),
-        None,
-    );
+    let (factory, hub, events) = opencode_then_claude(dir.path());
     for id in ["opencode", "claude-1"] {
-        factory.account(id).fail_next_turn(ProviderError::new(
-            tamma_providers::driver::ErrorKind::Unknown,
-            "Upstream request failed: Model is unavailable.",
-        ));
+        factory
+            .account(id)
+            .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
     }
     let out = plan_review(&hub, "wf-no-reviewer");
     assert_eq!(out["status"], "failed", "{out}");
@@ -711,6 +712,103 @@ fn when_every_reviewer_fails_the_review_says_no_reviewer_is_left() {
          claude-1: Upstream request failed: Model is unavailable.).",
         "{out}"
     );
+    // The turn, the stored route and the event log agree: a failed turn, not a suspension.
+    assert!(out.get("suspension").is_none(), "{out}");
+    assert!(
+        stored_route(dir.path(), "wf-no-reviewer")["suspended"].is_null(),
+        "{}",
+        stored_route(dir.path(), "wf-no-reviewer")
+    );
+    let suspended = of_type(&events, tamma_providers::events::ROUTING_SUSPENDED);
+    assert!(suspended.is_empty(), "{suspended:?}");
+    assert!(of_type(&events, tamma_providers::events::BUDGET_DENIED).is_empty());
+}
+
+#[test]
+fn a_signed_out_reviewer_still_asks_to_sign_in_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    factory
+        .account("claude-1")
+        .fail_next_turn(failing(ErrorKind::AuthExpired, "sign in again"));
+    let out = plan_review(&hub, "wf-signed-out");
+    assert_eq!(out["status"], "suspended", "{out}");
+    let claude = out["suspension"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["instance_id"] == "claude-1")
+        .unwrap();
+    assert_eq!(claude["exclusions"][0]["reason"], "auth_required", "{out}");
+}
+
+#[test]
+fn a_reviewer_over_budget_keeps_the_budget_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    factory
+        .account("claude-1")
+        .fail_next_turn(failing(ErrorKind::BudgetExceeded, "spend cap reached"));
+    let out = plan_review(&hub, "wf-budget");
+    assert_eq!(out["status"], "suspended", "{out}");
+    assert_eq!(
+        out["suspension"]["reason"], "all_candidates_unavailable",
+        "{out}"
+    );
+}
+
+#[test]
+fn a_request_the_provider_refuses_as_invalid_never_goes_to_another_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = opencode_then_claude(dir.path());
+    factory.account("opencode").fail_next_turn(failing(
+        ErrorKind::InvalidRequest,
+        "HTTP 400: messages: field required",
+    ));
+    let out = plan_review(&hub, "wf-bad-request");
+    assert_eq!(out["status"], "failed", "{out}");
+    assert_eq!(out["error"]["kind"], "invalid_request", "{out}");
+    assert_eq!(out["attempts"].as_array().map(Vec::len), Some(1), "{out}");
+    assert!(factory.account("claude-1").requests().is_empty());
+}
+
+#[test]
+fn the_no_reviewer_left_message_stays_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    // Six reviewers, each of its own provider (accounts of one vendor hold each other back).
+    let reviewers = [
+        ("r1", "claude"),
+        ("r2", "codex"),
+        ("r3", "opencode"),
+        ("r4", "antigravity"),
+        ("r5", "ollama"),
+        ("r6", "acpRegistry:kimi-code"),
+    ];
+    for (id, driver) in reviewers {
+        add(&factory, &hub, id, driver, &["m"]);
+        factory
+            .account(id)
+            .fail_next_turn(failing(ErrorKind::Unknown, &"x".repeat(2_000)));
+    }
+    let ids = reviewers.map(|(id, _)| id);
+    let entries: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"instance_id": id, "model": "m"}))
+        .collect();
+    reviewer_ranking(&hub, json!(entries), None);
+    let out = plan_review(&hub, "wf-long");
+    assert_eq!(out["status"], "failed", "{out}");
+    let message = out["error"]["message"].as_str().unwrap();
+    assert!(message.chars().count() <= 600, "{}", message.len());
+    assert!(message.contains("r1: x"), "{message}");
+    assert!(message.contains("and 2 more"), "{message}");
 }
 
 #[test]

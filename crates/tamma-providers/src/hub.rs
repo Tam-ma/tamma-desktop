@@ -695,7 +695,10 @@ fn pin_error_reason(err: &ProviderError) -> String {
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
         ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Cancelled | ErrorKind::CannotRun | ErrorKind::Unknown => "error",
+        ErrorKind::Cancelled
+        | ErrorKind::CannotRun
+        | ErrorKind::InvalidRequest
+        | ErrorKind::Unknown => "error",
     }
     .to_owned()
 }
@@ -798,7 +801,11 @@ fn pin_option_name(id: &str) -> &'static str {
 /// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
 /// fold key).
 fn entry_key(inst: &ProviderInstance, model: &str) -> String {
-    format!("{}\u{0}{model}", inst.instance_id.fold_key())
+    entry_key_of(inst.instance_id.as_str(), model)
+}
+
+fn entry_key_of(instance_id: &str, model: &str) -> String {
+    format!("{}\u{0}{model}", instance_id.to_ascii_lowercase())
 }
 
 /// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
@@ -808,32 +815,67 @@ fn is_review(spec: &TurnSpec) -> bool {
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
 }
 
-/// A review whose every ranked reviewer failed in this turn, with none only waiting for its
-/// limits to come back: a failed turn saying no reviewer is left and why each one failed,
-/// rather than a suspension that waits on a person.
-fn no_reviewer_left(spec: &TurnSpec, suspended: &Value, attempts: &[Value]) -> Option<Value> {
-    let failed: Vec<&Value> = attempts
-        .iter()
-        .filter(|a| a["outcome"] == "failed")
-        .collect();
-    let last = failed.last()?;
-    if !is_review(spec) || suspended["suspension"].get("waiting_on").is_some() {
+/// How many failed reviewers the "no reviewer is left" message names, and how long each one's
+/// account id and error may be (bytes), so the message stays short however long the ranking.
+const NO_REVIEWER_NAMED: usize = 4;
+const NO_REVIEWER_ID_BYTES: usize = 40;
+const NO_REVIEWER_ERROR_BYTES: usize = 100;
+
+/// A review turn that stopped because every reviewer it could use was set aside by its own
+/// failure in this turn (an error the hub could not name, or one that cannot take the review):
+/// a failed turn saying no reviewer is left and why. `None` when any reviewer stopped for
+/// something a person or a reset fixes (signed out, over budget, out of usage); that
+/// suspension stands.
+fn no_reviewer_left(
+    spec: &TurnSpec,
+    suspended: &Value,
+    attempts: &[Value],
+    excluded: &BTreeSet<String>,
+) -> Option<Value> {
+    let last = attempts.last()?;
+    let only_review_failures = is_review(spec)
+        && attempts.iter().all(|a| a["outcome"] == "failed")
+        && suspended["suspension"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|d| {
+                let id = d["instance_id"].as_str().unwrap_or_default();
+                let model = d["model"].as_str().unwrap_or_default();
+                excluded.contains(&entry_key_of(id, model))
+                    && !excluded.contains(&id.to_ascii_lowercase())
+            });
+    if !only_review_failures {
         return None;
     }
-    let why = failed
+    let mut why: Vec<String> = attempts
         .iter()
+        .take(NO_REVIEWER_NAMED)
         .map(|a| {
             format!(
                 "{}: {}",
-                a["instance_id"].as_str().unwrap_or_default(),
-                a["error"]["message"].as_str().unwrap_or_default()
+                tamma_core::redact::sanitize(
+                    a["instance_id"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ID_BYTES
+                ),
+                tamma_core::redact::sanitize(
+                    a["error"]["message"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ERROR_BYTES
+                )
             )
         })
-        .collect::<Vec<_>>()
-        .join("; ");
+        .collect();
+    if let Some(more) = attempts
+        .len()
+        .checked_sub(NO_REVIEWER_NAMED)
+        .filter(|n| *n > 0)
+    {
+        why.push(format!("and {more} more"));
+    }
     let mut error = last["error"].clone();
     error["message"] = json!(format!(
-        "No reviewer is left to take the review; every ranked reviewer failed ({why})."
+        "No reviewer is left to take the review; every ranked reviewer failed ({}).",
+        why.join("; ")
     ));
     Some(json!({
         "workflow_id": spec.workflow_id,
@@ -842,7 +884,6 @@ fn no_reviewer_left(spec: &TurnSpec, suspended: &Value, attempts: &[Value]) -> O
         "selected": Value::Null,
         "attempts": attempts,
         "reconcile_required": false,
-        "suspension": suspended["suspension"],
     }))
 }
 
@@ -6542,6 +6583,9 @@ impl ProviderHub {
                 });
                 let switched_pin = pending_here
                     .map(|p| (p.selection.instance_id.as_str(), p.selection.model.as_str()));
+                // A review left with no reviewer is a failed turn, not a suspension: the route
+                // goes back to how it stood before this round.
+                let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
                 let (mut e, dispatched_switch) = match inner.state.episode(
                     now,
                     &episode_input!(switched_pin
@@ -6577,12 +6621,21 @@ impl ProviderHub {
                 }
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
-                    self.save(inner)?;
-                    self.emit(events);
                     let mut v = e.view();
-                    if let Some(failed) = no_reviewer_left(&spec, &v, &attempts) {
+                    if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
+                        match route_before {
+                            Some(before) => {
+                                inner.state.routes.insert(spec.workflow_id.clone(), before);
+                            }
+                            None => {
+                                inner.state.routes.remove(&spec.workflow_id);
+                            }
+                        }
+                        self.save(inner)?;
                         return Ok(failed);
                     }
+                    self.save(inner)?;
+                    self.emit(events);
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
                         if let Some(q) = inner.state.episode_quota_notice(&e, now) {
@@ -7693,6 +7746,7 @@ impl ProviderHub {
                     true
                 }
                 ErrorKind::ContextOverflow
+                | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
                 | ErrorKind::Unknown => false,

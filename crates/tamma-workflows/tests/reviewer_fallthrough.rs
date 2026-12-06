@@ -121,3 +121,24 @@ fn with_no_reviewer_left_the_review_fails_saying_so() {
     assert!(error.message.contains(&format!("claude: {UNAVAILABLE}")));
     assert!(!error.retryable, "{error:?}");
 }
+
+#[test]
+fn a_request_refused_as_invalid_fails_at_once_without_trying_another_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, agent) = rig(dir.path());
+    factory
+        .account("opencode")
+        .fail_next_turn(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "HTTP 400: messages: field required",
+        ));
+    let error = agent.run(&plan_review()).unwrap_err();
+    // Its own reason, not `unknown`: nothing continues the run on its own over a bad request.
+    assert_eq!(
+        error.reason.as_deref(),
+        Some("invalid_request"),
+        "{error:?}"
+    );
+    assert!(!error.retryable, "{error:?}");
+    assert_eq!(factory.account("claude").counters().turns, 0);
+}

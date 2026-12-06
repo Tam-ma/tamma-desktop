@@ -881,6 +881,7 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
+        400 | 422 => ProviderError::new(ErrorKind::InvalidRequest, &msg),
         408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
         _ => ProviderError::new(ErrorKind::Unknown, &msg),
     };
@@ -1797,7 +1798,15 @@ mod tests {
             .kind,
             ErrorKind::ContextOverflow
         );
-        assert_eq!(classify_http(400, &[], "bad").kind, ErrorKind::Unknown);
+        assert_eq!(
+            classify_http(400, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            classify_http(422, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(classify_http(404, &[], "bad").kind, ErrorKind::Unknown);
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
     }
