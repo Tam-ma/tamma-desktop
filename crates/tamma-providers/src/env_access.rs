@@ -548,6 +548,26 @@ fn state_root_reach_with_home(
             std::borrow::Cow::Borrowed(command.as_str())
         };
         reach = shell_reach::reach_for(&text, cwd, &fence, cfg!(windows), bash, sandbox_verified);
+        // This reading asks at a `( … )` subshell, a `{ …; }` group or a loop it does not
+        // follow. The command map's normalizer reads those (#320): when it splits the command
+        // into plain parts and none of them changes folder, the plain parts are read the same
+        // way. Only a clear or refused reading of them replaces the ask. A heredoc or
+        // here-string still in the text (one a program reads as code, #353) keeps the ask.
+        if reach == Reach::Ask && (!cfg!(windows) || bash) && !text.contains("<<") {
+            if let Some(flat) = tamma_decide::matrix::shell_flat_text(&text) {
+                let plain = shell_reach::reach_for(
+                    &flat,
+                    cwd,
+                    &fence,
+                    cfg!(windows),
+                    bash,
+                    sandbox_verified,
+                );
+                if plain != Reach::Ask {
+                    reach = plain;
+                }
+            }
+        }
         if reach == Reach::Refuse {
             return reach;
         }
@@ -1423,6 +1443,10 @@ mod tests {
             format!("git diff {g} --cached"),
             format!("git log {g} --oneline {base}..{head}"),
             format!("git diff {g} {base} {head} -- src/lib.rs x"),
+            // With no diff program configured, the flags change nothing.
+            format!("git diff {base} {head}"),
+            format!("git diff --no-ext-diff {base} {head}"),
+            format!("git diff --no-textconv {base} {head}"),
         ] {
             assert!(runs(&policy, &r.wt, &shell(&c)), "{c}");
         }
@@ -1448,10 +1472,7 @@ mod tests {
             format!("git diff {g} {base} {head} -- :/"),
             // A log names only one range of the run's commits.
             format!("git log {g} --oneline {head}"),
-            // Without both flags, or with options that run or write.
-            format!("git diff {base} {head}"),
-            format!("git diff --no-ext-diff {base} {head}"),
-            format!("git diff --no-textconv {base} {head}"),
+            // Options that run or write.
             format!("git diff {g} --ext-diff {base}"),
             format!("git diff {g} --textconv {base}"),
             format!("git diff {g} --output=x {base}"),
