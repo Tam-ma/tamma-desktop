@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use tamma_core::spawn_retry::write_executable;
 use tamma_git::{hook_setup, hygiene, Git};
 
 // Keep real Git for every operation except the particular subprocess result under test.
@@ -7,7 +8,7 @@ fn git_driver(fx: &Fx) -> Git {
     let real = Git::system().unwrap();
     symlink(real.binary(), fx.base.join("git")).unwrap();
     let driver = fx.base.join("fixture-git");
-    std::fs::write(
+    write_executable(
         &driver,
         r#"#!/bin/sh
 dir=${0%/*}
@@ -23,7 +24,6 @@ exec "$dir/git" "$@"
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
     Git::with_binary(driver).unwrap()
 }
 
