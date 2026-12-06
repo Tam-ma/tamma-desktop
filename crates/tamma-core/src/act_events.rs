@@ -296,6 +296,41 @@ fn tokens(command: &str) -> Vec<Token> {
                 i = pos - 1;
             }
             c if c.is_whitespace() => w.flush(),
+            // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) is one word, kept with
+            // its delimiters so that it is never shown.
+            '`' => {
+                w.in_word = true;
+                let end = chars[i + 1..]
+                    .iter()
+                    .position(|x| *x == '`')
+                    .map_or(chars.len() - 1, |p| i + 1 + p);
+                w.word.extend(&chars[i..=end]);
+                i = end;
+            }
+            '$' | '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                if c != '$' {
+                    w.flush();
+                }
+                w.in_word = true;
+                let mut depth = 0usize;
+                let mut end = i + 1;
+                while end < chars.len() {
+                    match chars[end] {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let end = end.min(chars.len() - 1);
+                w.word.extend(&chars[i..=end]);
+                i = end;
+            }
             '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
                 // A fd number before a redirect (`2>`) belongs to the operator.
                 let fd = w.in_word
@@ -385,7 +420,7 @@ fn flag_letters(program: &str) -> &'static str {
         "wc" => "lwcm",
         "du" => "shac",
         "diff" => "uqrN",
-        "git" => "aAfquv",
+        "git" => "aAfqv",
         "ssh" | "mosh" => "46AaCfGgKkMNnqsTtVvXxYy",
         "python" | "python3" => "uBdEiIOqsSv",
         p if SHELLS.contains(&p) => "lieuxsvn",
@@ -447,8 +482,6 @@ const GIT_SUBCOMMANDS: &[&str] = &[
     "rev-parse",
     "describe",
     "clean",
-    "submodule",
-    "bisect",
     "reflog",
     "ls-files",
     "for-each-ref",
@@ -474,18 +507,6 @@ fn shell_quoted(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
     }
-}
-
-/// A URL with what can hide a secret removed: its credentials, query and fragment. `None` when
-/// it doesn't parse as a URL with a host.
-pub fn url_without_secrets(raw: &str) -> Option<String> {
-    let mut url = url::Url::parse(raw.trim()).ok()?;
-    url.host_str().filter(|h| !h.is_empty())?;
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(url.to_string())
 }
 
 /// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
@@ -514,14 +535,29 @@ fn plain(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./@:+~^".contains(c))
 }
 
-/// A shown argument: a URL without its credentials, query and fragment; a plain word, with a
-/// login's credentials (`name:password@host`) removed; anything else `<arg>`.
+/// A URL in a command line: its scheme and host (and port), its path as `/<arg>` (a path can be
+/// a secret: a webhook's, a signed link's). No credentials, query or fragment. `None` when it
+/// doesn't parse as a URL with a host.
+fn url_host(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = if matches!(url.path(), "" | "/") {
+        "/"
+    } else {
+        "/<arg>"
+    };
+    Some(format!("{}://{host}{port}{path}", url.scheme()))
+}
+
+/// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login's
+/// credentials (`name:password@host`) removed; anything else `<arg>`.
 fn shown_word(text: &str) -> String {
     if substitutes(text) {
         return "<arg>".into();
     }
     if text.contains("://") {
-        return url_without_secrets(text).map_or_else(|| "<arg>".into(), |u| shell_quoted(&u));
+        return url_host(text).unwrap_or_else(|| "<arg>".into());
     }
     if !plain(text) {
         return "<arg>".into();
@@ -712,8 +748,14 @@ fn argument(cmd: &mut Simple, program: &str, text: &str) -> String {
         return shown_word(text);
     }
     if let Some((name, _)) = text.split_once('=') {
-        // `make NAME=value`: a name and a value, not an argument.
-        return if plain(name) && !name.contains(':') {
+        // `make NAME=value`: a name and a value, not an argument. Only where an argument would
+        // be shown, and only when the name is an identifier.
+        let identifier = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        return if identifier && !cmd.unsure && shows(program) != Shows::Nothing {
             format!("{name}=<arg>")
         } else {
             "<arg>".into()
@@ -1119,12 +1161,12 @@ mod tests {
             ),
             (
                 format!("curl -u {cred} 'https://{cred}@api.vendor.example/v1?sig=abc&key=def#f'"),
-                "curl -u <arg> https://api.vendor.example/v1",
+                "curl -u <arg> https://api.vendor.example/<arg>",
             ),
             // Unquoted, `&` ends the command (as the shell reads it).
             (
                 "curl https://h.example/v1?sig=abc&key=def".into(),
-                "curl https://h.example/v1 & key=<arg>",
+                "curl https://h.example/<arg> & key=<arg>",
             ),
             (
                 format!("mysql --password {pw} -p{pw} --user=root -h db.internal"),
@@ -1161,7 +1203,7 @@ mod tests {
             ),
             (
                 format!("git clone https://{cred}@github.com/o/r.git"),
-                "git clone https://github.com/o/r.git",
+                "git clone https://github.com/<arg>",
             ),
             ("cargo test -p core --lib".into(), "cargo test -p <arg> --lib"),
             ("sudo -u root ./deploy.sh".into(), "sudo -u root ./deploy.sh"),
@@ -1196,7 +1238,7 @@ mod tests {
             // Wrappers: the inner command's words are read by the same rules.
             (
                 format!("docker exec c curl -u {login} https://h.example/x"),
-                "docker exec <arg> <arg> -u <arg> https://h.example/x",
+                "docker exec <arg> <arg> -u <arg> https://h.example/<arg>",
             ),
             (
                 format!("docker run --rm img psql -W {pw}"),
@@ -1239,7 +1281,21 @@ mod tests {
             // A word that expands a command is never shown, quoted or not.
             (
                 format!("cat \"$(curl -u {login} https://h.example)\" `echo {pw}` <(echo {pw})"),
-                "cat <arg> <arg> <arg> < ( echo <arg> )",
+                "cat <arg> <arg> <arg>",
+            ),
+            (
+                format!("ls `cat a {pw}` x && ls $(cat {pw} b) y"),
+                "ls <arg> x && ls <arg> y",
+            ),
+            // A URL's path may be the secret (a webhook's): only its scheme and host.
+            (
+                format!("notify https://hooks.example/services/{pw} && curl https://x.example/"),
+                "notify https://hooks.example/<arg> && curl https://x.example/",
+            ),
+            // Git subcommands that run a command show nothing after them.
+            (
+                format!("git bisect run curl -u {login} h && git submodule foreach 'echo {pw}'"),
+                "git bisect <arg> <arg> -u <arg> <arg> && git submodule <arg> <arg>",
             ),
             // Positional secrets.
             (format!("cargo login {pw}"), "cargo login <arg>"),
@@ -1255,15 +1311,15 @@ mod tests {
             // Option values: every one hidden.
             (
                 format!("curl --url-query k={pw} https://h.example && wget --body-data {pw} https://h.example"),
-                "curl --url-query k=<arg> https://h.example/ && wget --body-data <arg> https://h.example/",
+                "curl --url-query <arg> https://h.example/ && wget --body-data <arg> https://h.example/",
             ),
             (
                 format!("gh api -f t={pw} -F a=b -H 'X: {pw}' --title {pw} repos/o/r"),
-                "gh api -f t=<arg> -F a=<arg> -H <arg> --title <arg> <arg>",
+                "gh api -f <arg> -F <arg> -H <arg> --title <arg> <arg>",
             ),
             (
                 format!("docker run -e TOKEN_X={pw} --env=A=b img"),
-                "docker run -e TOKEN_X=[REDACTED] --env=<arg> <arg>",
+                "docker run -e <arg> --env=<arg> <arg>",
             ),
             // Search patterns: a pattern may be the very credential searched for.
             (
@@ -1281,15 +1337,13 @@ mod tests {
                 "make DEPLOY_REGION=<arg> deploy",
             ),
         ];
+        // A failure names the case by its place and what was wanted, never the input or the
+        // output: either may hold the secret.
         let wrong: Vec<String> = cases
             .iter()
-            .filter(|(c, shown)| shown_command(c, Some(root)) != *shown)
-            .map(|(c, shown)| {
-                format!(
-                    "{c:?}\n  got  {}\n  want {shown}",
-                    shown_command(c, Some(root))
-                )
-            })
+            .enumerate()
+            .filter(|(_, (c, shown))| shown_command(c, Some(root)) != *shown)
+            .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let long = "a ".repeat(1000);
@@ -1431,10 +1485,10 @@ mod tests {
             Some(("https".into(), "example.com".into(), "/a/b".into()))
         );
         assert_eq!(
-            url_without_secrets(&format!("https://{cred}@Example.com:8443/a/b?token=x#f"))
-                .as_deref(),
-            Some("https://example.com:8443/a/b")
+            url_host(&format!("https://{cred}@Example.com:8443/a/b?token=x#f")).as_deref(),
+            Some("https://example.com:8443/<arg>")
         );
+        assert_eq!(url_host("not a url"), None);
         assert_eq!(url_target("not a url"), None);
         assert_eq!(url_target("file:///etc"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is

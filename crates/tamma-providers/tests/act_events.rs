@@ -96,10 +96,11 @@ fn assert_contract(events: &[ProviderEvent]) {
             e.payload
         );
         let text = e.payload.to_string();
-        for leaked in [SECRET_OUTPUT, FILE_CONTENT, ENV_VALUE] {
+        // The messages name which value leaked by its place, never the value.
+        for (i, leaked) in [SECRET_OUTPUT, FILE_CONTENT, ENV_VALUE].iter().enumerate() {
             assert!(
                 !text.contains(leaked),
-                "{} leaked content: {text}",
+                "{} holds content value #{i}",
                 e.event_type
             );
         }
@@ -532,10 +533,10 @@ fn web_mcp_and_session_facts_carry_targets_never_bodies() {
     assert_eq!(starts[0]["hostClass"], "public");
     let all =
         serde_json::to_string(&events.iter().map(|e| &e.payload).collect::<Vec<_>>()).unwrap();
-    for secret in ["er:pw", "sig=abc", "#x"] {
+    for (i, part) in ["er:pw", "sig=abc", "#x"].iter().enumerate() {
         assert!(
-            !all.contains(secret),
-            "{secret}: credentials, query and fragment never stored"
+            !all.contains(part),
+            "URL part #{i} (credentials, query, fragment) was stored"
         );
     }
     assert_eq!(starts[1]["kind"], "web_search");

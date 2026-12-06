@@ -157,7 +157,9 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
   first letter (`-p<arg>`);
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
-- URLs, without their credentials, query and fragment;
+- URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
+  (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
+  records its `host` and redacted `path` separately.);
 - these argument positions, and only when the word is plain:
 
   | program | shown |
@@ -178,8 +180,9 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 and the words of a command another program runs (`docker exec`, `find -exec`,
 `cargo run --`, `npx`). A shell's `-c` script, `python -c`, `env -S` and
 `git rebase --exec` are content: only that a script ran is kept. A word that expands a command
-(`$(…)`, backticks, `<(…)`) is never shown. After `--`, `find -exec`, git's `config`,
-`grep` or `credential`, and a script or destination, nothing more is shown. Heredoc bodies and
+(`$(…)`, backticks, `<(…)`) is one word and never shown. After `--`, `find -exec`, a git
+subcommand that isn't a refs-and-paths one (`config`, `grep`, `credential`, `bisect`,
+`submodule`, an alias), and a script or destination, nothing more is shown. Heredoc bodies and
 comments are left out.
 
 Then the checkout becomes `.`, home folders `~`, the line passes the secret redaction, and it is
@@ -187,12 +190,12 @@ clipped to 300 characters. For example (with angle brackets for the values writt
 
 | written | recorded |
 |---|---|
-| `curl -u <login> 'https://<login>@api.vendor.example/v1?sig=<s>#f'` | `curl -u <arg> https://api.vendor.example/v1` |
+| `curl -u <login> 'https://<login>@api.vendor.example/v1?sig=<s>#f'` | `curl -u <arg> https://api.vendor.example/<arg>` |
 | `git commit -am '<message>'` | `git commit -a<arg> <arg>` |
 | `git push origin main --force` | `git push origin main --force` |
 | `ls -la src \| wc -l` | `ls -la src \| wc -l` |
 | `bash -lc "<script>"` | `bash -lc <arg>` |
-| `docker exec c curl -u <login> https://h.example/x` | `docker exec <arg> <arg> -u <arg> https://h.example/x` |
+| `docker exec c curl -u <login> https://h.example/x` | `docker exec <arg> <arg> -u <arg> https://h.example/<arg>` |
 | `grep -rn <pattern> src` | `grep -r<arg> <arg> <arg>` |
 | `ssh -i <key> deploy@build.vendor.io '<remote command>'` | `ssh -i <arg> deploy@build.vendor.io <arg>` |
 | `cat "$(<command>)"` | `cat <arg>` |

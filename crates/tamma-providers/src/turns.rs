@@ -3467,8 +3467,12 @@ mod tests {
             serde_json::to_string(&shown).unwrap(),
             serde_json::to_string(&rest).unwrap()
         );
-        for needle in [NET_HOST, "vendor-two", "example", token.as_str()] {
-            assert!(!all.contains(needle), "{needle} leaked");
+        for (i, needle) in [NET_HOST, "vendor-two", "example", token.as_str()]
+            .iter()
+            .enumerate()
+        {
+            // Named by place: the last is the token, never printed.
+            assert!(!all.contains(needle), "needle #{i} leaked");
         }
         assert!(!acts.is_empty());
         assert!(!serde_json::to_string(&acts)
