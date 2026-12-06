@@ -559,7 +559,10 @@ fn names_a_place(pattern: &str) -> bool {
     // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`).
     std::iter::once(pattern.to_owned())
         .chain(crate::approvals::glob_forms(pattern))
-        .any(|form| spelled_like_a_place(form.trim_start()))
+        .any(|form| {
+            let form = form.trim_start();
+            spelled_like_a_place(form) || spelled_like_a_place(after_comment_markers(form))
+        })
 }
 
 /// The extglob group openers a leading group may start with.
@@ -596,34 +599,69 @@ fn opens_at_a_root(p: &str) -> bool {
 }
 
 /// `//`, `///` or `//!` then whitespace or nothing: a code comment to find, not a root
-/// (`//server/share` and `///etc` are still roots).
+/// (`//server/share` and `///etc` are still roots). What follows it is judged on its own.
 fn opens_with_a_comment_marker(p: &str) -> bool {
-    ["///", "//!", "//"].iter().any(|marker| {
-        p.strip_prefix(marker)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    })
+    after_comment_markers(p).len() < p.len()
 }
 
-/// The regex characters a path name does not hold.
-const REGEX_ONLY: &[char] = &['+', '*', '?', '(', ')', '[', ']', '{', '}', '|', '^', '$'];
+/// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
+const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 
-/// A single `\` root then a name and another separator: `\Windows\System32`, `\etc\passwd`,
-/// `\Users\x`. A regex escape is not one: its first name is a single letter or holds a regex
-/// character (`\d+\s`, `\s*\w+`), or what follows the separator is no name or a lone escape
-/// letter (`\bfoo\b`, `\.unwrap\(\)`, `\foo\w+`).
+/// Whether a segment starts with a lone regex escape letter (`b` in `\bfoo\b`, `w+`), not a
+/// name: a single name character, and an escape letter.
+fn lone_escape(segment: &str) -> bool {
+    let name = segment
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "_-. ".contains(c)))
+        .unwrap_or(segment.len());
+    name == 1 && ESCAPE_LETTERS.contains(&segment[..1])
+}
+
+/// A single `\` root: `\.\` or `\??\` (the current drive's root, the NT prefix), or a plain
+/// first name (letters, digits, `_`, `-`, space) then another separator, as in
+/// `\Windows\System32`, `\etc\(x)`, `\Windows\*`, `\C\Windows`. A regex escape is not one:
+/// - a first part with a regex character or a dot is no plain name: `\d+\s`, `\.unwrap\(\)`;
+/// - a lone escape letter after the separator is an escape: `\bfoo\b`, `\foo\w+`;
+/// - a first part that is itself an escape letter or digit (`\w`, `\1`) is a root only when a
+///   glob or two names follow (`\w\Windows\x`, `\1\etc\passwd`), not `\n\nfn main`, `\d\d\d`.
 fn opens_with_a_backslash_root(p: &str) -> bool {
     let Some(rest) = p.strip_prefix('\\') else {
         return false;
     };
-    let Some(sep) = rest.find(['\\', '/']) else {
+    let Some((first, after)) = rest.split_once(['\\', '/']) else {
         return false;
     };
-    let (first, after) = (&rest[..sep], &rest[sep + 1..]);
-    let name_len = after
-        .find(|c: char| !(c.is_ascii_alphanumeric() || "_-. ".contains(c)))
-        .unwrap_or(after.len());
-    let lone_escape = name_len == 1 && "bBdDwWsSnrtfv0".contains(&after[..1]);
-    first.chars().count() > 1 && !first.contains(REGEX_ONLY) && name_len > 0 && !lone_escape
+    if first == "." || first == "??" {
+        return true;
+    }
+    let plain = !first.is_empty()
+        && first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_- ".contains(c));
+    if !plain {
+        return false;
+    }
+    let later: Vec<&str> = after.split(['\\', '/']).collect();
+    if lone_escape(first) {
+        let names = later
+            .iter()
+            .filter(|s| !s.is_empty() && !lone_escape(s))
+            .count();
+        after.starts_with(['*', '?', '[']) || names >= 2
+    } else {
+        !lone_escape(later[0])
+    }
+}
+
+/// What is left of a pattern after any leading comment markers (`//`, `///`, `//!` then
+/// whitespace), stripped in a loop: `// /etc/passwd` is `/etc/passwd`.
+fn after_comment_markers(mut p: &str) -> &str {
+    while let Some(rest) = ["///", "//!", "//"].iter().find_map(|marker| {
+        p.strip_prefix(marker)
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    }) {
+        p = rest.trim_start();
+    }
+    p
 }
 
 /// A drive letter and `:`: `C:\x`, and the drive-relative `C:x`, `C:..` and `C: x` (a file

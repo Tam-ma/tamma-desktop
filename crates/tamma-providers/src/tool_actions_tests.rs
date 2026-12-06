@@ -1112,6 +1112,8 @@ fn an_ordinary_acp_text_query_runs() {
         r"\tfoo\n",
         r"\s*\btrue\b",
         r"\n\nfn main",
+        r"\d\d\d",
+        r"\w\\",
         // Code comment markers, not a root.
         "// TODO",
         "///",
@@ -1195,6 +1197,23 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\etc\passwd", "path": "src"}),
         json!({"query": r"\Users\x", "path": "src"}),
         json!({"query": r"\Program Files\x", "path": "src"}),
+        json!({"query": r"\.\Windows\System32", "path": "src"}),
+        json!({"query": r"\.\x", "path": "src"}),
+        json!({"query": r"\??\C:\x", "path": "src"}),
+        json!({"query": r"\C\Windows", "path": "src"}),
+        json!({"query": r"\1\etc\passwd", "path": "src"}),
+        json!({"query": r"\w\Windows\x", "path": "src"}),
+        json!({"query": r"\Windows\*", "path": "src"}),
+        json!({"query": r"\etc\*", "path": "src"}),
+        json!({"query": r"\Windows\*.dll", "path": "src"}),
+        json!({"query": r"\Users\*\.ssh\*", "path": "src"}),
+        json!({"query": r"\etc\(x)", "path": "src"}),
+        json!({"query": r"\1\*", "path": "src"}),
+        json!({"query": r"\etc\\", "path": "src"}),
+        // A comment marker before a place.
+        json!({"query": r"// \Windows\x", "path": "src"}),
+        json!({"query": "// /etc/passwd", "path": "src"}),
+        json!({"query": "/// // ~/.ssh", "path": "src"}),
         // A root that only starts like a comment marker.
         json!({"query": "//server/share", "path": "src"}),
         json!({"query": "///etc/passwd", "path": "src"}),
@@ -1212,6 +1231,17 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
     ] {
         let (runs, _) = run.decide(&tool("acp", "search: Find", input.clone()));
         assert!(!runs, "{input}");
+        // A text query asks under every text key, the list form included.
+        if let Some(text) = input.get("query") {
+            for other in [
+                json!({"pattern": text, "path": "src"}),
+                json!({"regex": text, "path": "src"}),
+                json!({"patterns": [text], "path": "src"}),
+            ] {
+                let (runs, _) = run.decide(&tool("acp", "search: Find", other.clone()));
+                assert!(!runs, "{other}");
+            }
+        }
     }
 }
 
