@@ -1042,6 +1042,8 @@ const COMMON_FIELDS: &[&str] = &[
 const TOOL_FIELDS: &[&str] = &[
     "kind",
     "toolName",
+    "stageId",
+    "phase",
     "inputBytes",
     "server",
     "tool",

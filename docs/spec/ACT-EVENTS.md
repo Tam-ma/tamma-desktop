@@ -92,7 +92,7 @@ as `Edit`.
 |---|---|
 | `workflowId` | The run. |
 | `turnId` | The live turn. |
-| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by it, and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
+| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by `turnId` and `toolCallId` (a harness's ids are unique only within its session), and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
 | `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
 These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test checks them per
@@ -128,8 +128,11 @@ The agent's `role`, when the turn has one, is on `ACT.SESSION.STARTED` only.
 One pair per tool call.
 
 `STARTED` carries `toolName`: the harness's tool name when it is an identifier, else `null` (ACP
-harnesses name a call by a free-text title, which is content). It also carries `inputBytes` and
-the act. Fields are read only from the input fields named here, never from the whole input:
+harnesses name a call by a free-text title, which is content). In a workflow's turn it also names
+where the call ran, for timing: `stageId` (the stage, `TurnSpec::stage_id`, bound by the owning
+runtime) and `phase` (the step within it, `TurnSpec::phase`), each only when the turn has one and
+it is an identifier. `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` and
+`toolCallId`, and both carry `workflowId`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|
