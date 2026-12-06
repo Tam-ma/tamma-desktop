@@ -535,8 +535,15 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                // In scope, a pattern passed `relative_glob`, so it is not empty.
-                if let Some(pat) = eff_req.input[pat_key].as_str() {
+                // Each form the pattern's braces expand to is a target of its own:
+                // `classify_read` follows only groups with a comma, so `{.env}` would stay
+                // literal and miss the secrets rule. In scope, the pattern passed
+                // `relative_glob`, so its braces can be followed.
+                let pats = eff_req.input[pat_key]
+                    .as_str()
+                    .and_then(glob_alternatives)
+                    .unwrap_or_default();
+                for pat in &pats {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -592,7 +599,10 @@ impl ReadPolicy {
                     };
                     let mut targets = vec![from.to_owned()];
                     if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
-                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                        // As written, and each of its forms (`{.env}` is `.env`).
+                        for form in std::iter::once(pat.to_owned()).chain(glob_forms(pat)) {
+                            targets.push(Path::new(from).join(form).to_string_lossy().into_owned());
+                        }
                     }
                     targets.iter().fold(outside, |cls, path| {
                         let read = classify_call(
@@ -3508,6 +3518,14 @@ pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
         }
     }
     Some(out)
+}
+
+/// Every form a pattern's braces expand to; when they cannot be followed (unbalanced, too
+/// many), the pieces between them instead, as a shell expands the groups it can and leaves
+/// the rest (`{.env,x` holds `.env`).
+pub(crate) fn glob_forms(pattern: &str) -> Vec<String> {
+    glob_alternatives(pattern)
+        .unwrap_or_else(|| pattern.split(['{', ',', '}']).map(str::to_owned).collect())
 }
 
 /// A pattern's first top-level brace group as (text before, its comma-separated parts, text

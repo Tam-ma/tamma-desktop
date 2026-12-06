@@ -555,16 +555,10 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 /// `T: Clone`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a real glob field is
 /// judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
-    // Braces that cannot be followed (unbalanced, too many) are judged as written and piece by
-    // piece, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`.
-    let forms = crate::approvals::glob_alternatives(pattern).unwrap_or_else(|| {
-        std::iter::once(pattern)
-            .chain(pattern.split(['{', ',', '}']))
-            .map(str::to_owned)
-            .collect()
-    });
-    forms
-        .iter()
+    // As written, and each form (or, when its braces cannot be followed, each piece between
+    // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`).
+    std::iter::once(pattern.to_owned())
+        .chain(crate::approvals::glob_forms(pattern))
         .any(|form| spelled_like_a_place(form.trim_start()))
 }
 
@@ -593,13 +587,46 @@ fn spelled_like_a_place(p: &str) -> bool {
 /// A root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`),
 /// or a variable that opens a path.
 fn opens_at_a_root(p: &str) -> bool {
-    p.starts_with(['/', '~'])
-        || p.starts_with(r"\\")
-        // A drive: `C:\x`, and the drive-relative `C:x` and `C:..`; not `T: Clone` or `e::f`.
-        || matches!(p.as_bytes(), [d, b':', rest @ ..]
-            if d.is_ascii_alphabetic()
-                && !rest.first().is_some_and(|c| *c == b':' || c.is_ascii_whitespace()))
-        || opens_with_variable(p)
+    p.starts_with(['/', '~']) || p.starts_with(r"\\") || names_a_drive(p) || opens_with_variable(p)
+}
+
+/// A drive letter and `:`: `C:\x`, and the drive-relative `C:x`, `C:..` and `C: x` (a file
+/// whose name starts with a space, in the drive's current folder). A space after the `:` is a
+/// type annotation instead when a type follows it: `T: Clone`, `a: i32`, `s: &str`.
+fn names_a_drive(p: &str) -> bool {
+    let [d, b':', rest @ ..] = p.as_bytes() else {
+        return false;
+    };
+    if !d.is_ascii_alphabetic() {
+        return false;
+    }
+    match rest.first() {
+        Some(b' ') => !looks_like_a_type(&p[3..]),
+        // No Windows file name starts with `:`, a tab or a newline: `e::f`, `C:\t`, `C:\nx`.
+        Some(c) if *c == b':' || c.is_ascii_whitespace() => false,
+        _ => true,
+    }
+}
+
+/// The words that commonly follow `x: ` in a type annotation and start in lower case.
+const LOWER_CASE_TYPES: [&str; 31] = [
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
+    "f64", "bool", "char", "str", "int", "float", "double", "string", "number", "boolean", "any",
+    "void", "object", "unknown", "list", "dict", "dyn", "impl",
+];
+
+/// Whether what follows `x: ` reads as a type rather than a path: an upper-case name, a
+/// reference, lifetime, tuple, slice, pointer, placeholder or generic opener, or a lower-case
+/// primitive; and no separator or `..`, which only a path holds.
+fn looks_like_a_type(rest: &str) -> bool {
+    if rest.contains(['/', '\\']) || rest.contains("..") {
+        return false;
+    }
+    let word = &rest[..rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len())];
+    rest.starts_with(|c: char| c.is_ascii_uppercase() || "&'([*_<".contains(c))
+        || LOWER_CASE_TYPES.contains(&word)
 }
 
 /// `$NAME/…`, `${NAME}/…` or `%NAME%…`: a variable a shell or Windows expands to a folder.

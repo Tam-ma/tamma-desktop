@@ -1107,6 +1107,14 @@ fn an_ordinary_acp_text_query_runs() {
         "a..b",
         "T: Clone",
         "a: i32",
+        "s: &str",
+        "T: 'static",
+        "x: number",
+        "n: usize",
+        "p: (u8, u8)",
+        // A tab, newline or second `:` cannot start a Windows file name.
+        "C:\tx",
+        "C:\nx",
     ] {
         for key in ["query", "pattern", "regex"] {
             assert_eq!(
@@ -1153,6 +1161,11 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         // A drive-relative path.
         json!({"query": "C:x", "path": "src"}),
         json!({"query": "C:..", "path": "src"}),
+        // A file whose name starts with a space, in the drive's current folder.
+        json!({"query": "C: x", "path": "src"}),
+        json!({"query": "d: notes.txt", "path": "src"}),
+        json!({"query": "C: Windows\\x", "path": "src"}),
+        json!({"query": "C: ..", "path": "src"}),
         // A leading extglob group around a home.
         json!({"query": "@(~root)", "path": "src"}),
         // A `]` right after `[` is a member, so this class holds `/`.
@@ -1178,5 +1191,42 @@ fn a_deeply_nested_query_is_judged_without_overflowing() {
     assert!(
         !run.decide(&tool("acp", "search: Find", json!({"query": query})))
             .0
+    );
+}
+
+/// A search filter's single-member brace group is followed, so `{.env}` is the secrets read it
+/// names, in the folder and out: the command map's own brace expansion needs a comma.
+#[test]
+fn a_single_member_brace_group_is_judged_as_what_it_names() {
+    let run = Run::new();
+    let (_keep, out) = small_outside_folder();
+    let root = Some(run.dir.path());
+    let secrets = (false, "fs.read.secrets".to_owned());
+    for pattern in [
+        "{.env}",
+        "*{.env}",
+        "src/{.env}",
+        "**/{.env}",
+        "{{.env}}",
+        "{.e{nv}}",
+        "{*.pem}",
+        "{.ssh}/*",
+    ] {
+        for path in ["src", out.as_str()] {
+            let glob = req("Glob", json!({"pattern": pattern, "path": path}));
+            let grep = req(
+                "Grep",
+                json!({"pattern": "x", "glob": pattern, "path": path}),
+            );
+            for q in [&glob, &grep] {
+                assert_eq!(run.decide(q), secrets, "{pattern} in {path}");
+                assert!(!run.policy.session_grant_applies(root, q), "{pattern}");
+            }
+        }
+    }
+    // Out of scope, braces that cannot be followed are judged piece by piece.
+    assert_eq!(
+        run.decide(&req("Glob", json!({"pattern": "{.env,x", "path": out}))),
+        secrets
     );
 }
