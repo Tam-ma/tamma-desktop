@@ -176,10 +176,11 @@ describe("v0.1.7 copy polish", () => {
       expect(text).toContain("Fix and merge");
       expect(text).toContain("Fix pageCount");
       expect(text).toContain("Round up partial pages");
-      expect(text).toContain("Test: npm run test");
-      expect(text).toContain("Lint: npm run lint");
       expect(text).not.toContain('["npm"');
       expect(text).not.toContain("/home/dev/shop-utils");
+      // The commands are fields the person can edit before approving.
+      expect(screen.getByTestId("orc-start-test-input")).toHaveValue("npm run test");
+      expect(screen.getByTestId("orc-start-lint-input")).toHaveValue("npm run lint");
     });
     expect(screen.getByTestId("orc-row-action")).toBeEnabled();
     expect(spy).toHaveBeenCalledWith({
@@ -224,9 +225,8 @@ describe("v0.1.7 copy polish", () => {
     // Retry loads the details and enables approval once state is "recorded".
     await userEvent.click(screen.getByTestId("orc-proposal-retry"));
     await waitFor(() => {
-      const text = screen.getByTestId("orc-proposal-details").textContent ?? "";
-      expect(text).toContain("Test: cargo test");
-      expect(text).toContain("Lint: cargo clippy");
+      expect(screen.getByTestId("orc-start-test-input")).toHaveValue("cargo test");
+      expect(screen.getByTestId("orc-start-lint-input")).toHaveValue("cargo clippy");
       expect(screen.getByTestId("orc-row-action")).toBeEnabled();
     });
     expect(screen.queryByTestId("orc-proposal-error")).not.toBeInTheDocument();
@@ -244,8 +244,9 @@ describe("v0.1.7 copy polish", () => {
     });
     render(OrcRow, { props: { item } });
     await waitFor(() => {
-      expect(screen.getByTestId("orc-proposal-details").textContent).toContain("Test: cargo test");
+      expect(screen.getByTestId("orc-start-checks-shown").textContent).toContain("Test: cargo test");
     });
+    expect(screen.queryByTestId("orc-start-test-input")).toBeNull();
     expect(screen.getByTestId("orc-row-action")).toBeDisabled();
   });
 
