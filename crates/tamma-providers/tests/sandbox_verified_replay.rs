@@ -457,7 +457,10 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
 /// Self-contained replay of the `tabby-currency` benchmark command shapes: verifies that
 /// `sandbox_verified: true` eliminates every spurious `shell_reach` `fs.read.outside` (101)
 /// floor override while keeping `sandbox_verified: false` behavior 100% unchanged and preserving
-/// all matcher-level guards (read-only turns, `/tmp` outside writes, S1 taint, opaque loops).
+/// the matcher-level guards (read-only turns, `/tmp` outside writes, opaque loops). S1 still
+/// floors a read after other code ran, or after the check ran what the line just wrote; with the
+/// sandbox verified, the confirmed check redirecting only inside the run does not floor the read
+/// after it (`docs/spec/SHELL-WRITE-THEN-READ.md`).
 #[test]
 fn tabby_currency_benchmark_shapes_replay() {
     let f = SandboxFixture::new("tabby-shapes");
