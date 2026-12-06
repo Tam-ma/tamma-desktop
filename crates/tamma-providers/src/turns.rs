@@ -9,8 +9,9 @@
 //!   long-poll — the reliable path for both CLI and Desktop over plain JSON-RPC;
 //! * an optional per-start [`TurnNotifier`] pushes each event live (the daemon uses it for
 //!   `provider.turn.event` notifications on the starting connection);
-//! * lifecycle events (not text / thinking deltas, which are ephemeral) are appended to the DCB
-//!   store as `PROVIDER_RUN.TURN.STREAMED`;
+//! * lifecycle events are appended to the DCB store as `PROVIDER_RUN.TURN.STREAMED`, except
+//!   the [`LIVE_ONLY`] kinds: text / thinking deltas are ephemeral, and the rest have their own
+//!   durable record;
 //! * `steer` feeds the turn's steering channel (also used to answer structured questions);
 //! * `cancel` triggers [`TurnControl::cancel`];
 //! * `respond` resolves a pending [`ApprovalRequest`] by `request_id`. Approvals **fail closed**:
@@ -483,6 +484,24 @@ fn turn_servers<'a>(
     out
 }
 
+/// Event kinds kept in the live buffer only, never stored as `PROVIDER_RUN.TURN.STREAMED`.
+/// Deltas are ephemeral. Each other kind has its own durable record, which is what its readers
+/// use: a tool call is `ACT.TOOL.STARTED` / `COMPLETED`, a session start is
+/// `ACT.SESSION.STARTED`, and usage is the turn's `COST.TURN.RECORDED` (recorded for a failed
+/// or cancelled turn too, from the driver's last running total).
+///
+/// `rate_limit_observed` stays stored: the account's limits keep only the latest reading of a
+/// window with a usage figure, so a bare status (`allowed_warning`, `rate_limit_reached`) and
+/// the order of statuses within a turn have no other record.
+pub const LIVE_ONLY: [&str; 6] = [
+    "text_delta",
+    "thinking_delta",
+    "session_started",
+    "tool_call_started",
+    "tool_call_completed",
+    "usage_updated",
+];
+
 fn kind_of(event: &Value) -> &str {
     event.get("type").and_then(Value::as_str).unwrap_or("")
 }
@@ -936,7 +955,7 @@ impl LiveTurn {
         };
         self.changed.notify_all();
         let kind = kind_of(&buffered.event);
-        if !matches!(kind, "text_delta" | "thinking_delta") {
+        if !LIVE_ONLY.contains(&kind) {
             (self.store)(
                 ProviderEvent::new(
                     ev::TURN_STREAMED,
@@ -2445,7 +2464,7 @@ mod tests {
         let c: ApprovalChoice = serde_json::from_value(json!("allow_once")).unwrap();
         assert_eq!(c, ApprovalChoice::AllowOnce);
         assert!(serde_json::from_value::<ApprovalChoice>(json!("allow_session")).is_err());
-        let v = stored_view(&json!({"type": "tool_call_started", "input": {"command": "rm -rf"}}));
+        let v = stored_view(&json!({"type": "approval_requested", "input": {"command": "rm -rf"}}));
         assert_eq!(v["input"]["bytes"], 20);
         let spec: TurnStartSpec = serde_json::from_value(
             json!({"workflow_id": "w", "input": "hi", "approval_timeout_ms": 5}),

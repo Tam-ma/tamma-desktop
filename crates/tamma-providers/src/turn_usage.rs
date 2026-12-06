@@ -1,7 +1,9 @@
 //! Per-turn usage and equivalent-cost records (`COST.TURN.RECORDED`).
 //!
 //! Every completed turn — agent turns, Tamma's own chat turns, Tamma AI steps and fast
-//! decisions — appends one [`TurnUsageRecord`] to the local event store. A record is priced
+//! decisions — appends one [`TurnUsageRecord`] to the local event store, and so does an agent
+//! turn that failed or was cancelled after it reported spending tokens; such a turn counts in
+//! `turns` like any other. A record is priced
 //! once, when it is written, from the [`Pricing`] in force; it stores the table version and the
 //! unit prices it used, and [`summarize`] only adds stored amounts, so a newer table never
 //! re-prices history.

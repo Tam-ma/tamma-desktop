@@ -545,6 +545,117 @@ fn empty_output_never_replays_unrestricted_tool_using_turn() {
     );
 }
 
+/// A turn that spends tokens on one account and then falls back records each account's spend
+/// once: the used-up account's last running total, and the fallback's own usage.
+#[test]
+fn a_used_up_attempt_and_its_fallback_each_record_their_own_tokens() {
+    use tamma_providers::driver::{CollectingSink, ErrorKind, TokenUsage, TurnExecutionContext};
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    let so_far = |input, output| TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        ..TokenUsage::default()
+    };
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![so_far(5, 1), so_far(9, 3)],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory.account("b").next_turn(
+        serde_json::from_value(json!({
+            "output": "done", "usage": {"input_tokens": 20, "output_tokens": 4},
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-spent", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spent,
+        [("a", json!(9), json!(3)), ("b", json!(20), json!(4))],
+        "{records:?}"
+    );
+    assert_ne!(records[0]["turn_id"], records[1]["turn_id"], "{records:?}");
+}
+
+/// What an attempt spent is taken when it ends, so a fallback that fails without reporting any
+/// usage records nothing: it never records the used-up attempt's tokens a second time.
+#[test]
+fn a_fallback_that_reports_no_usage_never_records_the_previous_attempts_tokens() {
+    use tamma_providers::driver::{
+        CollectingSink, ErrorKind, ProviderError, TokenUsage, TurnExecutionContext,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    let rig = Rig::new();
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 9,
+                output_tokens: 3,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::QuotaExhausted),
+            ..Default::default()
+        });
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unavailable, "b is down"));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-none-after", "role": "coder", "input": "work"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let tried: Vec<_> = r["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tried, ["a", "b"], "{r}");
+
+    let records = rig.of("COST.TURN.RECORDED");
+    let spent: Vec<_> = records
+        .iter()
+        .map(|r| {
+            (
+                r["account_id"].as_str().unwrap(),
+                r["tokens"]["input"].clone(),
+                r["tokens"]["output"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(spent, [("a", json!(9), json!(3))], "{records:?}");
+}
+
 /// Registering an account starts model discovery on its own thread, so discovery (or a usage
 /// probe) can reach an account before the turn a test armed a hook for. The turn hook waits for
 /// the turn: forcing a discovery and a probe onto `a` first leaves it armed until `a`'s turn.
