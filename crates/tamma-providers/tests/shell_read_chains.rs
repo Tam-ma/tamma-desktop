@@ -1131,7 +1131,7 @@ fn the_v0146_asks_left_after_579_still_ask_for_their_recorded_reason() {
         (
             "1268",
             &ro,
-            format!("cd '{{WT}}' && ls src | head -3; grep -n x src/ops.js; npm run lint 2>&1 | tail -3; node scripts/check.mjs | grep -c ok"),
+            "cd '{WT}' && ls src | head -3; grep -n x src/ops.js; npm run lint 2>&1 | tail -3; node scripts/check.mjs | grep -c ok".to_owned(),
             false,
         ),
         (
