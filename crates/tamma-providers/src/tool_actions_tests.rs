@@ -665,7 +665,7 @@ fn a_session_grant_for_a_rewritten_tool_is_keyed_by_what_it_does() {
     use crate::driver::ApprovalDecision;
     // A delete is the exact `rm` line it equals, never the tool's name or free-text title.
     let delete = tool("acp", "delete: Remove file", json!({"path": "a.txt"}));
-    let rm = req("Bash", json!({"command": "rm -- a.txt"}));
+    let rm = req("Bash", json!({"command": "rm -r -- a.txt"}));
     assert!(session_grant_key(&delete).is_some());
     assert_eq!(session_grant_key(&delete), session_grant_key(&rm));
     assert_eq!(
@@ -870,4 +870,97 @@ fn an_agent_cannot_run_a_command_by_writing_a_skill_and_calling_it() {
             "{driver} `{name}`"
         );
     }
+}
+
+/// An ACP `search` does not say whether its pattern is text or a file-name pattern, so a
+/// pattern that names a place is judged as a path.
+#[test]
+fn an_acp_search_pattern_that_names_a_place_is_judged_as_a_path() {
+    let run = Run::new();
+    for (input, want) in [
+        (json!({"query": "/etc/passwd"}), "fs.read.outside"),
+        // A secrets folder is stricter than any outside read.
+        (json!({"pattern": "~/.ssh/*"}), "fs.read.secrets"),
+        (json!({"query": "../../secrets/*"}), "fs.read.outside"),
+        // A pattern over `/etc` can reach its secret files.
+        (
+            json!({"globPattern": "/etc/**", "path": "src"}),
+            "fs.read.secrets",
+        ),
+        (json!({"pattern": r"C:\Windows\*"}), "fs.read.outside"),
+    ] {
+        assert_eq!(
+            run.decide(&tool("acp", "search: Find", input.clone())),
+            (false, want.to_owned()),
+            "{input}"
+        );
+    }
+    // Text to find, in the run folder, still runs.
+    assert_eq!(
+        run.decide(&tool(
+            "acp",
+            "search: Find",
+            json!({"query": "fn main", "path": "src"})
+        )),
+        (true, "fs.read".to_owned())
+    );
+}
+
+/// A harness's delete removes a folder and everything in it, so it is judged as `rm -r`.
+#[test]
+fn a_delete_is_judged_as_the_recursive_rm() {
+    let run = Run::new();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = tamma_core::paths::canonicalize(outside.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for (driver, name) in [("acp", "delete: Remove")] {
+        for target in ["src", "a.txt", outside.as_str()] {
+            let q = tool(driver, name, json!({"path": target}));
+            let ToolAction::Request(r) = resolve(&q) else {
+                panic!("a delete with a path is a command")
+            };
+            let quoted = shlex::try_quote(target).unwrap();
+            assert_eq!(r.input["command"], format!("rm -r -- {quoted}"));
+            let native = req("Bash", json!({"command": format!("rm -r -- {quoted}")}));
+            assert_eq!(run.decide(&q), run.decide(&native), "{target}");
+        }
+    }
+}
+
+/// A move is one source and one destination. Any other pair, or a path beside the pair, is
+/// never dropped.
+#[test]
+fn a_move_that_names_more_than_its_one_pair_asks() {
+    let run = Run::new();
+    for input in [
+        json!({"source": "a.txt", "destination": "b.txt", "from": "/etc/x", "to": "/tmp/y"}),
+        json!({"source": "a.txt", "destination": "b.txt", "locations": [{"path": "/etc/hosts"}]}),
+        json!({"source": "a.txt", "destination": "b.txt", "path": "/etc/hosts"}),
+        json!({"source": ["a.txt", "/etc/x"], "destination": "b.txt"}),
+        json!({"source": "a.txt"}),
+    ] {
+        assert_eq!(
+            resolve(&tool("acp", "move: Move", input.clone())),
+            ToolAction::Own(Own::Unseen("fs.write.outside")),
+            "{input}"
+        );
+        assert_eq!(
+            run.decide(&tool("acp", "move: Move", input.clone())),
+            (false, "fs.write.outside".to_owned()),
+            "{input}"
+        );
+    }
+    // One pair, with its own paths listed again in `locations`, is that move.
+    let one = tool(
+        "acp",
+        "move: Move",
+        json!({"source": "a.txt", "destination": "b.txt",
+               "locations": [{"path": "a.txt"}, {"path": "b.txt"}]}),
+    );
+    let ToolAction::Request(r) = resolve(&one) else {
+        panic!("one pair is a move")
+    };
+    assert_eq!(r.input["command"], "mv -- a.txt b.txt");
 }

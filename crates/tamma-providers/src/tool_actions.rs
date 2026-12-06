@@ -122,6 +122,8 @@ enum Shape {
     Grep,
     /// A file-name search (`Glob`): `path` plus a name pattern.
     Glob,
+    /// A search that does not say which of the two it is (ACP's `search` kind).
+    Search,
     /// List one folder.
     List,
     Edit,
@@ -239,7 +241,7 @@ fn acp_shape(name: &str) -> Option<Shape> {
         "edit" => Shape::Edit,
         "delete" => Shape::Delete,
         "move" => Shape::Move,
-        "search" => Shape::Grep,
+        "search" => Shape::Search,
         "execute" => Shape::Shell(false),
         "think" => Shape::Fixed("agent.analyze"),
         "fetch" => Shape::Fetch,
@@ -351,9 +353,11 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
                 ),
             }
         }
+        // The harness's delete removes a folder with everything in it, so it is judged as the
+        // recursive `rm`, whether or not the target is a folder now.
         Shape::Delete => match paths(input, true).as_slice() {
             [] => unseen("fs.delete.outside"),
-            many => shell_line(req, "rm", many),
+            many => shell_line(req, "rm -r", many),
         },
         Shape::Move => match move_paths(input) {
             Some(pair) => shell_line(req, "mv", &pair),
@@ -364,7 +368,7 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
             [dir] => request(req, "Glob", with_cwd(input, json!({ "path": dir }))),
             many => shell_line(req, "ls", many),
         },
-        Shape::Grep | Shape::Glob => search(req, shape),
+        Shape::Grep | Shape::Glob | Shape::Search => search(req, shape),
         Shape::Shell(posix) => match command(input) {
             Some(cmd) => {
                 let mut out = Map::new();
@@ -506,11 +510,18 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             .flat_map(|k| strings(&input[*k]))
             .chain(strings(&input["metadata"]["include"])),
     );
-    // A content search's pattern is text to find; a file-name search's is a path.
-    let targets = if shape == Shape::Glob {
-        &patterns
-    } else {
-        &filters
+    // A content search's pattern is text to find; a file-name search's is a path. A search
+    // that does not say which it is is judged as both: its filters, and any pattern that
+    // names a place (absolute, under `~`, climbing with `..`, or a Windows root).
+    let targets = match shape {
+        Shape::Glob => patterns.clone(),
+        Shape::Search => distinct(
+            filters
+                .iter()
+                .chain(patterns.iter().filter(|p| names_a_place(p)))
+                .cloned(),
+        ),
+        _ => filters,
     };
     if (dirs.is_empty() && patterns.is_empty()) || dirs.len() > 1 || targets.len() > 1 {
         return unseen("fs.read.outside");
@@ -519,15 +530,25 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     if let Some(dir) = dirs.into_iter().next() {
         out.insert("path".into(), Value::String(dir));
     }
-    let (tool, key) = if shape == Shape::Glob {
-        ("Glob", "pattern")
-    } else {
+    // `Glob`'s pattern and `Grep`'s filter are both judged as a path under the folder.
+    let (tool, key) = if shape == Shape::Grep {
         ("Grep", "glob")
+    } else {
+        ("Glob", "pattern")
     };
     if let Some(t) = targets.first() {
         out.insert(key.into(), Value::String(t.clone()));
     }
     request(req, tool, with_cwd(input, Value::Object(out)))
+}
+
+/// Whether a search pattern names a place rather than text: an absolute path, one under `~`,
+/// one that climbs with `..`, or a Windows drive or backslash root.
+fn names_a_place(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    pattern.starts_with(['/', '~', '\\'])
+        || pattern.split(['/', '\\']).any(|seg| seg == "..")
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
@@ -628,20 +649,41 @@ fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     out
 }
 
-/// A move's source and destination.
+/// A move's source and destination: the one pair the request names. Every spelling of a pair
+/// and every path it names beside them count; a request that names more than one pair, half a
+/// pair, or a path outside its pair shows no single move, so a person decides.
 fn move_paths(input: &Value) -> Option<[String; 2]> {
+    let mut pairs: Vec<[String; 2]> = Vec::new();
     for (from, to) in [
         ("source", "destination"),
         ("from", "to"),
         ("old_path", "new_path"),
         ("sourcePath", "destinationPath"),
     ] {
-        if let (Some(a), Some(b)) = (first_str(input, &[from]), first_str(input, &[to])) {
-            return Some([a, b]);
+        match (
+            strings(&input[from]).as_slice(),
+            strings(&input[to]).as_slice(),
+        ) {
+            ([], []) => {}
+            ([a], [b]) => {
+                let pair = [a.clone(), b.clone()];
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            _ => return None,
         }
     }
-    match paths(input, false).as_slice() {
-        [a, b] => Some([a.clone(), b.clone()]),
+    let others = paths(input, false);
+    match pairs.as_slice() {
+        [pair] => others
+            .iter()
+            .all(|p| pair.contains(p))
+            .then(|| pair.clone()),
+        [] => match others.as_slice() {
+            [a, b] => Some([a.clone(), b.clone()]),
+            _ => None,
+        },
         _ => None,
     }
 }
