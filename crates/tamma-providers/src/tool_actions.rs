@@ -813,8 +813,11 @@ fn opens_with_a_comment_marker(p: &str) -> bool {
 const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
 
 /// The regex operators a glob does not use (`*`, `?` and `[` are glob wildcards too). A name
-/// may hold any of them but `|`, so only after a lone escape letter do they mark a regex.
-const REGEX_OPERATORS: &[char] = &['+', '|', '{', '}', '(', ')', '^', '$'];
+/// may hold any of them, so only after a lone escape letter do they mark a regex.
+const REGEX_OPERATORS: &[char] = &['+', '{', '}', '(', ')', '^', '$'];
+
+/// The glob wildcards, which a first name may hold (`\Us*rs`, `\[U]sers`).
+const GLOB_WILDCARDS: &[char] = &['*', '?', '[', ']'];
 
 /// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
 /// (`(foo` in `\(foo\)bar`).
@@ -826,9 +829,9 @@ fn regex_like(name: &str) -> bool {
 const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 
 /// The names that hold credentials, from the shared secret lists (folders such as `.ssh` and
-/// files such as `.netrc`); only a dot-name can follow a backslash as punctuation does. After a backslash, any other `.name` is a regex's escaped dot
-/// (`\.test\.ts`, `\.github`, `\bconsole\.log`); one of these is a name, so `\.ssh\id_rsa`
-/// and `\Users\.aws` are places.
+/// files such as `.netrc` or `secrets.yml`). After a backslash, a `.name` that is not secret is
+/// a regex's escaped dot (`\.test\.ts`, `\.github`, `\bconsole\.log`); a secret one is a
+/// name, so `\.ssh\id_rsa` and `\Users\.aws` are places.
 fn secret_names() -> impl Iterator<Item = &'static str> {
     tamma_sensitive_paths::SECRET_DIRS
         .iter()
@@ -836,11 +839,17 @@ fn secret_names() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-/// Whether a segment opens with a secret dot-name, matched as Windows matches names: without
-/// regard to case, and without trailing dots or spaces (`.SSH`, `.ssh.`).
+/// Whether a segment opens with a name the shared lists hold secret, matched as Windows
+/// matches names: without regard to case, and without trailing dots or spaces (`.SSH`,
+/// `.ssh.`). Prefixes and suffixes count, so `.env.local` and `.x.pem` are names, not escaped
+/// dots; a bare suffix is a regex's escaped extension (`\bself\.key\b`) unless it is a secret
+/// name itself (`.env`).
 fn secret_dot_name(segment: &str) -> bool {
     let name = name_run(segment).trim_end_matches(['.', ' ']);
+    let named = |list: &[&str]| list.iter().any(|n| name.eq_ignore_ascii_case(n));
     secret_names().any(|n| name.eq_ignore_ascii_case(n))
+        || (!named(tamma_sensitive_paths::SECRET_SUFFIXES)
+            && tamma_sensitive_paths::is_secret_path(std::path::Path::new(name)))
 }
 
 /// The run of name characters a segment starts with.
@@ -880,9 +889,9 @@ fn names_a_folder(segment: &str) -> bool {
 /// A backslash root, judged by its first part and the names after it:
 /// - `\\.\`, `\\?\` and `\??\` (a device, a long path, the NT prefix);
 /// - `\\server\` then anything (a share), and `\name\` then a name, a glob or nothing (a
-///   root folder): a first name holds no regex character (dots, spaces, letters beyond ASCII
-///   and paired parentheses are fine), as in `\Windows\System32`, `\Users\b\x`, `\etc\*`,
-///   `\etc\(x)`, `\.ssh\id_rsa`;
+///   root folder): a first name holds no regex character but a glob wildcard (dots, spaces,
+///   letters beyond ASCII and paired parentheses are fine), as in `\Windows\System32`,
+///   `\Users\b\x`, `\etc\*`, `\etc\(x)`, `\Us*rs\x`, `\.ssh\id_rsa`;
 /// - `\.\` then a name: the current drive's root (`\.\x`, not `\.\w+`); `\..\` is a name;
 /// - a first part that is an escape letter (`\w`, `\1`, `\\n`) then a glob or two names;
 /// - a first part that is escaped punctuation (`\.unwrap`, `\-`) then two names.
@@ -904,9 +913,10 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     let later: Vec<&str> = after.split(['\\', '/']).collect();
     // A regex operator after an escape letter: a lone escape then an operator no glob uses
     // (`\s+`, `\d{4}`), or a `|` or `.*` (`\b|`, `\bar|baz`, `\b.*`); never inside an extglob
-    // group, which is glob syntax (`\Users\bob@(x|y)`). Then the
-    // parts are a regex, and a `\bWord\b` in it (a part that opens with an escape letter, then
-    // a lone escape) is a word, not a folder: `\bTODO\b|\bFIXME\b`. A glob wildcard makes no
+    // group, which is glob syntax (`\Users\bob@(x|y)`). Then the parts are a regex, and a
+    // `\bWord\b` in it (a part that opens with an escape letter, then a lone escape, or an
+    // operator between two operators) is a word, not a folder: `\bTODO\b|\bFIXME\b`,
+    // `\bpub\b.*\bfn\b.*`. A glob wildcard makes no
     // regex (`\Users\b*\Documents`), and neither does a name that may hold `(`, `+` or `{`
     // (`\Users\bob (old)`, `\Users\dev+test`).
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
@@ -917,15 +927,29 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     };
     let regex = later.iter().any(|s| operator(s));
     let word = |i: usize| {
-        regex && escape_letter(later[i]) && later.get(i + 1).is_some_and(|next| lone_escape(next))
+        regex
+            && escape_letter(later[i])
+            && later.get(i + 1).is_some_and(|next| {
+                lone_escape(next)
+                    || (operator(next) && i.checked_sub(1).is_some_and(|p| operator(later[p])))
+            })
     };
+    // Read as a glob, a part that can match a secret name is a name whatever else it reads as
+    // (`\ProgramData\secrets.*`).
+    let secret = |s: &str| secret_names().any(|n| crate::shell_reach::glob_match(s, n, true));
     let names = (0..later.len())
-        .filter(|&i| names_a_folder(later[i]) && !operator(later[i]) && !word(i))
+        .filter(|&i| {
+            names_a_folder(later[i]) && (secret(later[i]) || (!operator(later[i]) && !word(i)))
+        })
         .count();
     let glob_next = after.starts_with(['*', '?', '[']);
+    // A first name may hold glob wildcards (`\Us*rs`, `\*`); after a lone escape letter they
+    // are a regex quantifier or class (`\s*`, `\w[a-z]`).
+    let regex_first =
+        (lone_escape(first) && regex_like(first)) || regex_like(&first.replace(GLOB_WILDCARDS, ""));
     if first == "." {
         names >= 1
-    } else if regex_like(first) {
+    } else if regex_first {
         false
     } else if lone_escape(first) {
         glob_next || names >= 2

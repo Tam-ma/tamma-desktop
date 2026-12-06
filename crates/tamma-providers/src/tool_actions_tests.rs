@@ -1209,6 +1209,23 @@ fn an_ordinary_acp_text_query_runs() {
         // A tab, newline or second `:` cannot start a Windows file name.
         "C:\tx",
         "C:\nx",
+        // A `\bWord\b` between two `.*` parts is a word.
+        r"\bpub\b.*\bfn\b.*",
+        r"\bimpl\b.*\bfor\b.*\{",
+        r"\bfoo\b.*\bbar\b.*\bbaz\b",
+        // Each operator a glob doesn't use, after a lone escape letter, marks a regex.
+        r"\bfoo\b(x)\bbar\b",
+        r"\bfoo\b$\bbar\b",
+        r"\bfoo\b{x\bbar\b",
+        r"\bfoo\b^\bbar\b",
+        r"\bfoo\b(\bbar\b",
+        r"\bfoo\b)\bbar\b",
+        r"\bfoo\b}\bbar\b",
+        // A glob wildcard after a lone escape letter in the first name is a regex quantifier.
+        r"\s*\*\s*@param",
+        // A bare secret suffix after a backslash is an escaped extension.
+        r"\bself\.key\b",
+        r"\bcert\.PEM\b",
     ] {
         // Text, never a target: the rule itself, not only the decision the gate makes.
         if names_a_place(query) {
@@ -1399,6 +1416,23 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "[]/]etc/passwd", "path": "src"}),
         // An unclosed leading class that holds `/`.
         json!({"query": "[/etc/passwd", "path": "src"}),
+        // A secret dot-name with a suffix, or a stem, is a name, not an escaped dot.
+        json!({"query": r"\app\.env.local", "path": "src"}),
+        json!({"query": r"\app\.env.production", "path": "src"}),
+        json!({"query": r"\app\.ENV.LOCAL", "path": "src"}),
+        json!({"query": r"\Users\.x.pem", "path": "src"}),
+        // A glob wildcard in the first name is a glob, not a regex.
+        json!({"query": r"\*\.ssh\id_rsa", "path": "src"}),
+        json!({"query": r"\Us*rs\bob\.ssh\id_rsa", "path": "src"}),
+        json!({"query": r"\Us?rs\bob\.ssh\id_rsa", "path": "src"}),
+        json!({"query": r"\[U]sers\bob\.ssh\id_rsa", "path": "src"}),
+        // Read as a glob, a part that can match a secret name is a name (`secrets.*`).
+        json!({"query": r"\ProgramData\secrets.*", "path": "src"}),
+        json!({"query": r"\Users\bob.*\secrets.*", "path": "src"}),
+        // A `\bWord\b` is a word before an operator only after another operator.
+        json!({"query": r"\Users\bob\b.*", "path": "src"}),
+        json!({"query": r"\Users\x\bob\b.*", "path": "src"}),
+        json!({"query": r"\Users\b\bob\b.*", "path": "src"}),
         // A `globPattern` the text rule passes but the gate cannot prove relative.
         json!({"globPattern": "*.[!a]x", "path": "src"}),
         json!({"globPattern": "{a", "path": "src"}),

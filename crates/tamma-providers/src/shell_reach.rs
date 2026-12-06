@@ -1076,7 +1076,7 @@ fn runs_more(program: &str, args: &[String]) -> bool {
 /// Whether a wildcard segment can match a name. On POSIX shells a `*` or `?` skips names that
 /// start with `.` (only a pattern that starts with one matches them); on Windows it doesn't.
 /// A class counts as matching anything.
-fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
     let dot_rule = !windows && name.starts_with('.') && !pattern.starts_with('.');
     if pattern.contains(['[', '{']) {
         return !dot_rule;
