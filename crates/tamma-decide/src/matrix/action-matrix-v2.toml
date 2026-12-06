@@ -3324,6 +3324,19 @@ aliases  = ["effect:repo.ignore.add"]
 note     = "The person's own lines, their order and line endings are kept."
 
 [[action]]
+id       = "net.listen.local"
+level    = 80
+about    = "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run."
+examples = ["npm test (the confirmed test command) whose tests call listen(0)"]
+match    = []
+judged   = true                 # picked by the engine for the confirmed test command after the sandbox refused a listen, never by a rule
+traits   = { group = "ci-and-test", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "network"] }
+app      = "net"
+verb     = ["execute"]
+where    = ["out"]
+note     = "Only for a command that is exactly the project's confirmed test command (`test.run`), and only where the sandbox shares this computer's network (macOS). Every other command keeps the sandbox and its sentinel check. Asked once per run, after the sandbox refused a listen; the answer holds for the rest of the run. While allowed, a test server that listens on all addresses (Node's default) can be reached from the local network while it is up, and the test command can reach other services on this computer's loopback. A setting turns it off."
+
+[[action]]
 id       = "repo.untrack"
 level    = 85
 about    = "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed."

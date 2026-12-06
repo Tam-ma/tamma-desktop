@@ -435,9 +435,15 @@ fn parse_status(
     (head, branch, dirty)
 }
 
+/// Whether `root` is inside a git checkout: it, or a folder above it, has a `.git` entry. A
+/// checkout found this way may still be one [`RepoSnapshot::capture`] refuses or can't read.
+pub fn in_checkout(root: &Path) -> bool {
+    top_of(root).is_some()
+}
+
 impl RepoSnapshot {
-    /// Reads the checkout at `root`. `None` when `root` is not inside a git checkout or git
-    /// cannot read it.
+    /// Reads the checkout at `root`. `None` when `root` is not inside a git checkout
+    /// ([`in_checkout`]) or git cannot read it.
     pub fn capture(git: &Git, root: &Path) -> Option<RepoSnapshot> {
         let top = top_of(root)?;
         let git_dir = git_path(git, &top, "--git-dir")?;
@@ -576,12 +582,11 @@ impl RepoSnapshot {
         (commits, more)
     }
 
-    /// What happened between `before` and this snapshot.
-    pub fn changes_since(&self, before: &RepoSnapshot, git: &Git) -> Vec<RepoChange> {
+    /// What happened between `before` and this snapshot. `None` when the checkout's git folders
+    /// are no longer its own (replaced since this snapshot was read), so nothing can be compared.
+    pub fn changes_since(&self, before: &RepoSnapshot, git: &Git) -> Option<Vec<RepoChange>> {
         let mut out = Vec::new();
-        let Some(git) = &pinned(git, &self.root, &self.git_dir, &self.common_dir) else {
-            return out;
-        };
+        let git = &pinned(git, &self.root, &self.git_dir, &self.common_dir)?;
         let ops = self.reflog_ops(before.head_log.min(self.head_log));
         let op_of = |sha: &str| {
             ops.iter()
@@ -838,7 +843,7 @@ impl RepoSnapshot {
             files.sort();
             out.push(RepoChange::Files(files));
         }
-        out
+        Some(out)
     }
 }
 

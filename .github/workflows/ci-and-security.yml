@@ -358,7 +358,7 @@ jobs:
     # macOS on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -368,6 +368,11 @@ jobs:
       # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox
+      # The agent's commands through the real launcher, and the local test server tickets
+      # (`net.listen.local`): only an approved, ticketed run of the exact command listens.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   precommit-hook-windows:
     name: Pre-commit secret check (Windows)

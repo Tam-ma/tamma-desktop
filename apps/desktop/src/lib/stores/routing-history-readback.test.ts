@@ -24,7 +24,7 @@ it("joins partial selection outcomes to the latest P3 evaluation for that operat
   append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { operation_id: "docs", why_this_model: "Within budget" });
   append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { operation_id: "docs" });
   append("PROVIDER_FAILOVER.SELECT.SUCCEEDED", { model: "unrelated" });
-  expect(state.decisionEvaluations.map(row => row.outcome)).toEqual([undefined, { actualModel: "small", whyThisModel: "Within budget" }, undefined]);
+  expect(state.decisionEvaluations.map(row => row.outcome)).toEqual([undefined, { selectedModel: "small", whyThisModel: "Within budget" }, undefined]);
 });
 
 it("keeps only valid answer measurements and deduplicates a redelivered evaluation", () => {

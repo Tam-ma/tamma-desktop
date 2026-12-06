@@ -1231,6 +1231,12 @@
       "locked": false
     },
     {
+      "about": "Run a local test server: the project's confirmed test command may listen on any port and connect to this computer's loopback, for the rest of the run.",
+      "id": "net.listen.local",
+      "level": 80,
+      "locked": false
+    },
+    {
       "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
       "id": "repo.untrack",
       "level": 85,
@@ -1451,6 +1457,18 @@
       "id": "shell.opaque",
       "level": 101,
       "locked": false
+    },
+    {
+      "about": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open.",
+      "id": "shell.invalid",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "A shell command past what Tamma reads in one decision: over 256 KB, nested more than 8 deep, more than 256 commands, or more paths than one decision walks.",
+      "id": "shell.oversize",
+      "level": 101,
+      "locked": true
     },
     {
       "about": "Any command no more specific rule matches.",
