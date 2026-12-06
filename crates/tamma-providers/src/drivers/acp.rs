@@ -1274,36 +1274,18 @@ impl AcpDriver {
         ctx: &DriverContext,
         cancel: &crate::driver::TurnControl,
     ) -> Result<(), ProviderError> {
-        let result = conn
-            .call(
-                "session/new",
-                json!({"cwd":ctx.profile_root, "mcpServers":[]}),
-                self.limits.request_timeout,
-                cancel,
-            )
-            .map_err(|e| match e {
-                CallError::Rpc(r) => Self::rpc_failure(&r),
-                other => call_error("session/new", other, conn),
-            })?;
-        if str_at(&result, "sessionId").is_none() {
-            return Err(ProviderError::unsupported(
-                "The agent did not open a session.",
-            ));
-        }
+        self.open_quiet_session(conn, ctx, cancel)?;
         Self::confirm_sign_in(conn)
     }
 
-    /// The models a fresh session advertises (`session/new` → `configOptions` or `models`).
-    /// An agent that names fewer than two there may settle its catalog shortly after, in a
-    /// `config_option_update`; that is awaited for [`RpcLimits::catalog_grace`]. The session
-    /// is then deleted (or closed) when the agent can; nothing is prompted. An agent that
-    /// opens the session and lists no model has no model list (`Unsupported`).
-    fn session_models(
+    /// `session/new` in the account's folder with no MCP servers, nothing prompted: the
+    /// sign-in check and the model list both open one. Returns the session id and the answer.
+    fn open_quiet_session(
         &self,
         conn: &mut RpcConn,
         ctx: &DriverContext,
         cancel: &crate::driver::TurnControl,
-    ) -> Result<Vec<String>, ProviderError> {
+    ) -> Result<(String, Value), ProviderError> {
         let opened = conn
             .call(
                 "session/new",
@@ -1318,9 +1300,24 @@ impl AcpDriver {
         let session = str_at(&opened, "sessionId")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                ProviderError::new(ErrorKind::Unknown, "session/new returned no session id")
+                ProviderError::new(ErrorKind::Unknown, "The agent did not open a session.")
             })?
             .to_owned();
+        Ok((session, opened))
+    }
+
+    /// The models a fresh session advertises (`session/new` → `configOptions` or `models`).
+    /// An agent that names fewer than two there may settle its catalog shortly after, in a
+    /// `config_option_update`; that is awaited for [`RpcLimits::catalog_grace`]. The session
+    /// is then deleted (or closed) when the agent can; nothing is prompted. An agent that
+    /// opens the session and lists no model has no model list (`Unsupported`).
+    fn session_models(
+        &self,
+        conn: &mut RpcConn,
+        ctx: &DriverContext,
+        cancel: &crate::driver::TurnControl,
+    ) -> Result<Vec<String>, ProviderError> {
+        let (session, opened) = self.open_quiet_session(conn, ctx, cancel)?;
         let models = Self::confirm_sign_in(conn).map(|()| {
             let models = crate::probers::acp_session_models(&opened);
             if models.len() > 1 {
@@ -1332,7 +1329,10 @@ impl AcpDriver {
             matches!(f, Frame::Notification { method, params }
                 if method == "session/update" && str_at(params, "sessionId") == Some(&session))
         });
-        self.end_session(conn, &session, cancel);
+        // A failed sign-in proof has already stopped the process.
+        if conn.alive() {
+            self.end_session(conn, &session, cancel);
+        }
         let models = models?;
         if models.is_empty() {
             return Err(ProviderError::unsupported(
@@ -1343,7 +1343,8 @@ impl AcpDriver {
     }
 
     /// The catalog the last `config_option_update` for `session` gave within the grace
-    /// (each replaces the whole option set); stops early at one that lists two or more.
+    /// (each replaces the whole option set); stops early at one that lists two or more. An
+    /// update that lists no model (only a mode or thinking change) leaves the catalog as it was.
     fn settled_models(&self, conn: &mut RpcConn, session: &str) -> Option<Vec<String>> {
         let deadline = Instant::now() + self.limits.catalog_grace;
         let mut settled = None;
@@ -1366,6 +1367,9 @@ impl AcpDriver {
                 continue;
             }
             let models = crate::probers::acp_session_models(update);
+            if models.is_empty() {
+                continue;
+            }
             let done = models.len() > 1;
             settled = Some(models);
             if done {

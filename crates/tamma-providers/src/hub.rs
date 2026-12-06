@@ -8453,12 +8453,17 @@ impl ProviderHub {
             inst.clone()
         };
         let driver = self.factory.driver(&inst);
+        // Only the error's kind is kept: what an agent says (its RPC error text, its stderr)
+        // can name the person, their account or a session, and never reaches the log or the
+        // reason the account shows.
         let result = self
             .quiet_context(&inst)
-            .map_err(|_| {
-                ProviderError::new(ErrorKind::Unavailable, "the account could not be prepared")
-            })
-            .and_then(|ctx| driver.discover_models(&ctx));
+            .map_err(|_| DiscoveryFailure::NotPrepared)
+            .and_then(|ctx| {
+                driver
+                    .discover_models(&ctx)
+                    .map_err(|e| DiscoveryFailure::Call(e.kind))
+            });
         let result = result.map(|models| {
             let mut models = sanitize_catalog(&models);
             if scope.is_some() {
@@ -8469,14 +8474,15 @@ impl ProviderHub {
         let (mut models, error) = match result {
             Ok(models) if !models.is_empty() => (models, None),
             result => {
-                let reason = discovery_failure(result.err());
-                tracing::warn!(reason, "model discovery failed");
+                let failure = result.err().unwrap_or(DiscoveryFailure::Empty);
+                let reason = failure.reason();
+                tracing::warn!(?failure, reason, "model discovery failed");
                 (
                     known_models(&inst.driver)
                         .iter()
                         .map(|m| (*m).to_owned())
                         .collect(),
-                    Some(reason),
+                    Some(reason.to_owned()),
                 )
             }
         };
@@ -9108,28 +9114,32 @@ fn account_label(inst: &ProviderInstance) -> String {
     tamma_core::redact::redact(label)
 }
 
-/// Why a model list is missing, as the account shows it: no list from the tool
-/// (`Unsupported`, only when the tool really has none), not signed in, or the list call's own
-/// failure with its (redacted) reason.
-fn discovery_failure(error: Option<ProviderError>) -> String {
-    let Some(error) = error else {
-        return "the provider returned no models".into();
-    };
-    match error.kind {
-        ErrorKind::AuthExpired => "not signed in".into(),
-        ErrorKind::CannotRun => "this account can't run with the installed version".into(),
-        ErrorKind::Unsupported => "the tool does not provide a model list".into(),
-        ErrorKind::RateLimited => "too many requests".into(),
-        _ => {
-            let detail = error.message.trim().trim_end_matches('.');
-            if detail.is_empty() || contains_location(detail) {
-                "the list call failed".into()
-            } else {
-                format!(
-                    "the list call failed ({})",
-                    tamma_core::redact::sanitize(detail, 160)
-                )
-            }
+/// Why a model list is missing. It carries only what Tamma knows (the error's kind), so the
+/// log and the account's reason are always Tamma's own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryFailure {
+    /// The list call answered with no model Tamma keeps.
+    Empty,
+    /// The account's environment could not be prepared; no list call ran.
+    NotPrepared,
+    /// The list call failed with this kind.
+    Call(ErrorKind),
+}
+
+impl DiscoveryFailure {
+    /// As the account shows it: "no model list" only for a tool that has none (`Unsupported`).
+    fn reason(self) -> &'static str {
+        match self {
+            DiscoveryFailure::Empty => "the provider returned no models",
+            DiscoveryFailure::NotPrepared => "the account could not be prepared",
+            DiscoveryFailure::Call(kind) => match kind {
+                ErrorKind::AuthExpired => "not signed in",
+                ErrorKind::CannotRun => "this account can't run with the installed version",
+                ErrorKind::Unsupported => "the tool does not provide a model list",
+                ErrorKind::RateLimited => "too many requests",
+                ErrorKind::Unavailable => "the provider is unavailable",
+                _ => "the list call failed",
+            },
         }
     }
 }
@@ -9152,7 +9162,7 @@ fn safe_model_metadata(model: &str) -> bool {
 
 #[cfg(test)]
 mod model_metadata_tests {
-    use super::{contains_location, discovery_failure, safe_model_metadata};
+    use super::{contains_location, safe_model_metadata, DiscoveryFailure};
 
     #[test]
     fn wrapped_or_prefixed_paths_are_filtered_from_account_metadata() {
@@ -9178,46 +9188,38 @@ mod model_metadata_tests {
         }
     }
 
-    /// "No model list" only for a tool that has none; a failed call says why, signed out says so.
+    /// "No model list" only for a tool that has none; a failed call or a failed preparation
+    /// says so, signed out says so.
     #[test]
     fn a_missing_model_list_says_why() {
-        use crate::driver::{ErrorKind, ProviderError};
-        let failure =
-            |kind, message: &str| discovery_failure(Some(ProviderError::new(kind, message)));
-        assert_eq!(discovery_failure(None), "the provider returned no models");
+        use crate::driver::ErrorKind;
+        let call = |kind| DiscoveryFailure::Call(kind).reason();
         assert_eq!(
-            failure(
-                ErrorKind::Unsupported,
-                "the agent opened a session and listed no models"
-            ),
+            DiscoveryFailure::Empty.reason(),
+            "the provider returned no models"
+        );
+        assert_eq!(
+            DiscoveryFailure::NotPrepared.reason(),
+            "the account could not be prepared"
+        );
+        assert_eq!(
+            call(ErrorKind::Unsupported),
             "the tool does not provide a model list"
         );
+        assert_eq!(call(ErrorKind::AuthExpired), "not signed in");
         assert_eq!(
-            failure(ErrorKind::AuthExpired, "Authentication required"),
-            "not signed in"
-        );
-        assert_eq!(
-            failure(ErrorKind::CannotRun, "old"),
+            call(ErrorKind::CannotRun),
             "this account can't run with the installed version"
         );
-        assert_eq!(
-            failure(ErrorKind::RateLimited, "slow down"),
-            "too many requests"
-        );
-        assert_eq!(
-            failure(ErrorKind::Unavailable, "session/new timed out."),
-            "the list call failed (session/new timed out)"
-        );
-        assert_eq!(
-            failure(ErrorKind::Unknown, "token=test-canary rejected"),
-            format!(
-                "the list call failed ({})",
-                tamma_core::redact::sanitize("token=test-canary rejected", 160)
-            )
-        );
-        assert!(!failure(ErrorKind::Unknown, "token=test-canary rejected").contains("test-canary"));
-        for hidden in ["", "  ", "could not read /private/account/stderr"] {
-            assert_eq!(failure(ErrorKind::Unknown, hidden), "the list call failed");
+        assert_eq!(call(ErrorKind::RateLimited), "too many requests");
+        assert_eq!(call(ErrorKind::Unavailable), "the provider is unavailable");
+        for kind in [
+            ErrorKind::Unknown,
+            ErrorKind::QuotaExhausted,
+            ErrorKind::InvalidRequest,
+            ErrorKind::Cancelled,
+        ] {
+            assert_eq!(call(kind), "the list call failed", "{kind:?}");
         }
     }
 }

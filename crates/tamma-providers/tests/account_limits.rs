@@ -635,6 +635,68 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
     }
 }
 
+/// The log lines written while `f` runs on this thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// What an agent says when its list call fails (its RPC error, its stderr) can name the person,
+/// their account or a session: none of it is logged or shown, only Tamma's own reason.
+#[test]
+fn an_agents_error_text_never_reaches_the_log_or_the_accounts_reason() {
+    let rig = Rig::with(&[("kimi", "acpRegistry:kimi-code")]);
+    wait_for_catalog(&rig, "kimi");
+    let said = [
+        "ada.lovelace@example.org",
+        "acct-lovelace-analytical",
+        "session_1f2e3d4c-5b6a-4789-8abc-0d1e2f3a4b5c",
+    ];
+    for (kind, reason) in [
+        (ErrorKind::Unknown, "the list call failed"),
+        (ErrorKind::Unavailable, "the provider is unavailable"),
+        (ErrorKind::AuthExpired, "not signed in"),
+    ] {
+        rig.factory
+            .account("kimi")
+            .set_models(Err(ProviderError::new(
+                kind,
+                format!(
+                    "session {} for {} ({}) was refused",
+                    said[2], said[0], said[1]
+                ),
+            )));
+        let (refreshed, log) = logged(|| rig.hub.models_refresh("kimi").unwrap());
+        assert!(log.contains("model discovery failed"), "{log}");
+        let account = rig.hub.list(false)["accounts"][0].clone();
+        assert_eq!(account["discovery_error"], reason, "{account}");
+        for text in said {
+            assert!(!log.contains(text), "{text} logged: {log}");
+            assert!(!refreshed.to_string().contains(text), "{refreshed}");
+            assert!(!account.to_string().contains(text), "{account}");
+        }
+    }
+}
+
 #[test]
 fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks() {
     let rig = Rig::with(&[("api", "openaiApi"), ("fallback", "claude")]);
@@ -701,7 +763,7 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
     assert_eq!(accounts[0]["customModels"], json!(["m"]));
     assert!(accounts[0]["discoveredAt"].is_string());
     assert_eq!(accounts[1]["accountId"], "fallback");
-    assert_eq!(accounts[1]["discoveryError"], "the list call failed");
+    assert_eq!(accounts[1]["discoveryError"], "the provider is unavailable");
     assert_eq!(accounts[1]["catalogBuiltin"], true);
     assert!(accounts[1]["models"]
         .as_array()

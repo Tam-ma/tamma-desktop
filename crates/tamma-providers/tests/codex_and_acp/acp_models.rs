@@ -172,14 +172,84 @@ fn without_a_settled_catalog_the_last_one_seen_is_the_answer() {
     let driver = acp(kimi(), &launcher);
     assert_eq!(driver.discover_models(&ctx).unwrap(), ["only"]);
     drop(driver);
-    let driver = acp(kimi(), &launcher);
+    // With a grace far longer than any run, only the closed pipe can end the wait: a driver
+    // that waited the grace out would hang this test instead of passing it slowly.
+    let driver = AcpDriver::new(kimi())
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            catalog_grace: Duration::from_secs(60 * 60),
+            ..limits()
+        });
     let started = Instant::now();
     let err = driver.discover_models(&ctx).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Unsupported, "{err:?}");
     assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "no full grace wait"
+        started.elapsed() < Duration::from_secs(30 * 60),
+        "the closed pipe ended the wait"
     );
+    drop(driver);
+    launcher.join();
+}
+
+/// An update that lists no model (a mode change, an empty option set) is not a new catalog: the
+/// model `session/new` named stays the answer. Two or more models from `session/new`'s
+/// `models.availableModels` are the answer at once, with no wait.
+#[test]
+fn an_update_without_models_keeps_the_catalog_the_session_named() {
+    let f = fixture("acpRegistry:kimi-code", json!({}));
+    let ctx = registry_ctx(&f);
+    let launcher = MockLauncher::with(vec![
+        script(|a| {
+            acp_handshake(&a, json!({"sessionCapabilities": {"delete": {}}}));
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({"sessionId": "s-1", "models": {"currentModelId": "only",
+                    "availableModels": [{"modelId": "only", "name": "Only"}]}}),
+            );
+            for options in [
+                json!([]),
+                json!([{"type": "select", "id": "mode", "category": "mode", "currentValue": "plan",
+                    "options": [{"value": "plan", "name": "Plan"}]}]),
+            ] {
+                a.notify(
+                    "session/update",
+                    update(
+                        "s-1",
+                        json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+                    ),
+                );
+            }
+            let delete = a.expect("session/delete");
+            assert_eq!(delete["params"]["sessionId"], "s-1");
+            a.reply(&delete, json!({}));
+            expect_nothing_more(&a);
+        }),
+        script(|a| {
+            acp_handshake(&a, json!({"sessionCapabilities": {"delete": {}}}));
+            let new = a.expect("session/new");
+            a.reply(
+                &new,
+                json!({"sessionId": "s-2", "models": {"currentModelId": "a",
+                    "availableModels": [{"modelId": "a"}, {"modelId": "b"}]}}),
+            );
+            let delete = a.expect("session/delete");
+            a.reply(&delete, json!({}));
+            expect_nothing_more(&a);
+        }),
+    ]);
+    let driver = acp(kimi(), &launcher);
+    assert_eq!(driver.discover_models(&ctx).unwrap(), ["only"]);
+    drop(driver);
+    // Nothing follows `session/new`; a driver that waited for an update would still be
+    // waiting when the grace is an hour.
+    let driver = AcpDriver::new(kimi())
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            catalog_grace: Duration::from_secs(60 * 60),
+            ..limits()
+        });
+    assert_eq!(driver.discover_models(&ctx).unwrap(), ["a", "b"]);
     drop(driver);
     launcher.join();
 }
