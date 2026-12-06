@@ -171,11 +171,6 @@
     }
   }
 
-  function openDecision(id: string): void {
-    ui.focusDecision = id;
-    ui.openRight("lawh");
-  }
-
   $effect(() => {
     const key = filterKey;
     if (!project?.id) return;
@@ -308,7 +303,7 @@
                           <button type="button" class="btn btn-sm" onclick={() => void openPr(prUrl)}><Icon name="pr" size={12} />{i18n.t("activity.openPr")}</button>
                         {/if}
                         {#if item.decision && daemon.state.decisions.some((decision) => decision.id === item.decision!.id)}
-                          <button type="button" class="btn btn-sm" onclick={() => openDecision(item.decision!.id)}><Icon name="vote" size={12} />{i18n.t("activity.openDecision")}</button>
+                          <button type="button" class="btn btn-sm" onclick={() => ui.openDecision(item.decision!.id)}><Icon name="vote" size={12} />{i18n.t("activity.openDecision")}</button>
                         {/if}
                       </div>
                     </div>
