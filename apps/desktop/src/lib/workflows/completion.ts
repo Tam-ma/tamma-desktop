@@ -4,7 +4,7 @@
  */
 import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
-import type { CompletionNextStep, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type { CompletionNextStep, OrcItem, ReadyToMerge, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -17,6 +17,35 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   if (completion.askedItems.some((item) => !item.done)) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
+}
+
+/** The branch to merge when the work is finished and waits on its `tamma/` branch. */
+export function completionReadyToMerge(completion: RunCompletionItem): ReadyToMerge | null {
+  if (completion.verdict !== "ready_to_merge") return null;
+  return completion.readyToMerge ?? null;
+}
+
+/**
+ * True while a run's last check left it unfinished with a step the person has to take, and the
+ * run has not moved on since. Work that is ready to merge is finished, so its card stays where
+ * it arrived and keeps its merge step.
+ */
+export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
+  return (
+    !completion.closed &&
+    completion.nextStep !== null &&
+    completionReadyToMerge(completion) === null
+  );
+}
+
+/**
+ * The conversation as shown: the thread, then the reply still streaming, then every card
+ * whose run waits on the person, so its action stays the newest thing in the thread even
+ * when Tamma writes more after it.
+ */
+export function orderForPerson(thread: readonly OrcItem[], streaming: readonly OrcItem[]): OrcItem[] {
+  const awaits = (item: OrcItem) => item.kind === "completion" && completionAwaitsPerson(item);
+  return [...thread.filter((item) => !awaits(item)), ...streaming, ...thread.filter(awaits)];
 }
 
 /** Plain reason shown for `not_finished` runs. */

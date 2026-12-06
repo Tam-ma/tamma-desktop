@@ -71,3 +71,15 @@ it("restores Check again after a failed resume so the person can retry", async (
   expect(request.mock.calls.filter(([, args]) => (args as { op: { op: string } }).op.op === "workflow_resume")).toHaveLength(2);
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("drops the step once the run moved on, but keeps the merge step of work ready to merge", () => {
+  render(RunCompletionCard, { completion: { ...completion("continue"), closed: true } });
+  expect(screen.queryByTestId("completion-next-step")).not.toBeInTheDocument();
+  expect(screen.getByTestId("run-completion-card")).toHaveClass("border-line");
+  cleanup();
+
+  render(RunCompletionCard, { completion: { ...completion("merge_branch"), closed: true, verdict: "ready_to_merge",
+    readyToMerge: { branch: "tamma/run", command: "git merge tamma/run", message: "Merge it." } } });
+  expect(screen.getByTestId("completion-next-step")).toHaveTextContent("Check again");
+  expect(screen.getByTestId("run-completion-card")).toHaveClass("border-line");
+});

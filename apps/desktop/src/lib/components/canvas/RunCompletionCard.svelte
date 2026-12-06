@@ -20,7 +20,13 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
+  import {
+    completionAwaitsPerson,
+    completionReadyToMerge,
+    isCompletionAllDone,
+    localizedNextStepLabel,
+    notFinishedReason,
+  } from "../../workflows/completion";
   import { missingToolFromMessage } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
@@ -37,10 +43,11 @@
   } = $props();
 
   const allDone = $derived(isCompletionAllDone(completion));
-  const ready = $derived(
-    !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
-  );
+  const ready = $derived(completionReadyToMerge(completion));
   const reason = $derived(notFinishedReason(completion));
+  // A run that waits on the person carries the warning border, like other notices, and its step.
+  // Once the run moved on, the step is gone; merge work keeps its "Check again".
+  const awaitsPerson = $derived(completionAwaitsPerson(completion));
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
@@ -116,7 +123,7 @@
 </script>
 
 <article
-  class="rounded-card border border-line bg-surface px-4 py-3.5 text-xs"
+  class="rounded-card border bg-surface px-4 py-3.5 text-xs {awaitsPerson ? 'border-warn/40' : 'border-line'}"
   data-testid="run-completion-card"
   data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}
@@ -162,7 +169,7 @@
 
       <RunCostLine runId={completion.workflowId} />
 
-      {#if !allDone && completion.nextStep}
+      {#if completion.nextStep && (ready || awaitsPerson)}
         <div class="mt-1 flex flex-wrap items-center gap-2">
           <button
             type="button"
