@@ -33,6 +33,8 @@ SUBSYSTEMS = [
      "family events at the caller where they exist (THREAD.TRANSFER.COMMITTED, CHECKPOINT and WORKTREE events); a git act an agent runs is ACT.GIT.* through observation; the git runs themselves are a " + GAP),
     ("crates/tamma-store/", "The event store itself: events, projections, blobs, backups",
      "none needed: these writes are the event store (an event cannot record its own append); blob eviction keeps the event and reads the blob as Expired"),
+    ("crates/tamma-context/", "The context store (store B): segments, index, blobs, quarantine",
+     "none needed: Tamma's own context store files, not an agent act; the turn whose output lands here is recorded on store A"),
     ("crates/tamma-workflows/src/db.rs", "Workflow read models written with their events",
      "the workflow events written in the same transaction (WORKFLOW.*, DOCUMENT.*)"),
     ("crates/tamma-workflows/src/devruns", "Dev runs: build, test and serve processes, reports",
