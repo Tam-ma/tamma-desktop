@@ -3577,7 +3577,17 @@ impl Workflows {
                 [workflow_id],
             )?;
             let wf = load_workflow(tx, workflow_id)?;
-            let wake = crate::orc::auto_continue_failed(tx, &wf, &error.message, &now)?;
+            // Like a failure's own message: no checkout path, redacted and bounded.
+            let checkout = wf
+                .escalation
+                .as_ref()
+                .and_then(|e| e["archived_worktree"]["worktree_path"].as_str());
+            let message = checkout.map_or_else(
+                || error.message.clone(),
+                |path| error.message.replace(path, "the managed worktree"),
+            );
+            let message = tamma_core::redact::sanitize(&message, 2048);
+            let wake = crate::orc::auto_continue_failed(tx, &wf, &message, &now)?;
             Ok((wf.project_id, wake))
         })?;
         if let Some(message_id) = wake {

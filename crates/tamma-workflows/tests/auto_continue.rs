@@ -396,6 +396,13 @@ fn a_resume_that_fails_stops_the_run_out_loud() {
     let wakes = failed_wakes(&h);
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["must_ask"], false);
+    // The Orchestrator reads why, as data.
+    let text = wakes[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("injected fault at workflow.auto_continue.resume"),
+        "{text}"
+    );
+    assert!(text.contains("<untrusted_issue_data>"), "{text}");
     assert_eq!(woken.lock().unwrap().len(), 1);
     // Nothing is left for a restart to resume.
     drop(wf);
