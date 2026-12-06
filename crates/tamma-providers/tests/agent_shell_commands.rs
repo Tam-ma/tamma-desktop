@@ -59,6 +59,11 @@ mod windows {
         let sandbox = match CommandSandbox::start(config) {
             Ok(sandbox) => sandbox,
             Err(reason) => {
+                // CI requires the backend, so the checks below can't be skipped there.
+                assert!(
+                    std::env::var_os("TAMMA_SANDBOX_REQUIRE_VERIFIED").is_none_or(|v| v != "1"),
+                    "TAMMA_SANDBOX_REQUIRE_VERIFIED=1 but no sandbox backend: {reason}"
+                );
                 // No backend at all: commands run unconfined, which is the claim.
                 println!(
                     "agent_shell_commands: no sandbox backend ({reason}); commands unconfined"

@@ -877,7 +877,7 @@ async fn a_mistyped_code_is_explained_while_the_browser_attempt_keeps_waiting() 
     ))
     .await
     .unwrap();
-    assert_eq!(page.status(), 200);
+    assert_eq!(page.status(), 403);
     assert_eq!(app.status().unwrap()["connect"]["status"], "waiting");
     // The right one connects (typing O for 0 is fine, as on the gateway).
     let ticket = fx.mock.github_ticket(77, &[]);

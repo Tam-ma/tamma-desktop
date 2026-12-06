@@ -292,8 +292,14 @@ impl CommandSandbox {
                 seen_nonce: seen_nonce.clone(),
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
-                local_servers,
-                tamma_ports_file: tamma_ports.as_ref().map(|_| tamma_ports_path.clone()),
+                network: match local_servers {
+                    LocalServers::Off => CommandNetwork::Off,
+                    LocalServers::HostLoopback => CommandNetwork::HostLoopback {
+                        tamma_ports_file: tamma_ports_path.clone(),
+                    },
+                    #[cfg(target_os = "linux")]
+                    LocalServers::RunNetwork(id) => CommandNetwork::RunNetwork(id),
+                },
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
@@ -1026,11 +1032,22 @@ struct LauncherConfig {
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
-    local_servers: LocalServers,
-    /// The file listing Tamma's own loopback listeners now ([`TAMMA_PORTS_FILE`]), which each
-    /// command reads when it starts and never reaches.
-    #[serde(default)]
-    tamma_ports_file: Option<PathBuf>,
+    network: CommandNetwork,
+}
+
+/// What each command of the turn gets for local servers, with what that needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommandNetwork {
+    /// The plain sandbox.
+    #[default]
+    Off,
+    /// This computer's loopback, less Tamma's own listeners: `tamma_ports_file`
+    /// ([`TAMMA_PORTS_FILE`]) lists them now, and each command reads it when it starts.
+    HostLoopback { tamma_ports_file: PathBuf },
+    /// The turn's own network (Linux bwrap).
+    #[cfg(target_os = "linux")]
+    RunNetwork(tamma_sandbox::linux::RunNetworkId),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1377,20 +1394,16 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         for ro in &cfg.read_only {
             builder = builder.read_only(ro);
         }
-        builder = match cfg.local_servers {
-            LocalServers::Off => builder,
-            LocalServers::HostLoopback => {
+        builder = match &cfg.network {
+            CommandNetwork::Off => builder,
+            CommandNetwork::HostLoopback { tamma_ports_file } => {
                 // Missing or unreadable: the turn is over or its list is stale; refuse.
-                let file = cfg
-                    .tamma_ports_file
-                    .as_ref()
-                    .ok_or(Unavailable::PolicyInvalid)?;
-                let ports = tamma_core::tamma_ports::read_published(file)
+                let ports = tamma_core::tamma_ports::read_published(tamma_ports_file)
                     .map_err(|_| Unavailable::PolicyInvalid)?;
                 builder.local_servers().tamma_ports(ports)
             }
             #[cfg(target_os = "linux")]
-            LocalServers::RunNetwork(id) => builder.run_network(id),
+            CommandNetwork::RunNetwork(id) => builder.run_network(*id),
         };
         let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
 

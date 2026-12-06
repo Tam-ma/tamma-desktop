@@ -2737,6 +2737,12 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
     let addr = listener
         .local_addr()
         .map_err(|e| format!("static preview local_addr: {e}"))?;
+    // Tamma's own port from now on: a turn's next command is denied it.
+    let registered = tamma_core::tamma_ports::register_tamma_port(addr.port());
+    // Only the screen check's browser gets this; a command that reaches the port anyway (one
+    // that started before it opened) gets nothing.
+    let access = PreviewAccess::new(addr.port());
+    let browser_url = access.first_url();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let active_workers = Arc::new(AtomicUsize::new(0));
@@ -2754,29 +2760,94 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
             let prev = active_workers.fetch_add(1, Ordering::SeqCst);
             if prev < MAX_STATIC_SERVER_WORKERS {
                 let root = root.clone();
+                let access = access.clone();
                 let slot = WorkerSlot(active_workers.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    serve_static_request(stream, &root);
+                    serve_static_request(stream, &root, &access);
                 });
             } else {
                 active_workers.fetch_sub(1, Ordering::SeqCst);
-                serve_static_request(stream, &root);
+                serve_static_request(stream, &root, &access);
             }
         }
     });
     Ok((
-        format!("http://127.0.0.1:{}/", addr.port()),
+        browser_url,
         AppUnderTest::StaticServer {
             stop,
             addr,
             handle: Some(handle),
-            _registered: tamma_core::tamma_ports::register_tamma_port(addr.port()),
+            _registered: registered,
         },
     ))
 }
 
-fn serve_static_request(mut stream: TcpStream, root: &Path) {
+/// The preview server's per-session secret. The browser's first URL carries it
+/// (`?tamma_preview=…`); that answer sets it as a cookie for this port, so the page's own
+/// links and assets (relative or rooted) carry it too. A request with neither gets 403 and
+/// nothing else.
+#[derive(Clone)]
+struct PreviewAccess {
+    token: String,
+    cookie: String,
+}
+
+const PREVIEW_QUERY: &str = "tamma_preview";
+
+impl PreviewAccess {
+    fn new(port: u16) -> Self {
+        Self {
+            token: format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ),
+            cookie: format!("{PREVIEW_QUERY}_{port}"),
+        }
+    }
+
+    fn first_url(&self) -> String {
+        let port = self
+            .cookie
+            .trim_start_matches(PREVIEW_QUERY)
+            .trim_start_matches('_');
+        format!("http://127.0.0.1:{port}/?{PREVIEW_QUERY}={}", self.token)
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        // Same time for every wrong value of the right length.
+        value.len() == self.token.len()
+            && value
+                .bytes()
+                .zip(self.token.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    }
+
+    /// `Some(true)`: the token came in the query (answer with the cookie); `Some(false)`: in the
+    /// cookie; `None`: not at all.
+    fn check(&self, query: Option<&str>, headers: &str) -> Option<bool> {
+        let in_query = query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(k, v)| k == PREVIEW_QUERY && self.matches(v));
+        if in_query {
+            return Some(true);
+        }
+        let in_cookie = headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| value.split(';'))
+            .filter_map(|c| c.trim().split_once('='))
+            .any(|(k, v)| k == self.cookie && self.matches(v));
+        in_cookie.then_some(false)
+    }
+}
+
+fn serve_static_request(mut stream: TcpStream, root: &Path, access: &PreviewAccess) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = Vec::with_capacity(512);
@@ -2801,6 +2872,17 @@ fn serve_static_request(mut stream: TcpStream, root: &Path) {
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
     let path_only = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let query = raw_path
+        .split('#')
+        .next()
+        .and_then(|p| p.split_once('?'))
+        .map(|(_, q)| q);
+    let Some(from_query) = access.check(query, &req) else {
+        tracing::warn!("screen-check preview server refused a request without its token");
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
     let rel = if path_only == "/" {
         "index.html"
     } else {
@@ -2819,8 +2901,16 @@ fn serve_static_request(mut stream: TcpStream, root: &Path) {
             b"Not Found".to_vec(),
         ),
     };
+    let set_cookie = if from_query {
+        format!(
+            "Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Strict\r\n",
+            access.cookie, access.token
+        )
+    } else {
+        String::new()
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{set_cookie}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -2861,12 +2951,84 @@ mod tests {
         let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
         let port: u16 = url
             .trim_start_matches("http://127.0.0.1:")
-            .trim_end_matches('/')
+            .split('/')
+            .next()
+            .unwrap()
             .parse()
             .unwrap();
         assert!(tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
         drop(app);
         assert!(!tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+    }
+
+    fn raw(addr: &str, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = s.read_to_string(&mut answer);
+        answer
+    }
+
+    /// Only the screen check's browser holds the preview server's token: its first URL carries
+    /// it and sets it as this port's cookie, which then opens rooted assets. Without it, or with
+    /// a wrong one, the answer is 403 with nothing in it.
+    #[test]
+    fn the_preview_server_answers_only_with_its_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        std::fs::create_dir(tmp.path().join("assets")).unwrap();
+        std::fs::write(tmp.path().join("assets/app.js"), "built()").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let rest = url.trim_start_matches("http://");
+        let (addr, target) = rest.split_once('/').unwrap();
+        let token = target.split_once('=').unwrap().1.to_owned();
+        let port = addr.rsplit(':').next().unwrap();
+        let get = |path: &str, extra: &str| {
+            raw(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n"),
+            )
+        };
+        for (path, extra) in [
+            ("/".to_owned(), String::new()),
+            ("/index.html".to_owned(), String::new()),
+            ("/assets/app.js".to_owned(), String::new()),
+            ("/?tamma_preview=wrong".to_owned(), String::new()),
+            (format!("/?tamma_preview={token}x"), String::new()),
+            (format!("/?tamma_preview_{port}={token}"), String::new()),
+            (
+                "/".to_owned(),
+                format!("Cookie: tamma_preview_{port}=wrong\r\n"),
+            ),
+            (
+                "/".to_owned(),
+                format!("Cookie: tamma_preview_1={token}\r\n"),
+            ),
+            (
+                "/".to_owned(),
+                format!("X-Cookie: tamma_preview_{port}={token}\r\n"),
+            ),
+        ] {
+            let answer = get(&path, &extra);
+            assert_eq!(
+                answer, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "{path} {extra}"
+            );
+        }
+        let first = get(&format!("/{target}"), "");
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(first.contains("<p>built</p>"));
+        assert!(first.contains(&format!(
+            "Set-Cookie: tamma_preview_{port}={token}; Path=/; HttpOnly; SameSite=Strict"
+        )));
+        let cookie = format!("Cookie: other=1; tamma_preview_{port}={token}\r\n");
+        let asset = get("/assets/app.js", &cookie);
+        assert!(
+            asset.starts_with("HTTP/1.1 200") && asset.ends_with("built()"),
+            "{asset}"
+        );
+        assert!(!asset.contains("Set-Cookie"));
+        drop(app);
     }
 
     #[test]
@@ -3288,13 +3450,12 @@ mod rev580 {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// `path` with the preview server's token (from its first URL) in the query.
     fn get(url: &str, path: &str) -> String {
-        let addr = url
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_owned();
-        let mut s = TcpStream::connect(&addr).unwrap();
-        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        let (addr, target) = url.trim_start_matches("http://").split_once('/').unwrap();
+        let query = target.trim_start_matches('?');
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(format!("GET {path}?{query} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
             .unwrap();
         let mut body = String::new();
         let _ = s.read_to_string(&mut body);

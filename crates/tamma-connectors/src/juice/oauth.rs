@@ -480,7 +480,7 @@ pub(crate) fn callback(target: &str, state: &str, server: &AuthServer) -> Callba
 /// The loopback redirect's listener, registered as Tamma's own port while it listens, so a turn
 /// that starts meanwhile denies it to the agent's commands.
 pub(crate) struct Loopback {
-    pub(crate) listener: TcpListener,
+    listener: TcpListener,
     _registered: tamma_core::tamma_ports::TammaPortGuard,
 }
 
@@ -515,6 +515,14 @@ fn request_target(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Bad Request",
+    }
+}
+
 fn respond(stream: &mut TcpStream, status: u16, message: &str) {
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Tamma</title></head>\
@@ -522,16 +530,18 @@ fn respond(stream: &mut TcpStream, status: u16, message: &str) {
     );
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {status} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        reason(status),
         body.len()
     );
     let _ = stream.flush();
 }
 
-/// Waits for the browser to come back with the code, until `deadline` or `cancel`.
+/// Waits for the browser to come back with the code, until `deadline` or `cancel`. The listener
+/// closes (and its port is no longer Tamma's) as soon as this returns.
 pub(crate) fn wait_for_code(
-    listener: &TcpListener,
+    loopback: Loopback,
     deadline: Instant,
     cancel: &AtomicBool,
     state: &str,
@@ -544,7 +554,7 @@ pub(crate) fn wait_for_code(
         if Instant::now() >= deadline {
             return Err(SignInError::TimedOut);
         }
-        let Ok((mut stream, _)) = listener.accept() else {
+        let Ok((mut stream, _)) = loopback.listener.accept() else {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         };
@@ -553,7 +563,12 @@ pub(crate) fn wait_for_code(
             None => Callback::Ignore(400),
         };
         match outcome {
-            Callback::Ignore(status) => respond(&mut stream, status, "Nothing to see here."),
+            // Anything without this sign-in's state: answered with nothing, recorded, and the
+            // sign-in keeps waiting. Never the target, which may hold someone's code.
+            Callback::Ignore(status) => {
+                tracing::warn!(status, "juice sign-in callback refused a request");
+                respond(&mut stream, status, "Nothing to see here.");
+            }
             Callback::Code(code) => {
                 respond(
                     &mut stream,
@@ -1114,13 +1129,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let handle = std::thread::spawn(move || {
-            wait_for_code(
-                &loopback.listener,
-                Instant::now() + timeout,
-                &flag,
-                "st",
-                &server(),
-            )
+            wait_for_code(loopback, Instant::now() + timeout, &flag, "st", &server())
         });
         (port, cancel, handle)
     }
@@ -1128,8 +1137,13 @@ mod tests {
     #[test]
     fn the_loopback_listener_hands_back_the_code_and_ignores_strangers() {
         let (port, _cancel, handle) = waiting(Duration::from_secs(20));
-        assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
-        assert!(get(port, "/callback?code=stolen&state=wrong").starts_with("HTTP/1.1 400"));
+        assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404 Not Found\r\n"));
+        let stranger = get(port, "/callback?code=stolen&state=wrong");
+        assert!(
+            stranger.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{stranger}"
+        );
+        assert!(!stranger.contains("stolen"));
         // Not an HTTP GET at all.
         let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
         raw.write_all(b"POST /callback HTTP/1.1\r\n\r\n").unwrap();
@@ -1145,6 +1159,9 @@ mod tests {
         // The page never shows the code.
         assert!(!page.contains("the-code"));
         assert_eq!(handle.join().unwrap().unwrap(), "the-code");
+        // Closed and no longer Tamma's once the callback arrived.
+        assert!(!tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 
     #[test]
@@ -1154,8 +1171,9 @@ mod tests {
         assert!(page.contains("did not finish"));
         assert_eq!(handle.join().unwrap(), Err(SignInError::Denied));
 
-        let (_port, _cancel, handle) = waiting(Duration::from_millis(60));
+        let (port, _cancel, handle) = waiting(Duration::from_millis(60));
         assert_eq!(handle.join().unwrap(), Err(SignInError::TimedOut));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
         let (_port, cancel, handle) = waiting(Duration::from_secs(20));
         cancel.store(true, Ordering::SeqCst);

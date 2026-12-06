@@ -426,22 +426,21 @@ impl Juice {
         let juice = Arc::clone(self);
         let deadline = Instant::now() + self.sign_in_window;
         std::thread::spawn(move || {
-            let result =
-                oauth::wait_for_code(&loopback.listener, deadline, &cancel, &state, &server)
-                    .and_then(|code| {
-                        match oauth::exchange(
-                            juice.transport.as_ref(),
-                            &server,
-                            &client_id,
-                            &code,
-                            &verifier,
-                            &redirect,
-                            MCP_URL,
-                        ) {
-                            TokenReply::Tokens(tokens) => Ok(tokens),
-                            TokenReply::Refused | TokenReply::Failed => Err(SignInError::Exchange),
-                        }
-                    });
+            let result = oauth::wait_for_code(loopback, deadline, &cancel, &state, &server)
+                .and_then(|code| {
+                    match oauth::exchange(
+                        juice.transport.as_ref(),
+                        &server,
+                        &client_id,
+                        &code,
+                        &verifier,
+                        &redirect,
+                        MCP_URL,
+                    ) {
+                        TokenReply::Tokens(tokens) => Ok(tokens),
+                        TokenReply::Refused | TokenReply::Failed => Err(SignInError::Exchange),
+                    }
+                });
             juice.finish_sign_in(seq, result, &client_id, &server.token_endpoint);
         });
         Ok(url)

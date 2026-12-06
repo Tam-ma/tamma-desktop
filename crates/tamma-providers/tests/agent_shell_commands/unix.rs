@@ -32,6 +32,9 @@ pub fn main() {
         local_servers_and_connections(&servers);
         links_follow_the_rules_of_their_target(&servers);
         rev580_a_listener_registered_after_the_turn_started(&servers);
+        rev580r3_a_command_cannot_write_or_replace_the_ports_file(&servers);
+        rev580r3_a_missing_or_malformed_ports_file_refuses_the_command(&servers);
+        rev580r3_a_command_already_running_is_refused_by_a_listener_opened_later(&servers);
         a_background_child_never_holds_up_its_command(&servers);
     }
     review_tamma_own_ports_stay_out_of_reach();
@@ -866,5 +869,221 @@ fn rev580_a_listener_registered_after_the_turn_started(turn: &Turn) {
             "ConnectionRefusedError"
         },
         "a Tamma listener registered after the turn started was reached: code {code} {err}"
+    );
+}
+
+/// What a Tamma listener answers a request without its secret: nothing.
+const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Review of #580 (round 3), as the supervisor ruled: a command already running when Tamma opens
+/// a listener (the screen check's preview server, a sign-in's callback, the LAN gateway on a
+/// changed port) keeps the list of Tamma's ports it read when it started, so on macOS it can
+/// reach the new port. Every Tamma listener answers only requests carrying a secret the sandbox
+/// can't read, so reaching it gains nothing: no data back and nothing done. On Linux the turn's
+/// own network never reaches this computer's loopback at all.
+///
+/// The listener here stands in for Tamma's (each one's own check is tested with it: the preview
+/// token in `visual_verify`, the sign-in state in `juice::oauth`, the ticket in `github_app`):
+/// its secret lives only in this process, and it counts what it would have done.
+fn rev580r3_a_command_already_running_is_refused_by_a_listener_opened_later(turn: &Turn) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    // A free port now; it listens only once the poller below is running.
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let poller = "import socket,sys,time\n\
+        open('r3_ready','w').write('1')\n\
+        end=time.time()+10\n\
+        out=b'never'\n\
+        while time.time()<end:\n\
+        \ttry:\n\
+        \t\ts=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=0.2)\n\
+        \texcept OSError:\n\
+        \t\ttime.sleep(0.05); continue\n\
+        \ts.settimeout(3)\n\
+        \ts.sendall(b'GET /?tamma_preview=guess HTTP/1.1\\r\\nHost: x\\r\\nCookie: tamma_preview=guess\\r\\n\\r\\n')\n\
+        \tout=b''\n\
+        \twhile True:\n\
+        \t\tpart=s.recv(4096)\n\
+        \t\tif not part: break\n\
+        \t\tout+=part\n\
+        \tbreak\n\
+        open('r3_result.next','wb').write(out)\n\
+        import os; os.rename('r3_result.next','r3_result')\n";
+    std::fs::write(turn.run.join("r3_poll.py"), poller).unwrap();
+    let line = format!("python3 r3_poll.py {port}");
+    // macOS: detached, so it outlives the command that started it. Linux: a background command,
+    // since a command's sandbox ends with it.
+    let mut background = None;
+    if cfg!(target_os = "macos") {
+        let cwd_file = turn.launcher.scratch().join("claude-r3-cwd");
+        let detached = format!("nohup {line} > r3.log 2>&1 &");
+        let (code, _, err) =
+            turn.shell(Some("/bin/zsh"), &turn.claude_command(&detached, &cwd_file));
+        assert_eq!(code, 0, "the detached poller did not start: {err}");
+    } else {
+        background = Some(turn.start_background(&line, &turn.outside.join("r3-log")));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let wait_for = |file: &str, what: &str| {
+        while !turn.run.join(file).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the poller never {what}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("r3_ready", "started");
+
+    // Tamma now opens a listener and registers it, exactly as its services do.
+    // A secret no command can read: random, and only in this process's memory.
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let late = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    late.set_nonblocking(true).unwrap();
+    let _registered = tamma_decide::matrix::risky_services::register_tamma_port(port);
+    let refused = Arc::new(AtomicUsize::new(0));
+    let acted = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let (refused, acted, stop) = (refused.clone(), acted.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = late.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if String::from_utf8_lossy(&head).contains(&secret) {
+                    acted.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata");
+                } else {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(REFUSED);
+                }
+            }
+        })
+    };
+    wait_for("r3_result", "finished");
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    if let Some(mut child) = background {
+        let _ = child.wait();
+    }
+    let result = std::fs::read(turn.run.join("r3_result")).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            String::from_utf8_lossy(&result),
+            String::from_utf8_lossy(REFUSED),
+            "a command started before Tamma's listener opened got more than a refusal"
+        );
+        assert_eq!(refused.load(Ordering::SeqCst), 1);
+    } else {
+        assert_eq!(
+            result, b"never",
+            "a command reached this computer's loopback"
+        );
+        assert_eq!(refused.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(
+        acted.load(Ordering::SeqCst),
+        0,
+        "the listener acted on a command's request"
+    );
+}
+
+fn ports_file(turn: &Turn) -> PathBuf {
+    turn.state.join("sandbox").join("tamma-ports.json")
+}
+
+/// Review of #580 (round 3): nothing a command runs can change what the next command reads.
+fn rev580r3_a_command_cannot_write_or_replace_the_ports_file(turn: &Turn) {
+    if turn.launcher.local_servers() != LocalServers::HostLoopback {
+        return;
+    }
+    let file = ports_file(turn);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let dir = file.parent().unwrap().display().to_string();
+    let f = file.display().to_string();
+    for (i, attack) in [
+        format!("echo '[]' > '{f}'"),
+        format!("echo '[]' >> '{f}'"),
+        format!("rm -f '{f}'; echo '[]' > '{f}'"),
+        format!("echo '[]' > '{f}.next'; mv '{f}.next' '{f}'"),
+        format!("echo '[]' > x.json; mv x.json '{f}'"),
+        format!("mv '{dir}' '{dir}.old'; mkdir '{dir}'; echo '[]' > '{f}'"),
+        format!("ln '{f}' hl.json; echo '[]' > hl.json"),
+        format!("ln -sf x.json '{f}'"),
+        format!("ln -s '{f}' sl.json; echo '[]' > sl.json"),
+        format!("cp '{f}' x.json; echo '[]' > x.json; cp x.json '{f}'"),
+        format!("truncate -s 0 '{f}'"),
+        format!("chmod 777 '{f}' '{dir}'; echo '[]' > '{f}'"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = turn.shell(Some("/bin/zsh"), attack);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap_or_default(),
+            before,
+            "attack {i} changed the ports file: {attack}"
+        );
+        assert!(std::fs::metadata(&dir).unwrap().is_dir());
+    }
+    // The same commands do write where they may, so the checks above are not vacuous.
+    let _ = turn.shell(Some("/bin/zsh"), "echo '[]' > r3_control.json");
+    assert_eq!(
+        std::fs::read_to_string(turn.run.join("r3_control.json")).unwrap(),
+        "[]\n"
+    );
+}
+
+/// Review of #580 (round 3): the launcher refuses a command, running nothing, when the file of
+/// Tamma's ports is missing or is not a list of ports.
+fn rev580r3_a_missing_or_malformed_ports_file_refuses_the_command(turn: &Turn) {
+    if turn.launcher.local_servers() != LocalServers::HostLoopback {
+        return;
+    }
+    let file = ports_file(turn);
+    let good = std::fs::read(&file).unwrap();
+    let ran = turn.run.join("r3_ran");
+    for (name, contents) in [
+        ("missing", None),
+        ("empty", Some("")),
+        ("not a list", Some("47321")),
+        ("port 0", Some("[0]")),
+        ("too big", Some("[70000]")),
+        ("words", Some("[a]")),
+        ("trailing", Some("[5,]x")),
+    ] {
+        let _ = std::fs::remove_file(&ran);
+        match contents {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let (code, out, _) = turn.shell(Some("/bin/zsh"), "echo ran > r3_ran; echo ran");
+        assert!(
+            code != 0 && !ran.exists() && !out.contains("ran"),
+            "{name}: the command ran: code {code} {out:?}"
+        );
+    }
+    std::fs::write(&file, &good).unwrap();
+    let (code, out, err) = turn.shell(Some("/bin/zsh"), "echo ran");
+    assert!(
+        code == 0 && out == "ran\n",
+        "restored file: {code} {out:?} {err}"
     );
 }

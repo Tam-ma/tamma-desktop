@@ -2017,10 +2017,13 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
         repo.join("index.html"),
         r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Auto UI</title>
         <style>body{background:#fff;color:#111;font-family:sans-serif;padding:24px}</style></head>
-        <body><h1>Auto Detected UI</h1><p>Clean static page.</p></body></html>"##,
+        <body><h1>Auto Detected UI</h1><p>Clean static page.</p>
+        <script src="/app.js"></script></body></html>"##,
     )
     .unwrap();
-    git(&repo, &["add", "index.html"]);
+    // A rooted asset: the browser reaches it with the preview server's cookie, not the token.
+    std::fs::write(repo.join("app.js"), "document.title = 'Auto UI';\n").unwrap();
+    git(&repo, &["add", "index.html", "app.js"]);
     git(
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "add ui"],

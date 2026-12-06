@@ -370,6 +370,8 @@ jobs:
       # No OS sandbox for agent commands on Windows: the shell suite asserts it (local servers
       # unsupported, no verified turn, no launcher) rather than skipping.
       - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:
     name: Command Sandbox (macOS)

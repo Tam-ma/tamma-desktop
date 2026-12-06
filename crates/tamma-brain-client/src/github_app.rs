@@ -952,6 +952,8 @@ impl GithubApp {
                         return;
                     }
                     let Some(ticket) = ticket else {
+                        // Recorded without the request: it may hold anything.
+                        tracing::warn!("github connect callback refused a request without a ticket");
                         let _ = reply(&mut stream, 404, "Not found", "This page isn't part of Tamma Desktop.").await;
                         continue;
                     };
@@ -966,12 +968,13 @@ impl GithubApp {
                         // A ticket that doesn't belong to this attempt (stale tab, someone
                         // else's link) is refused, and the attempt keeps waiting.
                         Err(message) if code_refused(message) => {
-                            let _ = reply(&mut stream, 200, "Couldn't finish connecting",
+                            tracing::warn!("github connect callback refused a ticket");
+                            let _ = reply(&mut stream, 403, "Couldn't finish connecting",
                                 "Go back to Tamma Desktop to try again.").await;
                             self.note_connect(&connect_id, message);
                         }
                         Err(message) => {
-                            let _ = reply(&mut stream, 200, "Couldn't finish connecting",
+                            let _ = reply(&mut stream, 502, "Couldn't finish connecting",
                                 "Go back to Tamma Desktop to try again.").await;
                             self.update_connect(&connect_id, ConnectStatus::Failed, Some(message));
                             return;
@@ -1715,7 +1718,12 @@ async fn reply(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
          <body style=\"font-family:system-ui,sans-serif;margin:3rem;\"><h1>{title}</h1><p>{text}</p></body></html>"
     );
-    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let reason = match status {
+        200 => "OK",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Bad Gateway",
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: text/html; charset=utf-8\r\n\
          cache-control: no-store\r\nreferrer-policy: no-referrer\r\n\

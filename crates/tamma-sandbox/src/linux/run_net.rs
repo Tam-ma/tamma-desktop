@@ -30,12 +30,16 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tamma_core::process::Cmd;
 
 use crate::backend::Unavailable;
 use crate::probe::{EXIT_EXEC_FAILED, EXIT_USAGE, MARKER, VERSION};
+
+/// How long a new holder has to name itself before the turn goes without its network.
+const HOLDER_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The probe mode a turn's network holder runs in.
 pub const HOLD: &str = "net-hold";
@@ -89,7 +93,7 @@ impl RunNetwork {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut holder = cmd.spawn().map_err(|_| Unavailable::SpawnFailed)?;
-        match Self::identify(&mut holder) {
+        match Self::identify(&mut holder, HOLDER_START_TIMEOUT) {
             Some(id) => Ok(Self { id, holder }),
             None => {
                 let _ = holder.kill();
@@ -99,12 +103,19 @@ impl RunNetwork {
         }
     }
 
-    /// The holder's pid (its first line) and namespaces, checked: its parent is the bwrap just
-    /// started, and its network is not this process's.
-    fn identify(holder: &mut std::process::Child) -> Option<RunNetworkId> {
-        let mut line = String::new();
+    /// The holder's pid (its first line, within `timeout`) and namespaces, checked: its parent
+    /// is the bwrap just started, and its network is not this process's. A holder that stays
+    /// silent is given up on, so a turn never waits on it.
+    fn identify(holder: &mut std::process::Child, timeout: Duration) -> Option<RunNetworkId> {
         let stdout = holder.stdout.take()?;
-        BufReader::new(stdout.take(32)).read_line(&mut line).ok()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // Ends when the line arrives or the holder is stopped (its output then closes).
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout.take(32)).read_line(&mut line);
+            let _ = tx.send(read.map(|_| line));
+        });
+        let line = rx.recv_timeout(timeout).ok()?.ok()?;
         let pid: u32 = line.trim().parse().ok()?;
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let parent = status
@@ -246,13 +257,22 @@ mod tests {
             "echo $$; cat".to_owned(),
             // Its child, but in this process's network.
             "sleep 5 & echo $!; cat".to_owned(),
+            // Silent: never names itself.
+            "cat".to_owned(),
         ] {
             let mut cmd = Cmd::new("/bin/sh");
             cmd.args(["-c", &script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             let mut child = cmd.spawn().unwrap();
-            assert_eq!(RunNetwork::identify(&mut child), None, "{script}");
+            let started = std::time::Instant::now();
+            assert_eq!(
+                RunNetwork::identify(&mut child, Duration::from_millis(500)),
+                None,
+                "{script}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "{script}");
+            let _ = child.kill();
             drop(child.stdin.take());
             child.wait().unwrap();
         }
