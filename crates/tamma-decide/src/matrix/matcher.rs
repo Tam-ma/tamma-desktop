@@ -13210,7 +13210,18 @@ fn classify_bash_segment(
     // Structural rule B3: check value-taking path options and URL schemes on cargo, curl/wget,
     // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl (raise-only >= 85/90/101).
     {
-        let (b3_reads, b3_writes, _b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
+        let (b3_reads, mut b3_writes, _b3_floor_85) =
+            extract_b3_option_paths_and_schemes(cmd0, argv);
+        // `npm_config_prefix=DIR npm …` installs into DIR, as `--prefix DIR` does.
+        if matches!(cmd0, "npm" | "pnpm" | "yarn") {
+            b3_writes.extend(
+                stripped
+                    .env_assignments
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("npm_config_prefix"))
+                    .map(|(_, v)| v.clone()),
+            );
+        }
         for rp in b3_reads {
             let mut rcls = classify_read(matrix, eff_ctx, &rp, resolver);
             // For `xcodebuild` / `xcrun simctl` paths (`-project`, `-workspace`, `-xcconfig`,
@@ -14241,10 +14252,11 @@ fn classify_bash_segment(
         }
     }
 
-    // - An npm install for the whole computer however it is spelled (`-g` anywhere, `--global`,
-    //   `--location=global`, `npm -g install`, `npm add -g`, `npm_config_global=true npm i`)
+    // - A JavaScript package installed for the whole computer however it is spelled (`-g`
+    //   anywhere or in a cluster, `--global`, `--location=global`, `npm -g install`,
+    //   `npm_config_global=true npm i`, `pnpm add -g`, `bun add -g`, `yarn global add`)
     //   -> `system.package.install` (90), never the run folder's `deps.add`.
-    if cmd0 == "npm" && npm_installs_globally(argv, &stripped.env_assignments) {
+    if installs_globally(cmd0, argv, &stripped.env_assignments) {
         if let Some(act) = matrix.action_by_id("system.package.install") {
             let level = matrix
                 .effective_level_with(&act.id, resolver)
@@ -14560,35 +14572,49 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
     }
 }
 
-/// Checks whether a git commit invocation passes `-n` / `--no-verify` (including combined short
-/// flag clusters like `-nm`, `-an`, `-anm` before `--`).
-/// Whether an `npm` command installs packages for the whole computer: an install subcommand
-/// (or one of npm's spellings of it) with `-g`, `--global`, `--location=global` anywhere, or
-/// with `npm_config_global` / `npm_config_location=global` set in its environment.
-fn npm_installs_globally(argv: &[String], env: &[(String, String)]) -> bool {
-    const INSTALL: &[&str] = &[
+/// Whether a JavaScript package manager installs packages for the whole computer:
+/// - `npm` with an install subcommand (or one of npm's spellings of it) and `-g` (alone or in a
+///   short-flag cluster such as `-gD`), `--global`, `--location=global` anywhere, or with
+///   `npm_config_global` / `npm_config_location=global` set in its environment;
+/// - `pnpm` / `bun` `add`, `install` or `i` with `-g` (or a cluster with it) or `--global`;
+/// - `yarn global add`.
+fn installs_globally(cmd0: &str, argv: &[String], env: &[(String, String)]) -> bool {
+    const NPM_INSTALL: &[&str] = &[
         "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal",
         "isntall", "add",
     ];
     let args = argv.get(1..).unwrap_or_default();
-    if !args.iter().any(|a| INSTALL.contains(&a.as_str())) {
-        return false;
-    }
+    let has = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
     let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "0");
     let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
-        "-g" | "--global" | "--location=global" => true,
+        "--global" | "--location=global" => true,
         "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
-        a => a.strip_prefix("--global=").is_some_and(|v| !off(v)),
+        a => match a.strip_prefix("--global=") {
+            Some(v) => !off(v),
+            // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
+            None => a.strip_prefix('-').is_some_and(|c| {
+                !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
+            }),
+        },
     });
-    flag || env
-        .iter()
-        .any(|(k, v)| match k.to_ascii_lowercase().as_str() {
-            "npm_config_global" => !off(v),
-            "npm_config_location" => v.eq_ignore_ascii_case("global"),
-            _ => false,
-        })
+    let env_global = || {
+        env.iter()
+            .any(|(k, v)| match k.to_ascii_lowercase().as_str() {
+                "npm_config_global" => !off(v),
+                "npm_config_location" => v.eq_ignore_ascii_case("global"),
+                _ => false,
+            })
+    };
+    match cmd0 {
+        "npm" => has(NPM_INSTALL) && (flag || env_global()),
+        "pnpm" | "bun" => has(&["add", "install", "i"]) && flag,
+        "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
+        _ => false,
+    }
 }
 
+/// Checks whether a git commit invocation passes `-n` / `--no-verify` (including combined short
+/// flag clusters like `-nm`, `-an`, `-anm` before `--`).
 fn git_commit_has_no_verify(argv: &[String]) -> bool {
     let mut i = 2usize;
     while i < argv.len() {

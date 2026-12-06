@@ -323,6 +323,13 @@ fn detects_every_supported_ecosystem_and_breaks_ties_with_package_manager() {
     let record = tamma_git::DepsRecord::lockless(&no_lock, Ecosystem::Npm);
     assert_eq!(record.outcome, tamma_git::DepsOutcome::NoLockfile);
     assert!(record.inputs_sha256.is_some());
+    // A package.json that cannot be read as JSON may declare anything: it is never "nothing
+    // to install".
+    std::fs::write(no_lock.join("package.json"), "{ not json").unwrap();
+    assert_eq!(
+        tamma_git::DepsRecord::lockless(&no_lock, Ecosystem::Npm).outcome,
+        tamma_git::DepsOutcome::NoLockfile
+    );
     for (pm, eco) in [
         ("pnpm@9.1.0", Ecosystem::Pnpm),
         ("yarn@4.1.0", Ecosystem::YarnBerry),

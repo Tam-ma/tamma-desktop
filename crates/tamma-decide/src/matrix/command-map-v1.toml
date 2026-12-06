@@ -1739,7 +1739,7 @@ examples = { match = ["npm install --no-audit"], not_match = ["npm install left-
 # A package or CLI the run needs, from the registry, installed into the run folder's own
 # node_modules. Never globally: every spelling of a global install (`-g` anywhere, `--global`,
 # `--location=global`, `npm_config_global=…`) is `system.package.install` (90, see the matcher's
-# `npm_installs_globally`). A URL, git, file or folder spec is not a plain add: it falls back to
+# `installs_globally`). A URL, git, file or folder spec is not a plain add: it falls back to
 # `shell.run` and asks. `--no-save` keeps package.json and the lockfile unchanged. It reaches the
 # network, so it is raised to 85 and asks the person, like every other add.
 [[form]]

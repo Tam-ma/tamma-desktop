@@ -533,6 +533,8 @@ fn build_test_and_install_tools_map_to_named_actions() {
             "system.package.install",
             90,
         ),
+        ("npm i -gD wrangler", "system.package.install", 90),
+        ("npm i -Dg wrangler", "system.package.install", 90),
         ("bun install", "deps.install", 85),
     ];
     let mut wrong = Vec::new();
@@ -634,6 +636,14 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm_config_global=true npm install wrangler",
         "NPM_CONFIG_GLOBAL=1 npm i wrangler",
         "npm_config_location=global npm install wrangler",
+        "npm i -gD wrangler",
+        "npm i -Dg wrangler",
+        "npm i -gE wrangler",
+        "pnpm add -g wrangler",
+        "pnpm add --global wrangler",
+        "bun add -g wrangler",
+        "bun install --global wrangler",
+        "yarn global add wrangler",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
@@ -650,6 +660,13 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm_config_location=project npm install wrangler",
         "FORCE_COLOR=0 npm install wrangler",
         "npm -g ls",
+        "npm i -D wrangler",
+        "npm i --no-save -E wrangler",
+        "pnpm add wrangler",
+        "pnpm -g ls",
+        "bun add wrangler",
+        "yarn add wrangler",
+        "yarn global list",
     ] {
         let cls = bash(&run, &ctx, not_global);
         assert_ne!(cls.action_id, "system.package.install", "{not_global}");
@@ -674,6 +691,21 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         let cls = bash(&run, &ctx, spec);
         assert_ne!(cls.action_id, "deps.add", "{spec}");
         assert!(cls.level >= 85, "{spec}: {} {}", cls.action_id, cls.level);
+    }
+    // `npm_config_prefix=DIR` installs into DIR, exactly as `--prefix DIR` does.
+    for dir in ["/usr/local", "~/.npm-global"] {
+        let flag = bash(&run, &ctx, &format!("npm install --prefix {dir} wrangler"));
+        let env = bash(
+            &run,
+            &ctx,
+            &format!("npm_config_prefix={dir} npm install wrangler"),
+        );
+        assert_eq!(
+            env.level, flag.level,
+            "{dir}: {} vs {}",
+            env.action_id, flag.action_id
+        );
+        assert!(env.level > 90, "{dir}: {} {}", env.action_id, env.level);
     }
     let scoped = bash(
         &run,

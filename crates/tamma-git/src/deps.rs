@@ -368,14 +368,15 @@ impl DepsRecord {
         }
     }
 
-    /// The record of a project whose manifest has no lockfile next to it: nothing to install when
-    /// the manifest declares no dependencies, [`DepsOutcome::NoLockfile`] when it does. It keeps
-    /// the inputs digest so a later re-check sees the same inputs as unchanged.
+    /// The record of a project whose `package.json` has no lockfile next to it (the only
+    /// manifest [`detect_ecosystem`] accepts without one): nothing to install when it declares
+    /// no dependencies, [`DepsOutcome::NoLockfile`] when it does. It keeps the inputs digest so
+    /// a later re-check sees the same inputs as unchanged.
     pub fn lockless(worktree_path: &Path, ecosystem: Ecosystem) -> Self {
         if !ecosystem.needs_worktree_deps() {
             return Self::not_needed(ecosystem);
         }
-        let outcome = if manifest_declares_dependencies(worktree_path, ecosystem) {
+        let outcome = if manifest_declares_dependencies(worktree_path) {
             DepsOutcome::NoLockfile
         } else {
             DepsOutcome::NotNeeded
@@ -624,13 +625,10 @@ fn read_package_json(root: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Whether the project's manifest declares any dependency to install. Only `package.json` is
-/// read (`dependencies`, `devDependencies`, `optionalDependencies`); an unreadable manifest
-/// counts as declaring some, so the record never claims there is nothing to install.
-fn manifest_declares_dependencies(root: &Path, ecosystem: Ecosystem) -> bool {
-    if ecosystem.manifest_file() != Some("package.json") {
-        return true;
-    }
+/// Whether the project's `package.json` declares any dependency to install (`dependencies`,
+/// `devDependencies`, `optionalDependencies`); an unreadable or invalid one counts as declaring
+/// some, so the record never claims there is nothing to install.
+fn manifest_declares_dependencies(root: &Path) -> bool {
     let Some(pkg) = read_package_json(root) else {
         return true;
     };
