@@ -149,7 +149,7 @@ A transport without a quiet endpoint (Codex `exec`, missing app-server methods) 
 * **Events.** Every driver event is buffered with a sequence number. The starting connection also receives `provider.turn.event` notifications on a best-effort basis (dropped when the connection is slow). Any client can page through events with `provider.turn.events` (`after_seq`, `limit`, optional `wait_ms` long-poll), which also returns pending approvals and the final result.
 * **Steering and cancellation.** `provider.turn.steer` queues steering text and `provider.turn.cancel` cancels the turn.
 * **Approvals.** `provider.turn.approval.respond` answers `allow_once`, `allow_session` or `deny`. An approval is answerable as soon as it is announced. It fails closed: when its bound passes (default 5 min), when the turn is cancelled or ends, or when the channel closes.
-* **Persistence.** Lifecycle events are recorded as the non-projected `PROVIDER_RUN.TURN.STREAMED` type. Tool inputs and outputs are stored as byte counts only, and text deltas stay ephemeral.
+* **Persistence.** Lifecycle events are recorded as the non-projected `PROVIDER_RUN.TURN.STREAMED` type. Chunks that another event already records are buffered live but not stored (`LIVE_ONLY` in `turns.rs`): text and thinking deltas, `session_started` (`ACT.SESSION.STARTED`), `tool_call_started` and `tool_call_completed` (`ACT.TOOL.STARTED` and `ACT.TOOL.COMPLETED`), `usage_updated` (`COST.TURN.RECORDED`) and `rate_limit_observed` (the account's quota). Older threads that stored those chunks still read the same.
 * **Compatibility.** `provider.turn.run` is unchanged.
 
 ### CLI and Desktop
