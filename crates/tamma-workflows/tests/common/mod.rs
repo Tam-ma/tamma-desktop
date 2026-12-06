@@ -397,3 +397,60 @@ pub fn new_project_design_brief() -> Value {
         json!("Colours and spacing are consistent across the settings screen.");
     brief
 }
+
+/// A provider hub on one scripted account (`a`, model `m`) ranked for the planner and
+/// implementer routing roles, and the provider events it records.
+pub fn scripted_hub(
+    dir: &Path,
+) -> (
+    Arc<tamma_providers::ProviderHub>,
+    Arc<Mutex<Vec<tamma_providers::ProviderEvent>>>,
+) {
+    let events: Arc<Mutex<Vec<tamma_providers::ProviderEvent>>> = Arc::default();
+    let sink = events.clone();
+    let mut config = tamma_providers::HubConfig::new(dir.join("providers"));
+    config.factory = tamma_providers::drivers::ScriptedFactory::new();
+    config.clock = Arc::new(tamma_providers::clock::SystemClock);
+    config.ambient =
+        tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            Arc::new(move |e| sink.lock().unwrap().push(e)),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    for role in ["planner", "implementer"] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": role, "scope": {"role": role},
+            "entries": [{"instance_id": "a", "model": "m"}],
+        }})))
+        .unwrap();
+    }
+    (hub, events)
+}
+
+/// The roles and steps the hub recorded turns for, in order.
+pub fn recorded_roles(
+    events: &Mutex<Vec<tamma_providers::ProviderEvent>>,
+) -> Vec<(String, String)> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == tamma_providers::events::TURN_USAGE_RECORDED)
+        .map(|e| {
+            let s = |k: &str| e.payload[k].as_str().unwrap_or_default().to_owned();
+            (s("role"), s("step_id"))
+        })
+        .collect()
+}

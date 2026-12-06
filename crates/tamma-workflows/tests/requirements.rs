@@ -2830,3 +2830,51 @@ fn requirements_respond_replay_preserves_status_phase_and_sets_replayed() {
         .requirements_respond(conflicting, "local:test")
         .is_err());
 }
+
+/// Each requirements turn also runs through the real provider port and hub; the scripted
+/// reply drives the run.
+#[derive(Debug)]
+struct ThroughHub {
+    scripted: Arc<Model>,
+    hub: tamma_workflows::ports::HubRequirements,
+}
+
+impl RequirementsModel for ThroughHub {
+    fn turn(&self, turn: &RequirementsTurn) -> std::result::Result<String, PortError> {
+        self.hub.turn(turn)?;
+        self.scripted.turn(turn)
+    }
+}
+
+#[test]
+fn requirements_turns_record_the_product_owner_who_does_them() {
+    let h = Harness::new();
+    let model = Model::new();
+    let (hub, provider_events) = scripted_hub(&h.base);
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = h.config();
+    cfg.ports.requirements = Arc::new(ThroughHub {
+        scripted: model.clone(),
+        hub: tamma_workflows::ports::HubRequirements::new(hub, turns),
+    });
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+    h.seed_finished_tutorial();
+    set_dial(&wf, 100);
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    assert_eq!(model.stages(), ["assess", "write"]);
+    let recorded = recorded_roles(&provider_events);
+    let steps: Vec<&str> = recorded.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(steps, ["assess-1", "write-2"], "{recorded:?}");
+    assert!(
+        recorded.iter().all(|(r, _)| r == "product_owner"),
+        "not the planner routing role: {recorded:?}"
+    );
+}

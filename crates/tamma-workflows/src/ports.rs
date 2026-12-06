@@ -530,6 +530,7 @@ impl Agent for HubAgent {
                 .strip_prefix(&format!("{}:", req.workflow_id))
                 .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
         });
+        spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
@@ -556,6 +557,25 @@ impl Agent for HubAgent {
             reviewer_model_listed: v["reviewer_model_listed"].as_bool(),
         })
     }
+}
+
+/// A requirements or coding step's id inside its run, from its op id
+/// (`{run_id}-{stage}-{step_seq}` becomes `{stage}-{step_seq}`), for the turn's usage record.
+fn step_of(op_id: &str, stage: &str) -> Option<String> {
+    let marker = format!("-{stage}-");
+    let at = op_id.rfind(&marker)?;
+    Some(op_id[at + 1..].to_owned())
+}
+
+/// A lifecycle turn's step, from its op id: the id less its `{workflow}:` prefix
+/// (`{workflow}:research:g1:produce:r0:a1` becomes `research:g1:produce:r0:a1`). The lifecycle's
+/// repair events name the same step.
+pub(crate) fn lifecycle_step(op_id: &str, workflow_id: &str) -> Option<String> {
+    op_id
+        .strip_prefix(workflow_id)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_owned)
 }
 
 /// Provider-backed requirements turns: one `tamma-providers` turn per stage, routed as the
@@ -590,6 +610,8 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "task": format!("requirements: {}", turn.action),
             "max_output_tokens": 4096,
         }));
+        spec.place.step_id = step_of(&turn.op_id, &turn.stage);
+        spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
         spec.cwd = turn.cwd.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
@@ -639,6 +661,8 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "long_task": true,
         }));
         spec.stage_id.clone_from(&turn.work_stage);
+        spec.place.step_id = step_of(&turn.op_id, &turn.stage);
+        spec.place.step_role = Some(turn.role.clone()).filter(|r| !r.is_empty());
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -2141,6 +2165,26 @@ mod tests {
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));
         assert_eq!(reply.models.reported, None);
         assert_eq!(reply.provider_instance_id.as_deref(), Some("acct"));
+    }
+
+    #[test]
+    fn step_ids_come_from_op_ids() {
+        assert_eq!(
+            step_of("req-1-a-assess-1", "assess").as_deref(),
+            Some("assess-1")
+        );
+        // A run id that holds the stage's name is not mistaken for the step.
+        assert_eq!(
+            step_of("cod-design-7-red_review-4", "red_review").as_deref(),
+            Some("red_review-4")
+        );
+        assert_eq!(step_of("cod-7-red-2", "design"), None);
+        assert_eq!(
+            lifecycle_step("wf-1:research:g1:produce:r0:a1", "wf-1").as_deref(),
+            Some("research:g1:produce:r0:a1")
+        );
+        assert_eq!(lifecycle_step("wf-1", "wf-1"), None);
+        assert_eq!(lifecycle_step("wf-2:research", "wf-1"), None);
     }
 
     #[test]

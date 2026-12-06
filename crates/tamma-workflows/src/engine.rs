@@ -1668,6 +1668,69 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
     }
 }
 
+/// Who does a stage's work: `agent` (a model, as `role`), `cloud` (Tamma AI) or `tamma`
+/// (Tamma itself, with no model: effects such as push, PR and merge, local steps such as the
+/// repository check, and the headless visual check).
+fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
+    match stage {
+        StageDef::Lifecycle { spec, .. } => ("agent", Some(spec.role.as_str())),
+        // A coding run: its steps are done by several roles (developer, tester, senior
+        // developer), each named on its own turns, so the stage names none.
+        StageDef::Implement { .. } => ("agent", None),
+        StageDef::Cloud { .. } => ("cloud", None),
+        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
+            ("tamma", None)
+        }
+    }
+}
+
+/// Records `WORKFLOW.STAGE.STARTED` the first time a stage of this generation is driven past
+/// its holds (the tutorial, open points and action gates, which are waits of their own), so
+/// the time between stages is measured rather than guessed. A stage is driven again after
+/// every wait; the `receipts` row (one per stage attempt, never removed) keeps it to one event
+/// per attempt. A failed stage the person resumes starts again: a new attempt, with its
+/// number and `reason: resumed_after_failure`, so the failure and the wait before the resume
+/// are not counted in the stage's span.
+fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Result<()> {
+    let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+    let attempt = 1 + stage_resumes(conn, &stage_key)?;
+    let key = match attempt {
+        1 => stage_key,
+        n => format!("{stage_key}:a{n}"),
+    };
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('workflow.stage_started', ?1, '', '{}', ?2)",
+        params![key, tamma_core::now_rfc3339()],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    let (actor, role) = stage_actor(stage);
+    let mut payload =
+        json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor});
+    if let Some(role) = role {
+        payload["role"] = json!(role);
+    }
+    if attempt > 1 {
+        payload["attempt"] = json!(attempt);
+        payload["reason"] = json!("resumed_after_failure");
+    }
+    wf_event(conn, "WORKFLOW.STAGE.STARTED", wf, "running", payload)
+}
+
+/// How many times the person resumed this stage (`{workflow}:g{generation}:{index}`) after it
+/// failed.
+fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
+    let prefix = format!("{stage_key}:");
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM receipts WHERE scope = 'workflow.stage_resumed'
+         AND substr(command_id, 1, length(?1)) = ?1",
+        [&prefix],
+        |r| r.get(0),
+    )?)
+}
+
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -2561,6 +2624,15 @@ impl Workflows {
         tx.execute(
             "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
             params![wf.workflow_id, now],
+        )?;
+        // A resume of the failed stage: its next drive records a new start (the event below
+        // says the run resumed).
+        let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+        let resume = stage_resumes(tx, &stage_key)? + 1;
+        tx.execute(
+            "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+             VALUES ('workflow.stage_resumed', ?1, '', '{}', ?2)",
+            params![format!("{stage_key}:{resume}"), now],
         )?;
         crate::intake::follow_resumed_run(tx, &wf.workflow_id, now)?;
         wf_event(
@@ -4258,6 +4330,7 @@ impl Workflows {
         let step = if let Some(step) = gated {
             step
         } else {
+            self.tx(|tx| stage_started(tx, wf, &stage))?;
             match &stage {
                 StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
                 StageDef::Lifecycle { spec, review_of } => {
@@ -8563,6 +8636,38 @@ mod settle_declarations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_actor_says_who_does_the_work() {
+        let effect = StageDef::Effect {
+            stage_id: "push".into(),
+            action_key: "effect:git.push".into(),
+        };
+        assert_eq!(stage_actor(&effect), ("tamma", None));
+        let local = StageDef::Local {
+            stage_id: "hygiene-check".into(),
+            op: crate::repo_hygiene::LocalOp::HygieneCheck,
+        };
+        assert_eq!(stage_actor(&local), ("tamma", None));
+        let visual = StageDef::VisualVerify {
+            stage_id: "visual".into(),
+            role: "tester".into(),
+            implement_stage: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&visual), ("tamma", None));
+        let implement = StageDef::Implement {
+            stage_id: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&implement), ("agent", None));
+        let cloud = StageDef::Cloud {
+            playbook: "p".into(),
+        };
+        assert_eq!(stage_actor(&cloud), ("cloud", None));
+    }
 
     #[test]
     fn run_origin_names_what_started_the_run() {

@@ -204,6 +204,58 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
     out
 }
 
+/// Whether `input` holds a well-known credential shape anywhere, including after a `_` or `-`
+/// (`thr-<token>`, `thr_sk_live_…`) or a percent-encoded separator (`a%2F<token>`), which
+/// [`redact_known_tokens`] leaves alone because a credential there does not start a word. A
+/// shape that needs a word start still needs one not glued to a letter or digit, so
+/// `network_test_…` is never read as a key. For names, not prose. One pass of a regex set
+/// (linear time) over the name and its percent-decoding, plus the `sk-` scan.
+///
+/// Known gap: a token glued to a letter or digit (`x<AKIA…>`, `v1<JWT>`, `ab<sk_live_…>`,
+/// `ab<sk-…>`) is not seen, the price of never reading an ordinary word as a key.
+pub fn contains_known_token(input: &str) -> bool {
+    static SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let after_separator: Vec<String> = token_patterns()
+            .iter()
+            .map(|re| {
+                let p = re.as_str();
+                let p = p
+                    .strip_prefix(r"\b")
+                    .map_or_else(|| p.to_owned(), |rest| format!("(?:^|[^A-Za-z0-9]){rest}"));
+                p.replace(r"\b", "")
+            })
+            .collect();
+        regex::RegexSet::new(after_separator).expect("redaction patterns are valid literals")
+    });
+    let found = |text: &str| set.is_match(text) || redact_sk_keys(text, false) != text;
+    found(input) || (input.contains('%') && found(&percent_decoded(input)))
+}
+
+/// `input` with each `%XX` escape read as its byte (lossy UTF-8); other text as it is.
+fn percent_decoded(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
 /// keys). Unlike [`redact`] it leaves `token ...` / `password: ...` wording alone, so it is safe for
 /// prose a person wrote, where those words are ordinary English.
