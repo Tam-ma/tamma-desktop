@@ -3477,6 +3477,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "unicode-normalization",
+ "url",
  "uuid",
  "windows-permissions",
  "winreg 0.56.0",
@@ -3707,6 +3708,7 @@ name = "tamma-store"
 version = "0.1.47"
 dependencies = [
  "hex",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

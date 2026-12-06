@@ -585,6 +585,7 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
             call_id: "tool-1".into(),
             name: "bash".into(),
             input: json!({"cmd": "echo hi"}),
+            tool_set: None,
         });
     });
     // An error after tools ran that says nothing about how far the turn got (not a used-up
