@@ -701,7 +701,7 @@ fn project_model_catalogs_refresh_on_demand_with_redacted_per_account_fallbacks(
     assert_eq!(accounts[0]["customModels"], json!(["m"]));
     assert!(accounts[0]["discoveredAt"].is_string());
     assert_eq!(accounts[1]["accountId"], "fallback");
-    assert_eq!(accounts[1]["discoveryError"], "the provider is unavailable");
+    assert_eq!(accounts[1]["discoveryError"], "the list call failed");
     assert_eq!(accounts[1]["catalogBuiltin"], true);
     assert!(accounts[1]["models"]
         .as_array()

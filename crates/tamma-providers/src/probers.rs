@@ -437,6 +437,43 @@ pub fn acp_advertised_models(initialize: &Value) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+/// The models an ACP session advertises (a `session/new` answer, or the options of a
+/// `config_option_update`): the `model` config select, its grouped options flattened, or on
+/// agents that use the older session API, `models.availableModels`.
+pub fn acp_session_models(session: &Value) -> Vec<String> {
+    let select = session
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|option| {
+            option["category"] == "model"
+                && option["type"] == "select"
+                && option["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+        });
+    let Some(select) = select else {
+        return session
+            .pointer("/models/availableModels")
+            .map(|models| model_ids(&json!({ "data": models })))
+            .unwrap_or_default();
+    };
+    let mut ids = Vec::new();
+    for option in select["options"].as_array().into_iter().flatten() {
+        // A group (`{group, name, options}`) holds the choices themselves.
+        let choices = option["options"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(option), Vec::as_slice);
+        for id in choices.iter().filter_map(|choice| choice["value"].as_str()) {
+            if valid_model_id(id) && !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
 /// An ACP quota answer (`{windows: [{id, kind?, label?, usedPercent | remainingFraction,
 /// resetsAt?, windowDurationMins?, model?}]}`) → windows.
 pub fn acp_quota_snapshot(result: &Value, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {

@@ -1585,7 +1585,11 @@ impl ProviderDriver for ExtraHarnessDriver {
                     "no models configured",
                 )),
                 Some(ids) => Ok(ids),
-                None => Err(ProviderError::unsupported("unrecognized Pi model list")),
+                // Pi has a list; this answer is not one Tamma can read.
+                None => Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    "Pi answered with a model list Tamma can't read",
+                )),
             };
         }
         Ok(result

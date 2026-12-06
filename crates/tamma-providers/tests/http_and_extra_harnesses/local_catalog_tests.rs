@@ -25,6 +25,14 @@ fn account_models_are_read_from_the_configured_peer() {
             );
         } else {
             assert_eq!(driver.discover_models(&ctx).unwrap(), ["fixture/m"]);
+            if wire == "pi" {
+                // Pi has a list: an answer Tamma can't read is a failed call, not "no list".
+                script("#!/bin/sh\necho 'something else'\n");
+                assert_eq!(
+                    driver.discover_models(&ctx).unwrap_err().kind,
+                    ErrorKind::Unknown
+                );
+            }
             script("#!/bin/sh\nexit 3\n");
             assert_eq!(
                 driver.discover_models(&ctx).unwrap_err().kind,

@@ -8351,8 +8351,10 @@ impl ProviderHub {
         let driver = self.factory.driver(&inst);
         let result = self
             .quiet_context(&inst)
-            .map_err(|_| ErrorKind::Unavailable)
-            .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
+            .map_err(|_| {
+                ProviderError::new(ErrorKind::Unavailable, "the account could not be prepared")
+            })
+            .and_then(|ctx| driver.discover_models(&ctx));
         let result = result.map(|models| {
             let mut models = sanitize_catalog(&models);
             if scope.is_some() {
@@ -8363,23 +8365,14 @@ impl ProviderHub {
         let (mut models, error) = match result {
             Ok(models) if !models.is_empty() => (models, None),
             result => {
-                let reason = match result {
-                    Ok(_) => "the provider returned no models",
-                    Err(ErrorKind::AuthExpired) => "not signed in",
-                    Err(ErrorKind::CannotRun) => {
-                        "this account can't run with the installed version"
-                    }
-                    Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
-                    Err(ErrorKind::RateLimited) => "too many requests",
-                    Err(_) => "the provider is unavailable",
-                };
+                let reason = discovery_failure(result.err());
                 tracing::warn!(reason, "model discovery failed");
                 (
                     known_models(&inst.driver)
                         .iter()
                         .map(|m| (*m).to_owned())
                         .collect(),
-                    Some(reason.to_owned()),
+                    Some(reason),
                 )
             }
         };
@@ -9011,6 +9004,32 @@ fn account_label(inst: &ProviderInstance) -> String {
     tamma_core::redact::redact(label)
 }
 
+/// Why a model list is missing, as the account shows it: no list from the tool
+/// (`Unsupported`, only when the tool really has none), not signed in, or the list call's own
+/// failure with its (redacted) reason.
+fn discovery_failure(error: Option<ProviderError>) -> String {
+    let Some(error) = error else {
+        return "the provider returned no models".into();
+    };
+    match error.kind {
+        ErrorKind::AuthExpired => "not signed in".into(),
+        ErrorKind::CannotRun => "this account can't run with the installed version".into(),
+        ErrorKind::Unsupported => "the tool does not provide a model list".into(),
+        ErrorKind::RateLimited => "too many requests".into(),
+        _ => {
+            let detail = error.message.trim().trim_end_matches('.');
+            if detail.is_empty() || contains_location(detail) {
+                "the list call failed".into()
+            } else {
+                format!(
+                    "the list call failed ({})",
+                    tamma_core::redact::sanitize(detail, 160)
+                )
+            }
+        }
+    }
+}
+
 fn contains_location(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || "=()[]{}\"',;".contains(c))
         .any(|part| {
@@ -9029,7 +9048,7 @@ fn safe_model_metadata(model: &str) -> bool {
 
 #[cfg(test)]
 mod model_metadata_tests {
-    use super::{contains_location, safe_model_metadata};
+    use super::{contains_location, discovery_failure, safe_model_metadata};
 
     #[test]
     fn wrapped_or_prefixed_paths_are_filtered_from_account_metadata() {
@@ -9052,6 +9071,49 @@ mod model_metadata_tests {
         assert!(!contains_location("Work / Personal"));
         for model in ["vendor/model", "vendor/model:tag", "vendor/model:v1.2"] {
             assert!(safe_model_metadata(model), "{model}");
+        }
+    }
+
+    /// "No model list" only for a tool that has none; a failed call says why, signed out says so.
+    #[test]
+    fn a_missing_model_list_says_why() {
+        use crate::driver::{ErrorKind, ProviderError};
+        let failure =
+            |kind, message: &str| discovery_failure(Some(ProviderError::new(kind, message)));
+        assert_eq!(discovery_failure(None), "the provider returned no models");
+        assert_eq!(
+            failure(
+                ErrorKind::Unsupported,
+                "the agent opened a session and listed no models"
+            ),
+            "the tool does not provide a model list"
+        );
+        assert_eq!(
+            failure(ErrorKind::AuthExpired, "Authentication required"),
+            "not signed in"
+        );
+        assert_eq!(
+            failure(ErrorKind::CannotRun, "old"),
+            "this account can't run with the installed version"
+        );
+        assert_eq!(
+            failure(ErrorKind::RateLimited, "slow down"),
+            "too many requests"
+        );
+        assert_eq!(
+            failure(ErrorKind::Unavailable, "session/new timed out."),
+            "the list call failed (session/new timed out)"
+        );
+        assert_eq!(
+            failure(ErrorKind::Unknown, "token=test-canary rejected"),
+            format!(
+                "the list call failed ({})",
+                tamma_core::redact::sanitize("token=test-canary rejected", 160)
+            )
+        );
+        assert!(!failure(ErrorKind::Unknown, "token=test-canary rejected").contains("test-canary"));
+        for hidden in ["", "  ", "could not read /private/account/stderr"] {
+            assert_eq!(failure(ErrorKind::Unknown, hidden), "the list call failed");
         }
     }
 }

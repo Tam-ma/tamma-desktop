@@ -720,6 +720,9 @@ pub struct RpcLimits {
     pub exit_grace: Duration,
     /// How long an idle persistent process is kept for reuse.
     pub idle_ttl: Duration,
+    /// How long a model-list check waits for an ACP agent that settles its catalog after
+    /// `session/new` (a `config_option_update`).
+    pub catalog_grace: Duration,
 }
 
 impl Default for RpcLimits {
@@ -730,6 +733,7 @@ impl Default for RpcLimits {
             request_timeout: Duration::from_secs(30),
             exit_grace: Duration::from_secs(5),
             idle_ttl: Duration::from_secs(10 * 60),
+            catalog_grace: Duration::from_secs(5),
         }
     }
 }
