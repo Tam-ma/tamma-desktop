@@ -17,6 +17,8 @@ use serde_json::{json, Map, Value};
 const MAX_ID: usize = 128;
 const MAX_PATH: usize = 4096;
 const MAX_BODY: usize = 16_000;
+/// Matches `tamma_providers::turns::DENY_REASON_MAX_BYTES`, what the agent receives in full.
+const MAX_DENY_REASON: usize = 2_000;
 const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
@@ -2750,7 +2752,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 "reason",
                 reason
                     .as_deref()
-                    .map(|r| text("reason", r, 2_000))
+                    .map(|r| text("reason", r, MAX_DENY_REASON))
                     .transpose()?,
             );
             "provider.turn.approval.respond"
@@ -5124,6 +5126,17 @@ mod tests {
         );
         let respond = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": "no"})).unwrap();
         assert_eq!(plan(&respond).unwrap().1["decision"], "deny");
+        assert_eq!(
+            MAX_DENY_REASON,
+            tamma_providers::turns::DENY_REASON_MAX_BYTES
+        );
+        let arabic = "ل".repeat(MAX_DENY_REASON / 2);
+        let deny_with = |reason: &str| {
+            let o = op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "deny", "reason": reason})).unwrap();
+            plan(&o).map(|(_, params)| params)
+        };
+        assert_eq!(deny_with(&arabic).unwrap()["reason"], arabic);
+        assert!(deny_with(&format!("{arabic}x")).is_err());
         let events =
             op(json!({"op": "provider_turn_events", "turn_id": "t", "limit": 5000})).unwrap();
         let (_, params) = plan(&events).unwrap();
