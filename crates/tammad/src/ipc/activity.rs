@@ -1078,6 +1078,17 @@ fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// What a tool call is remembered by: its turn and its call id (a harness's call ids are unique
+/// only within its session), or the call id alone for an event without a turn. `None` when
+/// either isn't a safe id.
+fn call_key(p: &Map<String, Value>, call: &str) -> Option<String> {
+    let key = match string(p, &["turnId"]) {
+        Some(turn) => format!("{turn}/{call}"),
+        None => call.to_owned(),
+    };
+    activity_id(&key).map(str::to_owned)
+}
+
 /// The row for a finished call of a tool that changes files or runs commands.
 fn tool_row(
     event: &StoredEvent,
@@ -1540,16 +1551,16 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
         // A tool call's row. Turns record `ACT.TOOL.*`; threads from before them have only the
         // STREAMED `tool_call_*` chunks below, and threads in between have both, ACT first.
         "ACT.TOOL.STARTED" => {
-            let call = string(p, &["toolCallId"]).and_then(activity_id)?;
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
             let name = string(p, &["toolName"])?;
             tool_kind(name)?;
-            context.tool_names.insert(call, name);
+            context.tool_names.insert(&call, name);
             return None;
         }
         "ACT.TOOL.COMPLETED" => {
-            let call = string(p, &["toolCallId"]).and_then(activity_id)?;
-            let name = context.tool_names.get(call)?.to_owned();
-            context.tool_names.insert(call, TOOL_ROW_MADE);
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
+            let name = context.tool_names.get(&call)?.to_owned();
+            context.tool_names.insert(&call, TOOL_ROW_MADE);
             let failed = match string(p, &["status"])? {
                 "ok" => false,
                 "error" | "denied" => true,
@@ -1562,15 +1573,15 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             let nested = p.get("event")?.as_object()?;
             match nested.get("type").and_then(Value::as_str)? {
                 "tool_call_started" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
                     let name = string(nested, &["name"])?;
                     tool_kind(name)?;
-                    context.tool_names.insert(call, name);
+                    context.tool_names.insert(&call, name);
                     return None;
                 }
                 "tool_call_completed" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
-                    let name = context.tool_names.get(call)?.to_owned();
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
+                    let name = context.tool_names.get(&call)?.to_owned();
                     let failed = nested.get("is_error").and_then(Value::as_bool) == Some(true);
                     tool_row(event, project, run, payload_agent, &name, failed)?
                 }
@@ -3218,16 +3229,16 @@ mod tests {
         out
     }
 
-    /// The same call as threads from before `ACT.TOOL.*` recorded it.
+    /// The same call as threads from before `ACT.TOOL.*` recorded it, in turn `t1`.
     fn streamed_call(run: &str, call: &str, name: &str, is_error: bool) -> Vec<StoredEvent> {
         vec![
             stored(
                 "PROVIDER_RUN.TURN.STREAMED",
-                json!({"workflowId": run, "event": {"type": "tool_call_started", "call_id": call, "name": name}}),
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_started", "call_id": call, "name": name}}),
             ),
             stored(
                 "PROVIDER_RUN.TURN.STREAMED",
-                json!({"workflowId": run, "event": {"type": "tool_call_completed", "call_id": call, "is_error": is_error}}),
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_completed", "call_id": call, "is_error": is_error}}),
             ),
         ]
     }
@@ -3250,9 +3261,29 @@ mod tests {
         events.extend(act_call("new", "n4", Some("Edit"), "cut_off"));
         events.extend(act_call("new", "n5", Some("Read"), "ok"));
         events.extend(act_call("new", "n6", None, "ok"));
-        // A thread from before ACT: STREAMED only.
+        // A thread from before ACT: STREAMED only, with the session, usage and rate-limit
+        // chunks such threads hold (no longer stored), which make no row.
+        for chunk in [
+            json!({"type": "session_started", "native_thread_id": "native-1"}),
+            json!({"type": "usage_updated", "input_tokens": 4, "output_tokens": 1}),
+            json!({"type": "rate_limit_observed", "status": "allowed", "window_id": "session"}),
+        ] {
+            events.push(stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": "old", "turnId": "t1", "event": chunk}),
+            ));
+        }
         events.extend(streamed_call("old", "o1", "Edit", false));
         events.extend(streamed_call("old", "o2", "Bash", true));
+        // The oldest chunks name no turn: the call id alone pairs them.
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_started", "call_id": "o3", "name": "Edit"}}),
+        ));
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_completed", "call_id": "o3", "is_error": false}}),
+        ));
         // A thread from in between: both, ACT first, as a turn writes them.
         let act = act_call("both", "b1", Some("Bash"), "ok");
         let streamed = streamed_call("both", "b1", "Bash", false);
@@ -3262,6 +3293,30 @@ mod tests {
             act[1].clone(),
             streamed[1].clone(),
         ]);
+        // Two turns reuse a call id: each completion finds its own turn's tool.
+        let reused = |ty: &str, turn: &str, extra: Value| {
+            let mut base = json!({"workflowId": "reuse", "turnId": turn, "toolCallId": "c1"});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stored(ty, base)
+        };
+        events.push(stored(
+            "WORKFLOW.RUN.STARTED",
+            json!({"project_id": "p1", "workflow_id": "reuse", "stage_id": "implement", "status": "running"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t1",
+            json!({"toolName": "Edit"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t2",
+            json!({"toolName": "Bash"}),
+        ));
+        events.push(reused("ACT.TOOL.COMPLETED", "t2", json!({"status": "ok"})));
+        events.push(reused("ACT.TOOL.COMPLETED", "t1", json!({"status": "ok"})));
         append(&store, events);
 
         let rows = |items: &Value, run: &str| -> Vec<(String, String, String)> {
@@ -3309,6 +3364,16 @@ mod tests {
             vec![
                 row("Edited project files", "change"),
                 row("Command failed", "error"),
+                row("Edited project files", "change"),
+            ]
+        );
+        let mut reuse = rows(&list["items"], "reuse");
+        reuse.reverse();
+        assert_eq!(
+            reuse,
+            vec![
+                row("Ran a command", "change"),
+                row("Edited project files", "change")
             ]
         );
         // The same call is one row, whichever events recorded it.
@@ -3327,6 +3392,7 @@ mod tests {
         .unwrap();
         assert_eq!(rows(&errors["items"], "new").len(), 2);
         assert_eq!(rows(&errors["items"], "old").len(), 1);
+        assert!(rows(&errors["items"], "reuse").is_empty());
         let live = call(
             &store,
             "activity.updates",

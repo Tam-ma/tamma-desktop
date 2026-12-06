@@ -236,9 +236,31 @@ async fn streaming_turn_with_approval_and_steering_completes() {
         .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
         .collect();
     assert!(!streamed.is_empty());
-    assert!(streamed
-        .iter()
-        .all(|e| e["payload"]["event"]["type"] != "text_delta"));
+    // Deltas, and every chunk with its own durable record, stay in the live buffer only (the
+    // follower above still saw `tool_call_completed`): the tool call is ACT.TOOL.*, the
+    // session's start ACT.SESSION.STARTED.
+    for kind in tamma_providers::turns::LIVE_ONLY {
+        assert!(
+            streamed
+                .iter()
+                .all(|e| e["payload"]["event"]["type"] != kind),
+            "{kind} was stored"
+        );
+    }
+    let recorded = |ty: &str| {
+        replay["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == ty && e["payload"]["workflowId"] == "wf-live")
+    };
+    for ty in [
+        "ACT.TOOL.STARTED",
+        "ACT.TOOL.COMPLETED",
+        "ACT.SESSION.STARTED",
+    ] {
+        assert!(recorded(ty), "{ty}");
+    }
 
     // `provider.turn.run` is unchanged.
     let r = c
@@ -249,6 +271,92 @@ async fn streaming_turn_with_approval_and_steering_completes() {
         .await
         .unwrap();
     assert_eq!(r["status"], "completed", "{r}");
+    daemon.shutdown().await;
+}
+
+/// Runs one scripted turn to its end (it reports a session start, a rate limit on the
+/// `session` window at 25% and its usage) and returns the store's events.
+async fn finished_turn(daemon: &RunningDaemon, factory: &Arc<ScriptedFactory>) -> Vec<Value> {
+    let mut c = client(daemon).await;
+    register_claude(&mut c, "work").await;
+    factory
+        .account("work")
+        .next_interactive_turn(InteractiveTurn {
+            text_after: "done".into(),
+            ..Default::default()
+        });
+    let started = c
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-read", "run_id": "wf-read", "project_id": "work", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let mut after = 0;
+    events_until(&mut c, &turn_id, &mut after, |e| {
+        e["type"] == "turn_finished"
+    })
+    .await;
+    let replay = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 512}))
+        .await
+        .unwrap();
+    let events = replay["events"].as_array().unwrap().clone();
+    let stored_kinds: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "PROVIDER_RUN.TURN.STREAMED")
+        .map(|e| &e["payload"]["event"]["type"])
+        .collect();
+    for kind in ["session_started", "usage_updated", "rate_limit_observed"] {
+        assert!(!stored_kinds.contains(&&json!(kind)), "{kind} was stored");
+    }
+    events
+}
+
+/// The desktop usage display (`provider.usage.totals`) reads a turn's tokens from its
+/// COST.TURN.RECORDED, not from the streamed usage chunk, which is no longer stored.
+#[tokio::test]
+async fn the_usage_display_reads_a_turns_tokens_from_its_cost_record() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    let events = finished_turn(&daemon, &factory).await;
+    assert!(events.iter().any(|e| e["type"] == "COST.TURN.RECORDED"));
+    let mut c = client(&daemon).await;
+    let totals = c
+        .call("provider.usage.totals", json!({"run_id": "wf-read"}))
+        .await
+        .unwrap();
+    assert_eq!(totals["total"]["turns"], 1, "{totals}");
+    assert!(
+        totals["total"]["tokens"]["output"].as_u64().unwrap() > 0,
+        "{totals}"
+    );
+    daemon.shutdown().await;
+}
+
+/// The quota view (`provider.quota.snapshot`, behind the desktop's limits UI) reads a turn's
+/// rate-limit report from the account's limits, filled by the driver's tap before the report
+/// reaches the turn registry, not from the streamed chunk, which is no longer stored.
+#[tokio::test]
+async fn the_quota_view_reads_a_turns_rate_limit_from_the_account() {
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let daemon = start(&home, &factory).await;
+    finished_turn(&daemon, &factory).await;
+    let mut c = client(&daemon).await;
+    let snapshot = c
+        .call("provider.quota.snapshot", json!({"instance_id": "work"}))
+        .await
+        .unwrap();
+    let windows = snapshot["accounts"][0]["windows"].as_array().unwrap();
+    assert!(
+        windows
+            .iter()
+            .any(|w| w["id"] == "session" && w["used_percent"] == 25.0),
+        "{snapshot}"
+    );
     daemon.shutdown().await;
 }
 
