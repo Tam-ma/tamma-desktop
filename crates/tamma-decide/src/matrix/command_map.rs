@@ -591,17 +591,25 @@ pub fn is_safe_shape_option_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Whether a name word (program, subcommand, long option) may be shown in a shape: never one
+/// holding a credential, nor a long hex string (a key, a hash: a value, not a name).
+fn shape_name_shown(word: &str) -> bool {
+    let hex = word.len() >= 16 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    !hex && !tamma_core::redact::contains_known_token(word)
+}
+
 /// Redacts one raw option token for [`CommandShape`].
 ///
 /// - Strips any `=...` value before checking `--name`.
 /// - For single-dash tokens (`-x`), keeps exact single-char `-x` or pure numeric `-123`; any
 ///   longer single-dash token (`-pSuperSecret`, `-lahtr`) becomes `"<other>"` so attached values
 ///   can never leak secrets.
-/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` becomes `"<other>"`.
+/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`, or whose name holds a credential
+///   or is a long hex string, becomes `"<other>"`.
 pub fn redact_option_for_shape(raw: &str) -> String {
     if raw.starts_with("--") {
         let name = raw.split_once('=').map_or(raw, |(k, _)| k);
-        if is_safe_shape_option_name(name) {
+        if is_safe_shape_option_name(name) && shape_name_shown(name) {
             name.to_owned()
         } else {
             "<other>".to_owned()
@@ -648,14 +656,14 @@ pub fn build_command_shape(
             "<untrusted_path>".to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
-            if is_valid_command_name(base) && base.len() <= 40 {
+            if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
                 base.to_owned()
             } else {
                 "<other>".to_owned()
             }
         }
     } else if let Some(first) = argv.first() {
-        if is_valid_command_name(first) && first.len() <= 40 {
+        if is_valid_command_name(first) && first.len() <= 40 && shape_name_shown(first) {
             first.clone()
         } else {
             "<other>".to_owned()
@@ -667,7 +675,7 @@ pub fn build_command_shape(
     let mut start_idx = 1usize;
     let subcommand = if KNOWN_SUBCOMMAND_CLIS.contains(&command.as_str()) {
         argv.get(1)
-            .filter(|tok| is_valid_subcommand_token(tok))
+            .filter(|tok| is_valid_subcommand_token(tok) && shape_name_shown(tok))
             .map(|tok| {
                 start_idx = 2;
                 tok.clone()

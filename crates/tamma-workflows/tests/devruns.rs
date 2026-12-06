@@ -2115,6 +2115,17 @@ fn a_stopped_red_turn_runs_again_without_spending_an_attempt() {
     // The stopped turns ran no tests: the baseline and the finished red turn only, then on.
     let calls = f.runner.calls.lock().unwrap().len();
     assert!(calls >= 2, "{calls}");
+    // Each run of the step after a stopped turn says why, numbered.
+    let attempts: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["rerunReason"] == coding::TURN_STOPPED)
+            .map(|e| e["attempt"].clone())
+            .collect();
+    let expected: Vec<Value> = (1..=tamma_workflows::devruns::MAX_INTERRUPTED_TURNS)
+        .map(|n| json!(n))
+        .collect();
+    assert_eq!(attempts, expected);
 }
 
 #[test]
@@ -3351,6 +3362,65 @@ fn the_debug_hand_off_says_what_failed_and_agrees_with_the_test_results() {
     for note in thread_notes(&f.h) {
         assert!(!note.contains("failed its tests"), "{note}");
     }
+    // Verify ran again twice, each time because its evidence fell short (the roombook case:
+    // verify ran twice and the store could not say why).
+    let reruns: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["rerunReason"].is_string())
+            .collect();
+    assert_eq!(reruns.len(), 2, "{reruns:?}");
+    for (i, e) in reruns.iter().enumerate() {
+        assert_eq!(e["stage"], coding::VERIFY, "{e}");
+        assert_eq!(e["rerunReason"], "evidence_missing", "{e}");
+        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["attempt"], i + 1, "{e}");
+    }
+}
+
+/// Verify reports the suite failing: green runs again, and its step event names verify as the
+/// step whose result sent it back.
+#[test]
+fn green_sent_back_by_verify_names_verify_on_its_step_event() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let green = || {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+    };
+    green();
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "tests_passed": false, "checks": ok_checks_coding(coding::VERIFY)}),
+    );
+    green();
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED");
+    let back: Vec<&Value> = stepped
+        .iter()
+        .filter(|e| e["rerunOf"] == coding::VERIFY)
+        .collect();
+    assert_eq!(back.len(), 1, "{stepped:?}");
+    assert_eq!(back[0]["stage"], coding::GREEN);
+    assert_eq!(back[0]["rerunReason"], "step_failed");
+    assert_eq!(back[0]["attempt"], 1);
 }
 
 /// v0.1.44 benchmark (gridcalc-sort): the design notes scoped error handling to the new sort
@@ -3598,6 +3668,12 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
             .filter(|e| e["redRefused"] == "old_test_broke")
             .collect();
     assert_eq!(refused.len(), 2, "{refused:?}");
+    // ...and runs red again, numbered.
+    for (i, e) in refused.iter().enumerate() {
+        assert!(e["rerunReason"].is_string(), "{e}");
+        assert!(e.get("rerunOf").is_none(), "{e}");
+        assert_eq!(e["attempt"], i + 1, "{e}");
+    }
     // The next attempt is told which test it means, and never that its tests already pass.
     let prompts = red_prompts(&f.agent);
     assert_eq!(prompts.len(), 3);
@@ -4101,4 +4177,68 @@ fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_agai
         .unwrap();
     assert_ne!(wait_view(&wf, &work)["waiting_on"], "person");
     assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+/// Each coding turn also runs through the real provider port and hub, so the turn record shows
+/// the role the coding run itself gave the step; the scripted reply drives the run.
+#[derive(Debug)]
+struct ThroughHub {
+    scripted: Arc<ScriptedDevAgent>,
+    hub: tamma_workflows::ports::HubAgent,
+}
+
+impl DevAgent for ThroughHub {
+    fn turn(
+        &self,
+        turn: &tamma_workflows::devruns::stages::DevTurn,
+    ) -> Result<tamma_workflows::devruns::stages::DevReply, PortError> {
+        self.hub.turn(turn)?;
+        self.scripted.turn(turn)
+    }
+}
+
+#[test]
+fn coding_turns_record_the_role_that_does_each_step() {
+    let f = fx();
+    let (hub, events) = scripted_hub(&f.h.base);
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let mut cfg = f.h.config();
+    cfg.ports.dev_agent = Some(Arc::new(ThroughHub {
+        scripted: f.agent.clone(),
+        hub: tamma_workflows::ports::HubAgent::new(hub, turns),
+    }));
+    let wf = open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+
+    let recorded = recorded_roles(&events);
+    let role_of = |step: &str| {
+        recorded
+            .iter()
+            .find(|(_, s)| s.starts_with(&format!("{step}-")))
+            .map(|(r, _)| r.as_str())
+            .unwrap_or_else(|| panic!("{step} in {recorded:?}"))
+    };
+    for (stage, role) in [
+        (coding::DESIGN, "developer"),
+        (coding::RED, "tester"),
+        (coding::GREEN, "developer"),
+        (coding::VERIFY, "tester"),
+    ] {
+        assert_eq!(role_of(stage), role, "{stage}");
+    }
+    // Never the routing roles the accounts were chosen by.
+    assert!(
+        recorded
+            .iter()
+            .all(|(r, _)| r != "implementer" && r != "planner"),
+        "{recorded:?}"
+    );
 }
