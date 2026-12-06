@@ -545,6 +545,32 @@ fn reply_contract(kind: Kind, stage: &str) -> String {
     format!("{{{common}{extra}}}")
 }
 
+/// How the field rules a role prompt keeps after its reply example carry into this stage's
+/// reply object: what they ask of the work stands, and each member they name lands in a member
+/// of the contract.
+fn guidance_mapping(kind: Kind, stage: &str) -> String {
+    let mut m = String::from(
+        "\nThe guidance above may give field rules for a reply shape of its own. Do what they ask of the work, and carry what they ask you to report into this object: a member this object has keeps its name; anything else goes in `document`, and what the next attempt should know in `notes`.\n",
+    );
+    match (kind, stage) {
+        (Kind::Coding, coding::DESIGN) => m.push_str(
+            "Where the guidance says to return a single task with `\"id\": \"BLOCKED\"` because the inputs are not enough to plan from, reply with \"status\": \"blocked\" and say in `notes` what is missing.\n",
+        ),
+        (Kind::Coding, coding::RED) => m.push_str(
+            "Write the tests the guidance describes (`testCases`, `testCode`) into the project's test files, not into this object.\n",
+        ),
+        (Kind::Debug, debug::GATHER) => m.push_str(
+            "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
+        ),
+        (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW)
+        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => m.push_str(
+            "A review decision in the guidance sets `review_approved`: `approve` or `APPROVE` is true; `request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false. The issues it asks for go in `document`, one per line with its severity, file and line. When you find nothing, `review_approved` is true and `document` says what you checked (the guidance's `summary.text`); counts such as `filesReviewed` and `issuesBySeverity` are not given.\n",
+        ),
+        _ => {}
+    }
+    m
+}
+
 /// The whole prompt of a stage turn.
 pub fn prompt(
     kind: Kind,
@@ -699,6 +725,9 @@ pub fn prompt(
         "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage)
     ));
+    if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
+        p.push_str(&guidance_mapping(kind, stage));
+    }
     crate::role_prompts::compose(role_prompt, p)
 }
 

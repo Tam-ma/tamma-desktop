@@ -632,7 +632,6 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members. Issue ids are unique (REVIEW.DUPLICATE_ISSUE_ID).",
             "An issue a plan revision answered in addressedComments is dropped when the answer holds; to keep it open, start its description with \"still open:\" and say why the answer does not fix it (REVIEW.ANSWERED_ISSUE_REPEATED).",
             "An empty reply, or one that is not a review of this subject, is sent back (REVIEW.INVALID).",
-            "When guidance above shows another reply shape (`summary.decision`, `summary.text`, `filesReviewed`, `issuesBySeverity`, `issues[].file`, `line`, `issue`, `fix`), reply with this shape instead. Map it member by member: summary.text → summary, a string; summary.decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top), as this shape has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file → location {\"kind\": \"file\", \"ref\": file}; line is a string (\"12\") and becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location.",
         ],
         K::TriageDecision => &[
             "A duplicate disposition names the original in duplicateOf (TRIAGE.DUPLICATE_REFERENCE_MISSING); any other disposition has no duplicateOf (TRIAGE.DUPLICATE_REFERENCE_UNEXPECTED).",
@@ -1083,7 +1082,8 @@ mod tests {
 
     /// The diff reviewer's own guidance (`code-review.md`) asks for `summary.decision` and
     /// `issues[].file`; the gridcalc-sort review used that shape and was sent back for it. Read
-    /// through the mapping the contract states, that reply is a valid review.
+    /// through the mapping a diff review's prompt states (`ports::guidance_mapping`), that reply
+    /// is a valid review.
     #[test]
     fn a_code_review_reply_mapped_as_the_contract_says_is_a_valid_review() {
         let reply = serde_json::json!({

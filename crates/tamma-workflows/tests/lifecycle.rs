@@ -439,11 +439,16 @@ fn a_stored_reply_without_its_problem_is_repaired_as_having_no_json_object() {
     let h = Harness::new();
     {
         let wf = h.open();
-        h.agent
-            .push(K::TriageDecision, Scripted::Raw("I could not decide.".into()));
+        h.agent.push(
+            K::TriageDecision,
+            Scripted::Raw("I could not decide.".into()),
+        );
         h.faults.arm("lifecycle.produce.after_commit", 1);
         let err = wf
-            .workflow_start(json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "project_id": "proj"}), "local:test")
+            .workflow_start(
+                json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "project_id": "proj"}),
+                "local:test",
+            )
             .unwrap_err();
         assert_eq!(err.stable_code(), Some("FAULT.INJECTED"));
     } // "crash" after the reply was stored, before it was validated.

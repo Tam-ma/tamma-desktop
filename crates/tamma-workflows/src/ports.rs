@@ -243,6 +243,36 @@ fn reply_shape_reminder(key: DocumentTypeKey) -> String {
     )
 }
 
+/// How the field rules a role prompt keeps after its reply example map onto `key`'s body, when
+/// the kept guidance names members of its own shape (see [`crate::role_prompts::guidance`]).
+/// What the rules ask of the work stands; only where it is written changes.
+fn guidance_mapping(key: DocumentTypeKey, guidance: &str) -> Option<&'static str> {
+    use DocumentTypeKey as K;
+    let (names, mapping): (&[&str], &str) = match key {
+        K::Review => (
+            &["summary.text", "filesReviewed", "issuesBySeverity"],
+            "The guidance above names members of a reply shape of its own; map them onto this body: `summary.text` → `summary`, a string; a decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; `filesReviewed` and `issuesBySeverity` are not given, as this body has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; an issue's text → description and its fix → proposedAction; its file → location {\"kind\": \"file\", \"ref\": file}, and its line becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location. When you find nothing, issues is [] and summary says what you checked.\n",
+        ),
+        K::Plan => (
+            &["`kind`", "`testing`"],
+            "The guidance above gives field rules for a reply shape of its own; map them onto this body: a task's `description` → `title`; its `testing` → `testIntent`; its `kind` (code, test, docs, infra, design, investigation, chore) has no member here but still decides the work: start `testIntent` with it, and a code task's testIntent names the failing test written first; `files` and `dependsOn` keep their names and rules; the root `files` list is not given.\n",
+        ),
+        K::TestSpec => (
+            &["testCases", "testCode"],
+            "The guidance above gives field rules for a reply shape of its own; map them onto this body: `testCases` → `cases`; `id`, `taskId` and `behavior` keep their names and rules; `type`, `file` and `testCode` have no member here: state each case as `given`, `when` and `expected`, and leave the test code to the implementation step.\n",
+        ),
+        K::TriageDecision => (
+            &["`automation`", "`split`", "splitReason"],
+            "The guidance above gives field rules for a reply shape of its own; map them onto this body: `kind` → classification.type (ui-bug and backend-bug → bug; security-bug → security; feature and design → feature; docs → docs; test and chore → chore; investigation and question → question); `priority` p0 → urgent, p1 → high, p2 → medium, p3 → low; `complexity` trivial → trivial, simple → small, medium → medium, complex → large, epic → epic; `automation`, `split`, `splitReason` and `comment` have no member here: say them in `reasoning`, and when the work should be split, say so there and why.\n",
+        ),
+        _ => return None,
+    };
+    names
+        .iter()
+        .any(|n| guidance.contains(n))
+        .then_some(mapping)
+}
+
 impl AgentRequest {
     /// The prompt sent to a model: contract, brief, pinned inputs and repair context. Which
     /// inputs are given whole and which are capped is said where they are added.
@@ -339,6 +369,13 @@ impl AgentRequest {
             .is_some_and(|p| !p.trim().is_empty())
         {
             out.push_str(&reply_shape_reminder(self.document_type));
+        }
+        if let Some(mapping) = self
+            .role_prompt
+            .as_deref()
+            .and_then(|p| guidance_mapping(self.document_type, &crate::role_prompts::guidance(p)))
+        {
+            out.push_str(mapping);
         }
         if self.may_ask_person {
             out.push_str(NEEDS_PERSON_RULE);
@@ -1165,6 +1202,16 @@ impl ImplementRequest {
         if let Some(note) = &self.env_facts {
             prompt.push('\n');
             prompt.push_str(note);
+        }
+        // The tester's guidance describes test cases in a reply of its own; at red they are
+        // written as test files.
+        if self.phase == ImplementPhase::Red
+            && self
+                .role_prompt
+                .as_deref()
+                .is_some_and(|p| crate::role_prompts::guidance(p).contains("testCases"))
+        {
+            prompt.push_str("\nThe guidance above describes test cases in a reply shape of its own (`testCases`, `testCode`): write each test into the project's test files instead, and reply with changed_files and summary.\n");
         }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }

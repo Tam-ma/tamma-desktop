@@ -129,7 +129,10 @@ fn marked(key: DocumentTypeKey) -> Value {
     };
     let mut strings = Vec::new();
     leaf_pointers(&body, String::new(), &mut strings, &Value::is_string);
-    for at in strings.into_iter().filter(|at| !names_project_part(key, at)) {
+    for at in strings
+        .into_iter()
+        .filter(|at| !names_project_part(key, at))
+    {
         let text = body
             .pointer(&at)
             .and_then(Value::as_str)
@@ -262,7 +265,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|e| format!("- {}: what the test checks.", e["criterion"].as_str().unwrap()))
+            .map(|e| {
+                format!(
+                    "- {}: what the test checks.",
+                    e["criterion"].as_str().unwrap()
+                )
+            })
             .collect();
         assert!(!criteria.is_empty());
         let requirements = format!("## Acceptance criteria\n{}\n", criteria.join("\n"));
