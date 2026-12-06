@@ -27,11 +27,12 @@ exec "$dir/git" "$@"
     // Linux refuses to exec a file that some process holds open for writing (ETXTBSY). A
     // child another test thread forks while `fs::write` above is still open inherits that
     // descriptor until the child's own exec, so the first exec of the new script can briefly
-    // fail. Wait out that window instead of failing the test.
+    // fail. Wait out that window instead of failing the test. `with_binary` keeps only the
+    // message, so match the errno (26 = ETXTBSY), which does not depend on the locale.
     let mut tries = 0;
     loop {
         match Git::with_binary(driver.clone()) {
-            Err(e) if tries < 50 && e.to_string().contains("Text file busy") => {
+            Err(e) if tries < 50 && e.to_string().contains("os error 26") => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
