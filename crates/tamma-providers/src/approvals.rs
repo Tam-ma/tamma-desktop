@@ -1111,8 +1111,8 @@ impl ReadPolicy {
     }
 
     /// The remembered-decision key of a request this policy classified as `decision_req`
-    /// ([`tamma_decide::approval_memory::shape_key`], which is also the guard), with where it
-    /// runs. `Err` when the request can't be remembered.
+    /// ([`tamma_decide::approval_memory::rememberable_key`], which is also the guard), with
+    /// where it runs. `Err` when the request can't be remembered.
     pub fn memory_key(
         &self,
         root: Option<&Path>,
@@ -1122,10 +1122,20 @@ impl ReadPolicy {
         tamma_decide::approval_memory::ShapeKey,
         tamma_decide::approval_memory::NotRememberable,
     > {
-        tamma_decide::approval_memory::shape_key(decision_req, self.cwd_class(root, req))
+        // After the always-ask and guard rules: only an ask the rules escalated for being above
+        // the dial (or a read-only step's out-of-scope command) may be answered from memory.
+        let (_, rules) = tamma_decide::decision::DecisionModule::with_rules(self.dial)
+            .decide_with_audit(decision_req);
+        tamma_decide::approval_memory::rememberable_key(
+            decision_req,
+            self.cwd_class(root, req),
+            rules.reason.code(),
+        )
     }
 
-    /// [`Self::memory_key`] of a request this policy classifies here (tests).
+    /// The shape key and shape guard of a request this policy classifies here, whatever the
+    /// dial (tests of the key; [`Self::memory_key`] also needs the rules to have escalated it
+    /// for being above the dial).
     #[cfg(test)]
     pub(crate) fn memory_key_of(
         &self,
@@ -1136,7 +1146,8 @@ impl ReadPolicy {
         tamma_decide::approval_memory::NotRememberable,
     > {
         let canonical = crate::tool_actions::canonical(req);
-        self.memory_key(root, req, &self.classify_decision("", "", root, &canonical))
+        let decision_req = self.classify_decision("", "", root, &canonical);
+        tamma_decide::approval_memory::shape_key(&decision_req, self.cwd_class(root, req))
     }
 
     /// Where a request runs: the run's folder (the default), its scratch folder, or outside.

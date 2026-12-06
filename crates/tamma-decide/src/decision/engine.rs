@@ -348,6 +348,7 @@ impl DecisionModule {
             count: 1,
             remembered: None,
             remembered_as: None,
+            delay_ms: None,
             shape: ActionShape::for_action(&action_id, &req.action.parts),
             net_target: req.action.net_target.clone(),
         };

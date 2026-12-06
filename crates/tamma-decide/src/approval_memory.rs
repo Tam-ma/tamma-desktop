@@ -23,8 +23,15 @@
 //!   decisions first and then its own. Entries keep their [`MemorySource`], so the two are
 //!   never mixed up.
 //!
+//! * [`escalation_is_rememberable`] is the order: memory is consulted only after the
+//!   always-ask and guard rules. It answers only an ask the rules escalated because the action
+//!   is above the dial (or a read-only step's out-of-scope command). Any other escalation is a
+//!   guard that needs the person (a changed project check, a policy that names the person, a
+//!   path outside the project) and memory never answers it.
+//!
 //! Remembered decisions only answer an ask: they never let a request skip the environment
-//! floor (which makes the request un-rememberable) and never change what runs within the dial.
+//! floor or a managed rule (either makes the request un-rememberable) and never change what
+//! runs within the dial.
 
 use std::fmt;
 use std::sync::Arc;
@@ -32,7 +39,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::decision::{DecisionKind, DecisionRequest, ALWAYS_HUMAN};
+use crate::decision::{DecisionKind, DecisionRequest, ReasonCode, ALWAYS_HUMAN};
 use crate::matrix::{ACTION_MISSING, SHELL_OPAQUE};
 
 /// Bumped whenever what goes into a key changes, so old entries stop matching.
@@ -83,17 +90,20 @@ pub enum NotRememberable {
     Raised,
     /// A part was raised above its program's usual action (`raised_by`).
     RaisedBy,
-    /// Policy puts it before a person every time (sandbox off, a changed project check, …).
-    ForceHuman,
-    /// An independent scope guard failed.
-    OutOfScope,
-    /// No one may allow it.
-    Refused,
     /// A part changes folder: where the later parts run is not in the shape.
     ChangesDirectory,
     /// It reaches a host, URL or page the shape does not name; a host is granted per host
     /// (`net_grant`), never by shape.
     Network,
+    /// The rules escalated it for a guard that needs the person, not because it is above the
+    /// dial.
+    GuardNeedsPerson,
+    /// It runs in, or names, a path outside the project: the path is a value, so the shape
+    /// can't stand for the next request.
+    OutsideProject,
+    /// An option the shape could not read (`<other>`: a bundle such as `-rf`, or a value
+    /// attached to it). `rm -rv x` and `rm -rf x` would share a shape, so neither is remembered.
+    UnreadOption,
 }
 
 impl NotRememberable {
@@ -106,11 +116,11 @@ impl NotRememberable {
             Self::ActionMissing => "action_missing",
             Self::Raised => "raised",
             Self::RaisedBy => "raised_by",
-            Self::ForceHuman => "force_human",
-            Self::OutOfScope => "out_of_scope",
-            Self::Refused => "refused",
             Self::ChangesDirectory => "changes_directory",
             Self::Network => "network",
+            Self::GuardNeedsPerson => "guard_needs_person",
+            Self::OutsideProject => "outside_project",
+            Self::UnreadOption => "unread_option",
         }
     }
 }
@@ -127,6 +137,34 @@ pub struct ShapeKey {
     pub action_id: String,
 }
 
+/// Whether memory may answer an ask the deterministic rules escalated with `reason`: only one
+/// that is above the dial, or a read-only step's out-of-scope command. The rules' always-ask and
+/// guard reasons come first and memory never overrides them.
+///
+/// The rules check unknown actions, level 101, scope guards and policies that name the person
+/// before the dial, so `exceeds_dial` means none of them applied.
+pub fn escalation_is_rememberable(
+    reason: ReasonCode,
+    req: &DecisionRequest,
+) -> Result<(), NotRememberable> {
+    match reason {
+        ReasonCode::ExceedsDial => Ok(()),
+        ReasonCode::OutOfScope if req.action.primary.read_only_turn => Ok(()),
+        ReasonCode::AlwaysHuman => Err(NotRememberable::AlwaysAsk),
+        ReasonCode::UnknownAction => Err(NotRememberable::UnknownAction),
+        ReasonCode::ActionMissing => Err(NotRememberable::ActionMissing),
+        _ => Err(NotRememberable::GuardNeedsPerson),
+    }
+}
+
+/// What the command map writes for an option it could not read safely.
+const UNREAD_OPTION: &str = "<other>";
+
+/// An action on something outside the project (`fs.read.outside`, `fs.write.outside`, …).
+fn names_outside(action_id: &str) -> bool {
+    action_id.split('.').any(|w| w == "outside" || w.starts_with("outside_"))
+}
+
 /// Actions whose target (host, URL, page) is in the request's values, not its shape.
 const TARGETED: [&str; 3] = ["net.", "web.", "browser."];
 
@@ -134,37 +172,50 @@ fn reaches_a_named_target(action_id: &str) -> bool {
     TARGETED.iter().any(|p| action_id.starts_with(p))
 }
 
-/// The key and the guard: `Err` when this request's shape can't be trusted to stand for the
-/// next request of the same shape.
+/// The key of a request memory may answer: the rules' escalation first
+/// ([`escalation_is_rememberable`], with the reason the deterministic rules gave), then the
+/// shape ([`shape_key`]).
+pub fn rememberable_key(
+    req: &DecisionRequest,
+    cwd: CwdClass,
+    rules_reason: ReasonCode,
+) -> Result<ShapeKey, NotRememberable> {
+    escalation_is_rememberable(rules_reason, req)?;
+    shape_key(req, cwd)
+}
+
+/// The key, and the guard on the shape alone: `Err` when this request's shape can't be trusted
+/// to stand for the next request of the same shape. The rules' always-ask and guard reasons
+/// (level 101, unknown, a scope guard, a policy that names the person, a refusal) are
+/// [`escalation_is_rememberable`]'s; [`rememberable_key`] checks both.
 pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRememberable> {
     if req.kind != DecisionKind::ToolApproval {
         return Err(NotRememberable::NotToolApproval);
     }
     for e in req.action.all_entries() {
-        if e.refused {
-            return Err(NotRememberable::Refused);
-        }
-        let Some(level) = e.level.filter(|_| !e.is_unknown()) else {
-            return Err(NotRememberable::UnknownAction);
-        };
-        if level >= ALWAYS_HUMAN {
-            return Err(NotRememberable::AlwaysAsk);
-        }
         if e.action_id == SHELL_OPAQUE {
             return Err(NotRememberable::Opaque);
         }
         if NEVER_REMEMBERED.contains(&e.action_id.as_str()) {
             return Err(NotRememberable::UnknownAction);
         }
-        if e.force_human {
-            return Err(NotRememberable::ForceHuman);
-        }
-        if e.out_of_scope && !e.read_only_turn {
-            return Err(NotRememberable::OutOfScope);
-        }
     }
     if !req.action.additional.is_empty() {
         return Err(NotRememberable::Raised);
+    }
+    if cwd == CwdClass::Outside
+        || req.action.all_entries().any(|e| names_outside(&e.action_id))
+        || req.action.parts.iter().any(|p| names_outside(&p.action_id))
+    {
+        return Err(NotRememberable::OutsideProject);
+    }
+    if req
+        .action
+        .parts
+        .iter()
+        .any(|p| p.args.options.iter().any(|o| o == UNREAD_OPTION))
+    {
+        return Err(NotRememberable::UnreadOption);
     }
     if req.action.net_target.is_some()
         || req.action.parts.iter().any(|p| p.net.is_some())

@@ -98,6 +98,7 @@ impl ApprovalMemorySource for AllowsEverything {
 }
 
 struct Turn {
+    turn_id: String,
     _registry: Arc<ActiveTurnRegistry>,
     exec: TurnExecutionContext,
     /// Every card shown.
@@ -123,6 +124,24 @@ fn policy() -> crate::approvals::ReadPolicy {
 /// A live turn in `project` whose person answers each card with `choose(request_id)` (falling
 /// back to "Allow once" when the "always" answer is refused).
 fn turn(project: &str, memory: ApprovalMemory, choose: fn(&str) -> ApprovalChoice) -> Turn {
+    turn_with(
+        project,
+        memory,
+        Some(choose),
+        Arc::new(tamma_decide::RulesEngine),
+        0,
+    )
+}
+
+/// [`turn`] with its decision engine, its dial, and a person who answers each card with
+/// `choose` (or never answers, with `None`: the card stays open for 10 s).
+fn turn_with(
+    project: &str,
+    memory: ApprovalMemory,
+    choose: Option<fn(&str) -> ApprovalChoice>,
+    engine: Arc<dyn DecisionEngine>,
+    dial: u8,
+) -> Turn {
     let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
     let keep = stored.clone();
     let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -137,6 +156,9 @@ fn turn(project: &str, memory: ApprovalMemory, choose: fn(&str) -> ApprovalChoic
             return;
         }
         seen.lock().unwrap().push(event.event.clone());
+        let Some(choose) = choose else {
+            return;
+        };
         let request = event.event["request_id"].as_str().unwrap().to_owned();
         let registry = weak.upgrade().unwrap();
         let answer = registry
@@ -162,19 +184,24 @@ fn turn(project: &str, memory: ApprovalMemory, choose: fn(&str) -> ApprovalChoic
     .unwrap()
     .turn_spec();
     spec.cwd = Some(root.path().to_path_buf());
-    spec.approval_policy = crate::approvals::ReadPolicy { memory, ..policy() };
-    let (_turn, exec) = registry
+    spec.approval_policy = crate::approvals::ReadPolicy {
+        memory,
+        dial,
+        ..policy()
+    };
+    let (live, exec) = registry
         .register(
-            Arc::new(tamma_decide::RulesEngine),
+            engine,
             &spec,
             None,
             true,
-            Duration::from_secs(1),
+            Duration::from_secs(if choose.is_some() { 1 } else { 10 }),
             None,
             Some(notify),
         )
         .unwrap();
     Turn {
+        turn_id: live.turn_id.clone(),
         _registry: registry,
         exec,
         cards,
@@ -502,3 +529,299 @@ fn a_local_test_server_card_is_never_answered_from_memory() {
     assert!(t.answers.lock().unwrap()[0].is_err());
     assert_eq!(*memory.0.lock().unwrap(), 0);
 }
+
+/// A fast-decisions model standing in for the Orchestrator's: every call is counted, and while
+/// it is busy (not released) a call waits, up to 10 s.
+#[derive(Debug)]
+struct BusyModel {
+    calls: std::sync::atomic::AtomicUsize,
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl BusyModel {
+    fn new(released: bool) -> Self {
+        Self {
+            calls: Default::default(),
+            released: Mutex::new(released),
+            wake: Default::default(),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+}
+
+impl DecisionEngine for BusyModel {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        point.mode = tamma_decide::DecisionMode::Act;
+        point.thresholds.insert("ask".into(), 0.5);
+    }
+
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        _state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            let (next, wait) = self
+                .wake
+                .wait_timeout(released, Duration::from_secs(10))
+                .unwrap();
+            released = next;
+            if wait.timed_out() {
+                break;
+            }
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert(
+            "disposition".into(),
+            tamma_decide::Answer::Choice {
+                choice: "ask".into(),
+                confidence: 0.9,
+                probabilities: [("ask".into(), 0.9), ("refuse".into(), 0.1)].into(),
+            },
+        );
+        tamma_decide::Evaluation {
+            point_id: point.id.clone(),
+            inputs_hash: "h".into(),
+            answers,
+            option_order: std::collections::BTreeMap::new(),
+            chosen_action: "ask".into(),
+            engine: "jev".into(),
+            fallback_reason: None,
+            model: Some("jev".into()),
+            latency_ms: 1,
+            input_tokens: 0,
+            output_tokens: None,
+            cost_usd: 0.0,
+        }
+    }
+}
+
+/// A generous bound for an answer that should take well under the 100 ms budget, so the check
+/// stays stable on a loaded CI machine running a debug build (each classification there can
+/// take ~100 ms). It still fails an answer that waited on the busy model (10 s) or a person.
+/// The budget itself is enforced by recording: an answer over 100 ms says `slow_auto_approval`.
+const QUICK: Duration = Duration::from_secs(5);
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::yield_now();
+    }
+}
+
+/// A remembered answer is the decision engine's alone: no model call, and quick.
+#[test]
+fn a_remembered_answer_calls_no_model_and_is_quick() {
+    let rows = Arc::new(Rows::default());
+    let model = Arc::new(BusyModel::new(true));
+    let t = turn_with(
+        "p1",
+        project_memory(&rows, "p1"),
+        Some(always_allow),
+        model.clone(),
+        0,
+    );
+    // The first ask is reviewed by the model, and the person remembers the answer.
+    assert!(ask(&t, &bash("first", "git status")).is_allow());
+    assert_eq!(model.calls(), 1);
+    for i in 0..20 {
+        let started = Instant::now();
+        assert_eq!(
+            ask(&t, &bash(&format!("again-{i}"), "git status")),
+            ApprovalDecision::AllowOnce
+        );
+        assert!(started.elapsed() < QUICK, "{:?}", started.elapsed());
+    }
+    assert_eq!(model.calls(), 1, "a remembered answer never calls the model");
+    assert_eq!(t.cards.lock().unwrap().len(), 1);
+    let remembered: Vec<_> = audits(&t)
+        .into_iter()
+        .filter(|a| a["reasonCode"] == "remembered_decision")
+        .collect();
+    assert_eq!(remembered.len(), 20);
+    for a in &remembered {
+        let ms = a["delayMs"].as_u64().expect("an automated answer records its delay");
+        assert!(ms < 5000, "{a}");
+        assert_eq!(a.get("delayReason").is_some(), ms > 100, "{a}");
+    }
+}
+
+/// While the Orchestrator's model is mid-call, and while another ask waits on the person, what
+/// the rules settle (a known action under the dial) and what memory settles is answered at
+/// once: no model call and no waiting on either.
+#[test]
+fn nothing_the_rules_or_memory_settle_waits_on_a_busy_model_or_an_open_ask() {
+    let rows = Arc::new(Rows::default());
+    let model = Arc::new(BusyModel::new(false));
+    // Dial 30: `git status` (1) and the confirmed `npm test` (30) run within it; `rm -r` (50)
+    // is above it and the project remembered allowing it.
+    let t = turn_with("p1", project_memory(&rows, "p1"), None, model.clone(), 30);
+    let key = t.exec_memory_key(&bash("seed", "rm -r old")).unwrap();
+    rows.0.lock().unwrap().push(Row {
+        project: "p1".into(),
+        key: key.key,
+        source: MemorySource::Person,
+        decision: MemoryDecision::Allow,
+        removed: false,
+    });
+    let settled = |label: &str| {
+        for (id, command) in [
+            ("known", "git status"),
+            ("test", "npm test"),
+            ("remembered", "rm -r build"),
+        ] {
+            let started = Instant::now();
+            assert_eq!(
+                ask(&t, &bash(&format!("{id}-{label}"), command)),
+                ApprovalDecision::AllowOnce,
+                "{command}"
+            );
+            assert!(started.elapsed() < QUICK, "{command}: {:?}", started.elapsed());
+        }
+    };
+    std::thread::scope(|s| {
+        // An ask the rules can't settle goes to the model, which is busy.
+        let open = s.spawn(|| ask(&t, &bash("open", "frobnicate --all")));
+        wait_until("the model to be asked", || model.calls() == 1);
+        settled("model-busy");
+        assert_eq!(model.calls(), 1);
+        // The model answers; the ask now waits on the person.
+        model.release();
+        wait_until("the card", || t.cards.lock().unwrap().len() == 1);
+        settled("ask-open");
+        assert_eq!(model.calls(), 1);
+        t._registry
+            .respond(&t.turn_id, "open", ApprovalChoice::Deny, None, "desktop")
+            .unwrap();
+        assert!(!open.join().unwrap().is_allow());
+    });
+    // Every automated answer recorded its delay: the confirmed test command and the
+    // remembered `rm -r`, twice each (`git status` goes into the turn's read-only summary,
+    // which records its slowest delay). The person's answer records none.
+    let audits = audits(&t);
+    let automated: Vec<_> = audits.iter().filter(|a| a["escalate"] == false).collect();
+    let person: Vec<_> = automated
+        .iter()
+        .filter(|a| a["reasonCode"] == "human_resolved")
+        .collect();
+    assert_eq!(automated.len() - person.len(), 4, "{automated:#?}");
+    for a in automated.iter().filter(|a| a["reasonCode"] != "human_resolved") {
+        assert!(a["delayMs"].is_u64(), "{a}");
+    }
+    assert!(person.iter().all(|a| a.get("delayMs").is_none()));
+}
+
+/// Memory is consulted only after the always-ask and guard rules: with a memory that would
+/// allow anything, none of these is answered from it, and it is never even read for them.
+#[test]
+fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
+    let memory = Arc::new(AllowsEverything::default());
+    let t = turn(
+        "p1",
+        ApprovalMemory::new(Some(memory.clone() as Arc<dyn ApprovalMemorySource>)),
+        |_| ApprovalChoice::Deny,
+    );
+    let requests = [
+        // Level 101.
+        bash("always-ask", "git push --force"),
+        // Unknown.
+        request("unknown", "NoSuchTool", json!({})),
+        // Opaque: the shell grammar rejects it.
+        bash("opaque", "echo $((1+"),
+        // ACTION.MISSING, which policy also puts before the person.
+        bash("missing", "frobnicate --all"),
+        // A guard that needs the person: asking to run without the sandbox.
+        request(
+            "sandbox-off",
+            "Bash",
+            json!({"command": "npm test", "dangerouslyDisableSandbox": true}),
+        ),
+        // A guard that needs the person: a path outside the project.
+        request("outside", "Read", json!({"file_path": "/etc/hosts"})),
+        // A shape that would widen: `rm -rf` reads as `rm <other>`, like `rm -rv`.
+        bash("bundle", "rm -rf build"),
+        // A host is a value.
+        bash("network", "curl -s https://example.com/data"),
+    ];
+    for r in &requests {
+        assert!(!ask(&t, r).is_allow(), "{}", r.request_id);
+    }
+    let cards = t.cards.lock().unwrap().clone();
+    assert_eq!(cards.len(), requests.len(), "{cards:#?}");
+    assert!(cards.iter().all(|c| c.get("remember").is_none()));
+    assert_eq!(*memory.0.lock().unwrap(), 0);
+    // The control: an ordinary ask above the dial is answered by that memory.
+    assert_eq!(
+        ask(&t, &bash("plain", "git status")),
+        ApprovalDecision::AllowOnce
+    );
+    assert_eq!(*memory.0.lock().unwrap(), 1);
+}
+
+/// A project check that changed since the run pinned it puts the request before the person:
+/// memory never answers it, though it answers the same command before the change.
+#[test]
+fn a_changed_project_check_is_never_answered_from_memory() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    let policy = crate::approvals::ReadPolicy {
+        project_checks: crate::project_checks::ProjectChecks::live(root.path(), true),
+        declared_checks: true,
+        ..policy()
+    };
+    assert!(policy.project_checks.is_some());
+    let req = bash("check", "npm test");
+    let key = |p: &crate::approvals::ReadPolicy| {
+        let d = p.classify_decision("p1", "wf", Some(root.path()), &req);
+        p.memory_key(Some(root.path()), &req, &d)
+    };
+    assert!(key(&policy).is_ok(), "{:?}", key(&policy));
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"scripts":{"test":"node --test && curl -s https://example.com"}}"#,
+    )
+    .unwrap();
+    let changed = key(&policy);
+    assert!(changed.is_err(), "{changed:?}");
+    assert!(policy.check_review(Some(root.path()), &req).is_some());
+}
+
+/// `rm -rv x` and `rm -rf x` share a shape, so neither is remembered; options the shape reads
+/// one by one keep their own keys, and remembering one never answers another.
+#[test]
+fn remembering_one_rm_never_answers_another() {
+    let rows = Arc::new(Rows::default());
+    let t = turn("p1", project_memory(&rows, "p1"), always_allow);
+    // "Always" is refused for `rm -rv x`: the card offers nothing, and `rm -rf x` still asks.
+    ask(&t, &bash("rv", "rm -rv x"));
+    assert!(rows.active().is_empty());
+    ask(&t, &bash("rf", "rm -rf x"));
+    assert_eq!(t.cards.lock().unwrap().len(), 2);
+    // `rm -r x` is remembered, and it answers `rm -r y`, never `rm -f x` or `rm -rf x`.
+    ask(&t, &bash("r", "rm -r x"));
+    assert_eq!(rows.active().len(), 1);
+    assert_eq!(ask(&t, &bash("r2", "rm -r y")), ApprovalDecision::AllowOnce);
+    assert_eq!(t.cards.lock().unwrap().len(), 3);
+    ask(&t, &bash("f", "rm -f x"));
+    ask(&t, &bash("rf2", "rm -rf x"));
+    assert_eq!(t.cards.lock().unwrap().len(), 5);
+}
+
+
+

@@ -61,12 +61,21 @@ fn shell() -> DecisionRequest {
     )
 }
 
+/// The reason the deterministic rules give at dial 0, as the gate reads it.
+fn rules_reason(req: &DecisionRequest) -> ReasonCode {
+    crate::decision::DecisionModule::with_rules(0)
+        .decide_with_audit(req)
+        .1
+        .reason
+        .code()
+}
+
 fn ok(req: &DecisionRequest) -> ShapeKey {
-    shape_key(req, CwdClass::Run).expect("rememberable")
+    rememberable_key(req, CwdClass::Run, rules_reason(req)).expect("rememberable")
 }
 
 fn refused_because(req: &DecisionRequest) -> NotRememberable {
-    shape_key(req, CwdClass::Run).expect_err("must not be remembered")
+    rememberable_key(req, CwdClass::Run, rules_reason(req)).expect_err("must not be remembered")
 }
 
 #[test]
@@ -211,15 +220,15 @@ fn forced_refused_and_out_of_scope_entries_are_never_remembered() {
         true,
         Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
     );
-    assert_eq!(refused_because(&forced), NotRememberable::ForceHuman);
+    assert_eq!(refused_because(&forced), NotRememberable::GuardNeedsPerson);
 
     let mut refused = shell();
     refused.action.primary = refused.action.primary.clone().with_refused(true, None);
-    assert_eq!(refused_because(&refused), NotRememberable::Refused);
+    assert_eq!(refused_because(&refused), NotRememberable::GuardNeedsPerson);
 
     let mut scope = shell();
     scope.action.primary = scope.action.primary.clone().with_out_of_scope(true);
-    assert_eq!(refused_because(&scope), NotRememberable::OutOfScope);
+    assert_eq!(refused_because(&scope), NotRememberable::GuardNeedsPerson);
 }
 
 #[test]
@@ -280,6 +289,79 @@ fn nothing_that_reaches_a_host_is_remembered() {
     let mut part_reaches = curl();
     part_reaches.action.parts[0].action_id = "net.request.send".into();
     assert_eq!(refused_because(&part_reaches), NotRememberable::Network);
+}
+
+/// The path is a value: a remembered read of one file outside the project must never answer a
+/// read of another.
+#[test]
+fn nothing_outside_the_project_is_remembered() {
+    ok(&shell());
+    assert_eq!(
+        shape_key(&shell(), CwdClass::Outside).unwrap_err(),
+        NotRememberable::OutsideProject
+    );
+    for action in ["fs.read.outside", "fs.write.outside", "fs.delete.outside"] {
+        let req = request(ActionEntry::known(action, "outside", 90), Vec::new());
+        assert_eq!(refused_because(&req), NotRememberable::OutsideProject, "{action}");
+        let mut part = shell();
+        part.action.parts[1].action_id = action.into();
+        assert_eq!(refused_because(&part), NotRememberable::OutsideProject, "{action}");
+    }
+}
+
+/// `rm -rv x` and `rm -rf x` read as the same shape (`rm <other> <1 arg>`: the command map never
+/// keeps a bundle of short options, which could carry a value), so remembering one would answer
+/// the other. A part with an option the shape could not read is never remembered; the options
+/// it can read keep their own keys.
+#[test]
+fn a_key_never_widens_across_options_it_cannot_read() {
+    let rm = |options: &[&str]| {
+        request(
+            ActionEntry::known("fs.delete", "Delete files", 50),
+            vec![part("rm", None, options, &["option", "positional"], "fs.delete")],
+        )
+    };
+    // As the command map reads `rm -rv x` and `rm -rf x`.
+    assert_eq!(refused_because(&rm(&["<other>"])), NotRememberable::UnreadOption);
+    // Options it reads one by one each make their own key.
+    let r = ok(&rm(&["-r"]));
+    let rf = ok(&rm(&["-f", "-r"]));
+    let rv = ok(&rm(&["-r", "-v"]));
+    assert_ne!(r.key, rf.key);
+    assert_ne!(rv.key, rf.key);
+    assert_eq!(rf.shape, "rm -f -r <1 arg>");
+}
+
+/// Memory is consulted only after the always-ask and guard rules: it answers an ask the rules
+/// escalated for being above the dial, or a read-only step's out-of-scope command, and nothing
+/// else.
+#[test]
+fn memory_answers_only_an_ask_above_the_dial() {
+    let req = shell();
+    assert_eq!(escalation_is_rememberable(ReasonCode::ExceedsDial, &req), Ok(()));
+    for (reason, why) in [
+        (ReasonCode::PolicyHumanRequired, NotRememberable::GuardNeedsPerson),
+        (ReasonCode::OutsideProject, NotRememberable::GuardNeedsPerson),
+        (ReasonCode::OutOfScope, NotRememberable::GuardNeedsPerson),
+        (ReasonCode::WithinDial, NotRememberable::GuardNeedsPerson),
+        (ReasonCode::DeciderEscalated, NotRememberable::GuardNeedsPerson),
+        (ReasonCode::AlwaysHuman, NotRememberable::AlwaysAsk),
+        (ReasonCode::UnknownAction, NotRememberable::UnknownAction),
+        (ReasonCode::ActionMissing, NotRememberable::ActionMissing),
+    ] {
+        assert_eq!(escalation_is_rememberable(reason, &req), Err(why), "{reason:?}");
+    }
+    let mut read_only = shell();
+    read_only.action.primary = read_only
+        .action
+        .primary
+        .clone()
+        .with_out_of_scope(true)
+        .with_read_only_turn(true);
+    assert_eq!(
+        escalation_is_rememberable(ReasonCode::OutOfScope, &read_only),
+        Ok(())
+    );
 }
 
 #[test]

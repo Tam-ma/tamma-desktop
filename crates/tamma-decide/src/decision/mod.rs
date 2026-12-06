@@ -1236,7 +1236,18 @@ pub struct AuditEvent {
     /// The entry a person's "Always …" answer stored for the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remembered_as: Option<String>,
+    /// How long an automated answer took, from the request reaching Tamma to the decision
+    /// (the slowest one, for a per-turn read-only summary). `None` when a person answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
 }
+
+/// Under automation, the accepted delay for an approval. An automated answer slower than this
+/// is recorded with the reason `slow_auto_approval`.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
+
+/// The reason an automated answer over [`AUTO_APPROVAL_BUDGET_MS`] carries.
+pub const SLOW_AUTO_APPROVAL: &str = "slow_auto_approval";
 
 fn default_count() -> u32 {
     1
@@ -1339,6 +1350,7 @@ impl AuditEvent {
             count: 1,
             remembered: None,
             remembered_as: None,
+            delay_ms: None,
         }
     }
 
@@ -1371,6 +1383,7 @@ impl AuditEvent {
             count,
             remembered: None,
             remembered_as: None,
+            delay_ms: None,
             shape: None,
             net_target: None,
         }
@@ -1385,6 +1398,12 @@ impl AuditEvent {
     /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
     pub const fn with_decider(mut self, decider: DeciderKind) -> Self {
         self.decider = decider;
+        self
+    }
+
+    /// Records how long this automated answer took ([`AUTO_APPROVAL_BUDGET_MS`]).
+    pub const fn with_delay_ms(mut self, ms: u64) -> Self {
+        self.delay_ms = Some(ms);
         self
     }
 
@@ -1431,6 +1450,12 @@ impl AuditEvent {
         }
         if let Some(id) = &self.remembered_as {
             obj["rememberedAs"] = serde_json::Value::String(id.clone());
+        }
+        if let Some(ms) = self.delay_ms {
+            obj["delayMs"] = ms.into();
+            if ms > AUTO_APPROVAL_BUDGET_MS {
+                obj["delayReason"] = SLOW_AUTO_APPROVAL.into();
+            }
         }
         obj
     }
@@ -1498,3 +1523,28 @@ where
 #[cfg(test)]
 #[path = "../../tests/unit/audit_sink.rs"]
 mod audit_sink;
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    /// Every automated answer records its delay; one over the 100 ms budget says so.
+    #[test]
+    fn an_automated_answer_records_its_delay_and_a_slow_one_says_so() {
+        let audit = || AuditEvent::read_only_summary("p", "r", "fs.read", "Read", 1, 75, 3);
+        assert!(audit().to_payload().get("delayMs").is_none());
+
+        let fast = audit()
+            .with_delay_ms(AUTO_APPROVAL_BUDGET_MS)
+            .to_payload();
+        assert_eq!(fast["delayMs"], 100);
+        assert!(fast.get("delayReason").is_none());
+
+        let slow = audit()
+            .with_delay_ms(AUTO_APPROVAL_BUDGET_MS + 1)
+            .to_payload();
+        assert_eq!(slow["delayMs"], 101);
+        assert_eq!(slow["delayReason"], SLOW_AUTO_APPROVAL);
+        assert_eq!(slow["reasonCode"], "read_only_summary");
+    }
+}
