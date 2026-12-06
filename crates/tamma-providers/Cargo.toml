@@ -39,6 +39,7 @@ tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-agy-usage = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-store.workspace = true
+tracing-subscriber.workspace = true
 
 # Only the audited `cfg(target_os = "macos")` libproc probe (`run_ports::macos_libproc`)
 # calls Darwin FFI (`proc_listallpids`, `proc_pidinfo`, `proc_pidfdinfo`, `proc_pidpath`), and

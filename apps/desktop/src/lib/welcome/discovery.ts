@@ -8,6 +8,7 @@
 import type { ConnectionState } from "../stores/daemon.svelte";
 import type { LiveConnectionState, Project, ProviderAccount } from "../ipc/types";
 import { redactSecrets } from "../redact";
+import { getProviderVersionLabel, type ProviderDetection } from "../components/settings/providers/providerStatus";
 
 export type DiscoveryState = "checking" | "ready" | "unavailable" | "missing";
 
@@ -17,19 +18,24 @@ export interface DiscoveryItem {
   state: DiscoveryState;
   /** Daemon reason / detail, already redacted. */
   detail: string;
+  /** For a coding tool: the driver whose check found it (or didn't). */
+  driver?: string;
 }
 
-/** The eight subscription CLIs the wizard looks for (D6-1 AC3). */
+/** The eight subscription CLIs the wizard looks for (D6-1 AC3), with the driver whose check finds each. */
 export const PROVIDER_CLIS = [
-  { id: "claude", label: "Claude Code", match: ["claude", "anthropic"] },
-  { id: "codex", label: "Codex", match: ["codex", "chatgpt", "openai"] },
-  { id: "antigravity", label: "Antigravity", match: ["antigravity"] },
-  { id: "kimi", label: "Kimi", match: ["kimi", "moonshot"] },
-  { id: "glm", label: "GLM", match: ["glm", "zhipu"] },
-  { id: "opencode", label: "OpenCode", match: ["opencode"] },
-  { id: "cursor", label: "Cursor", match: ["cursor"] },
-  { id: "gemini", label: "Gemini", match: ["gemini", "google"] },
+  { id: "claude", label: "Claude Code", driver: "claudeAgent", match: ["claude", "anthropic"] },
+  { id: "codex", label: "Codex", driver: "codex", match: ["codex", "chatgpt", "openai"] },
+  { id: "antigravity", label: "Antigravity", driver: "antigravity", match: ["antigravity"] },
+  { id: "kimi", label: "Kimi", driver: "acpRegistry:kimi-code", match: ["kimi", "moonshot"] },
+  { id: "glm", label: "GLM", driver: "acpRegistry:glm-acp-agent", match: ["glm", "zhipu"] },
+  { id: "opencode", label: "OpenCode", driver: "opencode", match: ["opencode"] },
+  { id: "cursor", label: "Cursor", driver: "cursor", match: ["cursor"] },
+  { id: "gemini", label: "Gemini", driver: "gemini", match: ["gemini", "google"] },
 ] as const;
+
+/** The drivers the providers step checks: each tool's own lookup (`provider.detect`). */
+export const PROVIDER_CLI_DRIVERS: readonly string[] = PROVIDER_CLIS.map((c) => c.driver);
 
 export function daemonItem(conn: ConnectionState, live: { state: LiveConnectionState; reason: string | null } | null): DiscoveryItem {
   if (conn.phase === "idle" || conn.phase === "connecting") return { id: "daemon", label: "Tamma", state: "checking", detail: "" };
@@ -60,13 +66,45 @@ function matches(cli: (typeof PROVIDER_CLIS)[number], a: ProviderAccount): boole
   return cli.match.some((m) => hay.includes(m));
 }
 
-/** CLIs: `ready` when an account is configured for the driver, `missing` otherwise. */
-export function cliItems(accounts: readonly ProviderAccount[], loading: boolean): DiscoveryItem[] {
+/**
+ * CLIs, from each tool's own check (`detections`, by driver): `ready` when its program was
+ * found (detail: its version, then the accounts set up for it), `missing` ("Not found") only
+ * when the check ran and didn't find it, `checking` while it runs. Having no account yet is
+ * never "not found". A tool whose check couldn't run (Tamma isn't reachable: `detections` is
+ * `null`) counts as ready when it has an account, else `unavailable`.
+ */
+export function cliItems(
+  accounts: readonly ProviderAccount[],
+  detections: Readonly<Record<string, ProviderDetection>> | null,
+  checking: boolean,
+): DiscoveryItem[] {
   return PROVIDER_CLIS.map((cli) => {
-    if (loading) return { id: `cli:${cli.id}`, label: cli.label, state: "checking" as const, detail: "" };
-    const found = accounts.filter((a) => matches(cli, a));
-    return { id: `cli:${cli.id}`, label: cli.label, state: found.length ? ("ready" as const) : ("missing" as const), detail: found.map((a) => `${a.provider} ${a.account}`).join(", ") };
+    const item = (state: DiscoveryState, detail: string): DiscoveryItem => ({ id: `cli:${cli.id}`, label: cli.label, state, detail, driver: cli.driver });
+    if (checking) return item("checking", "");
+    const names = accounts.filter((a) => matches(cli, a)).map((a) => `${a.provider} ${a.account}`).join(", ");
+    const detection = detections?.[cli.driver];
+    // Not checked (Tamma unreachable, or this tool's check failed): its account still counts.
+    if (!detection) return names ? item("ready", names) : item("unavailable", "");
+    if (!detection.installed) return item("missing", "");
+    return item("ready", [getProviderVersionLabel(detection.version), names].filter(Boolean).join(" · "));
   });
+}
+
+/**
+ * Each tool's result for Welcome (by driver): its own check by name (`byDriver`), unless an
+ * account set up with a program chosen by its file found it (`byAccount`, keyed by the
+ * account's driver). A file the person chose then counts even where the check by name finds
+ * nothing. `null` when no check answered.
+ */
+export function toolDetections(
+  byDriver: readonly ProviderDetection[],
+  byAccount: readonly { driver: string; detection: ProviderDetection | null }[],
+): Record<string, ProviderDetection> | null {
+  const out: Record<string, ProviderDetection> = Object.fromEntries(byDriver.map((d) => [d.driver, d]));
+  for (const { driver, detection } of byAccount) {
+    if (detection?.installed && !out[driver]?.installed) out[driver] = detection;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 /** Account health: active/standby → ready; exhausted/cooldown → unavailable with the reason. */

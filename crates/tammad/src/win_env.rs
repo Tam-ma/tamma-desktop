@@ -1,9 +1,8 @@
 //! Audited Win32 shim for the live tool `PATH` ([`crate::tool_path`]): reads the environment
 //! Windows keeps in the registry, and hears when it changes.
 //!
-//! - [`SystemRegistry`] reads `HKCU\Environment` and
-//!   `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, read-only, without
-//!   expanding (`%VARS%` are expanded by [`tamma_core::tool_path::registry_path`]).
+//! - The environment in the registry (`Path`) is read by
+//!   [`tamma_core::tool_path::SystemRegistry`], which the app shares.
 //! - [`SystemApps`] lists the programs Windows shows as installed (the `Uninstall` keys in
 //!   `HKCU` and `HKLM`, and `WOW6432Node`), read-only: only each one's `DisplayName`,
 //!   `InstallLocation` and `DisplayIcon`.
@@ -19,7 +18,7 @@
 
 use std::sync::mpsc::Sender;
 
-use tamma_core::tool_path::{AppRegistry, EnvRegistry, EnvScope, InstalledApp, RegValue};
+use tamma_core::tool_path::{AppRegistry, InstalledApp, RegValue};
 use windows_sys::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -36,23 +35,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
-}
-
-/// The environment in the registry, read-only.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemRegistry;
-
-impl EnvRegistry for SystemRegistry {
-    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue> {
-        let (root, subkey) = match scope {
-            EnvScope::User => (HKEY_CURRENT_USER, "Environment"),
-            EnvScope::System => (
-                HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
-        };
-        read_string(root, subkey, name)
-    }
 }
 
 /// The string value `name` of `root\subkey`, raw (`REG_EXPAND_SZ` is not expanded), or `None`.
@@ -380,17 +362,5 @@ mod tests {
                 app.name
             );
         }
-    }
-
-    #[test]
-    #[ignore = "reads this computer's registry; the logic is tested with fakes"]
-    fn the_registry_path_reads() {
-        // Read-only: the machine's Path is always set.
-        let path = SystemRegistry.get(EnvScope::System, "Path").unwrap();
-        assert!(!path.value.is_empty());
-        assert_eq!(
-            SystemRegistry.get(EnvScope::User, "TAMMA_NO_SUCH_VARIABLE"),
-            None
-        );
     }
 }

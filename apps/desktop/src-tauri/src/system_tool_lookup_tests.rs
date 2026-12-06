@@ -87,7 +87,6 @@ fn program_files_tools_reach_settings_when_windows_path_is_empty() {
             std::path::PathBuf::from(row.binary_path.unwrap()),
             base.join(rel)
         );
-        assert!(row.searched.is_empty());
     }
 }
 

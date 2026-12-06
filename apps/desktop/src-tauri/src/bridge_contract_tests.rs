@@ -929,7 +929,7 @@ fn missing_gh_and_git_report_where_to_repair_the_installation() {
     let (host, requests) = host_with_recording_transport();
     assert_eq!(
         host.invoke("gh_cli_status", json!({})).unwrap(),
-        json!({"available":false,"loggedIn":false,"login":null,"host":"github.com","searched":[bin]})
+        json!({"available":false,"loggedIn":false,"login":null,"host":"github.com"})
     );
     let error = host
         .invoke("connector_connect_gh_cli", json!({"confirmed":true}))
