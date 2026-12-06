@@ -5,6 +5,7 @@
 //! change out of scope, the plan and the delivered SPEC.md followed them, and the completion
 //! check compared the work against a list that had already lost it. These tests use that
 //! request, word for word.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
