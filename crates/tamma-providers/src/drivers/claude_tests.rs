@@ -519,6 +519,7 @@ fn bridge_interrupt_deny_and_errors() {
         input: Value::Null,
         tool_use_id: None,
         suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
     };
     assert_eq!(
         wire.approval_frame(&req, &ApprovalDecision::deny("no")),
@@ -1365,6 +1366,7 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
         input: json!({"command": "npm run lint", "dangerouslyDisableSandbox": true}),
         tool_use_id: None,
         suggestions: Some(json!([{"type": "addRules"}])),
+        tool_set: None,
     };
     let plain = ApprovalRequest {
         request_id: "s2".into(),

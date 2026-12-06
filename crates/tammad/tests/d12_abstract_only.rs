@@ -315,6 +315,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         }),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &bash_req, Disposition::Ask, 75);
 
@@ -324,6 +325,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         input: json!({"path": format!("src/{MARKER}/db.rs"), "query": MARKER}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &mcp_req, Disposition::Ask, 75);
 
@@ -333,6 +335,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         input: json!({"target": format!("prod-{MARKER}"), "args": [MARKER]}),
         tool_use_id: None,
         suggestions: None,
+        tool_set: None,
     };
     ApprovalReview::evaluate(jev.as_ref(), &custom_req, Disposition::Ask, 75);
     assert_eq!(
