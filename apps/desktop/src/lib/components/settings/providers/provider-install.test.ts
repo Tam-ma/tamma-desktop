@@ -73,7 +73,7 @@ function fakeDaemon(planReply: unknown | Error, opts: { exitCode?: number; detec
   return fake;
 }
 
-const missing = normalizeDetection({ driver: "claudeAgent", binary_name: "claude", installed: false, auth_state: "unknown", searched: ["C:/Users/a/.local/bin"] })!;
+const missing = normalizeDetection({ driver: "claudeAgent", binary_name: "claude", installed: false, auth_state: "unknown", searched: ["/sample/tools"] })!;
 
 beforeEach(() => {
   providerSettingsStore.instances = [];
