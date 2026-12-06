@@ -432,6 +432,62 @@ fn a_repair_turn_lists_violations_under_the_heading_the_role_prompts_name() {
         .contains("Previous attempt failed validation"));
 }
 
+/// A reply with no JSON object that an older Tamma (v0.1.46, before `not_json` was kept)
+/// stored, then resumed after an upgrade: the repair turn says there was no JSON object.
+#[test]
+fn a_stored_reply_without_its_problem_is_repaired_as_having_no_json_object() {
+    let h = Harness::new();
+    {
+        let wf = h.open();
+        h.agent
+            .push(K::TriageDecision, Scripted::Raw("I could not decide.".into()));
+        h.faults.arm("lifecycle.produce.after_commit", 1);
+        let err = wf
+            .workflow_start(json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "project_id": "proj"}), "local:test")
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some("FAULT.INJECTED"));
+    } // "crash" after the reply was stored, before it was validated.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let stored: String = db
+        .query_row(
+            "SELECT output FROM lifecycle_ops WHERE kind = 'produce' AND status = 'done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut stored: Value = serde_json::from_str(&stored).unwrap();
+    assert!(stored["not_json"].is_string(), "{stored}");
+    // The output as v0.1.46 stored it.
+    stored.as_object_mut().unwrap().remove("not_json");
+    db.execute(
+        "UPDATE lifecycle_ops SET output = ?1 WHERE kind = 'produce' AND status = 'done'",
+        [stored.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let wf = h.open();
+    wf.recover().unwrap();
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::TriageDecision)
+        .collect();
+    assert_eq!(calls.len(), 2, "the stored reply is not asked for again");
+    let codes: Vec<(&str, &str)> = calls[1]
+        .violations
+        .iter()
+        .map(|v| (v.code.as_str(), v.message.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [(
+            "OUTPUT.NOT_JSON",
+            "the producer reply did not contain a JSON object"
+        )]
+    );
+}
+
 #[test]
 fn clarification_gate_feeds_answers_forward() {
     let h = Harness::new();

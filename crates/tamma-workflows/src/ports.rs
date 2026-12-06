@@ -440,6 +440,19 @@ pub fn json_reply_problem(raw: &str) -> String {
     };
     let after = |at: usize| -> String { text[at..].trim_start().chars().take(AROUND).collect() };
     match first {
+        // What follows cannot continue a JSON object (a note in prose, which may hold braces
+        // of its own): the object is whole and the text after it is the problem.
+        Ok(_)
+            if !text[end..]
+                .trim_start()
+                .starts_with([',', '"', ':', '}', ']']) =>
+        {
+            format!(
+                "The reply has text after its JSON object: the object ends at `…{}` and then `{}…` follows. Reply with the document body as one JSON object, with no text before or after it; anything you want to say goes inside the object's own text members.",
+                before(end),
+                after(end)
+            )
+        }
         Ok(object) => {
             let members: Vec<String> = object.keys().map(|k| format!("`{k}`")).collect();
             format!(
@@ -2542,6 +2555,16 @@ mod tests {
             broken.starts_with(r#"The reply's JSON breaks at `…{"screens": [1 2` ← here ("#),
             "{broken}"
         );
+        // A whole object with a note after it that holds braces: the note is the problem, not
+        // an early close.
+        let noted = json_reply_problem(
+            "{\"summary\":\"ok\",\"verdict\":\"approve\",\"issues\":[]}\n\nNote: I used {braces} in the summary.",
+        );
+        assert!(
+            noted.starts_with(r#"The reply has text after its JSON object: the object ends at `…{"summary":"ok","verdict":"approve","issues":[]}` and then `Note: I used {braces} in the summary.…` follows."#),
+            "{noted}"
+        );
+        assert!(!noted.contains("closed too early"), "{noted}");
         assert_eq!(
             json_reply_problem("The design is not JSON."),
             "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it."
