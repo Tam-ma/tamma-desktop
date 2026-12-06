@@ -137,6 +137,32 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
   });
 
+  it("says why Tamma did not accept the failing tests while red runs again", async () => {
+    const run = {
+      run_id: "cod-r",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "red",
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 72, tests_failed: 0, red_refused: "old_test_broke" },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const why = screen.getByTestId("devrun-red-refused");
+    expect(why).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(why).toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    expect(why.dataset["code"]).toBe("old_test_broke");
+    // Accepted, or past red: nothing to explain.
+    await rerender({ run: normalizeRun({ ...run, summary: { tests_written: 72, tests_failed: 72 } })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
+    await rerender({ run: normalizeRun({ ...run, stage: "green" })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
+  });
+
   it("stops at a broken agent shell with what it saw, and says tests that did not run did not run", async () => {
     const question = 'The agent cannot run commands: its last 5 shell commands all failed the same way ("Exit code 1"; the last one was `ls`).';
     const run = {

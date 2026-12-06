@@ -467,6 +467,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         Kind::Coding => json!({
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
+            "red_refused": facts.red_refused,
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
             "tests_ran": facts.tests_ran.unwrap_or(false),
@@ -2014,10 +2015,10 @@ impl Workflows {
                 c.tests_failed = rc.tests_failed;
                 // The receipt's reasons are a closed set; the specific one reaches the next
                 // attempt as a note.
-                match trusted::refusal_note(rc.fail_reason) {
+                match trusted::refusal_note(&rc) {
                     Some(note) => {
                         c.fail_reason = Some("test_error".into());
-                        facts.notes = Some(note.to_owned());
+                        facts.notes = Some(note);
                     }
                     None => c.fail_reason = Some(rc.fail_reason.into()),
                 }
@@ -2025,6 +2026,8 @@ impl Workflows {
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written;
                 facts.tests_failed = rc.tests_failed;
+                facts.red_refused = trusted::red_refusal(&rc).map(str::to_owned);
+                facts.red_refused_text = trusted::red_refusal_text(&rc);
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
@@ -2256,6 +2259,12 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
+                    // Red runs again because Tamma did not accept its result: the event says why.
+                    let red_refused = (kind == Kind::Coding
+                        && row.stage == coding::RED
+                        && stage_id == coding::RED)
+                        .then(|| data.facts.red_refused.clone())
+                        .flatten();
                     if row.engine == "local" {
                         data.facts.brief = brief;
                         row.round = round;
@@ -2275,7 +2284,11 @@ impl Workflows {
                     row.waiting_for = "step".into();
                     row.wait = None;
                     if moved || recovered {
-                        event(tx, "DEVRUN.RUN.STEPPED", &row, json!({}))?;
+                        let payload = match red_refused {
+                            Some(code) => json!({"redRefused": code}),
+                            None => json!({}),
+                        };
+                        event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
                     }
                 }
                 DevDecision::Await(mut w) => {
@@ -2294,6 +2307,15 @@ impl Workflows {
                     // What Tamma itself saw of the tests, so the card never says more than it saw.
                     if handoff && fresh && kind == Kind::Coding {
                         w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
+                    }
+                    // Red stopped repeating a refused result: the person reads why it was refused.
+                    if let Some(why) = data.facts.red_refused_text.as_deref().filter(|_| {
+                        fresh
+                            && kind == Kind::Coding
+                            && w.stage_id == coding::RED
+                            && w.reason_code.as_deref() == Some(debug::REPEATING)
+                    }) {
+                        w.question = format!("The failing tests were not accepted: {why}. {}", w.question);
                     }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();

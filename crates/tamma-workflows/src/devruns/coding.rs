@@ -308,7 +308,9 @@ pub enum RedVerdict {
 }
 
 /// Red counts only when the tests ran and every new test failed for the right reason. The
-/// failing count comes from the run's output and must equal the count written.
+/// failing count comes from the run's output and must equal the count written. A reason other
+/// than a failing assertion or missing code is judged first: Tamma's run refused the tests
+/// (its failing count is then 0), which says nothing about whether they pass.
 pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
     let c = receipt.coding.clone().unwrap_or_default();
     let (Some(written), Some(failed)) = (c.tests_written, c.tests_failed) else {
@@ -324,13 +326,13 @@ pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
     {
         return RedVerdict::NoRunEvidence;
     }
+    if !matches!(c.fail_reason.as_deref(), Some("assertion" | "missing_code")) {
+        return RedVerdict::WrongReason;
+    }
     if failed < written {
         return RedVerdict::AlreadyPassing;
     }
-    match c.fail_reason.as_deref() {
-        Some("assertion" | "missing_code") => RedVerdict::Accepted,
-        _ => RedVerdict::WrongReason,
-    }
+    RedVerdict::Accepted
 }
 
 /// The checklist items of `stage` the receipt does not show as done with evidence.
@@ -602,7 +604,7 @@ impl State {
                     }
                     RedVerdict::WrongReason => {
                         next.red_rewrites += 1;
-                        let note = format!("The new tests fail for the wrong reason ({}). Fix the tests so they fail on the missing behaviour (an assertion, or code that does not exist yet).", c.fail_reason.as_deref().unwrap_or("none reported"));
+                        let note = format!("Tamma's test run did not accept the new tests as failing for the missing behaviour ({}). Fix what Tamma's note on the run names, so each new test fails on an assertion or on code that does not exist yet.", c.fail_reason.as_deref().unwrap_or("none reported"));
                         next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
                     RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
@@ -1010,6 +1012,11 @@ impl State {
             "red_change_rejected" => "the change to the failing tests was rejected".to_owned(),
             "red_tests_edited" => "the failing tests were edited".to_owned(),
             "red_hash_missing" => "the failing tests could not be checked".to_owned(),
+            "wrong_fail_reason" => {
+                "the new tests were not accepted as failing for the missing behaviour".to_owned()
+            }
+            "tests_already_pass" => "some of the new tests already passed".to_owned(),
+            "no_run_evidence" => "the reply did not show a test run".to_owned(),
             "receipt_unreadable" => format!("the reply at {place} could not be read"),
             "step_failed" => format!(
                 "{place} failed: the agent reported it failed, or its turn ended with an error"
@@ -1163,8 +1170,9 @@ impl State {
 
 /// A short label for the stage, for the thread's status line.
 pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
+    // A coding run waits on the person only when it stopped repeating a result.
     if waiting_for_human {
-        return "Waiting for a root cause";
+        return "Waiting for your guidance";
     }
     match stage {
         DESIGN => "Writing the design notes",
@@ -1315,6 +1323,18 @@ mod tests {
             .contains("2 of the 3 new tests already pass"));
         let wrong = s.advance(Some(&red(2, 2, "test_error")), 0);
         assert_eq!(wrong.stage, RED);
+        // Refused by Tamma's own run (its count of the new failing tests is 0): never "already
+        // pass", which the run's output would contradict.
+        assert_eq!(
+            judge_red(&red(72, 0, "test_error")),
+            RedVerdict::WrongReason
+        );
+        let refused = s.advance(Some(&red(72, 0, "test_error")), 0);
+        assert!(
+            !refused.brief().contains("already pass"),
+            "{}",
+            refused.brief()
+        );
         let mut no_report = red(2, 2, "assertion");
         no_report.documents.clear();
         assert_eq!(judge_red(&no_report), RedVerdict::NoRunEvidence);
@@ -1481,6 +1501,60 @@ mod tests {
         let stopped = s.apply_human(Some(CHOICE_ABORT), None, 0);
         assert!(stopped.is_terminal());
         assert_eq!(stopped.reason_code.as_deref(), Some("stopped"));
+    }
+
+    /// The roombook loop (v0.1.42): red refused the same way at every attempt ran 33 times.
+    /// Red is capped like every stage: after three identical refusals it asks the person, in
+    /// words, with a way forward besides stopping.
+    #[test]
+    fn a_red_step_refused_the_same_way_three_times_asks_the_person() {
+        let mut s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        for _ in 0..3 {
+            assert!(s.pending.is_none() && s.stage == RED, "{s:?}");
+            s = s.advance(Some(&red(72, 0, "test_error")), 0);
+        }
+        let DevDecision::Await(w) = s.decision() else {
+            panic!("no wait: {s:?}");
+        };
+        assert_eq!(
+            w.reason_code.as_deref(),
+            Some(super::super::debug::REPEATING)
+        );
+        assert_eq!(w.stage_id, RED);
+        assert!(
+            w.question.starts_with("Writing failing tests: the same result 3 times in a row (the new tests were not accepted as failing for the missing behaviour)."),
+            "{}",
+            w.question
+        );
+        let ids: Vec<&str> = w.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, [CHOICE_MORE_INFO, CHOICE_ABORT]);
+        let retry = s.apply_human(
+            Some(CHOICE_MORE_INFO),
+            Some("Give the looped tests literal titles."),
+            0,
+        );
+        assert_eq!((retry.stage.as_str(), retry.pending.is_none()), (RED, true));
+        assert!(retry
+            .brief()
+            .contains("Give the looped tests literal titles."));
+    }
+
+    #[test]
+    fn red_refusals_read_as_words_not_codes() {
+        let s = State::initial(&[], 0);
+        for (code, text) in [
+            (
+                "red:wrong_fail_reason",
+                "the new tests were not accepted as failing for the missing behaviour",
+            ),
+            (
+                "red:tests_already_pass",
+                "some of the new tests already passed",
+            ),
+            ("red:no_run_evidence", "the reply did not show a test run"),
+        ] {
+            assert_eq!(s.failure_text(code), text);
+        }
     }
 
     /// Mixed results keep the waves going (each wave reflects on what failed).

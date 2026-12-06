@@ -37,7 +37,7 @@ fn red_only_counts_a_new_runner_failure_when_its_name_matches_the_added_test() {
         assert_eq!((counted.tests_written,counted.tests_failed,counted.fail_reason),(Some(1),Some(1),"assertion"),"{later:?}");
         let wrong=trusted::red_counts(&trusted::RedInput{added_text:"fn totals() {}",..red});
         assert_eq!(wrong.fail_reason,"old_test_broke");
-        assert!(trusted::refusal_note(wrong.fail_reason).unwrap().contains("there before red now fails"));
+        assert!(trusted::refusal_note(&wrong).unwrap().contains(&format!("there before red and now fail: `{name}`")));
     }
 }
 

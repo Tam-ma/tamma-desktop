@@ -451,6 +451,13 @@ pub struct Facts {
     pub tests_written: Option<u32>,
     #[serde(default)]
     pub tests_failed: Option<u32>,
+    /// Why Tamma did not accept red's last measured result (a closed code from
+    /// [`super::trusted::red_refusal`]), `None` once it is accepted.
+    #[serde(default)]
+    pub red_refused: Option<String>,
+    /// The same in words for the person (the "repeating" wait opens with it).
+    #[serde(default)]
+    pub red_refused_text: Option<String>,
     #[serde(default)]
     pub tests_passed: Option<bool>,
     #[serde(default)]
