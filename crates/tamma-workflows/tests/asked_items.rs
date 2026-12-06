@@ -1296,57 +1296,275 @@ fn a_test_spec_that_compares_an_exact_string_loosely_is_repaired_and_the_review_
     );
 }
 
-/// Delivered tests that compare the row only after normalising it (tabby's `plain()`) and
-/// never as given leave the work not done, whatever the completion check's reply says; a
-/// test that compares the row exactly clears it.
+/// How the delivered tests treat the asked row in each case below.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RowTests {
+    /// The first tests already compare the row as written.
+    Exact,
+    /// The first tests compare it only after `plain()`; the repair round compares it as written.
+    Repaired,
+    /// Both the first tests and the repair round compare it only after `plain()`.
+    LooseAfterRepair,
+}
+
+const LOOSE_ROW_TEST: &str =
+    "test('row', () => {\n  assert.equal(plain(row()), '€50.00 → $54.25');\n});\n";
+const EXACT_ROW_TEST: &str =
+    "test('row', () => {\n  assert.equal(row(), '€50.00 → $54.25');\n});\n";
+
+/// Runs the tabby request with the delivered tests of `case`; returns the run, its work id
+/// and its status.
+fn tabby_row_run(case: RowTests) -> (Run, String, Value) {
+    let (h, repo) = Harness::new().with_git();
+    let run = open(h);
+    let ids: Vec<String> = tabby_ledger().items.iter().map(|i| i.id.clone()).collect();
+    run.model.push("write", write_reply(&ids, &[]));
+    let first = if case == RowTests::Exact {
+        EXACT_ROW_TEST
+    } else {
+        LOOSE_ROW_TEST
+    };
+    let rust = ("tests/row.rs", "#[test]\nfn ac1_row() { assert!(true); }\n");
+    run.h
+        .implementer
+        .on(ImplementPhase::Green, &[("test/row.test.js", first), rust]);
+    let repair = if case == RowTests::Repaired {
+        EXACT_ROW_TEST
+    } else {
+        "test('row', () => {\n  assert.equal(plain(row()), '€50.00 → $54.25'); // again\n});\n"
+    };
+    run.h
+        .implementer
+        .on(ImplementPhase::Fix, &[("test/row.test.js", repair)]);
+    run.h
+        .runner
+        .outcomes(&[false, true, true, true, true, true, true]);
+    let (work, req) = run.start_messages(
+        "adl.issue-to-pr",
+        Some(&repo),
+        &[("brief", TABBY_BRIEF), ("clarify", TABBY_CLARIFY)],
+    );
+    run.approve(&req);
+    let s = run.status(&work);
+    (run, work, s)
+}
+
+fn failed_checks(s: &Value) -> Vec<String> {
+    s["completion_check"]["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{s}"))
+        .iter()
+        .filter(|c| c["ok"] != true)
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn run_wakes(run: &Run, kind: &str) -> Vec<String> {
+    let db =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let ids = db
+        .prepare(
+            "SELECT message_id FROM orc_messages WHERE channel = 'trigger' AND kind = ?1 ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    ids
+}
+
+/// An asked exact string that a test compares as written, from the first round, is done, with
+/// no repair round.
 #[test]
-fn delivered_tests_that_compare_an_exact_string_only_loosely_are_not_done() {
-    for loose in [true, false] {
-        let (h, repo) = Harness::new().with_git();
-        let run = open(h);
-        let ids: Vec<String> = tabby_ledger().items.iter().map(|i| i.id.clone()).collect();
-        run.model.push("write", write_reply(&ids, &[]));
-        let test = if loose {
-            "test('row', () => {\n  assert.equal(plain(row()), '€50.00 → $54.25');\n});\n"
-        } else {
-            "test('row', () => {\n  assert.equal(row(), '€50.00 → $54.25');\n});\n"
-        };
-        run.h.implementer.on(
-            ImplementPhase::Green,
-            &[
-                ("test/row.test.js", test),
-                ("tests/row.rs", "#[test]\nfn ac1_row() { assert!(true); }\n"),
-            ],
-        );
-        run.h.runner.outcomes(&[false, true, true, true, true]);
-        let (work, req) = run.start_messages(
-            "adl.issue-to-pr",
-            Some(&repo),
-            &[("brief", TABBY_BRIEF), ("clarify", TABBY_CLARIFY)],
-        );
-        run.approve(&req);
-        let s = run.status(&work);
-        let check = &s["completion_check"];
-        assert!(check["checks"].is_array(), "{s} {:?}", run.h.event_types());
-        if loose {
-            assert_eq!(check["verdict"], "not_finished", "{check}");
-            let missing = check["missing_items"].to_string();
-            assert!(
-                missing.contains(TABBY_ROW) && missing.contains("never character for character"),
-                "{missing}"
-            );
-        } else {
-            assert_eq!(check["verdict"], "all_done", "{check}");
-        }
-        // The check was told to compare the row character for character.
-        let sources = run.chat.last_sources();
-        assert!(
-            sources.iter().any(|s| s.contains(&format!(
-                "compare each one character for character (the same spaces, quotes and symbols): \"{TABBY_ROW}\""
-            ))),
-            "{sources:#?}"
-        );
+fn a_test_comparing_the_asked_row_as_written_is_done() {
+    let (run, _work, s) = tabby_row_run(RowTests::Exact);
+    assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
+    assert!(run.h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+    assert_eq!(run.h.events_of("WORKFLOW.RUN.COMPLETED").len(), 1);
+    // The completion check was told to compare the row character for character.
+    assert!(
+        run.chat.last_sources().iter().any(|s| s.contains(&format!(
+            "compare each one character for character (the same spaces, quotes and symbols): \"{TABBY_ROW}\""
+        ))),
+        "{:#?}",
+        run.chat.last_sources()
+    );
+}
+
+/// Tests that compare the asked row only after `plain()` are "not shown exact". That goes back
+/// to the coding step first, as a repair item naming the row; the person is not asked. A
+/// repair round that adds the exact test finishes the work.
+#[test]
+fn a_row_not_shown_exact_goes_back_to_the_coding_step_as_a_repair_item() {
+    let (run, _work, s) = tabby_row_run(RowTests::Repaired);
+    let fixing = run.h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(fixing.len(), 1, "one repair round");
+    assert_eq!(
+        fixing[0]["failed_checks"],
+        json!(["exact_strings"]),
+        "{}",
+        fixing[0]
+    );
+    let fixes: Vec<_> = run
+        .h
+        .implementer
+        .calls()
+        .into_iter()
+        .filter(|c| c.phase == ImplementPhase::Fix)
+        .collect();
+    assert_eq!(fixes.len(), 1);
+    let diagnosis = fixes[0].diagnosis.clone().unwrap();
+    let issues = diagnosis["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{diagnosis}");
+    assert_eq!(issues[0]["id"], "check-exact_strings", "{diagnosis}");
+    let told = diagnosis.to_string();
+    assert!(
+        told.contains(&format!(
+            "add an enabled test that asserts the produced output equals or contains ASK-28's \\\"{TABBY_ROW}\\\" written literally"
+        )),
+        "{told}"
+    );
+    // The person was not asked: no not-done card, no not-done wake.
+    assert!(run_wakes(&run, "run.not_done").is_empty());
+    assert!(run.h.events_of("WORKFLOW.RUN.NOT_DONE").is_empty());
+    assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
+    assert_eq!(run.h.events_of("WORKFLOW.RUN.COMPLETED").len(), 1);
+}
+
+/// When the repair round still compares the row loosely, the item stays open: the run is held
+/// with `exact_strings` failing and is never "done". No card goes to the person: the
+/// Orchestrator is woken and decides whether the person is needed. When it decides they are
+/// (`workflow.ask_person`), the person gets the not-done question.
+#[test]
+fn a_row_still_not_shown_exact_after_the_repair_stays_open_and_the_orchestrator_decides() {
+    let (run, work, s) = tabby_row_run(RowTests::LooseAfterRepair);
+    assert_eq!(
+        run.h.events_of("WORKFLOW.RUN.FIXING").len(),
+        1,
+        "one repair round"
+    );
+    assert_eq!(failed_checks(&s), ["exact_strings"], "{s}");
+    assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
+    let reason = s["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "exact_strings")
+        .unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("Not shown exact") && reason.contains(TABBY_ROW),
+        "{reason}"
+    );
+    // Never done while the item is open.
+    assert!(run.h.events_of("WORKFLOW.RUN.COMPLETED").is_empty());
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert_eq!(s["escalation"]["decides"], "orchestrator", "{s}");
+    // The person's card is not raised.
+    assert!(
+        common::pending_task(&run.wf, &work).is_null(),
+        "{}",
+        common::pending_task(&run.wf, &work)
+    );
+    let not_done = run.h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done.len(), 1);
+    assert_eq!(not_done[0]["decides"], "orchestrator", "{}", not_done[0]);
+    assert!(not_done[0]["task_id"].is_null(), "{}", not_done[0]);
+    // The Orchestrator is woken to decide, with the reason and the tool to ask the person.
+    let wakes = run_wakes(&run, "run.not_done");
+    assert_eq!(wakes.len(), 1);
+    let db =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages WHERE message_id = ?1",
+            [&wakes[0]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        body.contains("No card has gone to the person")
+            && body.contains("workflow.ask_person")
+            && body.contains(TABBY_ROW),
+        "{body}"
+    );
+    // The Orchestrator decides the person is needed: they get the not-done question.
+    let project = s["project_id"].as_str().unwrap().to_owned();
+    let reply = |text: &str, calls: Vec<ToolCall>| ChatReply {
+        models: Default::default(),
+        text: text.into(),
+        tool_calls: calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    };
+    {
+        let mut orc = run.chat.orc.lock().unwrap();
+        orc.push_back(reply(
+            "Asking you.",
+            vec![ToolCall {
+                tool: "workflow.ask_person".into(),
+                args: json!({"workflow_id": work}),
+            }],
+        ));
+        orc.push_back(reply("The run waits for your answer.", vec![]));
     }
+    db.execute(
+        "UPDATE orc_messages SET state = 'recorded' WHERE message_id = ?1",
+        [&wakes[0]],
+    )
+    .unwrap();
+    let out = run.wf.orc_wake(&project, &wakes[0]).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let card = common::pending_task(&run.wf, &work);
+    assert_eq!(card["subject"]["kind"], "not_done", "{card}");
+    // The Orchestrator asked for the card: its wake-up about it is only noted, not run.
+    let after = run_wakes(&run, "run.not_done");
+    assert_eq!(after.len(), 2, "{after:?}");
+    let state: String = db
+        .query_row(
+            "SELECT state FROM orc_messages WHERE message_id = ?1",
+            [&after[1]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "noted");
+    assert_eq!(
+        card["subject"]["failed_checks"],
+        json!(["exact_strings"]),
+        "{card}"
+    );
+    let s = run.status(&work);
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert!(s["escalation"]["decides"].is_null(), "{s}");
+    assert!(run.h.events_of("WORKFLOW.RUN.COMPLETED").is_empty());
+    // Asking again: the run no longer waits on the Orchestrator.
+    let again = run.wf.workflow_ask_person(&json!({"workflow_id": work}));
+    assert!(again
+        .unwrap_err()
+        .message
+        .contains("not waiting on the Orchestrator"),);
+}
+
+/// The tabby brief and answer give many quoted strings (commands, routes, status codes,
+/// field values, a quoted report); only the row the person asked the list to show must be
+/// shown exact by a test. A run whose test compares that row exactly gets no repair item and
+/// is not held.
+#[test]
+fn only_the_tabby_row_is_gated_and_a_correct_run_is_not_held() {
+    let to_show: Vec<String> = asked::exact_to_show(&tabby_ledger(), None)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(to_show, [TABBY_ROW]);
+    assert!(asked::exact_given(&tabby_ledger(), None).len() > 5);
+    let (run, work, s) = tabby_row_run(RowTests::Exact);
+    assert!(failed_checks(&s).is_empty(), "{s}");
+    assert!(run.h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+    assert!(run.h.events_of("WORKFLOW.RUN.NOT_DONE").is_empty());
+    assert!(common::pending_task(&run.wf, &work).is_null());
 }
 
 /// A reply on the plan's card that says something the person asked for is not wanted is

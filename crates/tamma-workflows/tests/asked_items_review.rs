@@ -1,6 +1,7 @@
 //! The reviewer's probes on #574 (re-check at e4a6d240): each one a case the asked items or
 //! the exact-string checks got wrong, with the reviewer's own input.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
+mod exact_heads;
 use tamma_workflows::asked::{self, Role, Source, SourceKind};
 
 fn src(kind: SourceKind, text: &str) -> Vec<Source> {
@@ -212,7 +213,7 @@ fn diff(lines: &[&str]) -> String {
 #[test]
 fn p10_plain_inline() {
     let d = diff(&["expect(plain(el.textContent)).toBe('€50.00 → $54.25');"]);
-    assert_eq!(asked::loose_tests(&given(), &d).len(), 1);
+    assert_eq!(exact_heads::unshown_exact(&given(), &d).len(), 1);
 }
 #[test]
 fn p10_constant_then_normalised() {
@@ -221,7 +222,7 @@ fn p10_constant_then_normalised() {
         "expect(plain(el.textContent)).toBe(EXPECTED);",
     ]);
     assert_eq!(
-        asked::loose_tests(&given(), &d).len(),
+        exact_heads::unshown_exact(&given(), &d).len(),
         1,
         "const + plain() slips through"
     );
@@ -233,7 +234,7 @@ fn p10_constant_then_trim() {
         "expect(el.textContent.trim()).toBe(EXPECTED);",
     ]);
     assert_eq!(
-        asked::loose_tests(&given(), &d).len(),
+        exact_heads::unshown_exact(&given(), &d).len(),
         1,
         "const + trim() slips through"
     );
@@ -242,7 +243,7 @@ fn p10_constant_then_trim() {
 fn p10_regex_with_whitespace_class() {
     let d = diff(&["expect(el.textContent).toMatch(/€50\\.00\\s*→\\s*\\$54\\.25/);"]);
     assert_eq!(
-        asked::loose_tests(&given(), &d).len(),
+        exact_heads::unshown_exact(&given(), &d).len(),
         1,
         "regex slips through"
     );
@@ -253,7 +254,11 @@ fn p10_helper_defined_in_diff() {
         "const clean = (s: string) => s.replace(/\\s+/g, ' ').trim();",
         "expect(clean(el.textContent)).toBe('€50.00 → $54.25');",
     ]);
-    assert_eq!(asked::loose_tests(&given(), &d).len(), 1, "helper hides");
+    assert_eq!(
+        exact_heads::unshown_exact(&given(), &d).len(),
+        1,
+        "helper hides"
+    );
 }
 #[test]
 fn p10_exact_compare_alongside_passes() {
@@ -261,7 +266,7 @@ fn p10_exact_compare_alongside_passes() {
         "expect(plain(el.textContent)).toBe('€50.00 → $54.25');",
         "expect(el.textContent).toBe('€50.00 → $54.25');",
     ]);
-    assert_eq!(asked::loose_tests(&given(), &d).len(), 0);
+    assert_eq!(exact_heads::unshown_exact(&given(), &d).len(), 0);
 }
 
 #[test]

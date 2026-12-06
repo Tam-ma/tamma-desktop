@@ -12,7 +12,7 @@
 
 use crate::done_gates::DoneGate;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -59,6 +59,7 @@ const CHECK_PRIORITY: &[&str] = &[
     "tests_kept",
     "test_count",
     "acceptance",
+    "exact_strings",
     "run_command",
     "tasks",
     "ask_completed",
@@ -290,21 +291,17 @@ fn ask_verdict(
 }
 
 /// The ask's verdict once the delivered work (a diff's added lines, or a delivered document)
-/// is read for asked items it says are not supported or out of scope, and the diff's tests
-/// for exact strings (the person's, or an accepted criterion's) they compare only after
-/// normalising, trimming or loosening: each one found is an item not done, and the ask
-/// fails naming it.
+/// is read for asked items it says are not supported or out of scope: each one found is an
+/// item not done, and the ask fails naming it. (Whether the tests show each exact string is
+/// the `exact_strings` done gate.)
 fn left_out_verdict(
     ledger: &crate::asked::Ledger,
-    requirements: Option<&str>,
     delivered: &str,
     items: &mut Vec<Item>,
     ask: std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let found = crate::asked::delivered_contradictions(ledger, delivered);
-    let loose =
-        crate::asked::loose_tests(&crate::asked::exact_given(ledger, requirements), delivered);
-    if found.is_empty() && loose.is_empty() {
+    if found.is_empty() {
         return ask;
     }
     let lines: Vec<String> = found
@@ -317,30 +314,11 @@ fn left_out_verdict(
             )
         })
         .collect();
-    let loose: Vec<String> = loose
-        .iter()
-        .map(|(exact, origin, line)| {
-            format!(
-                "{origin} gives the exact string \"{exact}\", but the tests compare it only after changing it (\"{}\") and never character for character",
-                tamma_core::redact::sanitize(line, 200)
-            )
-        })
-        .collect();
-    items.extend(lines.iter().chain(&loose).map(|text| Item {
+    items.extend(lines.iter().map(|text| Item {
         text: tamma_core::redact::sanitize(text, 2048),
         done: false,
     }));
-    let mut said = Vec::new();
-    if !lines.is_empty() {
-        said.push(format!(
-            "Left out of the delivered work: {}.",
-            lines.join("; ")
-        ));
-    }
-    if !loose.is_empty() {
-        said.push(format!("Not tested exactly: {}.", loose.join("; ")));
-    }
-    let said = said.join(" ");
+    let said = format!("Left out of the delivered work: {}.", lines.join("; "));
     Err(match ask {
         Ok(()) => said,
         Err(earlier) => format!("{earlier} {said}"),
@@ -374,6 +352,8 @@ struct BaseEvidence {
     test_diff: Option<String>,
     /// Files outside test paths that held tests at the base commit (kept here).
     base_test_files: Vec<String>,
+    /// The test files the landed change adds lines to, as they are at the landed commit.
+    test_files: BTreeMap<String, String>,
     /// Each command's exit code and redacted output excerpt (kept here).
     excerpts: Vec<Value>,
     /// The run or deploy commands the requirements name, and what became of each.
@@ -407,6 +387,8 @@ impl GateContext {
 struct GatePlan {
     diff: Option<String>,
     base_test_files: Vec<String>,
+    /// The test files the diff adds lines to, read at the landed commit (by path).
+    test_files: BTreeMap<String, String>,
     runs: Vec<RunPlan>,
     /// Test or lint commands whose scripts or files this change edited.
     changed_checks: Vec<Vec<String>>,
@@ -494,6 +476,7 @@ const LANDING_CHECKS: &[&str] = &[
     "tests_kept",
     "test_count",
     "acceptance",
+    "exact_strings",
     "run_command",
     "tasks",
     "ask_completed",
@@ -588,7 +571,7 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
         "tests_on_base" | "tests_on_head" => {
             json!({"action": "rerun_tests", "label": "Re-run tests"})
         }
-        "tests_kept" | "test_count" | "acceptance" | "run_command" => {
+        "tests_kept" | "test_count" | "acceptance" | "exact_strings" | "run_command" => {
             json!({"action": "answer_decision", "label": "Answer decision"})
         }
         "nothing_waiting" => json!({"action": "answer_decision", "label": "Answer decision"}),
@@ -1375,11 +1358,12 @@ impl Workflows {
         ) else {
             return Ok(None);
         };
-        let (sources, requirements, answers) = self.read(|c| {
+        let (sources, requirements, answers, ledger) = self.read(|c| {
             Ok((
                 user_sources(c, wf)?,
                 crate::requirements::driver::approved_document(c, wf)?,
                 crate::done_gates::answers(c, wf)?,
+                crate::asked::load(c, &wf.workflow_id)?,
             ))
         })?;
         let ask_texts: Vec<String> = sources
@@ -1405,6 +1389,7 @@ impl Workflows {
             evidence.revision = head.to_owned();
             evidence.test_diff = plan.diff.clone();
             evidence.base_test_files = plan.base_test_files.clone();
+            evidence.test_files = plan.test_files.clone();
             let pin = crate::check_pin::at_commit(git, repo, parent);
             let clean = || -> std::result::Result<(), String> {
                 let head_now = git
@@ -1447,6 +1432,11 @@ impl Workflows {
             base_test_files: evidence.base_test_files.clone(),
             answers,
             run_commands: evidence.run_commands.clone(),
+            exact: crate::asked::exact_to_show(
+                &ledger.unwrap_or_default(),
+                requirements.as_deref(),
+            ),
+            test_files: evidence.test_files.clone(),
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
@@ -1966,6 +1956,22 @@ impl Workflows {
                 })
                 .unwrap_or_default()
         };
+        // The test files the change adds lines to, whole, as they are at the landed commit.
+        let test_files: BTreeMap<String, String> = diff
+            .as_deref()
+            .map(crate::asked::added_test_lines)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(path, _)| {
+                let o = git
+                    .cmd(repo)
+                    .args(["show", &format!("{landed}:{path}")])
+                    .run_allow_fail()
+                    .ok()
+                    .filter(|o| o.success())?;
+                Some((path, String::from_utf8_lossy(&o.stdout).into_owned()))
+            })
+            .collect();
         let show = |oid: &str| {
             git.cmd(repo)
                 .args(["show", &format!("{oid}:package.json")])
@@ -1999,6 +2005,7 @@ impl Workflows {
             return GatePlan {
                 diff,
                 base_test_files,
+                test_files,
                 runs: Vec::new(),
                 changed_checks,
             };
@@ -2050,6 +2057,7 @@ impl Workflows {
         GatePlan {
             diff,
             base_test_files,
+            test_files,
             runs,
             changed_checks,
         }
@@ -2217,6 +2225,7 @@ impl Workflows {
                 evidence.diff = diff;
                 evidence.test_diff = plan.diff.clone();
                 evidence.base_test_files = plan.base_test_files.clone();
+                evidence.test_files = plan.test_files.clone();
                 let pin = crate::check_pin::at_commit(git, repo, parent);
                 let Some(tmp) = tmp else {
                     return Err(crate::done_gates::SKIPPED.into());
@@ -2312,6 +2321,7 @@ impl Workflows {
             evidence.diff = diff;
             evidence.test_diff = plan.diff.clone();
             evidence.base_test_files = plan.base_test_files.clone();
+            evidence.test_files = plan.test_files.clone();
             let pin = crate::check_pin::at_commit(git, repo, parent);
             let Some(tmp) = tmp else {
                 return Err(crate::done_gates::SKIPPED.into());
@@ -2583,7 +2593,7 @@ impl Workflows {
                     }
                     if let Some(l) = &ledger {
                         let text = crate::asked::body_text(&doc.envelope.body);
-                        ask = left_out_verdict(l, requirements.as_deref(), &text, &mut items, ask);
+                        ask = left_out_verdict(l, &text, &mut items, ask);
                     }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
@@ -2814,7 +2824,7 @@ impl Workflows {
                 // Delivered work that says an asked item is not supported or out of scope
                 // fails, whatever the reply said.
                 if let Some(l) = &ledger {
-                    ask = left_out_verdict(l, requirements.as_deref(), &base.diff, &mut items, ask);
+                    ask = left_out_verdict(l, &base.diff, &mut items, ask);
                 }
             }
 
@@ -2853,6 +2863,11 @@ impl Workflows {
                 base_test_files: base.base_test_files.clone(),
                 answers: answers.clone(),
                 run_commands: base.run_commands.clone(),
+                exact: crate::asked::exact_to_show(
+                    &ledger.clone().unwrap_or_default(),
+                    requirements.as_deref(),
+                ),
+                test_files: base.test_files.clone(),
             });
             gate_checks.extend(outcome.completion_checks());
             let mut local = outcome.evidence;

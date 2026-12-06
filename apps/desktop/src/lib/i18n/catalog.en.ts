@@ -2207,6 +2207,7 @@ export const en = {
   "notDone.check.testsKept": "Existing tests kept",
   "notDone.check.testCount": "Requested tests",
   "notDone.check.acceptance": "Acceptance criteria",
+  "notDone.check.exactStrings": "Exact text tested",
   "notDone.check.runCommand": "Run command",
   "notDone.check.decisionGate": "Completion confirmation",
   "notDone.check.baseCurrent": "Base branch up to date",

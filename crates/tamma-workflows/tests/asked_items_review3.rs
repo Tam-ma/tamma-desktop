@@ -1,6 +1,7 @@
 //! Re-check of #574 at 9e22def6: each test is one case the asked items or the exact-string
 //! checks get wrong, with the exact input. Every test here fails on that head.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
+mod exact_heads;
 use tamma_workflows::asked::{self, Role, Source, SourceKind};
 
 fn items(kind: SourceKind, text: &str) -> Vec<(String, Role)> {
@@ -29,7 +30,7 @@ fn diff(lines: &[&str]) -> String {
     d
 }
 fn loose(lines: &[&str]) -> usize {
-    asked::loose_tests(&given(), &diff(lines)).len()
+    exact_heads::unshown_exact(&given(), &diff(lines)).len()
 }
 
 // ---- 1. roles decided per clause: an ask that follows "not wanted" without a comma / in a

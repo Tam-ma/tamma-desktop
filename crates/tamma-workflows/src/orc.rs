@@ -284,6 +284,24 @@ pub(crate) fn run_not_done(
     run_wake(tx, wf, "run.not_done", text, now).map(Some)
 }
 
+/// Records the Orchestrator's wake-up for a run held for its decision
+/// ([`crate::done_gates::hold_not_done`]): the run is not done, no card has gone to the
+/// person, and the Orchestrator decides whether the person is needed. Returns the wake-up's
+/// message id.
+pub(crate) fn run_held_for_orchestrator(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    message: &str,
+    reason: &str,
+    now: &str,
+) -> Result<String> {
+    let text = format!(
+        "Run {} is not done ({message}): its repair round did not add the tests asked for. {reason} No card has gone to the person. Decide whether the person is needed. If they are, call workflow.ask_person with workflow_id {}: it gives them the not-done question. Otherwise the run stays held; you may cancel it with workflow.cancel. Do not report it as done or completed, and do not start another run for the same work.",
+        wf.workflow_id, wf.workflow_id
+    );
+    run_wake(tx, wf, "run.not_done", text, now)
+}
+
 /// Records, in the transaction that starts a run's one automatic fix round, a wake-up for
 /// the Orchestrator: the run's own checks failed before merge and Tamma is fixing it once by
 /// itself. The thread hears it too. `failed` holds check ids only. Returns the wake-up's
@@ -819,6 +837,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         Some("platform-task:workflow.control"),
         "mutation",
         "Cancel a workflow.",
+    ),
+    (
+        "workflow.ask_person",
+        Some("platform-task:workflow.control"),
+        "mutation",
+        "Give the person the not-done question of a run held for your decision (its escalation says decides: orchestrator). Args: workflow_id.",
     ),
     (
         "schedule.run_now",
@@ -2261,6 +2285,9 @@ impl Workflows {
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
+            "workflow.ask_person" => self
+                .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| self.workflow_ask_person(&args)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)

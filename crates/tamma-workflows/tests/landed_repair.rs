@@ -122,6 +122,7 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
         "tests_kept",
         "test_count",
         "acceptance",
+        "exact_strings",
         "run_command",
     ];
     for gate in gates {
@@ -159,10 +160,25 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
         if gate == "tests_kept" {
             green.push(("tests/old.rs", "// removed\n"));
         }
+        // The criterion's exact string, tested only after trimming the output; the fix
+        // round compares it literally.
+        const LOOSE: &str =
+            "#[test]\nfn ac1_ready() { assert_eq!(app::status().trim(), \"ready: yes\"); }\n";
+        const EXACT: &str =
+            "#[test]\nfn ac1_ready() { assert_eq!(app::status(), \"ready: yes\"); }\n";
+        if gate == "exact_strings" {
+            green.push(("tests/ready.rs", LOOSE));
+        }
         h.implementer.on(ImplementPhase::Green, &green);
         h.implementer.on(
             ImplementPhase::Fix,
-            &[("tests/ready.rs", NEW), ("tests/old.rs", OLD)],
+            &[
+                (
+                    "tests/ready.rs",
+                    if gate == "exact_strings" { EXACT } else { NEW },
+                ),
+                ("tests/old.rs", OLD),
+            ],
         );
         let outcomes: &[bool] = match gate {
             "tests_on_head" => &[false, true, false, true, true, true],
@@ -182,14 +198,23 @@ fn every_premerge_check_names_its_own_gap_in_the_fix_turn() {
             )
             .unwrap();
         let id = started["workflow_id"].as_str().unwrap();
-        if gate == "acceptance" {
+        if gate == "acceptance" || gate == "exact_strings" {
+            let criterion = if gate == "acceptance" {
+                "- AC-1: Reports readiness."
+            } else {
+                "- AC-1: Shows readiness as 'ready: yes'."
+            };
             let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
             db.execute_batch("INSERT INTO requirements_runs
                 (run_id, workflow_id, engine, project_id, thread_id, wire_thread_id, origin,
                  status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
                 VALUES ('req-fixture','adl.requirements','local','shop','thread','wire','chat','completed','done','approve','none',1,0,0);
-            INSERT INTO requirements_data (run_id,request,document) VALUES ('req-fixture','Report readiness','## Acceptance criteria
-- AC-1: Reports readiness.');").unwrap();
+            ").unwrap();
+            db.execute(
+                "INSERT INTO requirements_data (run_id,request,document) VALUES ('req-fixture','Report readiness',?1)",
+                [format!("## Acceptance criteria\n{criterion}")],
+            )
+            .unwrap();
             let accepted = json!({"state":"accepted","engine":"local","run_id":"req-fixture"});
             db.execute(
                 "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",

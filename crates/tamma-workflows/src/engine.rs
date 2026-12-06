@@ -2644,6 +2644,18 @@ impl Workflows {
         )
     }
 
+    /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
+    /// held for its decision; the person gets the run's not-done question
+    /// ([`crate::done_gates::ask_person`]).
+    pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
+        let id = args["workflow_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
+            .to_owned();
+        let now = self.now();
+        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
+    }
+
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
     /// so stale responses can never resume it. The run's worktree is then cleaned up like a
     /// failed run's (checkpoint first). Cancelling again is a no-op: a replayed receipt or an
@@ -4143,7 +4155,7 @@ impl Workflows {
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
-                    *wake.borrow_mut() = crate::done_gates::hold(tx, wf, &check, &now)?;
+                    *wake.borrow_mut() = crate::done_gates::hold_not_done(tx, wf, &check, &now)?;
                     return Ok(Some("escalated".into()));
                 }
                 tx.execute(
@@ -8276,7 +8288,7 @@ impl Workflows {
                     now
                 ],
             )?;
-            crate::done_gates::hold(tx, wf, &check, &now)
+            crate::done_gates::hold_not_done(tx, wf, &check, &now)
         })?;
         if let Some(message_id) = wake {
             if self.unprompted_work_allowed()? {

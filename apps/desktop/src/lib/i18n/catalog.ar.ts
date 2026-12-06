@@ -2208,6 +2208,7 @@ export const ar: Record<MessageKey, string> = {
   "notDone.check.testsKept": "الإبقاء على الاختبارات الحالية",
   "notDone.check.testCount": "الاختبارات المطلوبة",
   "notDone.check.acceptance": "معايير القبول",
+  "notDone.check.exactStrings": "اختبار النص الحرفي",
   "notDone.check.runCommand": "أمر التشغيل",
   "notDone.check.decisionGate": "تأكيد الإكمال",
   "notDone.check.baseCurrent": "الفرع الأساسي محدَّث",
