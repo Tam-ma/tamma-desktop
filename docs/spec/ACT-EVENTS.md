@@ -7,31 +7,48 @@ every place in the code that spawns, writes or calls out is in [ACT-SITES.md](AC
 
 ## The rule
 
-**Act only, never content.** An act event names the act: the action id, the program, the path, the
-commit sha, the branch. It never carries command output, file contents, diffs, request or response
-bodies, prompts, search queries or patterns, query strings, environment values, tokens, commit
-messages, or reflog author names and emails. Sizes (`inputBytes`, `outputBytes`) stand in for
-content. Free text is content too: a name a harness reports (a tool's title, a server, an agent
-type) is kept only when it is an identifier (letters, digits and `_ . : / + -`, at most 120
-characters), and is `null` otherwise.
+**Everything an agent or Tamma does is recorded, and no secret is.** Store A is local, so an act
+event names what tracing needs: the program and its redacted command line, the paths, the web
+host and path, the commit shas, branches and remote names. What can hide a secret never reaches
+it: URL credentials, query strings and fragments, environment values, and the values of options
+that carry a credential (see "Command lines" below). Every string kept also passes the existing
+secret redaction (`tamma_core::redact`).
 
-**Checked when written.** `act_emit` passes every event through `act_events::sanitize` before it
-is stored. Each type has a field allowlist (`allowed_fields`). A field outside it, a field with a
-content key (`content`, `output`, `diff`, …) at any depth, or a field with a string longer than
-300 characters is removed, and `dropped` lists the names removed. A correct recorder never sets
-`dropped`; the contract test asserts that it is absent.
+**Act in store A, content in store B.** An act event never carries content: command output, file
+contents, diffs, request or response bodies, prompts, inline code, heredoc bodies, commit and tag
+messages, search patterns and queries, or a harness's free-text titles. Sizes (`inputBytes`,
+`outputBytes`) stand in for content. That content belongs in the context store (store B, #525),
+which joins to these events by `workflowId`, `threadId`, `turnId` and `toolCallId`. A name a
+harness reports (a tool, a server, an agent type) is kept only when it is an identifier (letters,
+digits and `_ . : / + -`, at most 120 characters), and is `null` otherwise.
 
-**No hosts.** No stored event names a network host (the rule the net-scan tests enforce for every
-stored event, act events included). A command line is recorded only as its shape (see `command`
-below), so no host, path or value from it is stored. A web fetch records only its `scheme` and
-`hostClass`.
+| content | where it goes |
+|---|---|
+| command output, a tool's result, `turn_finished` output | store B |
+| file contents, diffs, patches | store B (the act names the paths) |
+| inline code (`python -c`, `node -e`, `bash -c` beyond its command line), heredoc and here-string bodies | store B (shown as `<arg>`, or left out) |
+| commit, tag and PR messages; request bodies | store B (shown as `<arg>`) |
+| prompts, search patterns and queries | store B (the act names the tool) |
+
+**Small, and checked when written.** `act_emit` passes every event through
+`act_events::sanitize` before it is stored. Each type has a field allowlist (`allowed_fields`). A
+field outside it, a field with a content key (`content`, `output`, `diff`, …) at any depth, a
+string longer than 300 characters, or a list longer than 50 items is removed. Then, while the
+payload is over 4 KB as JSON, its largest optional field is removed. `dropped` lists every name
+removed. A correct recorder never sets `dropped`; the contract test asserts that it is absent.
+See "Size" below.
+
+**Never leaves the computer.** A paired remote (Saqr `events.resume`) hears only of the
+remote-visible families (`REMOTE_EVENT_FAMILIES`: projects, threads, tasks, approvals, workflows,
+…), and of each such event only its `seq`, `type` and subject (`REMOTE_EVENT_FIELDS`). No `ACT.*`
+or `PROVIDER_RUN.*` event is remote-visible, and the test
+`a_remote_receives_only_the_allowed_fields_of_allowed_families` holds both lists. Adding `ACT.*`
+detail to what a remote hears needs the owner's decision.
 
 **Permanent.** Act events live in store A, Tamma's event store (`dcb_events` / `dcb_event_tags`),
 which is never deleted, pruned, compacted or expired (see
 [EVENT-SOURCING-AND-WORKFLOWS.md](../architecture/EVENT-SOURCING-AND-WORKFLOWS.md#the-event-store-is-never-deleted)).
-That is why they are act-only and bounded: they must stay small enough to keep forever. Full
-payloads, for agent recovery, belong to the separate context store (store B, #525), which joins to
-these events by `workflowId`, `threadId`, `turnId` and `toolCallId`.
+That is why they are bounded: they must stay small enough to keep forever.
 
 ## Who emits them
 
@@ -73,19 +90,36 @@ as `Edit`.
 
 | field | meaning |
 |---|---|
+| `workflowId` | The run. |
+| `turnId` | The live turn. |
+| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by it, and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
+| `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
+
+These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test checks them per
+type (`missing_fields`).
+
+**One tag: `threadId`.** It is the delegated thread's id for a thread turn, the workflow's
+sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route). A thread's own
+acts are one tag query (`threadId = …`, type prefix `ACT.`). A tag costs about 118 bytes stored,
+so the other ids are payload fields, not tags; a run's or turn's acts are found through its
+threads. Older events aren't retagged.
+
+**The gate's fields** (`GATE_FIELDS`), only where they are new:
+
+| field | meaning |
+|---|---|
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
 | `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. |
 | `decidedBy` | `tamma` (Tamma's gate decided) or `harness` (the provider ran it without asking Tamma: its own allowed tools). |
-| `workflowId` | The run (also a tag). |
-| `threadId` | The thread (also a tag): the delegated thread's id for a thread turn, the workflow's sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route). |
-| `turnId` | The live turn (also a tag). |
-| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by it, and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
-| `role` | The agent's role, when the turn has one. |
-| `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
-Tags: `workflowId`, `threadId`, `turnId`, and `projectId` when known. A thread's own acts are one
-tag query (`threadId = …`, type prefix `ACT.`). Older events aren't retagged.
+| event | gate fields |
+|---|---|
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED` | all four |
+| `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
+| turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
+
+The agent's `role`, when the turn has one, is on `ACT.SESSION.STARTED` only.
 
 ## Types
 
@@ -93,31 +127,64 @@ tag query (`threadId = …`, type prefix `ACT.`). Older events aren't retagged.
 
 One pair per tool call.
 
-Both carry `toolName`: the harness's tool name when it is an identifier, else `null` (ACP
-harnesses name a call by a free-text title, which is content). `STARTED` carries `inputBytes` and
+`STARTED` carries `toolName`: the harness's tool name when it is an identifier, else `null` (ACP
+harnesses name a call by a free-text title, which is content). It also carries `inputBytes` and
 the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|
-| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`; `null` when it isn't a plain name), `command` (the command line's shape, at most 300 characters). A call whose input has no command field records neither. `cwd` |
-| `file_write` / `file_read` | `paths` from the input's path fields (`file_path`, `path`, `notebook_path`, a patch's changed paths, ACP `locations`; never a search pattern, `target` or `destination`), relative to the checkout (outside it home folders become `~` and other absolute paths are redacted), at most 50, `more` |
+| `shell` | `program` (the first program run, after env assignments and `sudo`/`env`; `null` when it isn't a plain name), `command` (the redacted command line, at most 300 characters: see below), `cwd`. A call whose input has no command field records neither. |
+| `file_write` / `file_read` | `paths` from the input's path fields (`file_path`, `path`, `notebook_path`, a patch's changed paths, ACP `locations`; never a search pattern, `target` or `destination`), relative to the checkout (outside it home folders become `~` and other absolute paths are redacted). At most 50 paths and 2 KB; `more` counts the rest. |
 | `search` | none (patterns are content) |
-| `web_fetch` | `scheme`, `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). No host, path, query or fragment. A URL that doesn't parse records neither. |
+| `web_fetch` | `scheme`, `host`, `path` (redacted, at most 200 characters), `hostClass` (`loopback`, `lan`, `metadata`, `rebind`, `public`, `unknown`: the gate's own `classify_host`). Never the URL's credentials, query or fragment. A URL that doesn't parse records only `hostClass`. |
 | `web_search` | none (the query is content) |
 | `mcp` | `server`, `tool` (Claude `mcp__server__tool`, Codex `mcp:server/tool`) |
 | `tamma` | `server: "tamma"`, `tool`, `targetThreadId` when the tool names another thread (reading another thread's history is recorded this way) |
 | `agent` | `agentType` (a sub-agent / Task spawn) |
-| `todo` | `items` |
+| `todo` | `items` (a count) |
 | `other` | none |
 
-**The command's shape.** A command line keeps its structure and loses every value. Kept: each
-program name; the subcommand of a known tool (`git commit`, `cargo test`, `npm install`);
-operators (`|`, `&&`, `;`, redirections such as `2>`); option names (`--force`, `-am`); and env
-variable names. Every other word, an option's value, an env value, a quoted string, and a
-heredoc's body become `<arg>`. An option that takes a value in the same word (`--password=x`,
-`-px`, `-uroot`) keeps only its name (`--password=<arg>`, `-p<arg>`). So
-curl with a user and password after `-u` and a URL with a query is `curl -u <arg> <arg>`, `python -c "…"` is
-`python -c <arg>`, and `git commit -m "…"` is `git commit -m <arg>`.
+### Command lines
+
+`act_events::shown_command` keeps what tracing needs and drops every secret. It reads the whole
+input as a shell would: quotes may span lines, a `#` comment runs to the end of its line, and a
+newline is a `;`. Then, for each simple command:
+
+- **Kept:** each program, operators (`|`, `&&`, `;`, redirections such as `2>`) and redirect
+  targets, option names, and an environment variable's name.
+- **Always `<arg>`:** an environment value (`NAME=<arg>`, quoted or not), a here-string, and the
+  value of an option that carries a secret or content. That covers credentials and headers
+  (`curl -u`, `-H`, `--user`, `--header`, `--password`, `-p` attached for the mysql clients,
+  `sshpass -p`, `docker -e` and `--env`), any option whose name the redaction treats as
+  sensitive, messages and bodies (`git -m`, `git -c`, `gh -b`, `--message`, `--body`, `--data`),
+  and inline code (`python -c`, `node -e`, `php -r`, `pwsh -Command`). A value in the same word
+  keeps only the option's name (`--password=<arg>`, `-p<arg>`, `-m<arg>`).
+- **Left out:** heredoc bodies and comments.
+- **Programs are allowlisted (fail closed).** The arguments of a program whose options Tamma
+  understands (git, cargo, npm, pnpm, python, curl, docker, ls, grep, sed, and the rest of
+  `UNDERSTOOD`) are kept, except the values above. Any other program, wrappers such as
+  `timeout`, `xargs` and `watch` included, shows only its option names: every other word is
+  `<arg>`, because nothing says which of them is a secret. `ssh` and `mosh` show their
+  destination and nothing after it (a remote command is content).
+- **Prefixes** (`sudo`, `env`, `nice`, `time`, `exec`, …) are read per prefix. `sudo -u root`
+  keeps its user. `sudo -S` and `sudo -n` take no value. `env -S` takes a command line, shown the
+  same way.
+- **A shell's own script** (`bash -lc '…'`) is shown the same way, two levels deep.
+- **A URL** loses its credentials, query and fragment; a bare login (`name:password@host`) becomes
+  `<arg>@host`.
+
+Then the checkout becomes `.`, home folders `~`, the line passes the secret redaction, and it is
+clipped to 300 characters. For example (with angle brackets for the values written):
+
+| written | recorded |
+|---|---|
+| `curl -u <login> 'https://<login>@api.vendor.example/v1?sig=<s>#f'` | `curl -u <arg> https://api.vendor.example/v1` |
+| `git commit -am '<message>'` | `git commit -am <arg>` |
+| `python3 -c "<code>"` | `python3 -c <arg>` |
+| `bash -lc "git commit -m '<m>' && curl -u <login> https://x.example/a?t=1"` | `bash -lc 'git commit -m <arg> && curl -u <arg> https://x.example/a'` |
+| `redis-cli -h cache.internal -a <password> GET k` | `redis-cli -h <arg> -a <arg> <arg> <arg>` |
+| `ssh -i <key> deploy@build.vendor.io '<remote command>'` | `ssh -i <arg> deploy@build.vendor.io <arg>` |
+| `cat <<'EOF' > notes.txt` + body + `EOF` | `cat << EOF > notes.txt` |
 
 `COMPLETED` carries `status` (`ok`, `error`, `denied`, or `cut_off` when the turn ended first),
 `durationMs`, `outputBytes`, `exitCode` (when the harness reports one: Codex `exitCode`, Claude's
@@ -161,34 +228,71 @@ change is a deletion. Files committed in the same tool call are named by the com
 
 ### Turn-level facts
 
-These carry `actionId: "model.turn"`, `decision: "auto"`, `decidedBy: "tamma"` and `toolCallId: null`.
+These carry `toolCallId: null` and no gate fields.
 
 | type | fields |
 |---|---|
-| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id) |
-| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget) |
-| `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more` |
-| `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more` |
-| `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count) |
-| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles}`, `verified` |
-| `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's decision |
-| `ACT.SANDBOX.REMOVED` | the turn's sandbox was torn down |
+| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role` |
+| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below) |
+| `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
+| `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |
+| `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
+| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles}`, `verified`, `hash` |
+| `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's gate fields |
 
-## Volume
+**Configuration is stored once per thread.** The four configuration events carry `hash`, a
+fingerprint of their body. When a later turn of the same thread has the same configuration, the
+event is not written again: that turn's `ACT.SESSION.ENDED` lists it in `unchanged`
+(`{"mcpStatus": "<hash>", …}`), which points back at the event that holds it. A change is written
+in full. Tamma remembers the last 4096 thread and kind pairs.
 
-Act events are bounded so store A can keep them forever:
+## Size
 
-- 2 events per tool call, plus at most one `FILES.CHANGED` and one event per git act it caused;
-- path lists capped at 50 with a count, other lists at 50, names at 120 characters, every string
-  at 300 (checked when written);
-- at most 400 checkout reads per turn, each git command bounded in time and output;
-- no payload field holds content;
-- read-only tools trigger no checkout read.
+Store A keeps act events forever, so each one is bounded, and the bounds are checked when it is
+written (`sanitize`), not only by the recorder:
 
-Act events are not in the Desktop's projected types or the Activity feed's allowlist, so neither
-the feed nor chat shows them. They're for history and for #525's own-events tool. A reader of a
-thread's own events should exclude `PROVIDER_RUN.TURN.STREAMED` by default (it's stream
+| bound | value |
+|---|---|
+| command line | 300 characters, after redaction |
+| a name, path or ref | 200 characters |
+| any string | 300 characters, else the field is dropped |
+| a list (paths, commits, servers, names) | 50 items and 2 KB; `more` counts the rest |
+| one event's payload | 4 KB as JSON; the largest optional field goes first |
+| tags | one (`threadId`) |
+| checkout reads | 400 per turn; each git command bounded in time and output |
+
+- 2 events per tool call, plus at most one `FILES.CHANGED` and one event per git act it caused.
+- No payload field holds content, so no event grows with a tool's output.
+- Read-only tools trigger no checkout read.
+- Configuration is stored by hash, not repeated each turn.
+
+**Budget test.** `a_turn_stays_within_its_store_budget_and_repeats_no_configuration`
+(`crates/tamma-providers/tests/act_events.rs`) records a realistic turn twice in one thread: 20 tool
+calls (reads, searches, edits, shell commands and a commit) with the provider's MCP and plugin
+inventory. It measures each event's stored size (row, payload and tags), and asserts that the 20
+calls' tool events stay under 20 × 1,400 bytes and all of the turn's act events under
+20 × 1,400 + 9,000 bytes. It also asserts that the second turn repeats no
+configuration. `a_changed_configuration_is_stored_again` checks that a change is written.
+
+Act events are not in the Desktop's projected types or the Activity feed's allowlist yet, so
+neither the feed nor chat shows them. They're for history and for #525's own-events tool. A reader
+of a thread's own events should exclude `PROVIDER_RUN.TURN.STREAMED` by default (it's stream
 plumbing; its `tool_call_*` chunks are superseded by `ACT.TOOL.*`).
+
+## Nothing goes unrecorded: the gaps
+
+Every act lands in store A, and its content belongs in store B. What has nowhere to be recorded
+today:
+
+- **Content, until store B exists.** Output, inline code, heredoc bodies, messages and prompts
+  are shown as `<arg>`, left out, or kept only in `PROVIDER_RUN.TURN.STREAMED` (tool output,
+  `turn_finished`). Store B (#525) is where they go.
+- **Arguments of programs Tamma doesn't understand** are `<arg>` in store A. Store B keeps the
+  full command.
+- **What a harness doesn't report** (see the provider table below): hooks, MCP lifecycle for most
+  providers, skills used.
+- **What git doesn't record** and **what the sandbox doesn't report**: see the two sections at
+  the end.
 
 ## What each provider lets Tamma see
 

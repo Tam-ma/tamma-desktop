@@ -7,7 +7,8 @@
 //! run's checkout) is an event that names the act, as tracing needs it: the action id, the
 //! program and its command line, paths, the host and path a fetch reaches, commit shas, branches
 //! and remote names. Secrets never: every string passes [`crate::redact::redact`], a URL loses its
-//! credentials, query and fragment, and option values that hold secrets become `<arg>`. Content
+//! credentials, query and fragment, option values that hold secrets become `<arg>`, and a program
+//! whose options Tamma doesn't understand shows only its option names (fail closed). Content
 //! never: no output, file contents, diffs, bodies, prompts, commit messages, inline code or
 //! heredoc bodies. Those belong in the context store (store B) once it exists. Sizes stand in.
 //!
@@ -350,13 +351,158 @@ enum OptionValue {
 /// Programs that run their `-c` value as a shell script.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh"];
 
+/// How much of a program's arguments a command line shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Policy {
+    /// A program whose options are understood: its arguments are shown, except the values its
+    /// secret and content options take ([`short_values`], [`long_hidden`]).
+    Understood,
+    /// A remote login: the destination is shown, and nothing after it (a remote command).
+    Destination,
+    /// Any other program, wrappers included (`timeout`, `xargs`, `watch`): only its option names
+    /// are shown. Every value and argument is `<arg>`, since nothing says which of them is a
+    /// secret (`redis-cli -a`, `openssl -passin`, `htpasswd -b user password`).
+    Opaque,
+}
+
+/// Programs whose options are understood, and whose other arguments (paths, refs, names,
+/// patterns) are kept.
+const UNDERSTOOD: &[&str] = &[
+    // Version control and forges.
+    "git",
+    "hg",
+    "svn",
+    "jj",
+    "sl",
+    "gh",
+    // Build tools and package managers.
+    "cargo",
+    "rustc",
+    "rustup",
+    "rustfmt",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "node",
+    "nodejs",
+    "tsc",
+    "vitest",
+    "jest",
+    "eslint",
+    "prettier",
+    "python",
+    "python3",
+    "python2",
+    "py",
+    "pypy",
+    "pypy3",
+    "pip",
+    "pip3",
+    "uv",
+    "pytest",
+    "ruby",
+    "perl",
+    "php",
+    "go",
+    "java",
+    "javac",
+    "mvn",
+    "gradle",
+    "make",
+    "cmake",
+    "ninja",
+    "swift",
+    "xcodebuild",
+    "osascript",
+    // Containers, with their secret options hidden.
+    "docker",
+    "podman",
+    "helm",
+    "oras",
+    // Web clients, with their credential and body options hidden.
+    "curl",
+    "wget",
+    "http",
+    "https",
+    "xh",
+    // Database clients, with their password options hidden.
+    "mysql",
+    "mysqldump",
+    "mysqladmin",
+    "mariadb",
+    "mariadb-dump",
+    "sshpass",
+    // Files and text.
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "find",
+    "fd",
+    "sed",
+    "sort",
+    "uniq",
+    "wc",
+    "diff",
+    "cut",
+    "tr",
+    "mkdir",
+    "rmdir",
+    "rm",
+    "cp",
+    "mv",
+    "touch",
+    "chmod",
+    "ln",
+    "cd",
+    "pwd",
+    "which",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "tree",
+    "jq",
+    "tar",
+    "zip",
+    "unzip",
+    "true",
+    "false",
+    "test",
+    "sleep",
+    "ps",
+];
+
+fn policy(program: &str) -> Policy {
+    if UNDERSTOOD.contains(&program)
+        || SHELLS.contains(&program)
+        || program.starts_with("pwsh")
+        || program.starts_with("powershell")
+    {
+        Policy::Understood
+    } else if matches!(program, "ssh" | "mosh") {
+        Policy::Destination
+    } else {
+        Policy::Opaque
+    }
+}
+
 /// The short options of `program` whose value is hidden, and whether that value is only ever
 /// attached to the letter (`mysql -pSECRET`; a bare `-p` asks for the password instead).
 fn short_values(program: &str) -> (&'static [char], bool) {
     match program {
         "curl" | "wget" | "http" | "https" | "xh" => (&['u', 'U', 'H', 'b', 'd', 'F', 'E'], false),
         "mysql" | "mysqldump" | "mysqladmin" | "mariadb" | "mariadb-dump" => (&['p'], true),
-        "sshpass" | "docker" | "podman" | "helm" | "oras" => (&['p'], false),
+        // `docker run -e NAME=value` sets an environment value.
+        "docker" | "podman" => (&['p', 'e'], false),
+        "sshpass" | "helm" | "oras" => (&['p'], false),
         // A commit or tag message, and git's `-c name=value` (a value may be a credential).
         "git" | "hg" | "svn" | "jj" | "sl" => (&['m', 'c'], false),
         "gh" => (&['b'], false),
@@ -407,6 +553,8 @@ fn long_hidden(name: &str) -> bool {
                 | "command"
                 | "encodedcommand"
                 | "script"
+                | "env"
+                | "build-arg"
         )
 }
 
@@ -469,7 +617,8 @@ fn shown_word(text: &str) -> String {
 }
 
 /// A command line as an act event shows it: what tracing needs, without secrets or content.
-/// Programs, options, paths, hosts and arguments are kept as written. Hidden: an environment
+/// Programs, options, paths, hosts and arguments of an understood program (`UNDERSTOOD`) are
+/// kept as written; any other program shows only its option names (`Policy`). Hidden: an environment
 /// value (`NAME=<arg>`), the value of an option that holds a secret or content (`curl -u`,
 /// `--password`, `-pSECRET`, `git -m`, `python -c`, `--data`), a URL's credentials, query and
 /// fragment, and heredoc bodies (left out). A shell's `-c` script is shown the same way. The home
@@ -494,8 +643,11 @@ fn rendered(command: &str, depth: u8) -> String {
     let mut next: Option<OptionValue> = None;
     let mut redirect_target = false;
     let mut here_string = false;
-    // A prefix's option value (`sudo -u root`): a name, kept, and not the program.
-    let mut prefix_value = false;
+    // The prefix being read (`sudo`), and what its last option takes (`sudo -u root`).
+    let mut prefix: Option<String> = None;
+    let mut prefix_value: Option<PrefixValue> = None;
+    // Where the current program's arguments are, when it is not understood.
+    let mut opaque = OpaqueArgs::default();
     for token in tokens(command) {
         match token {
             Token::Op(op) => {
@@ -503,6 +655,8 @@ fn rendered(command: &str, depth: u8) -> String {
                 if !redirect {
                     program = None;
                     next = None;
+                    prefix = None;
+                    prefix_value = None;
                 }
                 redirect_target = redirect;
                 here_string = op == "<<<";
@@ -537,24 +691,41 @@ fn rendered(command: &str, depth: u8) -> String {
                     None => {}
                 }
                 let Some(prog) = program.clone() else {
-                    if std::mem::take(&mut prefix_value) {
-                        out.push(shown_word(&text));
-                    } else if !quoted && env_assignment().is_match(&text) {
-                        let name = text.split('=').next().unwrap_or_default();
-                        out.push(format!("{name}=<arg>"));
-                    } else if !quoted && PREFIXES.contains(&text.as_str()) {
-                        out.push(text);
-                    } else if !quoted && text.starts_with('-') && !out.is_empty() {
-                        // A prefix's option (`sudo -u root`): its value is a name, kept.
-                        prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
-                        out.push(shell_quoted(&text));
-                    } else {
-                        let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
-                        program = Some(name.to_ascii_lowercase());
-                        out.push(shown_word(&text));
+                    match prefix_value.take() {
+                        Some(PrefixValue::Name) => out.push(shown_word(&text)),
+                        Some(PrefixValue::Script) => out.push(if depth < 2 {
+                            shell_quoted(&rendered(&text, depth + 1))
+                        } else {
+                            "<arg>".into()
+                        }),
+                        None if env_assignment().is_match(&text) || text.contains('=') => {
+                            // Quoted or not, a word with `=` before the program is a name and
+                            // a value; the value is never shown.
+                            let name = text.split('=').next().unwrap_or_default();
+                            out.push(format!("{}=<arg>", shell_quoted(name)));
+                        }
+                        None if !quoted && PREFIXES.contains(&text.as_str()) => {
+                            prefix = Some(text.clone());
+                            out.push(text);
+                        }
+                        None if !quoted && text.starts_with('-') && prefix.is_some() => {
+                            prefix_value = prefix_takes(prefix.as_deref().unwrap_or(""), &text);
+                            out.push(shell_quoted(&text));
+                        }
+                        None => {
+                            let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+                            program = Some(name.to_ascii_lowercase());
+                            opaque = OpaqueArgs::default();
+                            out.push(shown_word(&text));
+                        }
                     }
                     continue;
                 };
+                let policy = policy(&prog);
+                if policy != Policy::Understood {
+                    out.push(opaque_word(&text, policy, &mut opaque));
+                    continue;
+                }
                 // An option even when part of it was quoted (`--message='fix it'`).
                 if !text.starts_with('-') || text.len() < 2 {
                     out.push(shown_word(&text));
@@ -636,24 +807,97 @@ const PREFIXES: &[&str] = &[
     "sudo", "env", "time", "nice", "nohup", "command", "exec", "builtin",
 ];
 
-/// Options of `sudo`, `env`, `nice` and `time` that take the next word as their value.
-const PREFIX_VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-C", "-p", "-o", "-f", "-S", "-h"];
+/// What a prefix's option takes as the next word.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PrefixValue {
+    /// A user, group, folder, priority or file: kept.
+    Name,
+    /// `env -S`: a command line, shown the same way.
+    Script,
+}
+
+/// What `option` of `prefix` takes as the next word, if anything. Options that take none
+/// (`sudo -S`, which reads a password from standard input; `sudo -n`; `env -i`) leave the next
+/// word to be the program.
+fn prefix_takes(prefix: &str, option: &str) -> Option<PrefixValue> {
+    let name = match (prefix, option) {
+        ("sudo", "-u" | "-g" | "-h" | "-p" | "-C" | "-U" | "-r" | "-t" | "-D" | "-R" | "-T")
+        | ("env", "-u" | "-C" | "--unset" | "--chdir")
+        | ("nice", "-n")
+        | ("time", "-o" | "-f")
+        | ("exec", "-a") => true,
+        ("env", "-S" | "--split-string") => return Some(PrefixValue::Script),
+        _ => false,
+    };
+    name.then_some(PrefixValue::Name)
+}
+
+/// The options of `ssh` and `mosh` that take the next word as their value.
+const SSH_VALUE_OPTIONS: &str = "bcDEeFIiJLlmOopQRSWw";
+
+/// Where a [`Policy::Opaque`] or [`Policy::Destination`] program's arguments are.
+#[derive(Debug, Default)]
+struct OpaqueArgs {
+    /// Arguments seen, not counting option values.
+    seen: usize,
+    /// The next word is an option's value.
+    value_next: bool,
+}
+
+/// A word after an [`Policy::Opaque`] or [`Policy::Destination`] program. An option keeps its
+/// name (`-a`, `--host`): a short cluster or a long option's value becomes `<arg>`. Any other
+/// word is `<arg>`, except a remote login's destination (its first argument that is no option's
+/// value).
+fn opaque_word(text: &str, policy: Policy, args: &mut OpaqueArgs) -> String {
+    if std::mem::take(&mut args.value_next) {
+        return "<arg>".into();
+    }
+    if let Some(long) = text.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some((name, _)) => format!("--{}=<arg>", shell_quoted(name)),
+            None => shell_quoted(text),
+        };
+    }
+    if text.len() >= 2 && text.starts_with('-') {
+        let first: String = text.chars().take(2).collect();
+        args.value_next = policy == Policy::Destination
+            && text.chars().count() == 2
+            && SSH_VALUE_OPTIONS.contains(&first[1..]);
+        return if text.chars().count() == 2 {
+            shell_quoted(&first)
+        } else {
+            format!("{}<arg>", shell_quoted(&first))
+        };
+    }
+    args.seen += 1;
+    if policy == Policy::Destination && args.seen == 1 {
+        shown_word(text)
+    } else {
+        "<arg>".into()
+    }
+}
 
 /// The program a command line runs first: its first word after environment assignments and
 /// prefixes such as `sudo -u root` or `env`, as a bare name.
 pub fn program_of(command: &str) -> Option<String> {
+    let mut prefix: Option<String> = None;
     let mut prefix_value = false;
     for token in tokens(command) {
         let Token::Word { text, quoted } = token else {
             continue;
         };
         if std::mem::take(&mut prefix_value)
-            || (!quoted && (env_assignment().is_match(&text) || PREFIXES.contains(&text.as_str())))
+            || env_assignment().is_match(&text)
+            || text.contains('=')
         {
             continue;
         }
-        if !quoted && text.starts_with('-') {
-            prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
+        if !quoted && PREFIXES.contains(&text.as_str()) {
+            prefix = Some(text);
+            continue;
+        }
+        if !quoted && text.starts_with('-') && prefix.is_some() {
+            prefix_value = prefix_takes(prefix.as_deref().unwrap_or(""), &text).is_some();
             continue;
         }
         let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
@@ -726,7 +970,7 @@ const TOOL_FIELDS: &[&str] = &[
     "more",
 ];
 
-/// The fields an act event of `event_type` may carry besides [`COMMON_FIELDS`]. `None` for a
+/// The fields an act event of `event_type` may carry besides `COMMON_FIELDS`. `None` for a
 /// type that isn't an act event.
 pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
     Some(match event_type {
@@ -911,7 +1155,7 @@ mod tests {
             // A heredoc's body is content: left out.
             (
                 "cat <<'EOF' > notes.txt\nthe secret plan\nEOF\necho done".into(),
-                "cat << EOF > notes.txt ; echo done",
+                "cat << EOF > notes.txt ; echo <arg>",
             ),
             ("cat <<< 'the secret'".into(), "cat <<< <arg>"),
             // Inline code and messages are content (store B).
@@ -947,11 +1191,49 @@ mod tests {
             ("sudo -u root ./deploy.sh".into(), "sudo -u root ./deploy.sh"),
             (
                 "echo $SECRET_VALUE # a comment with words".into(),
-                "echo $SECRET_VALUE",
+                "echo <arg>",
+            ),
+            // A remote login shows where it went, never what it ran there.
+            (
+                "ssh -i ~/.ssh/k -o 'ProxyCommand=x' deploy@build.vendor.io 'curl -u a:b h'".into(),
+                "ssh -i <arg> -o <arg> deploy@build.vendor.io <arg>",
+            ),
+            // A program that isn't understood shows only its option names (fail closed).
+            (
+                "redis-cli -h cache.internal -a hunter2 GET k".into(),
+                "redis-cli -h <arg> -a <arg> <arg> <arg>",
             ),
             (
-                "ssh deploy@build.vendor.io uptime".into(),
-                "ssh deploy@build.vendor.io uptime",
+                "openssl enc -aes-256-cbc -passin pass:hunter2 -in a".into(),
+                "openssl <arg> -a<arg> -p<arg> <arg> -i<arg> <arg>",
+            ),
+            ("htpasswd -b .htpasswd admin hunter2".into(), "htpasswd -b <arg> <arg> <arg>"),
+            (
+                format!("timeout 30 curl -u {cred} https://x.example && xargs curl -u {cred}"),
+                "timeout <arg> <arg> -u <arg> <arg> && xargs <arg> -u <arg>",
+            ),
+            (
+                "kubectl create secret generic s --from-literal=pw=hunter2".into(),
+                "kubectl <arg> <arg> <arg> <arg> --from-literal=<arg>",
+            ),
+            // A quoted assignment is still a name and a value.
+            (
+                "'GH_PAT=hunter2' gh pr list".into(),
+                "GH_PAT=<arg> gh pr list",
+            ),
+            // Prefix options: `sudo -S` and `sudo -n` take no value; `env -S` takes a command.
+            (
+                format!("sudo -S curl -u {cred} https://x.example"),
+                "sudo -S curl -u <arg> https://x.example/",
+            ),
+            ("sudo -n rm -rf target".into(), "sudo -n rm -rf target"),
+            (
+                format!("env -S 'curl -u {cred} https://x.example'"),
+                "env -S 'curl -u <arg> https://x.example/'",
+            ),
+            (
+                "docker run -e TOKEN_X=hunter2 --env=A=b img".into(),
+                "docker run -e <arg> --env=<arg> img",
             ),
             (
                 format!("git clone https://{cred}@github.com/o/r.git && sshpass -p hunter ssh u@h"),
@@ -959,7 +1241,7 @@ mod tests {
             ),
             (
                 "deploy --api-key=abc --token xyz --password-stdin --region eu".into(),
-                "deploy --api-key=[REDACTED] --token <arg> --password-stdin --region eu",
+                "deploy --api-key=[REDACTED] --token <arg> --password-stdin --region <arg>",
             ),
             (
                 "pwsh -Command \"Get-Secret prod\"".into(),

@@ -23,7 +23,7 @@ SUBSYSTEMS = [
     ("crates/tamma-providers/src/drivers/", "Provider drivers: start the agent CLI, its MCP config, skills and session files",
      "ACT.SESSION.STARTED/ENDED, ACT.MCP.CONFIGURED, ACT.PLUGINS.LOADED, ACT.TOOL.* for every call the agent makes; Tamma's own setup writes (skills, config files) are a " + GAP),
     ("crates/tamma-providers/src/sandbox.rs", "Turn sandbox: profile, launcher, scratch folder",
-     "ACT.SANDBOX.CREATED / ACT.SANDBOX.REMOVED per turn, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a " + GAP),
+     "ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a " + GAP),
     ("crates/tamma-providers/src/turns", "Live turn registry", TURN),
     ("crates/tamma-providers/", "Provider hub: accounts, profiles, leases, plan sources, run ports, project checks",
      GAP + " (Tamma config and account state; candidates for an ACT.CONFIG.CHANGED family)"),

@@ -61,7 +61,7 @@ acts **Tamma itself** performs outside a turn.
 
 ## Turn sandbox: profile, launcher, scratch folder
 
-`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED / ACT.SANDBOX.REMOVED per turn, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a gap: no act event yet.
+`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a gap: no act event yet.
 
 | File | Function: sites | Event today |
 |---|---|---|
