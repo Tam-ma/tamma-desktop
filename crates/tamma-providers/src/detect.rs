@@ -1481,7 +1481,7 @@ pub fn detect_account(
         &outcome,
         version_out.as_ref().is_ok_and(|o| o.success),
     );
-    let (installed, version, version_err) = match version_out {
+    let (version, version_err) = match version_out {
         Ok(out) => {
             let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
             let err = if out.timed_out {
@@ -1491,41 +1491,35 @@ pub fn detect_account(
             } else {
                 None
             };
-            (true, v, err)
+            (v, err)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-            false,
-            None,
-            Some(format!(
-                "`{binary_name}` was found but could not be started: it is no longer there."
-            )),
-        ),
+        // Found a moment ago, gone when started: reported as not installed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DriverDetection {
+                driver: driver.wire(),
+                auth_detail: format!(
+                    "`{binary_name}` was found but could not be started: it is no longer there."
+                ),
+                binary_name,
+                binary_path: None,
+                installed: false,
+                version: None,
+                auth_state: AuthState::Unknown,
+                auth_method: None,
+                auth_email: None,
+                auth_reason: None,
+                login_command,
+                login_flow: None,
+                app_installed: false,
+                other_app_copy,
+                checked_at_ms: now_ms,
+            };
+        }
         Err(e) => (
-            true,
             None,
             Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
         ),
     };
-
-    if !installed {
-        return DriverDetection {
-            driver: driver.wire(),
-            binary_name,
-            binary_path: None,
-            installed: false,
-            version: None,
-            auth_state: AuthState::Unknown,
-            auth_method: None,
-            auth_email: None,
-            auth_detail: version_err.unwrap_or_else(|| "CLI not found.".to_owned()),
-            auth_reason: None,
-            login_command,
-            login_flow: None,
-            app_installed: false,
-            other_app_copy,
-            checked_at_ms: now_ms,
-        };
-    }
 
     // A separate account on agy 1.5.22+: its own sign-in file decides, and nothing is run
     // (`agy models` would answer as this computer's account).
@@ -1539,7 +1533,7 @@ pub fn detect_account(
             driver: driver.wire(),
             binary_name,
             binary_path: Some(resolved_str),
-            installed,
+            installed: true,
             version,
             auth_state: if signed_in {
                 AuthState::Authenticated
@@ -1609,7 +1603,7 @@ pub fn detect_account(
         driver: driver.wire(),
         binary_name,
         binary_path: Some(resolved_str),
-        installed,
+        installed: true,
         version,
         auth_state: auth.state,
         auth_method: auth.method,

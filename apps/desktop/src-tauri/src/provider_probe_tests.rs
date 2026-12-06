@@ -389,6 +389,11 @@ fn the_app_logs_where_it_looked_once_per_change_without_secrets() {
         missing.auth_detail,
         "`claude` wasn't found on this computer. If it's installed, choose the file."
     );
+    // The desktop host's copy of the text stays the daemon's, word for word.
+    assert_eq!(
+        missing.auth_detail,
+        tamma_providers::detect::not_found_detail("claude")
+    );
     detect_driver_in_env("claudeAgent", None, &env, 2);
     let logged = entries();
     assert_eq!(logged.len(), 1, "{logged:?}");

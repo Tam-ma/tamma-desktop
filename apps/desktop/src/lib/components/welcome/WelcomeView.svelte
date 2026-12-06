@@ -72,11 +72,9 @@
         })),
       ),
     ])
+      // Both probes catch their own failures (an unchecked tool reads as unavailable).
       .then(([byDriver, byAccount]) => {
         detections = toolDetections(byDriver, byAccount);
-      })
-      .catch(() => {
-        detections = null;
       })
       .finally(() => {
         cliCheck = "done";
