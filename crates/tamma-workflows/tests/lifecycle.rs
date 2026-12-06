@@ -111,6 +111,30 @@ fn repair_review_revise_and_human_accept() {
         "WORKFLOW.RUN.NOT_DONE"
     };
     assert!(types.iter().any(|t| t == end), "missing {end}");
+    // Every run event, lifecycle and completion ones too, says what started the run.
+    let events = h.events.lock().unwrap();
+    let run_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            [
+                "WORKFLOW.RUN.",
+                "WORKFLOW.LIFECYCLE.",
+                "WORKFLOW.ACCEPTANCE.",
+                "WORKFLOW.COMPLETION.",
+            ]
+            .iter()
+            .any(|p| e.event_type.starts_with(p))
+        })
+        .collect();
+    assert!(run_events.len() > 3, "{run_events:?}");
+    for e in run_events {
+        assert_eq!(
+            e.payload["origin"], "direct",
+            "{} {}",
+            e.event_type, e.payload
+        );
+    }
+    drop(events);
     // Self-accepted findings / ambiguity were routed by the orc without a task.
     let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
     assert!(routed
