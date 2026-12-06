@@ -110,7 +110,7 @@ threads. Older events aren't retagged.
 |---|---|
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
-| `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. |
+| `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. This holds for the rest of the turn: once any answer was dropped, every later call with no answer on record reads `unknown`, since the dropped one may have been its. |
 | `decidedBy` | `tamma` (Tamma's gate decided), `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
 
 | event | gate fields |
@@ -155,7 +155,7 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 - operators (`|`, `&&`, `;`) and redirections, with a redirect's file;
 - option names (`--force`, `-u`, `--title`). A cluster of short options is shown whole only
   when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
-  first letter (`-p<arg>`);
+  first letter (`-p<arg>`). A count given as an option (`head -20`) is shown whole;
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
 - URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
   (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
@@ -166,11 +166,15 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   |---|---|
   | `git` | a known subcommand, then refs, paths and remote names (`git push origin main`) |
   | `ls`, `cat`, `rm`, `cp`, `mv`, `mkdir`, … | paths |
-  | `cargo`, `npm`, `pnpm`, `make`, `docker`, `gh`, `uv`, … | the subcommand |
-  | `ssh`, `mosh` | the destination |
+  | `cargo`, `npm`, `pnpm`, `make`, `docker`, `gh`, `uv`, … | the subcommand (or `make`'s target) |
+  | `npm`, `pnpm`, `yarn` `run` | the script's name, when it is lower-case |
+  | `cargo … -p` / `--package` | the crate's name, when it is lower-case |
+  | `ssh`, `mosh` | the destination's host |
   | `python`, `node`, `bash`, … | the script's path |
 
-  An argument after an option that may have taken it as its value is not shown.
+  An argument after an option that may have taken it as its value is not shown. A login is
+  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`) and another user's
+  home (`~name/…` is `<arg>`).
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
@@ -180,7 +184,11 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 and the words of a command another program runs (`docker exec`, `find -exec`,
 `cargo run --`, `npx`). A shell's `-c` script, `python -c`, `env -S` and
 `git rebase --exec` are content: only that a script ran is kept. A word that expands a command
-(`$(…)`, backticks, `<(…)`) is one word and never shown. After `--`, `find -exec`, a git
+or a parameter (`$(…)`, backticks, `<(…)`, `${…}`) is one word and never shown; one whose end
+can't be told without running a shell (quotes inside `$(…)`) runs to the end of the line. A
+word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
+separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
+variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
 subcommand that isn't a refs-and-paths one (`config`, `grep`, `credential`, `bisect`,
 `submodule`, an alias), and a script or destination, nothing more is shown. Heredoc bodies and
 comments are left out.
@@ -197,7 +205,9 @@ clipped to 300 characters. For example (with angle brackets for the values writt
 | `bash -lc "<script>"` | `bash -lc <arg>` |
 | `docker exec c curl -u <login> https://h.example/x` | `docker exec <arg> <arg> -u <arg> https://h.example/<arg>` |
 | `grep -rn <pattern> src` | `grep -r<arg> <arg> <arg>` |
-| `ssh -i <key> deploy@build.vendor.io '<remote command>'` | `ssh -i <arg> deploy@build.vendor.io <arg>` |
+| `ssh -i <key> deploy@build.vendor.io '<remote command>'` | `ssh -i <arg> <arg>@build.vendor.io <arg>` |
+| `C:\Users\<name>\bin\tool.exe -v` | `<arg> -v` |
+| `npm run build && cargo test -p tamma-core` | `npm run build && cargo test -p tamma-core` |
 | `cat "$(<command>)"` | `cat <arg>` |
 | `cat <<'EOF' > notes.txt` + body + `EOF` | `cat << EOF > notes.txt` |
 
