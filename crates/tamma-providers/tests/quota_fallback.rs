@@ -68,10 +68,8 @@ impl Rig {
         );
         for (id, driver) in [("a", "claude"), ("b", b_driver)] {
             let account = if driver.ends_with("Api") {
-                // `gpt-6.2-sol` is a model Tamma suggests: a reviewer on it outranks any model
-                // Tamma does not know, whatever `a`'s catalog lists.
                 json!({
-                    "instance_id": id, "driver": driver, "models": ["m", "gpt-6.2-sol"],
+                    "instance_id": id, "driver": driver, "models": ["m"],
                     "credential": {"source": "inline", "value": "test-token"},
                 })
             } else {
@@ -830,13 +828,12 @@ fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection()
 #[test]
 fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
     // Use distinct vendors (`claude` vs `openaiApi`) so `b` is strictly more independent
-    // (`CrossProvider`) regardless of when background catalog refresh populates `claude`'s models;
-    // `b` runs a model Tamma suggests, so no suggested model from that catalog outranks it.
+    // (`CrossProvider`) regardless of when background catalog refresh populates `claude`'s models.
     let r = Rig::with("openaiApi");
     r.hub
         .set_chain(spec(json!({"chain": {
             "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [
-                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "gpt-6.2-sol"}
+                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}
             ],
         }})))
         .unwrap();

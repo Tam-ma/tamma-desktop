@@ -376,7 +376,7 @@ fn an_unknown_model_never_reviews_before_a_suggested_one_for_being_another_provi
 }
 
 /// The author's own suggested model in a fresh session reviews before another model Tamma
-/// does not suggest.
+/// does not suggest and nobody ranked (one the account lists, added for a second opinion).
 #[test]
 fn a_fresh_session_on_a_suggested_model_reviews_before_an_unknown_other_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -384,16 +384,50 @@ fn a_fresh_session_on_a_suggested_model_reviews_before_an_unknown_other_model() 
     add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
     reviewer_ranking(
         &hub,
-        json!([
-            {"instance_id": "claude-1", "model": "haiku"},
-            {"instance_id": "claude-1", "model": "opus"}
-        ]),
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
         None,
     );
     let out = review(&hub, "wf-fresh-listed", "claude-1", "opus");
     assert_eq!(out["selected"]["model"], "opus", "{out}");
     assert_eq!(out["reviewer_independence"], "fresh_session");
     assert_eq!(out["reviewer_model_listed"], true);
+}
+
+/// A reviewer the person ranked with a named model keeps its place, even a model Tamma does
+/// not suggest (a local model chosen for privacy or cost): only an unnamed default or a model
+/// Tamma added gives way to a suggested one. The run still says it is not a suggested model.
+#[test]
+fn a_ranked_unknown_model_named_by_the_person_still_reviews_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-msd",
+        "claude",
+        &["claude-opus-5-5", "claude-sonnet-5-5"],
+    );
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"}
+        ]),
+        None,
+    );
+    let out = review(&hub, "wf-chosen", "claude-msd", "claude-opus-5-5");
+    assert_eq!(out["selected"]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["selected"]["model"], "ollama/qwen2.5:7b", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    assert_eq!(out["reviewer_model_listed"], false);
+    assert!(factory.account("claude-msd").requests().is_empty());
 }
 
 #[test]

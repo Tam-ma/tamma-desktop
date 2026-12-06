@@ -54,6 +54,8 @@ fn a_plan_review_never_asks_who_should_review() {
     let recorded = h.events_of("DOCUMENT.REVIEW.RECORDED");
     let last = recorded.last().expect("review recorded");
     assert_eq!(last["reviewer_independence"], "fresh_session", "{last}");
+    // No route said whether its model is one Tamma suggests: nothing is claimed either way.
+    assert!(last.get("reviewer_model_listed").is_none(), "{last}");
     assert_eq!(last["reviewer_routes"][0]["role"], "reviewer");
     assert_eq!(last["reviewer_routes"][0]["model"], "scripted-model");
     assert_eq!(
@@ -125,6 +127,7 @@ fn a_review_on_a_model_tamma_does_not_suggest_says_so() {
     let recorded = h.events_of("DOCUMENT.REVIEW.RECORDED");
     let last = recorded.last().expect("review recorded");
     assert_eq!(last["reviewer_routes"][0]["reviewer_model_listed"], false);
+    assert_eq!(last["reviewer_model_listed"], false, "{last}");
     let titles: Vec<String> = h
         .events_of("SUBTHREAD.STATUS.CHANGED")
         .iter()

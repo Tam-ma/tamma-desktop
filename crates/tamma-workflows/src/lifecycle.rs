@@ -2267,6 +2267,14 @@ impl Workflows {
             {
                 review_event["reviewer_independence"] = json!(weakest);
             }
+            // False when any reviewer ran on a model Tamma does not suggest (metadata only).
+            if let Some(listed) = reviewer_routes
+                .iter()
+                .filter_map(|r| r["reviewer_model_listed"].as_bool())
+                .min()
+            {
+                review_event["reviewer_model_listed"] = json!(listed);
+            }
             if !triage_operations.is_empty() {
                 review_event["triage_operation_ids"] = json!(triage_operations);
             }

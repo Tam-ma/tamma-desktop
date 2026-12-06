@@ -289,11 +289,10 @@ pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &s
 pub fn listed_model(account: &ProviderInstance, model: &str) -> bool {
     static PRICING: OnceLock<Pricing> = OnceLock::new();
     let resolved = canonical(PRICING.get_or_init(Pricing::shipped), account, model);
-    !resolved.is_empty()
-        && SuggestionTable::shipped()
-            .families
-            .iter()
-            .any(|f| f.matches(&resolved))
+    SuggestionTable::shipped()
+        .families
+        .iter()
+        .any(|f| f.matches(&resolved))
 }
 
 /// Whether `account` on `model` is the developer's own account and model.
@@ -575,6 +574,38 @@ mod tests {
         inst.models = models.iter().map(|m| (*m).to_owned()).collect();
         inst.default_model = default.map(str::to_owned);
         inst
+    }
+
+    #[test]
+    fn listed_model_resolves_spellings_of_a_suggested_model() {
+        let claude = account("c", "claude", &[], None);
+        for model in [
+            "claude-sonnet-5-5",
+            "anthropic/claude-sonnet-5-5-20261201",
+            "Claude-Opus-5-5",
+            "sonnet[1m]",
+            "claude-opus-5-5-latest",
+            "opus",
+        ] {
+            assert!(listed_model(&claude, model), "{model}");
+        }
+        // By name alone, whatever the account: a local Kimi K2 matches the `kimi-k2` prefix.
+        let opencode = account("o", "opencode", &[], None);
+        assert!(listed_model(&opencode, "ollama/kimi-k2:latest"));
+    }
+
+    #[test]
+    fn listed_model_is_false_for_models_the_table_does_not_name() {
+        let opencode = account("o", "opencode", &[], None);
+        assert!(!listed_model(&opencode, "ollama/qwen2.5:7b"));
+        // Newer than the shipped table: unlisted until the table names it.
+        let claude = account("c", "claude", &[], None);
+        assert!(!listed_model(&claude, "claude-opus-5-6"));
+        // No model and no default to resolve it to.
+        assert!(!listed_model(&opencode, ""));
+        // No model: the account's default decides.
+        let defaulted = account("d", "claude", &[], Some("claude-sonnet-5-5"));
+        assert!(listed_model(&defaulted, ""));
     }
 
     fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {
