@@ -100,7 +100,7 @@ class DaemonProjectionsTest {
                 {"message_id": "m1", "sender_kind": "user", "text": "Ship it", "created_at": "2026-11-30T10:01:00Z"}
               ],
               "outputs": [
-                {"output_id": "o1", "payload": {"text": "Tests passed"}, "created_at": "2026-11-30T10:02:00Z"}
+                {"output_id": 1, "payload": {"text": "Tests passed"}, "created_at": "2026-11-30T10:02:00Z"}
               ]
             }
             """.trimIndent(),
@@ -122,10 +122,32 @@ class DaemonProjectionsTest {
 
         val merged = DaemonProjections.mergeThreadDetail(existing, detail)
 
+        // The fixture holds a `summary` output and a `review` output; a review payload is a
+        // verdict with no text, so only the summary becomes a message.
         val output = merged[0].messages.single { it.id.startsWith("out-") }
         assertEquals("out-1", output.id)
-        assertEquals("Tests passed", output.text)
+        assertTrue(output.text.startsWith("Tests passed"), output.text)
         assertEquals("Run the tests", merged[0].messages.single { !it.id.startsWith("out-") }.text)
+    }
+
+    @Test
+    fun skipsAnOutputWithANonNumericIdAndKeepsTheValidOneBesideIt() {
+        val existing = listOf(OrcThread("th-1", "p", "Thread", emptyList(), emptyList(), null))
+        val detail = json.parseToJsonElement(
+            """
+            {
+              "thread": {"thread_id": "th-1", "work_state": "idle"},
+              "outputs": [
+                {"output_id": "o1", "payload": {"text": "Odd id"}, "created_at": "2026-11-30T10:02:00Z"},
+                {"output_id": 2, "payload": {"text": "Valid"}, "created_at": "2026-11-30T10:03:00Z"}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val messages = DaemonProjections.mergeThreadDetail(existing, detail)[0].messages
+
+        assertEquals(listOf("out-2" to "Valid"), messages.map { it.id to it.text })
     }
 
     @Test

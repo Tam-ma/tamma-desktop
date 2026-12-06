@@ -47,13 +47,37 @@ async fn thread_read_reply_matches_the_mobile_fixture() {
         tokio_util::sync::CancellationToken::new(),
         std::time::Duration::from_secs(1),
     );
-    let threads = Arc::new(
-        tamma_threads::Threads::open(
-            tamma_threads::ThreadsConfig::for_state_root(&root),
-            tamma_threads::null_sink(),
+    let mut config = crate::DaemonConfig::new(root.clone()).providers;
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
+    config.factory = factory.clone();
+    config.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+    config.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    config.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let hub = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            tamma_providers::events::null_sink(),
+            state.agent_pids.clone(),
         )
         .unwrap(),
     );
+    hub.register(
+        serde_json::from_value(json!({"instance_id":"fixture","driver":"claude","account_home":"isolated","models":["opus"]}))
+            .unwrap(),
+    )
+    .unwrap();
+    hub.set_roles(
+        serde_json::from_value(
+            json!({"roles":[{"role":"chat","entries":[{"instance_id":"fixture","model":"opus"}]}]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut threads_config = tamma_threads::ThreadsConfig::for_state_root(&root);
+    threads_config.providers = Arc::new(tamma_threads::HubProviders::new(hub));
+    threads_config.auto_drive = false;
+    let threads =
+        Arc::new(tamma_threads::Threads::open(threads_config, tamma_threads::null_sink()).unwrap());
     state.threads = Some(threads.clone());
     let state = Arc::new(state);
     let cell = Arc::new(OnceLock::new());
@@ -77,13 +101,15 @@ async fn thread_read_reply_matches_the_mobile_fixture() {
             json!({"thread_id":thread_id, "text":"Run the tests"}),
         )
         .unwrap();
-    let database = rusqlite::Connection::open(root.path().join("threads/threads.sqlite")).unwrap();
-    database
-        .execute(
-            "INSERT INTO thread_outputs (thread_id, attempt_id, kind, payload, created_at) VALUES (?1, NULL, 'summary', ?2, ?3)",
-            rusqlite::params![thread_id, json!({"text":"Tests passed"}).to_string(), FIXED_TIME],
-        )
-        .unwrap();
+    // A finished turn whose reply carries a verdict records a `summary` and a `review` output.
+    factory.account("fixture").next_turn(
+        serde_json::from_value(json!({
+            "output": r#"Tests passed {"verdict":"approve","findings":[]}"#,
+            "usage": {"input_tokens": 12, "output_tokens": 34}
+        }))
+        .unwrap(),
+    );
+    threads.drive(&thread_id).unwrap();
 
     let mut reply = executor
         .execute(&RemoteCommand {
@@ -97,7 +123,16 @@ async fn thread_read_reply_matches_the_mobile_fixture() {
         })
         .unwrap();
     // The bug this guards: the database row id goes out as a JSON number, not a string.
-    assert!(reply["outputs"][0]["output_id"].is_u64(), "{reply}");
+    let kinds: Vec<_> = reply["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            assert!(o["output_id"].is_u64(), "{reply}");
+            o["kind"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(kinds, ["summary", "review"], "{reply}");
     stabilize(&mut reply);
 
     let path = fixture_path();

@@ -654,10 +654,9 @@ public object DaemonProjections {
     private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
     private fun JsonObject.arr(key: String): JsonArray? = this[key] as? JsonArray
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-    // Row ids the daemon takes from SQLite INTEGER keys go out as JSON numbers; a string still
-    // decodes so a server that switches to text ids does not blank the screen.
+    // Row ids the daemon takes from SQLite INTEGER keys go out as JSON numbers; keep the digits.
     private fun JsonObject.id(key: String): String? =
-        (this[key] as? JsonPrimitive)?.takeIf { it.isString || it.longOrNull != null }?.content
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString && it.longOrNull != null }?.content
     private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
     private fun JsonObject.double(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
