@@ -174,8 +174,8 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
         m.insert("kind".into(), json!("shell"));
         // Only the command fields themselves: a shell tool without one records no command.
         if let Some(command) = act_command(input) {
-            if let Some(program) = act::program_of(&command) {
-                m.insert("program".into(), json!(act::name_of(&program)));
+            if let Some(program) = act::program_of(&command).and_then(|p| act::name_of(&p)) {
+                m.insert("program".into(), json!(program));
             }
             m.insert("command".into(), json!(act::shown_command(&command, root)));
         }
@@ -206,8 +206,9 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
             .get("subagent_type")
             .or_else(|| input.get("agent"))
             .and_then(Value::as_str)
+            .and_then(act::name_of)
         {
-            m.insert("agentType".into(), json!(act::name_of(t)));
+            m.insert("agentType".into(), json!(t));
         }
     } else if lower.starts_with("todo") {
         m.insert("kind".into(), json!("todo"));
@@ -990,6 +991,36 @@ mod tests {
             suggestions: None,
             tool_set: None,
         }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_shown_is_left_out_never_null() {
+        let root = Path::new("/w/project");
+        let cases = [
+            (
+                request("Task", json!({"subagent_type": "my agent!"})),
+                "agentType",
+            ),
+            (
+                request(
+                    "Bash",
+                    json!({"command": format!("{} --go", "a".repeat(150))}),
+                ),
+                "program",
+            ),
+            (request("mcp__my server__run", json!({})), "server"),
+            (request("mcp__tamma__do it", json!({})), "tool"),
+        ];
+        for (req, field) in cases {
+            let act = act_of(&req, Some(root));
+            assert!(!act.contains_key(field), "{field}: {act:?}");
+            assert!(act.values().all(|v| !v.is_null()), "{act:?}");
+        }
+        let named = act_of(
+            &request("Task", json!({"subagent_type": "code-reviewer"})),
+            Some(root),
+        );
+        assert_eq!(named["agentType"], "code-reviewer");
     }
 
     #[test]

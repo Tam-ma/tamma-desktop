@@ -516,7 +516,10 @@ impl LiveTurn {
         // The approval this decides, so its request (`DECISION.APPROVAL.REQUESTED`) and the
         // turn's other events can be found from it.
         if let (Some(id), Some(fields)) = (request_id, payload.as_object_mut()) {
-            fields.insert("requestId".into(), json!(id));
+            fields.insert(
+                "requestId".into(),
+                json!(tamma_core::act_events::join_key(id)),
+            );
             fields.insert("turnId".into(), json!(self.turn_id));
         }
         let mut event = ProviderEvent::new(DECISION_MADE_EVENT, payload)
@@ -549,7 +552,8 @@ impl LiveTurn {
         timeout: Duration,
     ) {
         let mut payload = json!({
-            "requestId": req.request_id,
+            // The same key the audit that answers it records.
+            "requestId": tamma_core::act_events::join_key(&req.request_id),
             "turnId": self.turn_id,
             "actionId": meta.action_id,
             "level": meta.level,
@@ -2626,7 +2630,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_approval_request_is_cut_to_the_act_event_cap_and_says_what_it_dropped() {
+    fn an_oversized_approval_request_keeps_its_join_keys_and_says_what_it_dropped() {
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
         let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -2648,17 +2652,17 @@ mod tests {
                 None,
             )
             .unwrap();
-        // Ids from the tool are not ours to shorten. Each value stays under the per-string
-        // limit, but a control character is six bytes in JSON and a wide character four, so
-        // together they pass the event cap.
-        let wide = "\u{1}".repeat(290);
-        let folder = format!("build/{}", "\u{1D11E}".repeat(150));
+        // A request id too long to store is recorded as its fingerprint, the key the audit that
+        // answers it records too. A call id over the per-string limit goes through `sanitize`
+        // like any act field and is named in `dropped`.
+        let request_id = "r".repeat(400);
+        let call_id = format!("c{}", "9".repeat(tamma_core::act_events::MAX_COMMAND_CHARS));
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(ApprovalRequest {
-                request_id: format!("r{wide}"),
+                request_id: request_id.clone(),
                 tool_name: "Bash".into(),
-                input: json!({"command": "cargo test --workspace", "cwd": folder}),
-                tool_use_id: Some(format!("c{wide}")),
+                input: json!({"command": "cargo test --workspace"}),
+                tool_use_id: Some(call_id),
                 suggestions: None,
                 tool_set: None,
             }));
@@ -2670,12 +2674,15 @@ mod tests {
         let text = event.payload.to_string();
         assert!(
             text.len() <= tamma_core::act_events::MAX_EVENT_BYTES,
-            "{} bytes",
-            text.len()
+            "{text}"
         );
-        assert_eq!(event.payload["dropped"], json!(["requestId"]), "{text}");
-        assert_eq!(event.payload["toolCallId"], json!(format!("c{wide}")));
-        assert_eq!(event.payload["kind"], "shell");
+        let key = tamma_core::act_events::join_key(&request_id);
+        assert!(key.starts_with("h:") && key.len() < 40, "{key}");
+        assert_eq!(event.payload["requestId"], json!(key), "{text}");
+        assert_eq!(event.payload["dropped"], json!(["toolCallId"]), "{text}");
+        for kept in ["actionId", "level", "turnId", "kind", "command"] {
+            assert!(event.payload.get(kept).is_some(), "{kept}: {text}");
+        }
     }
 
     #[test]

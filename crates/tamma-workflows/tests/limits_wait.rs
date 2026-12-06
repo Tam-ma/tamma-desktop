@@ -345,3 +345,44 @@ fn with_no_read_and_no_reset_time_the_run_says_so_and_try_again_releases_it() {
         "limits"
     );
 }
+
+#[test]
+fn a_repair_turn_that_waits_for_limits_then_fails_ends_its_round_once_and_resumes_as_resumed() {
+    let h = Harness::new();
+    let wf = h.open();
+    // An invalid document opens a repair round; its turn waits for the account, then goes on
+    // and fails; the person resumes the run.
+    h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
+    h.agent
+        .push(K::TriageDecision, out_of_usage(Some(T0 + HOUR)));
+    h.agent.push(
+        K::TriageDecision,
+        Scripted::Fail(PortError::fatal("the provider exited")),
+    );
+    let id = start(&wf);
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    let reasons = |h: &Harness| -> Vec<Value> {
+        h.events_of("WORKFLOW.LIFECYCLE.STEP_RERUN")
+            .into_iter()
+            .map(|e| e["reason"].clone())
+            .collect()
+    };
+    // The wait is neither the end of the round nor a run again.
+    assert!(h.events_of("WORKFLOW.LIFECYCLE.REPAIR_ENDED").is_empty());
+    assert_eq!(reasons(&h), vec![json!("repair")]);
+
+    h.clock.set(T0 + HOUR + 1_000);
+    assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
+    let _ = wf.drive(&id);
+    assert_eq!(status(&wf, &id)["status"], "failed");
+    assert_eq!(reasons(&h), vec![json!("repair")], "the same turn went on");
+    let ended = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_ENDED");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["outcome"], "failed");
+    assert_eq!(ended[0]["repair_attempt"], 1);
+
+    // The person resumes: that is a genuine run again.
+    wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(reasons(&h), vec![json!("repair"), json!("resumed")]);
+}
