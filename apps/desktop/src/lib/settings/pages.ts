@@ -21,6 +21,7 @@ export type SettingsSectionId =
   | "updates"
   | "appearance"
   | "keybindings"
+  | "storage"
   | "advanced"
   | "tamma-ai"
   | "about";
@@ -162,6 +163,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     icon: "command",
     group: "App",
     pages: [{ id: "main", label: "Keyboard shortcuts", summary: "Change any shortcut. Conflicts are refused and every change can be reset.", keywords: "keybindings shortcuts hotkeys keyboard rebind" }],
+  },
+  {
+    id: "storage",
+    label: "Storage",
+    icon: "layers",
+    group: "App",
+    pages: [{ id: "main", label: "Storage", summary: "How much space each part of what Tamma keeps takes, and what can be cleared.", keywords: "storage disk space size full clear free cache logs worktrees events attachments artifacts checkpoints scratch temp sandbox cleanup" }],
   },
   {
     id: "advanced",

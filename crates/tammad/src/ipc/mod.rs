@@ -18,6 +18,7 @@ pub mod rpc;
 mod run_timing;
 mod saqr;
 mod secret_hooks;
+mod storage;
 mod terminal;
 mod threads;
 pub mod transport;

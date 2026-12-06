@@ -24,6 +24,7 @@ pub mod logging;
 pub mod parent_pipe;
 pub mod parent_watch;
 pub mod run_timing;
+mod storage;
 pub mod telemetry;
 pub mod tool_path;
 #[cfg(windows)]

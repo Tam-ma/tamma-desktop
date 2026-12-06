@@ -63,6 +63,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "telemetry",
     "activity",
     "brain",
+    "storage",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -139,6 +140,9 @@ pub struct ServerState {
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
     pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+    /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
+    /// the daemon once the workspace and workflows are open.
+    pub(crate) storage: Arc<crate::storage::Storage>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -161,7 +165,8 @@ impl ServerState {
         tamma_decide::matrix::risky_services::register_tamma_ports_provider(
             tamma_computer_use::browser::active_cdp_ports,
         );
-        ServerState {
+        let mut state = ServerState {
+            storage: Arc::default(),
             notice_cache: Default::default(),
             decisions: None,
             store,
@@ -204,7 +209,9 @@ impl ServerState {
             instance_id: uuid::Uuid::now_v7(),
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
-        }
+        };
+        state.storage = crate::storage::Storage::for_state(&state);
+        state
     }
 
     pub(crate) fn extra_agent_pids_snapshot(&self) -> std::collections::HashSet<u32> {
@@ -588,7 +595,8 @@ impl Conn {
                 || super::native::handles(m)
                 || super::health::handles(m)
                 || super::brain::handles(m)
-                || super::secret_hooks::handles(m) =>
+                || super::secret_hooks::handles(m)
+                || super::storage::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -988,6 +996,9 @@ async fn dispatch(
     }
     if super::secret_hooks::handles(method) {
         return super::secret_hooks::dispatch(state, method, raw).await;
+    }
+    if let Some(m) = super::storage::method(method) {
+        return super::storage::dispatch(state, peer, m, raw).await;
     }
     match method {
         "daemon.activity" => {
