@@ -725,6 +725,46 @@ fn when_every_reviewer_fails_the_review_says_no_reviewer_is_left() {
 }
 
 #[test]
+fn a_pinned_review_left_with_no_reviewer_stores_no_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}]),
+        None,
+    );
+    factory
+        .account("opencode")
+        .fail_next_turn(failing(ErrorKind::Unknown, UNAVAILABLE));
+    // Pinned from the message box: the pinned try never becomes the conversation's route, so
+    // the fallback round that finds no reviewer left has no route to return to.
+    let out = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "run_id": "wf-pinned", "role": "reviewer",
+            "task": "review", "input": "review the plan",
+            "model": {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"}
+        })))
+        .unwrap();
+    assert_eq!(out["status"], "failed", "{out}");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No reviewer is left"),
+        "{out}"
+    );
+    assert!(stored_route(dir.path(), "wf-pinned").is_null());
+    assert!(of_type(&events, tamma_providers::events::ROUTING_SUSPENDED).is_empty());
+}
+
+#[test]
 fn a_signed_out_reviewer_still_asks_to_sign_in_again() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub, _events) = opencode_then_claude(dir.path());

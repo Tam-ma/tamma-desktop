@@ -601,6 +601,21 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
                 serde_json::from_value(json!({"output":valid_example(kind).to_string()})).unwrap(),
             );
         }
+        if with_codex {
+            // The reviewer that takes over approves the plan the review names.
+            factory.account("a").next_turn_from(|req| {
+                let subject = req
+                    .input
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Review subject: "))
+                    .expect("the review names its subject");
+                let (kind, rest) = subject.split_once(':').unwrap();
+                let (id, revision) = rest.rsplit_once('@').unwrap();
+                let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
+                    "subject":{"kind":kind,"id":id,"revision":revision}});
+                serde_json::from_value(json!({"output":answer.to_string()})).unwrap()
+            });
+        }
         if !with_codex {
             for _ in 0..2 {
                 factory
@@ -690,6 +705,16 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
         assert!(review.native_thread_id.is_none(), "fresh session");
         assert!(review.handoff.is_none(), "no handoff of the author's turns");
         assert_ne!(run["status"], "failed", "{run}");
+        // The review the next reviewer took completed: the plan was approved and the run ended.
+        common::assert_run_ended(&mut client, &run["workflow_id"]).await;
+        assert!(
+            run["review_history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["stage"] == "plan" && r["verdict"] == "approve"),
+            "{run}"
+        );
         // The failed reviewer is on record, handing the turn on rather than ending it.
         let replay = client
             .call("events.replay", json!({"after_seq":"0","limit":512}))
