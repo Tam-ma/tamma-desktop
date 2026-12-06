@@ -764,21 +764,24 @@ fn measured_note(stage: &str, f: &Facts, has_test_run: bool) -> Option<String> {
 fn shown_command(argv: &[String]) -> String {
     const MAX_WORD: usize = 60;
     const MAX_LINE: usize = 160;
-    static URL: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).ok()
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).expect("static regex")
     });
     // `user:password@` after every `scheme://`, wherever it sits in a word (a second URL in a
     // list, a URL inside another's query) and whatever the password holds but `/?#`, quotes
     // included.
-    static USERINFO: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").ok()
+    static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").expect("static regex")
     });
     // What that leaves: a password with an unencoded `/` or `#` (`u:pa/ss@host`). A `:` after
     // the scheme and an `@` later in the word; a path's `@` with no `user:` before it is kept.
-    static USERINFO_SPLIT: std::sync::LazyLock<Option<regex::Regex>> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s@:/]+:[^\s@]*@").ok()
-        });
+    // A `host:port/` (digits, then `/`) or an IPv6 `[…]` host is an address, not a password,
+    // so a scoped package path after it (`https://reg.example:8443/@scope/pkg`) is kept. The
+    // price: a password that is all digits before a `/` is shown.
+    static USERINFO_SPLIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s@:/]+):([^\s@]*)@")
+            .expect("static regex")
+    });
     let clip = |text: &str, max: usize| {
         if text.chars().count() <= max {
             text.to_owned()
@@ -795,18 +798,24 @@ fn shown_command(argv: &[String]) -> String {
     // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
     // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
     // Both run before clipping, since a clipped secret no longer matches.
-    let joined = [USERINFO.as_ref(), USERINFO_SPLIT.as_ref()]
-        .into_iter()
-        .flatten()
-        .fold(joined, |line, re| re.replace_all(&line, "$1").into_owned());
-    let unlinked = match URL.as_ref() {
-        Some(url) => url
-            .replace_all(&joined, |m: &regex::Captures<'_>| {
-                tamma_computer_use::redact::strip_url_credentials(&m[0])
-            })
-            .into_owned(),
-        None => joined,
-    };
+    let joined = USERINFO.replace_all(&joined, "$1").into_owned();
+    let joined = USERINFO_SPLIT
+        .replace_all(&joined, |m: &regex::Captures<'_>| {
+            let port = m[3].split_once('/').is_some_and(|(digits, _)| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+            if port || m[2].starts_with('[') {
+                m[0].to_owned()
+            } else {
+                m[1].to_owned()
+            }
+        })
+        .into_owned();
+    let unlinked = URL
+        .replace_all(&joined, |m: &regex::Captures<'_>| {
+            tamma_computer_use::redact::strip_url_credentials(&m[0])
+        })
+        .into_owned();
     let line = tamma_core::redact::redact(&unlinked)
         .split(' ')
         .map(|word| clip(word, MAX_WORD))
@@ -1325,6 +1334,22 @@ mod tests {
             shown_command(&argv(&["npm", "i", "https://r.example/pkg@1.2"])),
             "`npm i https://r.example/pkg@1.2`"
         );
+        // A port or an IPv6 host before a scoped path is an address, not a password
+        // (round-4 review of #555).
+        for url in [
+            "https://reg.example:8443/@scope/pkg",
+            "http://[::1]:8080/@x",
+        ] {
+            assert_eq!(
+                shown_command(&argv(&["npm", "i", url])),
+                format!("`npm i {url}`")
+            );
+        }
+        // A password with a `/` after a port-like start is still removed when it is not
+        // all digits before the `/`.
+        let mixed = format!("https://u:8a/{secret}@h/r.git");
+        let shown = shown_command(&argv(&["git", "clone", mixed.as_str()]));
+        assert!(!shown.contains(&secret), "{shown}");
     }
 
     /// A coding run shows the last verify's lint run to green, red review and self-review:
