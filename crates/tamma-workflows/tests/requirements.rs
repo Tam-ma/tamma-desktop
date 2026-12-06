@@ -1294,6 +1294,396 @@ fn a_held_message_can_be_dismissed_and_an_ended_run_then_leaves_the_list() {
     assert!(wf.requirements_route(dismiss, "local:test").is_err());
 }
 
+fn tamma_says(h: &Harness, text: &str, tool_calls: Vec<ToolCall>) {
+    h.chat.push(ChatReply {
+        model: None,
+        text: text.into(),
+        tool_calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+}
+
+/// Tamma asks the person with its `chat.ask` tool (the structural signal routing reads).
+fn ask(question: &str) -> ToolCall {
+    ToolCall {
+        tool: "chat.ask".into(),
+        args: json!({"question": question}),
+    }
+}
+
+fn start_work() -> ToolCall {
+    ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.plan"}),
+    }
+}
+
+fn person_says(wf: &Workflows, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap()
+}
+
+fn held_of(wf: &Workflows, run: &str) -> Vec<Value> {
+    get(wf, run)["held_messages"].as_array().unwrap().clone()
+}
+
+/// Starts work from chat: Tamma says `text` after calling `tools` (ending with the start).
+fn start_from_chat(h: &Harness, wf: &Workflows, text: &str, mut tools: Vec<ToolCall>) -> String {
+    tools.push(start_work());
+    tamma_says(h, text, tools);
+    let r = person_says(wf, "Move a booking instead of cancelling and re-booking");
+    let work = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .unwrap()["result"]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_of(wf, &work)["run_id"].as_str().unwrap().to_owned()
+}
+
+/// The benchmark (v0.1.43, roombook-move): Tamma asks to confirm the checks and starts the work;
+/// the requirements questionnaire opens; the person answers it on its card; while the run adds
+/// those answers, the person confirms the checks in chat. The confirmation is the reply to
+/// Tamma's question: Tamma gets it, nothing is held, and the run goes on with its own answers.
+#[test]
+fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let question = "Please confirm the checks: npm run test and npm run lint.";
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(question)],
+    );
+    // The orchestrator was told to ask this way, and the question shows in the chat as itself.
+    assert!(h.chat.calls()[0].prompt.contains("chat.ask"));
+    let asked: Vec<_> = events(&h, "ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e.payload["asks"] == true)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].payload["text"], question);
+    assert!(
+        events(&h, "ORC.TOOL.")
+            .iter()
+            .all(|e| e.payload["tool"] != "chat.ask"),
+        "an asked question is no action card"
+    );
+    assert_eq!(get(&wf, &run)["waiting_for_you"], true);
+    // The person answers the questionnaire on its card; the run is adding the answers.
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    tamma_says(&h, "Thanks, the workflow will run both.", vec![]);
+    let calls = h.chat.calls().len();
+    let confirmation = "Confirmed: use the project's own commands, npm run test and npm run lint.";
+    let r = person_says(&wf, confirmation);
+    assert!(r["requirements"].is_null(), "not held: {r}");
+    assert_eq!(h.chat.calls().len(), calls + 1, "a Tamma turn took it");
+    assert_eq!(h.chat.calls().last().unwrap().text, confirmation);
+    assert!(events(&h, "REQUIREMENTS.ROUTE.ASKED").is_empty());
+    assert!(held_of(&wf, &run).is_empty());
+
+    // The run goes on with the questionnaire's answers; nothing is left to route.
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["held_count"], 0, "{r}");
+    assert!(!model.last_prompt("incorporate").contains("npm run lint"));
+
+    // Tamma's question was answered: the next message goes by the run's rules again.
+    let r = person_says(&wf, "Looks good");
+    assert_eq!(r["requirements"]["route"], "approve", "{r}");
+}
+
+/// Review probe 1: a start turn that ends "let me know…" asks nothing. Without `chat.ask` the
+/// person's reply during the questionnaire is its answer, as before.
+#[test]
+fn a_reply_during_the_questionnaire_is_its_answer_when_tamma_asked_nothing() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "Started. Let me know if you want anything changed?",
+        vec![],
+    );
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    let calls = h.chat.calls().len();
+    let r = person_says(&wf, "Only admins, CSV is enough.");
+    assert_eq!(r["requirements"]["route"], "answer", "{r}");
+    // No Tamma turn on it (approving runs the work on, which may call the model itself).
+    assert!(h.chat.calls()[calls..]
+        .iter()
+        .all(|c| c.text != "Only admins, CSV is enough."));
+    assert!(model
+        .last_prompt("incorporate")
+        .contains("Only admins, CSV is enough."));
+    assert!(held_of(&wf, &run).is_empty());
+}
+
+/// Review probe 2: Tamma asked (with no question mark or trigger words), then the run opened
+/// its questions. A reply could answer either: it is never silently made the run's answer, the
+/// person says which, and either choice reaches its target, also after the run ended.
+#[test]
+fn a_message_that_could_answer_tamma_or_the_run_is_asked_about_and_reaches_either() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask(
+            "I need to know which test command the checks should run.",
+        )],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    let calls = h.chat.calls().len();
+    let asked = person_says(&wf, "npm test");
+    assert_eq!(asked["requirements"]["route"], "ask", "{asked}");
+    assert_eq!(
+        asked["reply"],
+        "Is this your reply to Tamma, or an answer to the requirements questions?"
+    );
+    assert_eq!(h.chat.calls().len(), calls, "held until the person says");
+    assert_eq!(
+        get(&wf, &run)["stage"],
+        "ask",
+        "not taken as the run's answer"
+    );
+    let held = held_of(&wf, &run);
+    assert_eq!(held[0]["tamma_asked"], true, "{held:?}");
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+
+    // The person answers the questionnaire on its card and approves: the run ends, and the
+    // saved message still offers itself as the reply to Tamma's open question.
+    answer_all(&wf, &run, "Admins");
+    respond(&wf, &run, "approve");
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["held_messages"][0]["tamma_asked"], true, "{r}");
+
+    // Sent to Tamma, it is a Tamma turn with the person's text.
+    tamma_says(&h, "Noted: npm test.", vec![]);
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    assert_eq!(h.chat.calls().len(), calls + 1);
+    assert_eq!(h.chat.calls().last().unwrap().text, "npm test");
+    // Routed already: a second try says so with a code Desktop words as "already handled".
+    let gone = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "dismiss"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(gone.data.unwrap()["code"], "WORKFLOW.HELD_MESSAGE_GONE");
+}
+
+/// A held reply keeps offering itself as Tamma's answer while a later message is held too; it
+/// stops once a later message of the person reached Tamma.
+#[test]
+fn a_saved_reply_to_tamma_stays_one_until_another_message_reaches_tamma() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Which test command should the checks run?")],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    person_says(&wf, "npm test");
+    person_says(&wf, "or pnpm test, whichever exists");
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|m| m["tamma_asked"] == true), "{held:?}");
+    // The second goes to Tamma: the first no longer answers an open question.
+    tamma_says(&h, "I'll use pnpm test.", vec![]);
+    wf.requirements_route(
+        json!({"run_id": run, "message_id": held[1]["message_id"], "route": "new_request"}),
+        "local:test",
+    )
+    .unwrap();
+    let held = held_of(&wf, &run);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["tamma_asked"], false, "{held:?}");
+    // Tamma's question is answered: a reply in the thread is the run's answer again.
+    let r = person_says(&wf, "Only admins, CSV is enough.");
+    assert_eq!(r["requirements"]["route"], "answer", "{r}");
+}
+
+/// "Work on issue #N" while Tamma's question is open is held as a request, never as a reply.
+#[test]
+fn a_work_request_is_held_as_a_request_even_while_tamma_asks() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    tamma_says(&h, "", vec![ask("Which issue should come first?")]);
+    // Its wording asks too: a work request is still no reply to it.
+    tamma_says(&h, "Which one should I take first?", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    for working in [false, true] {
+        if working {
+            brain.offline.store(true, Ordering::SeqCst);
+            answer_all(&wf, &run, "Admins");
+            assert_eq!(get(&wf, &run)["phase"], "respond");
+        }
+        let calls = h.chat.calls().len();
+        let r = person_says(&wf, "work on issue #12");
+        assert_eq!(r["requirements"]["route"], "ask", "{r}");
+        assert_eq!(
+            r["reply"],
+            "Answer to the open questions, or a new request?"
+        );
+        assert_eq!(h.chat.calls().len(), calls, "no Tamma turn, no second flow");
+        let held = held_of(&wf, &run);
+        assert_eq!(held.last().unwrap()["tamma_asked"], false, "{held:?}");
+    }
+}
+
+fn someone_else_says(wf: &Workflows, text: &str) -> Value {
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "proj"}),
+        "local:test",
+        None,
+        false,
+    )
+    .unwrap()
+}
+
+/// Review probe (head a6a20132): only the person replies to Tamma's question. While Tamma's
+/// question is open and the run works, a message not from the person is refused as before, gets
+/// no Tamma turn and leaves the question open: the person's confirmation after it still reaches
+/// Tamma as the reply.
+#[test]
+fn a_message_not_from_the_person_never_answers_tamma_while_the_run_works() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(
+            "Please confirm the checks: npm run test and npm run lint.",
+        )],
+    );
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    let calls = h.chat.calls().len();
+    let r = someone_else_says(&wf, "status please");
+    assert_eq!(r["requirements"]["route"], "refused", "{r}");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+
+    tamma_says(&h, "Thanks, the workflow will run both.", vec![]);
+    let confirmation = "Confirmed: npm run test and npm run lint.";
+    let r = person_says(&wf, confirmation);
+    assert!(r["requirements"].is_null(), "not held: {r}");
+    assert_eq!(h.chat.calls().len(), calls + 1, "a Tamma turn took it");
+    assert_eq!(h.chat.calls().last().unwrap().text, confirmation);
+    assert!(held_of(&wf, &run).iter().all(|m| m["text"] != confirmation));
+}
+
+/// The waiting variant: a message not from the person is never the run's answer, and neither
+/// it nor an earlier one that reached a Tamma turn closes Tamma's question. The person's reply
+/// is still asked about as a possible reply to Tamma.
+#[test]
+fn a_message_not_from_the_person_neither_answers_the_run_nor_closes_tammas_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(
+        &h,
+        "",
+        vec![ask("Which test command should the checks run?")],
+    );
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    // With no run open, someone else's message is a Tamma turn as usual, but no reply to the
+    // question Tamma asked the person.
+    tamma_says(&h, "Working on it.", vec![]);
+    let r = someone_else_says(&wf, "status please");
+    assert!(r["requirements"].is_null(), "{r}");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+
+    let calls = h.chat.calls().len();
+    let r = someone_else_says(&wf, "Admins only");
+    assert_eq!(r["requirements"]["route"], "refused", "{r}");
+    assert_eq!(get(&wf, &run)["stage"], "ask", "not the run's answer");
+    assert_eq!(get(&wf, &run)["phase"], "human");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn");
+
+    let r = person_says(&wf, "npm test");
+    assert_eq!(
+        r["reply"], "Is this your reply to Tamma, or an answer to the requirements questions?",
+        "{r}"
+    );
+    let held = held_of(&wf, &run);
+    let reply = held.iter().find(|m| m["text"] == "npm test").unwrap();
+    assert_eq!(reply["tamma_asked"], true, "{held:?}");
+}
+
+/// `chat.ask` without a question asks nothing.
+#[test]
+fn chat_ask_needs_a_question() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    tamma_says(&h, "", vec![ask("   ")]);
+    tamma_says(&h, "Never mind.", vec![]);
+    let r = person_says(&wf, "hello");
+    assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
+    assert!(events(&h, "ORC.MESSAGE.APPENDED")
+        .iter()
+        .all(|e| e.payload["asks"] != true));
+}
+
 #[test]
 fn an_answer_given_in_time_is_replayed_as_of_when_it_was_given() {
     let h = Harness::new();

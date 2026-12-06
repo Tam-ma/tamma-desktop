@@ -101,3 +101,43 @@ async fn every_advertised_tool_rejects_unknown_arguments_before_acting() {
     }
     daemon.shutdown().await;
 }
+
+/// `chat.ask` only posts the Orchestrator's question in the project chat, so it has no matrix
+/// level: it is handled inside an Orchestrator turn (like `jev.decide`) and is reachable from
+/// nowhere else. It is no builtin, not advertised, not in the matrix, and its `orc.tool.`
+/// method is refused as an unknown tool for agents, paired computers and any other caller.
+#[tokio::test]
+async fn chat_ask_is_reachable_only_from_an_orchestrator_turn() {
+    assert!(tamma_workflows::tools::builtin_tool("chat.ask").is_none());
+    assert!(shipped_matrix()
+        .actions
+        .iter()
+        .all(|a| !a.id.contains("chat.ask")));
+    let home = Home::new();
+    let d = home.start().await;
+    let mut c = client(&d).await;
+    let listing = c.call("orc.tools", json!({})).await.unwrap();
+    assert!(
+        listing["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "chat.ask"),
+        "{listing}"
+    );
+    let err = c
+        .call(
+            "orc.tool.chat.ask",
+            json!({"question": "Which test command?", "project_id": "proj"}),
+        )
+        .await
+        .unwrap_err();
+    let rpc = err.rpc().unwrap();
+    assert_eq!(
+        rpc.kind(),
+        Some(tamma_core::ErrorCode::InvalidParams),
+        "{rpc}"
+    );
+    assert!(rpc.message.contains("unknown tool `chat.ask`"), "{rpc}");
+    d.shutdown().await;
+}
