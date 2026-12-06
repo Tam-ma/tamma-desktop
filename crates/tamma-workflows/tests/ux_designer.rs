@@ -640,6 +640,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         cwd: None,
         review_authors: Vec::new(),
         review_author_models: Vec::new(),
+        review_author_reported_models: Vec::new(),
         sub_thread_id: "wf:ux_design".into(),
         op_id: "ux-op".into(),
         workflow_id: "wf".into(),
