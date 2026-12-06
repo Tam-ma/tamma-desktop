@@ -1736,10 +1736,12 @@ options = [
 guards = ["requires_cwd_in_run"]
 examples = { match = ["npm install --no-audit"], not_match = ["npm install left-pad"] }
 
-# A package or CLI the run needs, installed into the run folder's own node_modules (never
-# globally: `-g`/`--global` is not listed, so it falls back, and `system.package.install` matches
-# it). `--no-save` keeps package.json and the lockfile unchanged. It reaches the network, so it is
-# raised to 85 and asks the person, like every other add.
+# A package or CLI the run needs, from the registry, installed into the run folder's own
+# node_modules. Never globally: every spelling of a global install (`-g` anywhere, `--global`,
+# `--location=global`, `npm_config_global=…`) is `system.package.install` (90, see the matcher's
+# `npm_installs_globally`). A URL, git, file or folder spec is not a plain add: it falls back to
+# `shell.run` and asks. `--no-save` keeps package.json and the lockfile unchanged. It reaches the
+# network, so it is raised to 85 and asks the person, like every other add.
 [[form]]
 id = "npm.install.package"
 command = "npm"
@@ -1751,9 +1753,9 @@ double_dash = "forbidden"
 options = [
   { names = ["--no-save", "--no-package-lock", "-D", "--save-dev", "-E", "--save-exact", "--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["npm install --no-save wrangler@4", "npm install -D wrangler"], not_match = ["npm install -g wrangler", "npm install --global wrangler"] }
+examples = { match = ["npm install --no-save wrangler@4", "npm install -D wrangler", "npm install --no-save @cloudflare/workers-types@^4"], not_match = ["npm install -g wrangler", "npm install --no-save https://example.invalid/w.tgz", "npm install --no-save git+https://example.invalid/w.git", "npm install --no-save ../wrangler", "npm install --no-save file:../w"] }
 
 [[form]]
 id = "npm.i.package"
@@ -1766,9 +1768,9 @@ double_dash = "forbidden"
 options = [
   { names = ["--no-save", "--no-package-lock", "-D", "--save-dev", "-E", "--save-exact", "--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler"] }
+examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler"] }
 
 [[form]]
 id = "curl.local"

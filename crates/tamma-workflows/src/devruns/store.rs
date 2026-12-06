@@ -472,6 +472,10 @@ pub struct Facts {
     /// The debug hand-off's fix and how it verified it (green's next attempt reads it).
     #[serde(default)]
     pub debug_fix: Option<String>,
+    /// What the person answered about missing programs before this run started (a debug
+    /// hand-off's coding run's answers): its policy starts with them.
+    #[serde(default)]
+    pub answered_tools: super::missing_tool::Answered,
     /// The tail of Desktop's last lint run (local; the next prompt reads it).
     #[serde(default)]
     pub last_lint_output: Option<String>,

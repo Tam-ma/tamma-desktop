@@ -940,6 +940,7 @@ impl Workflows {
                         &ctx,
                         &StartSpec {
                             labels: data.labels,
+                            answered_tools: data.facts.answered_tools,
                         },
                         now_ms,
                     )
@@ -1136,6 +1137,10 @@ impl Workflows {
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
             };
+            // What the person answered about missing programs holds in the debug run too.
+            let answered = self
+                .dev_backend(Kind::Coding, &row.engine)?
+                .answered_tools(row.bookmark_token.as_deref().unwrap_or_default());
             let child_id = match self.devrun_start(&start) {
                 Ok(id) => id,
                 // The coding run moved on meanwhile (cancelled or answered): look again.
@@ -1143,6 +1148,9 @@ impl Workflows {
                 Err(e) => return Err(e),
             };
             self.tx(|tx| {
+                let mut d = store::data(tx, &child_id)?;
+                d.facts.answered_tools = answered.clone();
+                store::save_facts(tx, &child_id, &d.facts)?;
                 let r = store::load(tx, &row.run_id)?;
                 event(
                     tx,
@@ -1186,11 +1194,18 @@ impl Workflows {
         } else {
             (None, None)
         };
+        // And what the debug run was answered holds in the coding run once it goes on.
+        let answered = self
+            .dev_backend(Kind::Debug, &child.engine)?
+            .answered_tools(child.bookmark_token.as_deref().unwrap_or_default());
+        let parent_backend = self.dev_backend(Kind::Coding, &row.engine)?;
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
                 return Ok(());
             }
+            let token = r.bookmark_token.clone().unwrap_or_default();
+            r.bookmark_token = Some(parent_backend.add_answered_tools(&token, &answered)?);
             let choice = coding::CHOICE_RETRY;
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;

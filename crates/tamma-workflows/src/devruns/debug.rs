@@ -349,12 +349,10 @@ pub struct State {
     /// answer, the stage is not tried again unchanged (the #479 cap survives the answer).
     #[serde(default)]
     pub answered_result: Option<String>,
-    /// The programs a step needed and could not install that the person was asked about (once
-    /// each), and those whose checks the person chose to skip.
+    /// What the person answered about programs a step needed and could not install (in this
+    /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
-    pub asked_tools: Vec<String>,
-    #[serde(default)]
-    pub skipped_tools: Vec<String>,
+    pub tools: missing_tool::Answered,
 }
 
 impl State {
@@ -403,8 +401,7 @@ impl State {
             same_results: 0,
             steps_base: 0,
             answered_result: None,
-            asked_tools: Vec::new(),
-            skipped_tools: Vec::new(),
+            tools: missing_tool::Answered::default(),
         }
     }
 
@@ -665,11 +662,7 @@ impl State {
             // Skip the checks that need the program, or try again with the person's
             // alternative: either way the step runs again, told what the person chose.
             match c.as_str() {
-                missing_tool::CHOICE_SKIP => {
-                    if let Some(tool) = self.asked_tools.last() {
-                        next.skipped_tools.push(tool.clone());
-                    }
-                }
+                missing_tool::CHOICE_SKIP => next.tools.skip_last(),
                 CHOICE_MORE_INFO => {}
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
             }
@@ -880,14 +873,14 @@ impl State {
     }
 
     /// A step blocked by a program it could not install: the person is asked once; blocked by
-    /// the same program after that answer, the run escalates instead of looping.
+    /// a missing program after that answer (whatever it is called), the run escalates instead
+    /// of asking again or looping.
     fn missing_tool(mut self, t: &MissingTool) -> State {
-        let k = missing_tool::key(&t.tool);
-        if self.asked_tools.iter().any(|a| missing_tool::key(a) == k) {
+        if self.tools.any() {
             let m = missing_tool::still_missing_message(&t.tool);
             return self.terminal(ESCALATE, missing_tool::STILL_MISSING, &m);
         }
-        self.asked_tools.push(t.tool.clone());
+        self.tools.ask(t);
         self.is_revision = true;
         let question = missing_tool::question(stage_label(&self.stage, false), t);
         let stage = self.stage.clone();
@@ -896,7 +889,7 @@ impl State {
             "escalation",
             MISSING_TOOL,
             question,
-            missing_tool::options(&t.tool),
+            missing_tool::options(t),
             Vec::new(),
             0,
         );
@@ -1327,8 +1320,8 @@ fn brief_for(s: &State) -> String {
             s.rounds, s.max_rounds, s.ruled_out
         ));
     }
-    for tool in &s.skipped_tools {
-        b.push_str(&format!("\n{}", missing_tool::skip_note(tool)));
+    for note in s.tools.notes() {
+        b.push_str(&format!("\n{note}"));
     }
     if s.root_cause_rejected && s.stage == HYPOTHESIZE {
         b.push_str("\nThe independent reviewer did not accept the last root cause. Use the review on this computer.");
@@ -1514,8 +1507,24 @@ mod tests {
             Some(missing_tool::STILL_MISSING)
         );
         assert_eq!(again.wait_seq, 1, "asked exactly once");
+        for spelled in [
+            "npx wrangler",
+            "wrangler@4",
+            "./node_modules/.bin/wrangler",
+            "wrangler dev",
+            "miniflare",
+        ] {
+            let other = skipped
+                .clone()
+                .advance(Some(&StepReceipt::missing(spelled, "offline")), 0);
+            assert_eq!(
+                (other.reason_code.as_deref(), other.wait_seq),
+                (Some(missing_tool::STILL_MISSING), 1),
+                "{spelled}"
+            );
+        }
         let alt = s.apply_human(Some(CHOICE_MORE_INFO));
-        assert!(alt.pending.is_none() && alt.skipped_tools.is_empty());
+        assert!(alt.pending.is_none() && alt.tools.skipped.is_empty());
         assert_eq!(
             alt.advance(Some(&blocked), 0).reason_code.as_deref(),
             Some(missing_tool::STILL_MISSING)

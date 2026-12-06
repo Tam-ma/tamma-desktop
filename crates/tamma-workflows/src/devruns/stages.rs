@@ -694,7 +694,7 @@ pub fn prompt(
 }
 
 /// What a stage does when a command needs a program that is not installed.
-const MISSING_PROGRAM: &str = "If a command needs a program that is not installed, install it into this folder with the project's own package manager (for npm: `npm install --no-save <package>`; Tamma asks the person when it must), never for the whole computer (no `-g`, `brew`, `sudo`). Only when it cannot be installed here, reply with status \"blocked\" and `missing_tool` naming the program and why it could not be installed: Tamma asks the person once how to go on.";
+const MISSING_PROGRAM: &str = "If a command needs a program that is not installed, install it into this folder with the project's own package manager (for npm: `npm install --no-save --ignore-scripts <package>`, a package from the registry by name; Tamma asks the person when it must), never for the whole computer (no `-g`, `--global`, `brew`, `sudo`). Run its install scripts only when the person approved them. Only when it cannot be installed here, reply with status \"blocked\" and `missing_tool` naming the program and why it could not be installed: Tamma asks the person once how to go on.";
 
 /// A reply read into what the driver records and sends.
 #[derive(Debug, Clone)]
@@ -1099,7 +1099,8 @@ mod tests {
             &PromptInputs::default(),
         );
         assert!(
-            text.contains("`npm install --no-save <package>`") && text.contains("no `-g`"),
+            text.contains("`npm install --no-save --ignore-scripts <package>`")
+                && text.contains("no `-g`, `--global`"),
             "{text}"
         );
     }

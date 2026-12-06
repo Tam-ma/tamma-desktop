@@ -292,12 +292,10 @@ pub struct State {
     /// the answer).
     #[serde(default)]
     pub answered_result: Option<String>,
-    /// The programs a step needed and could not install that the person was asked about (once
-    /// each), and those whose checks the person chose to skip.
+    /// What the person answered about programs a step needed and could not install (in this
+    /// run and the runs of its chain): asked once, and the checks they chose to skip.
     #[serde(default)]
-    pub asked_tools: Vec<String>,
-    #[serde(default)]
-    pub skipped_tools: Vec<String>,
+    pub tools: missing_tool::Answered,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -480,8 +478,7 @@ impl State {
             last_gaps: Vec::new(),
             steps_base: 0,
             answered_result: None,
-            asked_tools: Vec::new(),
-            skipped_tools: Vec::new(),
+            tools: missing_tool::Answered::default(),
             now_ms: 0,
         }
     }
@@ -828,19 +825,16 @@ impl State {
             // Skip the checks that need the program, or try again with the person's
             // alternative: either way the step runs again, told what the person chose.
             let c = choice.trim().to_ascii_lowercase();
-            let note = match c.as_str() {
-                missing_tool::CHOICE_SKIP => self.asked_tools.last().map(|tool| {
-                    next.skipped_tools.push(tool.clone());
-                    missing_tool::skip_note(tool)
-                }),
-                CHOICE_MORE_INFO => answer
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(|a| format!("The person's guidance: {a}")),
+            match c.as_str() {
+                // The brief carries the skip note from now on.
+                missing_tool::CHOICE_SKIP => next.tools.skip_last(),
+                CHOICE_MORE_INFO => {
+                    if let Some(a) = answer.map(str::trim).filter(|a| !a.is_empty()) {
+                        let n = format!("The person's guidance: {a}");
+                        next.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
+                    }
+                }
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
-            };
-            if let Some(n) = note {
-                next.last_notes = Some(truncate(&n, MAX_NOTES_CHARS));
             }
             next.steps_base = next.steps;
             let key = Self::budget_key(&self.stage).to_owned();
@@ -915,14 +909,14 @@ impl State {
     }
 
     /// A step blocked by a program it could not install: the person is asked once; blocked by
-    /// the same program after that answer, the run escalates instead of looping.
+    /// a missing program after that answer (whatever it is called), the run escalates instead
+    /// of asking again or looping.
     fn missing_tool(mut self, t: &MissingTool) -> State {
-        let k = missing_tool::key(&t.tool);
-        if self.asked_tools.iter().any(|a| missing_tool::key(a) == k) {
+        if self.tools.any() {
             let m = missing_tool::still_missing_message(&t.tool);
             return self.terminal(ESCALATE, missing_tool::STILL_MISSING, &m);
         }
-        self.asked_tools.push(t.tool.clone());
+        self.tools.ask(t);
         self.is_revision = true;
         self.wait_seq += 1;
         let stage = self.stage.clone();
@@ -931,7 +925,7 @@ impl State {
             kind: "escalation".into(),
             reason_code: MISSING_TOOL.into(),
             question: missing_tool::question(stage_label(&stage, false), t),
-            options: missing_tool::options(&t.tool),
+            options: missing_tool::options(t),
             questions: Vec::new(),
             expires_at_ms: 0,
         });
@@ -1264,8 +1258,8 @@ impl State {
             }
             b.push('\n');
         }
-        for tool in &self.skipped_tools {
-            b.push_str(&format!("{}\n\n", missing_tool::skip_note(tool)));
+        for note in self.tools.notes() {
+            b.push_str(&format!("{note}\n\n"));
         }
         if self.is_revision {
             let attempt = self
@@ -1706,7 +1700,7 @@ mod tests {
         // Skip: the step runs again, told to report the wrangler checks as n/a.
         let skipped = s.apply_human(Some(missing_tool::CHOICE_SKIP), None, 0);
         assert!(skipped.pending.is_none() && !skipped.is_terminal());
-        assert_eq!(skipped.skipped_tools, ["wrangler"]);
+        assert_eq!(skipped.tools.skipped, ["wrangler"]);
         assert!(
             skipped
                 .brief()
@@ -1722,6 +1716,23 @@ mod tests {
             Some(missing_tool::STILL_MISSING)
         );
         assert_eq!(again.wait_seq, 1, "asked exactly once");
+        // The same program spelled another way, or another program: still no second question.
+        for spelled in [
+            "npx wrangler",
+            "wrangler@4",
+            "./node_modules/.bin/wrangler",
+            "wrangler dev",
+            "miniflare",
+        ] {
+            let other = skipped
+                .clone()
+                .advance(Some(&StepReceipt::missing(spelled, "offline")), 0);
+            assert_eq!(
+                (other.reason_code.as_deref(), other.wait_seq),
+                (Some(missing_tool::STILL_MISSING), 1),
+                "{spelled}"
+            );
+        }
 
         // An alternative: the person's words reach the next turn; the same block still ends it.
         let alt = s.apply_human(
@@ -1730,6 +1741,13 @@ mod tests {
             0,
         );
         assert!(alt.brief().contains("Use node src/worker.mjs instead."));
+        assert!(alt.tools.skipped.is_empty());
+        // An alternative with no words: the step runs again with nothing more to read.
+        let silent = s.apply_human(Some(CHOICE_MORE_INFO), Some("  "), 0);
+        assert!(
+            silent.pending.is_none() && silent.last_notes.is_none(),
+            "{silent:?}"
+        );
         let alt_again = alt.advance(Some(&StepReceipt::missing("Wrangler", "offline")), 0);
         assert_eq!(
             alt_again.reason_code.as_deref(),

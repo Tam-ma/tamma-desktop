@@ -716,8 +716,17 @@ mod tests {
             origin: "chat".into(),
         };
         let run = coding
-            .start("coding-project", &ctx, &StartSpec { labels: vec![] }, 0)
+            .start("coding-project", &ctx, &StartSpec::default(), 0)
             .unwrap();
+        // The server's policy keeps its own answers about missing programs: none are handed
+        // over, and the run's token is left as it is.
+        let token = run.token.clone();
+        assert_eq!(coding.answered_tools(&token), Default::default());
+        let answered = tamma_workflows::devruns::missing_tool::Answered {
+            asked: vec!["wrangler".into()],
+            skipped: vec!["wrangler".into()],
+        };
+        assert_eq!(coding.add_answered_tools(&token, &answered).unwrap(), token);
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             coding.block(async { std::panic::panic_any(37_u32) })
         }))
@@ -829,12 +838,7 @@ mod tests {
                 origin: "chat".into(),
             };
             let run = backend
-                .start(
-                    &format!("run-{choice}"),
-                    &ctx,
-                    &StartSpec { labels: vec![] },
-                    0,
-                )
+                .start(&format!("run-{choice}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
             let mut receipt = StepReceipt::succeeded();
             receipt.action_outcome = Some(ActionOutcome::NeedsApproval);

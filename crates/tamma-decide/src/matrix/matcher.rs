@@ -12189,6 +12189,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 true
             }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
+            ArgKind::NpmPackageSpec => super::command_map::npm_package_spec_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
@@ -14240,6 +14241,23 @@ fn classify_bash_segment(
         }
     }
 
+    // - An npm install for the whole computer however it is spelled (`-g` anywhere, `--global`,
+    //   `--location=global`, `npm -g install`, `npm add -g`, `npm_config_global=true npm i`)
+    //   -> `system.package.install` (90), never the run folder's `deps.add`.
+    if cmd0 == "npm" && npm_installs_globally(argv, &stripped.env_assignments) {
+        if let Some(act) = matrix.action_by_id("system.package.install") {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action: act,
+                rule_key: "Bash(npm install -g *)",
+                has_when: false,
+                level,
+            });
+        }
+    }
+
     // - `docker run` / `podman run` with outside-project bind mount (`-v ~:/h`, `--mount ...`) -> `container.run.host` (95)
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("run")
@@ -14544,6 +14562,33 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
 
 /// Checks whether a git commit invocation passes `-n` / `--no-verify` (including combined short
 /// flag clusters like `-nm`, `-an`, `-anm` before `--`).
+/// Whether an `npm` command installs packages for the whole computer: an install subcommand
+/// (or one of npm's spellings of it) with `-g`, `--global`, `--location=global` anywhere, or
+/// with `npm_config_global` / `npm_config_location=global` set in its environment.
+fn npm_installs_globally(argv: &[String], env: &[(String, String)]) -> bool {
+    const INSTALL: &[&str] = &[
+        "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal",
+        "isntall", "add",
+    ];
+    let args = argv.get(1..).unwrap_or_default();
+    if !args.iter().any(|a| INSTALL.contains(&a.as_str())) {
+        return false;
+    }
+    let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "0");
+    let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
+        "-g" | "--global" | "--location=global" => true,
+        "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
+        a => a.strip_prefix("--global=").is_some_and(|v| !off(v)),
+    });
+    flag || env
+        .iter()
+        .any(|(k, v)| match k.to_ascii_lowercase().as_str() {
+            "npm_config_global" => !off(v),
+            "npm_config_location" => v.eq_ignore_ascii_case("global"),
+            _ => false,
+        })
+}
+
 fn git_commit_has_no_verify(argv: &[String]) -> bool {
     let mut i = 2usize;
     while i < argv.len() {

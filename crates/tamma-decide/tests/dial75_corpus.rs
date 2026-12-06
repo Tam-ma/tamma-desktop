@@ -514,6 +514,25 @@ fn build_test_and_install_tools_map_to_named_actions() {
         ("yarn add -D vitest", "deps.add", 85),
         ("npm install --no-save wrangler@4", "deps.add", 85),
         ("npm i -D wrangler", "deps.add", 85),
+        ("npm install -g wrangler@4", "system.package.install", 90),
+        (
+            "npm install --global wrangler",
+            "system.package.install",
+            90,
+        ),
+        (
+            "npm install --location=global wrangler",
+            "system.package.install",
+            90,
+        ),
+        ("npm install wrangler -g", "system.package.install", 90),
+        ("npm -g install wrangler", "system.package.install", 90),
+        ("npm add -g wrangler", "system.package.install", 90),
+        (
+            "npm_config_global=true npm install wrangler",
+            "system.package.install",
+            90,
+        ),
         ("bun install", "deps.install", 85),
     ];
     let mut wrong = Vec::new();
@@ -601,7 +620,21 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
     );
     assert_eq!(local.action_id, "deps.add", "{:?}", local.part_decisions);
     assert!(!local.action_missing());
-    for global in ["npm install -g wrangler@4", "npm i -g wrangler@4"] {
+    for global in [
+        "npm install -g wrangler@4",
+        "npm i -g wrangler@4",
+        "npm install --global wrangler",
+        "npm install --global=true wrangler",
+        "npm install --location=global wrangler",
+        "npm install --location global wrangler",
+        "npm install wrangler -g",
+        "npm -g install wrangler",
+        "npm add -g wrangler",
+        "npm isntall -g wrangler",
+        "npm_config_global=true npm install wrangler",
+        "NPM_CONFIG_GLOBAL=1 npm i wrangler",
+        "npm_config_location=global npm install wrangler",
+    ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
             (cls.action_id.as_str(), cls.level),
@@ -609,4 +642,38 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
             "{global}"
         );
     }
+    // Not a global install: global turned off, a local location, or not an install at all.
+    for not_global in [
+        "npm install --global=false wrangler",
+        "npm install --location project wrangler",
+        "npm_config_global=false npm install wrangler",
+        "npm_config_location=project npm install wrangler",
+        "FORCE_COLOR=0 npm install wrangler",
+        "npm -g ls",
+    ] {
+        let cls = bash(&run, &ctx, not_global);
+        assert_ne!(cls.action_id, "system.package.install", "{not_global}");
+    }
+    // A package from anywhere but the registry is not a plain add: it asks, never below 85.
+    for spec in [
+        "npm install --no-save https://example.invalid/wrangler.tgz",
+        "npm install --no-save git+https://example.invalid/wrangler.git",
+        "npm i --no-save github:cloudflare/workers-sdk",
+        "npm install --no-save file:../wrangler",
+        "npm install --no-save ../wrangler",
+        "npm install --no-save ./vendor/wrangler",
+        "npm install --no-save wrangler@npm:evil",
+        "npm install --no-save @scope",
+        "npm install --no-save Wrangler",
+    ] {
+        let cls = bash(&run, &ctx, spec);
+        assert_ne!(cls.action_id, "deps.add", "{spec}");
+        assert!(cls.level >= 85, "{spec}: {} {}", cls.action_id, cls.level);
+    }
+    let scoped = bash(
+        &run,
+        &ctx,
+        "npm install --no-save @cloudflare/workers-types@^4",
+    );
+    assert_eq!(scoped.action_id, "deps.add");
 }
