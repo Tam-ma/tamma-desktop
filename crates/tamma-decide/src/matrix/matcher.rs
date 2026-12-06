@@ -1952,7 +1952,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 }
             }
             while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -1983,7 +1983,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 if ctx.charge_path_budget(1, false) {
                     return Vec::new();
                 }
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     if is_last {
                         if ctx.charge_path_budget(1, true) {
                             return Vec::new();
@@ -10649,7 +10649,7 @@ fn walk_for_escaping_symlinks(
             queue.push_back(r.raw_joined);
 
             'bfs: while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -10999,7 +10999,7 @@ fn walk_single_root_for_sensitive_files(
     queue.push_back(root_raw.to_path_buf());
 
     'bfs: while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = super::read_meter::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -15299,7 +15299,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Arc::new(HashSet::new())),
         Err(_) => None,
         Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
-        Ok(_) => std::fs::read_to_string(&packed_path)
+        Ok(_) => super::read_meter::read_to_string(&packed_path)
             .ok()
             .and_then(|content| {
                 let mut refs = HashSet::new();
@@ -15378,7 +15378,7 @@ fn parse_git_config_into(
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
-    let Ok(raw_content) = std::fs::read_to_string(path) else {
+    let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
