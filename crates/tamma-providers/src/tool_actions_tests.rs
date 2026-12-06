@@ -964,3 +964,72 @@ fn a_move_that_names_more_than_its_one_pair_asks() {
     };
     assert_eq!(r.input["command"], "mv -- a.txt b.txt");
 }
+
+/// Glob syntax that can move a search's root (braces, a wide or negated class, an extglob
+/// group) is judged in every form it can take, so it cannot reach past the folder unseen.
+#[test]
+fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
+    let run = Run::new();
+    for (t, input) in [
+        ("Glob", json!({"pattern": "{/etc,src}/*", "path": "src"})),
+        ("Glob", json!({"pattern": "{,/}etc/passwd", "path": "src"})),
+        ("Glob", json!({"pattern": "{.,.}{.,.}/x", "path": "src"})),
+        ("Glob", json!({"pattern": "{a..z}/x", "path": "src"})),
+        ("Glob", json!({"pattern": "{src", "path": "src"})),
+        ("Glob", json!({"pattern": "@(/etc)/*", "path": "src"})),
+        ("Glob", json!({"pattern": "[/]etc/*", "path": "src"})),
+        ("Glob", json!({"pattern": "[.][.]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[--0][--0]/x", "path": "src"})),
+        ("Glob", json!({"pattern": "[!a][!a]/x", "path": "src"})),
+        (
+            "Grep",
+            json!({"pattern": "x", "glob": "{/etc,src}/*", "path": "src"}),
+        ),
+    ] {
+        let (runs, _) = run.decide(&req(t, input.clone()));
+        assert!(!runs, "{t} {input}");
+    }
+    // A brace that spells an outside folder is judged as that folder.
+    assert_eq!(
+        run.decide(&req(
+            "Glob",
+            json!({"pattern": "{/etc,src}/**", "path": "src"})
+        )),
+        (false, "fs.read.secrets".to_owned())
+    );
+    let acp = tool(
+        "acp",
+        "search: Find",
+        json!({"query": "{/etc,src}/*", "path": "src"}),
+    );
+    assert!(!run.decide(&acp).0);
+    // Braces, classes and ranges that stay in the folder still run.
+    for pattern in [
+        "**/*.{ts,tsx}",
+        "src/{a,b{c,d}}.rs",
+        "*.[ch]",
+        "x[0-9a-z_-]y",
+    ] {
+        assert_eq!(
+            run.decide(&req("Glob", json!({"pattern": pattern, "path": "src"}))),
+            (true, "fs.read".to_owned()),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn glob_alternatives_expands_braces_and_refuses_what_it_cannot_follow() {
+    use crate::approvals::glob_alternatives;
+    assert_eq!(
+        glob_alternatives("a{b,c{d,e}}f").unwrap(),
+        ["abf", "acdf", "acef"]
+    );
+    assert_eq!(glob_alternatives("plain").unwrap(), ["plain"]);
+    for refused in ["{a", "a}", "{1..9}"] {
+        assert_eq!(glob_alternatives(refused), None, "{refused}");
+    }
+    // Seven two-way groups make 128 forms, past the limit.
+    assert_eq!(glob_alternatives(&"{a,b}".repeat(7)), None);
+    assert_eq!(glob_alternatives(&"{a,b}".repeat(6)).unwrap().len(), 64);
+}

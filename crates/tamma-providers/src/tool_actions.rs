@@ -511,8 +511,8 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
             .chain(strings(&input["metadata"]["include"])),
     );
     // A content search's pattern is text to find; a file-name search's is a path. A search
-    // that does not say which it is is judged as both: its filters, and any pattern that
-    // names a place (absolute, under `~`, climbing with `..`, or a Windows root).
+    // that does not say which it is is judged as both: its filters, and any pattern that,
+    // read as a glob, could reach past its folder.
     let targets = match shape {
         Shape::Glob => patterns.clone(),
         Shape::Search => distinct(
@@ -542,13 +542,11 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     request(req, tool, with_cwd(input, Value::Object(out)))
 }
 
-/// Whether a search pattern names a place rather than text: an absolute path, one under `~`,
-/// one that climbs with `..`, or a Windows drive or backslash root.
+/// Whether a search pattern, read as a glob, could reach past its folder: the gate's own test
+/// for a search that stays in scope fails for it (an absolute or home path, a `..`, a drive,
+/// or braces, a class or an extglob group that can spell one).
 fn names_a_place(pattern: &str) -> bool {
-    let b = pattern.as_bytes();
-    pattern.starts_with(['/', '~', '\\'])
-        || pattern.split(['/', '\\']).any(|seg| seg == "..")
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    !pattern.is_empty() && !crate::approvals::relative_glob(pattern)
 }
 
 fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
