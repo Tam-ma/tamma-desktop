@@ -921,6 +921,7 @@ export const ar: Record<MessageKey, string> = {
   "chat.start.loadFailed": "تعذّر تحميل تفاصيل الطلب.",
   "chat.start.approveFailed": "لم يبدأ العمل. حاول مرة أخرى.",
   "chat.start.dismissFailed": "تعذّر التجاهل. حاول مرة أخرى.",
+  "chat.start.dryRun": "تحقّق Tamma مما يحتاجه البدء. لم يبدأ شيء.",
   "chat.startNoFolder.label": "اختر مجلد المشروع لبدء هذا العمل",
   "chat.startNoFolder.detail": "يعمل هذا العمل في مجلد المشروع، ولم يُختر مجلد بعد. أضف المجلد، ثم اطلب مرة أخرى.",
   "chat.noProvider": "حُفظت رسالتك. سجّل الدخول إلى مزوّد ذكاء اصطناعي في الإعدادات ← المزوّدون للحصول على رد.",

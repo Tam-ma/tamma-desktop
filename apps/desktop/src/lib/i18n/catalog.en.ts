@@ -876,6 +876,7 @@ export const en = {
   "chat.start.loadFailed": "Could not load proposal details.",
   "chat.start.approveFailed": "The work did not start. Try again.",
   "chat.start.dismissFailed": "Could not dismiss it. Try again.",
+  "chat.start.dryRun": "Tamma checked what starting would need. Nothing started.",
   "chat.startNoFolder.label": "Choose a project folder to start this work",
   "chat.startNoFolder.detail": "This work runs in the project's folder, and none is chosen yet. Add the folder, then ask again.",
   "chat.noProvider": "Your message was saved. Sign in to a coding tool in Settings → Providers, then try again.",

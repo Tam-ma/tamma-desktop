@@ -238,6 +238,27 @@ describe("a start waiting on the person", () => {
     const thread = state.threads["default"]!;
     expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ proposalId: LAST_PROPOSAL, label: "Ready to start" });
     expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toHaveLength(1);
+    // It says it only checked: never "Tamma started work".
+    expect(thread.at(-1)).toMatchObject({ kind: "activity", label: "Tamma checked what starting would need. Nothing started." });
+    expect(thread.some((i) => i.kind === "activity" && i.label === "Tamma started work")).toBe(false);
+  });
+
+  it("says a dry run that needs the person, with no run, only checked", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(state, [
+      ev("ORC.TOOL.COMPLETED", { orcId: ORC, projectId: "default", tool: "workflow.start", flowTitle: "Fix and merge", dryRun: true }, "2026-12-06T03:22:00Z"),
+      ev("ORC.TOOL.COMPLETED", { orcId: ORC, projectId: "default", tool: "workflow.start", workflowId: "wf-real" }, "2026-12-06T03:23:00Z"),
+    ], false, []);
+    const [dry, real] = state.threads["default"]!;
+    expect(dry).toMatchObject({ kind: "activity", label: "Tamma checked what starting would need. Nothing started.", runId: null, proposalId: null });
+    expect(real).toMatchObject({ kind: "activity", label: "Tamma started work", runId: "wf-real" });
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const ar = initialDaemonState();
+    applyStoredEvents(ar, [
+      ev("ORC.TOOL.COMPLETED", { orcId: ORC, projectId: "default", tool: "workflow.start", dryRun: true }, "2026-12-06T03:22:00Z"),
+    ], false, []);
+    expect(ar.threads["default"]!.at(-1)).toMatchObject({ label: "تحقّق Tamma مما يحتاجه البدء. لم يبدأ شيء." });
   });
 
   it("reads its labels in Arabic too", () => {

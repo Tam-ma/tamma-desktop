@@ -673,6 +673,81 @@ fn a_dry_run_leaves_the_waiting_card_alone_and_is_not_work_started() {
     assert!(approved.last().unwrap().get("dryRun").is_none());
 }
 
+/// A dry run's `needs_person`, for `args` in a fresh project whose confirmed commands are
+/// `config` (none when it is `None`), at autonomy `setting` (the default when `None`).
+fn dry_run_needs(args: Value, config: Option<Value>, setting: Option<u8>) -> Value {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    if let Some(config) = config {
+        wf.set_project_config(std::sync::Arc::new(move |_| Ok(config.clone())));
+    }
+    if let Some(value) = setting {
+        wf.governance_dial_set(json!({"value": value}), "local:test")
+            .unwrap();
+    }
+    let mut args = args;
+    args["dry_run"] = json!(true);
+    h.chat
+        .push(reply("Here is what it would take.", vec![start(args)]));
+    let out = chat(&wf, &repo, "What would it take?");
+    let result = &out["tool_results"][0];
+    assert_eq!(result["status"], "completed", "{out}");
+    assert!(result.get("proposal_id").is_none(), "{out}");
+    assert!(h.events_of("ORC.TOOL.APPROVAL_REQUIRED").is_empty());
+    result["result"]["needs_person"].clone()
+}
+
+#[test]
+fn a_dry_run_names_only_what_a_real_start_would_need() {
+    // The setting asks, and the start has no checks.
+    assert_eq!(
+        dry_run_needs(json!({"definition_id": "adl.triage"}), None, Some(0)),
+        json!(["approval_setting"])
+    );
+    let checks = json!({"definition_id": "adl.issue-to-pr",
+        "test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]});
+    let test_confirmed = json!({
+        "test_command_confirmed": ["npm", "run", "test"],
+        "test_command_fingerprint": "a".repeat(64),
+        "test_command_current_fingerprint": "a".repeat(64),
+        "confirmed_commands": [["npm", "run", "test"]],
+    });
+    // One check confirmed, the other not: only the other is named. (At full autonomy, so
+    // running a confirmed command needs no one; below it, every check waits on the person.)
+    assert_eq!(
+        dry_run_needs(checks.clone(), Some(test_confirmed), Some(100)),
+        json!(["unconfirmed_lint_command"])
+    );
+    assert_eq!(
+        dry_run_needs(
+            checks,
+            Some(json!({"confirmed_commands": [["npm", "run", "lint"]]})),
+            Some(100)
+        ),
+        json!(["unconfirmed_test_command"])
+    );
+}
+
+#[test]
+fn a_real_start_may_follow_a_dry_run_in_the_same_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat.push(reply(
+        "Planned it, then started it.",
+        vec![
+            start(json!({"definition_id": "adl.triage", "dry_run": true})),
+            start(json!({"definition_id": "adl.triage"})),
+        ],
+    ));
+    let out = chat(&wf, &repo, "Plan it, then triage it");
+    let results = &out["tool_results"];
+    assert_eq!(results[0]["dry_run"], true, "{out}");
+    // The dry run started nothing, so the real start is not "already started".
+    assert_eq!(results[1]["status"], "completed", "{out}");
+    assert!(results[1].get("dry_run").is_none(), "{out}");
+    assert!(results[1]["result"]["workflow_id"].is_string(), "{out}");
+}
+
 #[test]
 fn a_dry_run_that_would_need_the_person_makes_no_card_and_replaces_none() {
     let (h, repo) = Harness::new().with_git();

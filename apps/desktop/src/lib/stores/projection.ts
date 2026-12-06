@@ -1112,10 +1112,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
-      // A start that ran without a card replaces any card still waiting in that project. A dry
-      // run plans and lands nothing, so it leaves the card alone.
-      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId
-        && p["dryRun"] !== true;
+      // A dry run plans and lands nothing: it is never "started work", and leaves cards alone.
+      const dryRun = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && p["dryRun"] === true;
+      // A start that ran without a card replaces any card still waiting in that project.
+      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId && !dryRun;
       if (((pending && proposalId) || startRan) && state.threads[projectId]) {
         for (const existing of state.threads[projectId]) {
           if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
@@ -1145,7 +1145,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };
-      const label = labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
+      const label = dryRun
+        ? i18n.t("chat.start.dryRun")
+        : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
       pushThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),

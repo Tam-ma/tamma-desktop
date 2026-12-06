@@ -1762,10 +1762,10 @@ impl Workflows {
         &self,
         args: &Value,
         root: Option<&(String, String)>,
-    ) -> Result<Vec<&'static str>> {
+    ) -> Result<Vec<StartCheck>> {
         let checks = [
-            ("test_command", args.get("test_command")),
-            ("lint_command", args["input"].get("lint_command")),
+            (StartCheck::Test, args.get("test_command")),
+            (StartCheck::Lint, args["input"].get("lint_command")),
         ];
         let asked = || checks.iter().filter(|(_, c)| c.is_some()).map(|(k, _)| *k);
         if asked().next().is_none() {
@@ -1780,11 +1780,11 @@ impl Workflows {
         let config = resolve(Path::new(path))?;
         // A test command counts only as the person's own answer to the test command card,
         // while what it runs is what it ran when confirmed (never another command's slot).
-        let confirmed = |key: &str, argv: &Value| match key {
-            "test_command" => {
+        let confirmed = |check: &StartCheck, argv: &Value| match check {
+            StartCheck::Test => {
                 crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
             }
-            _ => config["confirmed_commands"]
+            StartCheck::Lint => config["confirmed_commands"]
                 .as_array()
                 .is_some_and(|confirmed| confirmed.contains(argv)),
         };
@@ -1979,13 +1979,8 @@ impl Workflows {
                         if args["dry_run"] == true {
                             // A dry run lands nothing, so it never makes, records or replaces a
                             // card: it says what a real start would need from the person.
-                            let mut needs_person: Vec<&str> = unconfirmed
-                                .iter()
-                                .map(|check| match *check {
-                                    "test_command" => "unconfirmed_test_command",
-                                    _ => "unconfirmed_lint_command",
-                                })
-                                .collect();
+                            let mut needs_person: Vec<&str> =
+                                unconfirmed.iter().map(StartCheck::needs_person).collect();
                             if decision != Decision::Automated {
                                 needs_person.insert(0, "approval_setting");
                             }
@@ -2979,8 +2974,10 @@ impl Workflows {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
                 } else if call.tool == "workflow.start"
                     && tool_results.iter().any(|r: &Value| {
+                        // A dry run lands nothing, so a real start may follow it.
                         r["tool"] == "workflow.start"
-                            && (r["status"] == "completed" || r["status"] == "approval_required")
+                            && ((r["status"] == "completed" && r["dry_run"] != true)
+                                || r["status"] == "approval_required")
                     })
                 {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
@@ -3261,6 +3258,25 @@ fn strip_chat_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
+        }
+    }
+}
+
+/// A check command a start asks to run, which the person must have confirmed.
+#[derive(Debug, Clone, Copy)]
+enum StartCheck {
+    /// `test_command`, confirmed on the test command card.
+    Test,
+    /// `lint_command`, confirmed in the project's confirmed commands.
+    Lint,
+}
+
+impl StartCheck {
+    /// Its reason in a dry run's `needs_person`.
+    fn needs_person(&self) -> &'static str {
+        match self {
+            Self::Test => "unconfirmed_test_command",
+            Self::Lint => "unconfirmed_lint_command",
         }
     }
 }
