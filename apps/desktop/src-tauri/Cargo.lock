@@ -5171,6 +5171,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-permissions",
+ "winreg 0.56.0",
 ]
 
 [[package]]

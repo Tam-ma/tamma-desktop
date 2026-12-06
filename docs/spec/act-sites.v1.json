@@ -276,6 +276,30 @@
       "count": 1,
       "events": [],
       "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::rename(path, path.with_extension(\"jsonl.1\"));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
       "function": "build_command_no_window",
       "kind": "spawn",
       "site": "let mut cmd = Command::new(program);"
@@ -7984,6 +8008,16 @@
     {
       "count": 1,
       "events": [
+        "ORC.START.DISMISSED"
+      ],
+      "file": "crates/tamma-workflows/src/orc.rs",
+      "function": "orc_dismiss_start",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "ORC.MESSAGE.SUBMITTED"
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
@@ -8068,6 +8102,16 @@
       ],
       "file": "crates/tamma-workflows/src/orc.rs",
       "function": "run_not_done",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc.rs",
+      "function": "start_replacing_cards",
       "kind": "durable_state",
       "site": "tx.execute("
     },

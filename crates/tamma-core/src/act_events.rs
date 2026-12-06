@@ -201,6 +201,8 @@ enum Token {
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
 /// escape (`C:\Users\<name>`), and a word holding one is never shown.
 fn tokens(command: &str) -> Vec<Token> {
+    /// A heredoc delimiter no line equals: a line never holds a newline.
+    const UNMATCHED_DELIMITER: &str = "\n";
     struct Words {
         out: Vec<Token>,
         word: String,
@@ -216,8 +218,14 @@ fn tokens(command: &str) -> Vec<Token> {
             if self.in_word {
                 let text = std::mem::take(&mut self.word);
                 if std::mem::take(&mut self.want_delim) {
-                    // `<<\EOF` ends at a line `EOF`.
-                    self.heredocs.push(text.replace('\\', ""));
+                    // A delimiter holding a backslash ends at a line the shell decides by
+                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
+                    // told here, so the body runs to the end of the input (fail closed).
+                    self.heredocs.push(if text.contains('\\') {
+                        UNMATCHED_DELIMITER.into()
+                    } else {
+                        text.clone()
+                    });
                 }
                 self.out.push(Token::Word {
                     text,
@@ -251,11 +259,35 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.word.extend(&chars[i + 1..end]);
                 i = end;
             }
+            // ANSI-C quoting (`$'…'`): a backslash escapes, even a quote, so one inside makes
+            // where it ends unknowable here: then it runs to the end of the input (fail closed).
+            '$' if chars.get(i + 1) == Some(&'\'') => {
+                w.in_word = true;
+                w.quoted = true;
+                let close = chars[i + 2..]
+                    .iter()
+                    .position(|x| matches!(x, '\'' | '\\'))
+                    .map(|p| i + 2 + p)
+                    .filter(|&p| chars[p] == '\'')
+                    .unwrap_or(chars.len());
+                w.word.push('$');
+                w.word.extend(&chars[i + 2..close]);
+                i = close;
+            }
             '"' => {
                 w.in_word = true;
                 w.quoted = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
+                    // An expansion inside the quotes may hold quotes of its own.
+                    if chars[i] == '`'
+                        || chars[i] == '$' && matches!(chars.get(i + 1), Some('(' | '{'))
+                    {
+                        let end = expansion_end(&chars, i);
+                        w.word.extend(&chars[i..=end]);
+                        i = end + 1;
+                        continue;
+                    }
                     if chars[i] == '\\' && i + 1 < chars.len() {
                         w.word.push('\\');
                         i += 1;
@@ -305,15 +337,7 @@ fn tokens(command: &str) -> Vec<Token> {
             // expansion (`${…}`) is one word, kept with its delimiters so that it is never shown.
             '`' => {
                 w.in_word = true;
-                // Up to the next unescaped backtick.
-                let mut end = i + 1;
-                while end < chars.len() && chars[end] != '`' {
-                    if chars[end] == '\\' {
-                        end += 1;
-                    }
-                    end += 1;
-                }
-                let end = end.min(chars.len() - 1);
+                let end = expansion_end(&chars, i);
                 w.word.extend(&chars[i..=end]);
                 i = end;
             }
@@ -324,35 +348,7 @@ fn tokens(command: &str) -> Vec<Token> {
                     w.flush();
                 }
                 w.in_word = true;
-                let (open, close) = if chars[i + 1] == '{' {
-                    ('{', '}')
-                } else {
-                    ('(', ')')
-                };
-                // Up to the matching close. Quotes or backticks inside may hold a close or
-                // another substitution of their own, so where it ends can't be shown: then it
-                // runs to the end of the input (fail closed).
-                let mut depth = 0usize;
-                let mut end = i + 1;
-                while end < chars.len() {
-                    match chars[end] {
-                        '\\' => end += 1,
-                        '\'' | '"' | '`' => {
-                            end = chars.len();
-                            break;
-                        }
-                        x if x == open => depth += 1,
-                        x if x == close => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    end += 1;
-                }
-                let end = end.min(chars.len() - 1);
+                let end = expansion_end(&chars, i);
                 w.word.extend(&chars[i..=end]);
                 i = end;
             }
@@ -390,6 +386,42 @@ fn tokens(command: &str) -> Vec<Token> {
     }
     w.flush();
     w.out
+}
+
+/// The index of the close of the expansion that starts at `chars[at]` (`$(`, `${`, `<(`, `>(`
+/// or a backtick). Default deny: only plain content is read through (letters, digits, blanks,
+/// `-_./=:,+@%^~*!?[]`, and nested brackets of its own kind, as in `$((1 + 2))`). Anything else
+/// (a quote, an escape, another expansion, a comment, a heredoc, a newline, an operator) may
+/// hold a close of its own, as may a `case` pattern (`a)`), and where the expansion ends can't
+/// be told without running a shell: then it is the end of the input (fail closed).
+fn expansion_end(chars: &[char], at: usize) -> usize {
+    let last = chars.len() - 1;
+    let (open, close, start) = match chars[at] {
+        '`' => (None, '`', at + 1),
+        _ if chars[at + 1] == '{' => (Some('{'), '}', at + 2),
+        _ => (Some('('), ')', at + 2),
+    };
+    let mut depth = 1usize;
+    for (end, &c) in chars.iter().enumerate().skip(start) {
+        if c == close {
+            depth -= 1;
+            if depth == 0 {
+                let content: String = chars[start..end].iter().collect();
+                if content.split_whitespace().any(|word| word == "case") {
+                    return last;
+                }
+                return end;
+            }
+        } else if Some(c) == open {
+            depth += 1;
+        } else if !(c.is_ascii_alphanumeric()
+            || matches!(c, ' ' | '\t')
+            || "-_./=:,+@%^~*!?[]".contains(c))
+        {
+            return last;
+        }
+    }
+    last
 }
 
 /// How a program's arguments (the words that are not options) are shown. Every other argument,
@@ -576,7 +608,8 @@ fn shown_word(text: &str) -> String {
     if !plain(text) || text.starts_with('~') && !(text == "~" || text.starts_with("~/")) {
         return "<arg>".into();
     }
-    if let Some(at) = text.find('@') {
+    // A password may hold `@`: the host is after the last one.
+    if let Some(at) = text.rfind('@') {
         let host = &text[at + 1..];
         return match host.split_once(':') {
             Some((host, _)) => format!("<arg>@{host}:<arg>"),
@@ -620,9 +653,10 @@ fn option_name(text: &str, flags: &str) -> String {
     }
 }
 
-/// A count given as a short option (`head -20`): shown, and it takes no value.
+/// A count given as a short option (`head -20`), at most 4 digits: shown, and it takes no value.
+/// A longer number may be a PIN or a code.
 fn numeric(text: &str) -> bool {
-    text.len() > 1 && text[1..].chars().all(|c| c.is_ascii_digit())
+    (2..=5).contains(&text.len()) && text[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// A command line as an act event shows it: default deny. Shown: each program, operators and
@@ -733,8 +767,9 @@ fn before_program(cmd: &mut Simple, text: String, quoted: bool) -> String {
         cmd.args = 1;
         return if plain(&text) { text } else { "<arg>".into() };
     }
-    if !plain(&text) {
-        // Not a program name: nothing after it is read as one program's arguments.
+    if !plain(&text) || text.contains(['@', ':']) {
+        // Not a program name (a login, a URL, a drive): nothing after it is read as one
+        // program's arguments.
         cmd.program = Some(String::new());
         cmd.closed = true;
         return "<arg>".into();
@@ -1240,8 +1275,8 @@ mod tests {
                 "git commit -a<arg> <arg> && git tag -m<arg> <arg>",
             ),
             (
-                format!("git commit -m \"$(cat <<'EOF'\nline with {bearer}\n--password=x\nEOF\n)\" && ls"),
-                "git commit -m <arg> && ls",
+                format!("git commit -m \"$(cat <<'EOF'\nline with {bearer}\n--password=x\nEOF\n)\" && ls {pw}"),
+                "git commit -m <arg>",
             ),
             // Named, value-safe positions: git refs and paths, file paths, subcommands.
             (
@@ -1338,12 +1373,23 @@ mod tests {
                 format!("ls `cat a {pw}` x && ls $(cat {pw} b) y"),
                 "ls <arg> x && ls <arg> y",
             ),
-            // An escaped `)` or backtick doesn't end a substitution; one holding quotes runs to
-            // the end of the input, since where it ends can't be shown.
+            // A substitution holding anything but plain content (here an escape) runs to the
+            // end of the input, since where it ends can't be told without a shell.
+            (format!("ls $(echo \\) {pw}) x && cat {pw}"), "ls <arg>"),
+            (format!("ls `echo \\` {pw}` y && cat {pw}"), "ls <arg>"),
+            // Plain content ends where the shell ends it.
             (
-                format!("ls $(echo \\) {pw}) x && ls `echo \\` {pw}` y"),
-                "ls <arg> x && ls <arg> y",
+                "ls $(git rev-parse --show-toplevel) `date +%s` \"$(pwd)/x\" src".into(),
+                "ls <arg> <arg> <arg> src",
             ),
+            // A heredoc, a comment or a statement inside one may hold its close.
+            (format!("ls $(cat <<E\n)\nE\n) {pw} && cat {pw}"), "ls <arg>"),
+            (format!("ls $(echo # )\n{pw}) && cat {pw}"), "ls <arg>"),
+            (
+                format!("ls $(case x in a) {pw};; esac) && cat {pw}"),
+                "ls <arg>",
+            ),
+            (format!("ls \"$(cat \"f\"; ls {pw})\" && cat {pw}"), "ls <arg>"),
             (
                 format!("ls $(echo \"$(echo \")\")\" {pw}) x && cat {pw}"),
                 "ls <arg>",
@@ -1404,12 +1450,33 @@ mod tests {
                 format!("cat {win_file} && cat \"{win_file}\" && cat '{win_file}'"),
                 "cat <arg> && cat <arg> && cat <arg>",
             ),
+            // A heredoc delimiter holding a backslash: the body runs to the end.
             (
-                format!("cat <<\\EOF\n{pw}\nEOF\nls"),
-                "cat << <arg> ; ls",
+                format!("cat <<\\EOF\n{pw}\nEOF\nls {pw}"),
+                "cat << <arg>",
+            ),
+            (
+                format!("cat <<\"E\\OF\"\nEOF\ncat {pw}\nE\\OF"),
+                "cat << <arg>",
+            ),
+            (
+                format!("cat <<'E\\OF'\nEOF\ncat {pw}\nE\\OF"),
+                "cat << <arg>",
             ),
             // A parameter expansion is one word.
             (format!("ls ${{a:-x {pw} y}} z"), "ls <arg> z"),
+            // An expansion inside another may hold its close: it runs to the end.
+            (format!("ls ${{A:-$(x }} {pw})}} && cat {pw}"), "ls <arg>"),
+            (format!("ls $(echo ${{x)}} {pw}) && cat {pw}"), "ls <arg>"),
+            (format!("ls $(a <(b) {pw}) && cat {pw}"), "ls <arg>"),
+            ("ls $((1 + 2)) src".into(), "ls <arg> src"),
+            (format!("ls $(echo ${{a:-)}} {pw}) && cat {pw}"), "ls <arg>"),
+            (format!("ls ${{a:-$(echo }} {pw})}} && cat {pw}"), "ls <arg>"),
+            // A parameter expansion in an option's value: the whole word is hidden.
+            ("ls --opt=${X} src".into(), "ls <arg> src"),
+            // ANSI-C quoting with an escape runs to the end.
+            (format!("ls $'it\\'s {pw} x' {pw}"), "ls <arg>"),
+            ("ls $'plain' src".into(), "ls <arg> src"),
             // An assignment needs a variable's name.
             (
                 format!("http://u:{pw}@h.example/p=1 curl"),
@@ -1417,6 +1484,16 @@ mod tests {
             ),
             // Logins, another user's home and scp-style paths are hidden.
             (format!("ls ~{name}/x ~/y ~"), "ls <arg> ~/y ~"),
+            // A password may hold `@`: the host is after the last one.
+            (
+                format!("ls zq:p@{pw}@host.example zq:p@{pw}@host.example:{name}/r.git"),
+                "ls <arg>@host.example <arg>@host.example:<arg>",
+            ),
+            // A login or URL is no program: nothing after it is read as its arguments.
+            (
+                format!("zq@host.example {pw} && zq:p@host.example {pw}"),
+                "<arg> <arg> && <arg> <arg>",
+            ),
             (
                 format!("git clone git@github.com:{name}/repo.git && ssh {name}@host.example"),
                 "git clone <arg>@github.com:<arg> && ssh <arg>@host.example",
@@ -1431,6 +1508,7 @@ mod tests {
                 "cargo test -p tamma-core <arg> && make build",
             ),
             ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
+            (format!("head -{} src/a.rs", "1234567"), "head -1<arg> <arg>"),
             ("cargo build -p ../x".into(), "cargo build -p <arg>"),
         ];
         // A failure names the case by its place and what was wanted, never the input or the
