@@ -509,6 +509,86 @@ fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
     assert!(requests[1].native_thread_id.is_none(), "fresh session");
 }
 
+fn plan_review(hub: &ProviderHub, wf: &str) -> Value {
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+        "input": "review the plan"
+    })))
+    .unwrap()
+}
+
+#[test]
+fn a_reviewer_model_that_is_unavailable_gives_way_to_the_next_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    add(&factory, &hub, "claude-1", "claude", &["sonnet"]);
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-1", "model": "sonnet"}
+        ]),
+        None,
+    );
+    // As opencode reports it: no kind the hub knows, only the upstream's words.
+    factory
+        .account("opencode")
+        .fail_next_turn(ProviderError::new(
+            tamma_providers::driver::ErrorKind::Unknown,
+            "Upstream request failed: Model is unavailable.",
+        ));
+    let out = plan_review(&hub, "wf-plan-review");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["attempts"][0]["instance_id"], "opencode", "{out}");
+    assert_eq!(out["attempts"][0]["outcome"], "failed", "{out}");
+}
+
+#[test]
+fn when_every_reviewer_fails_the_review_says_no_reviewer_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "opencode",
+        "opencode",
+        &["ollama/qwen2.5:7b"],
+    );
+    add(&factory, &hub, "claude-1", "claude", &["sonnet"]);
+    reviewer_ranking(
+        &hub,
+        json!([
+            {"instance_id": "opencode", "model": "ollama/qwen2.5:7b"},
+            {"instance_id": "claude-1", "model": "sonnet"}
+        ]),
+        None,
+    );
+    for id in ["opencode", "claude-1"] {
+        factory.account(id).fail_next_turn(ProviderError::new(
+            tamma_providers::driver::ErrorKind::Unknown,
+            "Upstream request failed: Model is unavailable.",
+        ));
+    }
+    let out = plan_review(&hub, "wf-no-reviewer");
+    assert_eq!(out["status"], "failed", "{out}");
+    assert_eq!(out["attempts"].as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(
+        out["error"]["message"],
+        "No reviewer is left to take the review; every ranked reviewer failed \
+         (opencode: Upstream request failed: Model is unavailable.; \
+         claude-1: Upstream request failed: Model is unavailable.).",
+        "{out}"
+    );
+}
+
 #[test]
 fn a_reviewer_turn_never_resumes_an_authors_session_even_unnamed() {
     // Tamma AI and other callers may not say who wrote the work: a reviewer turn on the same

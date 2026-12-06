@@ -808,6 +808,44 @@ fn is_review(spec: &TurnSpec) -> bool {
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
 }
 
+/// A review whose every ranked reviewer failed in this turn, with none only waiting for its
+/// limits to come back: a failed turn saying no reviewer is left and why each one failed,
+/// rather than a suspension that waits on a person.
+fn no_reviewer_left(spec: &TurnSpec, suspended: &Value, attempts: &[Value]) -> Option<Value> {
+    let failed: Vec<&Value> = attempts
+        .iter()
+        .filter(|a| a["outcome"] == "failed")
+        .collect();
+    let last = failed.last()?;
+    if !is_review(spec) || suspended["suspension"].get("waiting_on").is_some() {
+        return None;
+    }
+    let why = failed
+        .iter()
+        .map(|a| {
+            format!(
+                "{}: {}",
+                a["instance_id"].as_str().unwrap_or_default(),
+                a["error"]["message"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut error = last["error"].clone();
+    error["message"] = json!(format!(
+        "No reviewer is left to take the review; every ranked reviewer failed ({why})."
+    ));
+    Some(json!({
+        "workflow_id": spec.workflow_id,
+        "status": "failed",
+        "error": error,
+        "selected": Value::Null,
+        "attempts": attempts,
+        "reconcile_required": false,
+        "suspension": suspended["suspension"],
+    }))
+}
+
 /// One ranked entry a single turn starts at (see [`TurnSpec::start_at`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartAt {
@@ -6525,6 +6563,9 @@ impl ProviderHub {
                     self.save(inner)?;
                     self.emit(events);
                     let mut v = e.view();
+                    if let Some(failed) = no_reviewer_left(&spec, &v, &attempts) {
+                        return Ok(failed);
+                    }
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
                         if let Some(q) = inner.state.episode_quota_notice(&e, now) {
@@ -7621,14 +7662,11 @@ impl ProviderHub {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
                 }
-                // Another model of the author's provider that cannot take the review (often one
-                // added only for a single-provider review) gives way to the next reviewer, down
-                // to the same model in a fresh session; the review never stops there.
-                ErrorKind::Unsupported | ErrorKind::Unknown
-                    if is_review(spec)
-                        && d.reviewer_independence
-                            == Some(crate::roles::ReviewerIndependence::CrossModel) =>
-                {
+                // A reviewer that cannot take the review (a model the upstream says is
+                // unavailable, one added only for a single-provider review) gives way to the
+                // next ranked reviewer, down to the same model in a fresh session; one failing
+                // reviewer never ends the review.
+                ErrorKind::Unsupported | ErrorKind::Unknown if is_review(spec) => {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
