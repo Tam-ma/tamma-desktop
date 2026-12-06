@@ -233,8 +233,9 @@ fn tokens(command: &str) -> Vec<Token> {
         /// The next word is a heredoc's delimiter; `Some(true)` for `<<-`, whose lines lose
         /// their leading tabs before they are compared.
         want_delim: Option<bool>,
-        /// Delimiters whose bodies start after the current line, and whether tabs are dropped.
-        heredocs: Vec<(String, bool)>,
+        /// Delimiters whose bodies start after the current line, whether tabs are dropped, and
+        /// whether the delimiter was quoted.
+        heredocs: Vec<(String, bool, bool)>,
         /// The word holds `$'…'` or `$"…"`, whose quotes the shell removes with the `$`.
         dollar_quoted: bool,
     }
@@ -252,7 +253,7 @@ fn tokens(command: &str) -> Vec<Token> {
                     } else {
                         text.clone()
                     };
-                    self.heredocs.push((delim, tabs));
+                    self.heredocs.push((delim, tabs, self.quoted));
                 }
                 self.out.push(Token::Word {
                     text,
@@ -350,7 +351,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.out.push(Token::Op(";".into()));
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
-                for (delim, tabs) in std::mem::take(&mut w.heredocs) {
+                for (delim, tabs, quoted) in std::mem::take(&mut w.heredocs) {
                     while pos < chars.len() {
                         let end = chars[pos..]
                             .iter()
@@ -358,6 +359,12 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
+                        // An unquoted delimiter's body joins a line ending in `\` to the next,
+                        // so where it ends isn't a line here: it runs to the end (fail closed).
+                        if !quoted && line.ends_with('\\') {
+                            pos = chars.len() + 1;
+                            break;
+                        }
                         // The shell ends the body only at the delimiter exactly (after leading
                         // tabs for `<<-`): an indented or padded one is still body.
                         let line = if tabs {
@@ -634,11 +641,13 @@ fn invisible(c: char) -> bool {
 /// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
 /// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
 pub fn url_target(raw: &str) -> Option<(String, String, String)> {
+    // Blanks around the URL are dropped; a control or BiDi character inside it isn't read past.
+    let raw = raw.trim_matches(|c: char| c.is_ascii_whitespace());
     // A URL parser reads a backslash as a path separator; a shell or a client may not.
     if raw.contains('\\') || raw.chars().any(invisible) {
         return None;
     }
-    let url = url::Url::parse(raw.trim()).ok()?;
+    let url = url::Url::parse(raw).ok()?;
     let host = url
         .host_str()
         .filter(|h| !h.is_empty())?
@@ -1900,6 +1909,18 @@ mod tests {
             (format!("curl {pw}\rhttps://h.example"), "curl <arg>"),
             (format!("curl {pw}\u{b}https://h.example/x"), "curl <arg>"),
             (format!("curl https://h.example/\u{202e}{pw}"), "curl <arg>"),
+            // A backslash before a lone `\r` is no continuation: the word keeps both, hidden.
+            (format!("ls src\\\r{pw}"), "ls <arg>"),
+            (format!("ls src\\\n\r{pw}"), "ls <arg>"),
+            // Two continuations in a row inside an operator.
+            (
+                format!("cat <\\\n\\\n<EOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
+            // An unquoted delimiter's body line ending in `\` joins the next line, so the body
+            // runs to the end; a quoted delimiter's doesn't.
+            (format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            (format!("cat <<'EOF'\n{pw}\\\nEOF\nls src"), "cat << EOF ; ls src"),
             // Two different control characters never spell the same delimiter.
             (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),
             // A continuation inside an operator is removed before the operator is read.
@@ -2220,10 +2241,26 @@ mod tests {
         assert_eq!(url_target("file:///etc"), None);
         // A parser drops a tab, `\n` or `\r` anywhere: what came before one would be the scheme.
         let lead = ["sek", "rit"].concat();
-        for sep in ['\t', '\n', '\r', '\u{1b}', '\u{202e}'] {
+        let bidi = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
+        ]
+        .into_iter()
+        .chain([
+            '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ]);
+        for sep in ['\t', '\n', '\r', '\u{1b}'].into_iter().chain(bidi) {
             assert_eq!(url_target(&format!("{lead}{sep}https://h.example/x")), None);
             assert_eq!(url_host(&format!("{lead}{sep}https://h.example/x")), None);
+            // Inside the path too, where a parser would take it: the word is hidden whole.
+            assert_eq!(url_target(&format!("https://h.example/{sep}x")), None);
+            assert_eq!(url_host(&format!("https://h.example/{sep}x")), None);
         }
+        // Blanks at either end are dropped, so a fetch keeps its host; inside, they aren't.
+        assert_eq!(
+            url_target(" https://x.example/\n"),
+            Some(("https".into(), "x.example".into(), "/".into()))
+        );
+        assert_eq!(url_target("https://x.ex\nample/"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
         assert_eq!(

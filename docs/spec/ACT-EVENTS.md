@@ -218,7 +218,8 @@ brackets, as in `$((1 + 2))`); anything else inside it (a quote, an escape, anot
 a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letters) may hold a
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
-(`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). Only a space or a tab separates words, so
+(`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). In an unquoted delimiter's body a line
+ending in `\` joins the next one, so such a body runs to the end of the input. Only a space or a tab separates words, so
 a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
 Every other character, a control or BiDi character included, is part of its word as it is to the
 shell, and such a word is never shown: it neither joins two words nor splits one
