@@ -21,7 +21,7 @@ const timing = {
   ended_at_ms: Date.UTC(2026, 11, 6, 7, 46, 59),
   wall_ms: 3_233_000,
   buckets: { agent_ms: 1_264_000, tools_ms: 0, person_ms: 1_817_000, repair_ms: 131_000, tamma_ms: 17_000, unexplained_ms: 4_000 },
-  person: { tool_approvals: 13, tool_approval_ms: 1_470_000, cards: 5, card_ms: 347_000, pauses: 1, pause_ms: 40_000 },
+  person: { tool_approvals: 13, tool_approval_ms: 1_470_000, cards: 5, card_ms: 347_000, pauses: 1, pause_ms: 40_000, replies: 1, reply_ms: 47_000 },
   tools_separable: false,
   phases: [
     {
@@ -91,6 +91,7 @@ describe("run timing model", () => {
     expect(t.turns[1]!.actualModel).toBeNull();
     expect(t.turns[1]!.modelSource).toBe("account_default");
     expect(t.person.pauses).toBe(1);
+    expect(t.person.replyMs).toBe(47_000);
   });
 
   it("formats lengths, clock times, shares, tokens and models plainly", () => {
@@ -138,6 +139,8 @@ describe("how the time went", () => {
     expect(buckets.textContent).toContain("13 tool approvals");
     expect(buckets.textContent).toContain("5 questions, cards and gates");
     expect(buckets.textContent).toContain("1 pauses until resumed");
+    expect(within(buckets).getByTestId("run-timing-replies").textContent).toContain("1 replies in the request chat");
+    expect(within(buckets).getByTestId("run-timing-replies").textContent).toContain("47s");
     expect(buckets.textContent).toContain("Counted in agent time");
     expect(buckets.querySelector('[data-bucket="unexplainedMs"]')!.textContent).toContain("4s");
 

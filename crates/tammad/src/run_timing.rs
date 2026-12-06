@@ -119,7 +119,8 @@ pub struct RunTiming {
     /// `completed`, `failed`, `cancelled`, `not_done` or `running` (no end event yet).
     pub status: String,
     pub started_at_ms: i64,
-    /// `request_message` (the chat message that started it) or `workflow_started`.
+    /// `request_message` (the chat message that started it), `start_card` (the card a click
+    /// started it from, when the message isn't stored) or `workflow_started`.
     pub start_source: &'static str,
     pub ended_at_ms: i64,
     /// `workflow_completed` (or the run's other end event) or `last_event` while running.
@@ -204,6 +205,9 @@ pub struct PersonSplit {
     /// A run that stopped (not done, failed) until the person resumed it.
     pub pauses: u32,
     pub pause_ms: i64,
+    /// The person's later messages in the chat thread that asked for the run.
+    pub replies: u32,
+    pub reply_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -219,7 +223,7 @@ pub struct Phase {
     pub actor: Option<String>,
     pub started_at_ms: i64,
     pub ended_at_ms: i64,
-    /// `request_message`, `workflow_started`, `requirements_started`, `previous_end` (no
+    /// `request_message`, `start_card`, `workflow_started`, `requirements_started`, `previous_end` (no
     /// stage start event: the stage starts where the previous phase ended) or `stage_started`
     /// (the stage starts where the previous phase ended, and its `before_start` step runs to
     /// its `WORKFLOW.STAGE.STARTED`).
@@ -246,7 +250,8 @@ pub struct Step {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Delay {
-    /// `tool_approval`, `question`, `card`, `gate`, `repair`, `retry`, `tamma` or `unexplained`.
+    /// `tool_approval`, `question`, `reply`, `card`, `gate`, `acceptance`, `paused`, `repair`,
+    /// `retry`, `tamma` or `unexplained`.
     pub kind: &'static str,
     pub phase: String,
     pub step: Option<String>,
@@ -308,7 +313,7 @@ pub struct Tokens {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Answer {
-    /// `tool_approval`, `question`, `card`, `gate`, `acceptance` or `paused`.
+    /// `tool_approval`, `question`, `reply`, `card`, `gate`, `acceptance` or `paused`.
     pub kind: &'static str,
     pub subject: String,
     pub phase: String,
@@ -396,65 +401,83 @@ fn answerer(raw: &str) -> String {
 
 /// How a chat asked for a run (see [`request`]).
 pub(crate) struct Request<'a> {
-    /// The first message of the chat thread that asked, since any earlier start it asked for.
-    pub first: &'a StoredEvent,
-    /// The thread's later messages through the one that asked: the person's replies.
-    pub replies: Vec<&'a StoredEvent>,
-    /// The message whose `workflow.start` named the run.
-    pub trigger_id: &'a str,
+    /// The `workflow.start` that started the run.
+    pub done: &'a StoredEvent,
     /// The "Start the work?" card (`ORC.TOOL.APPROVAL_REQUIRED`), when the start waited for a
     /// click.
     pub card: Option<&'a StoredEvent>,
-    /// The `workflow.start` that started the run.
-    pub done: &'a StoredEvent,
+    /// The id of the message that asked, from the start or its card.
+    pub trigger_id: Option<&'a str>,
+    /// The asking chat thread's messages, from its first to the one that asked, after any
+    /// earlier start the same thread asked for. Empty when the asking message isn't in the
+    /// events.
+    pub thread: Vec<&'a StoredEvent>,
 }
 
 /// How a chat asked for `wf`, from events in seq order: the `workflow.start` that named it,
-/// the message that asked (by `messageId`, or through the card the click answered, by
-/// `proposalId`), and the first message of that chat thread (`orcId`) after any earlier start
-/// in the project.
+/// its card (by `proposalId`), the message that asked (by `messageId`, from the start or its
+/// card), and that message's chat thread (`orcId`) back to the thread's previous start.
 pub(crate) fn request<'a>(wf: &str, events: &[&'a StoredEvent]) -> Option<Request<'a>> {
     let s = |e: &'a StoredEvent, k: &str| e.payload.get(k).and_then(Value::as_str);
     let is = |e: &StoredEvent, ty: &str| e.event_type.as_str() == ty;
-    let done = *events
-        .iter()
-        .find(|e| is(e, "ORC.TOOL.COMPLETED") && s(e, "workflowId") == Some(wf))?;
-    let card = s(done, "proposalId").and_then(|p| {
+    let is_start =
+        |e: &'a StoredEvent| is(e, "ORC.TOOL.COMPLETED") && s(e, "tool") == Some("workflow.start");
+    // The latest event of a type before `before` whose `key` is `id`.
+    let last = |ty: &str, key: &str, id: &str, before: &StoredEvent| {
         events
             .iter()
             .copied()
-            .filter(|e| e.seq < done.seq && is(e, "ORC.TOOL.APPROVAL_REQUIRED"))
-            .rfind(|e| s(e, "proposalId") == Some(p))
-    });
-    let trigger_id = s(done, "messageId").or_else(|| card.and_then(|c| s(c, "messageId")))?;
-    let trigger = events
-        .iter()
-        .copied()
-        .filter(|e| e.seq < done.seq && is(e, "ORC.MESSAGE.SUBMITTED"))
-        .rfind(|e| s(e, "messageId") == Some(trigger_id))?;
-    // An earlier start in the project closes the request before it.
-    let after = events
-        .iter()
-        .filter(|e| e.seq < trigger.seq && is(e, "ORC.TOOL.COMPLETED"))
-        .filter(|e| s(e, "tool") == Some("workflow.start") && s(e, "workflowId") != Some(wf))
-        .map(|e| e.seq)
-        .max();
-    let mut thread: Vec<&'a StoredEvent> = match trigger.tag("orcId") {
-        Some(orc) => events
-            .iter()
-            .copied()
-            .filter(|e| is(e, "ORC.MESSAGE.SUBMITTED") && e.tag("orcId") == Some(orc))
-            .filter(|e| e.seq <= trigger.seq && after.is_none_or(|a| e.seq > a))
-            .collect(),
-        None => vec![trigger],
+            .filter(|e| e.seq < before.seq && is(e, ty))
+            .rfind(|e| s(e, key) == Some(id))
     };
-    let first = thread.remove(0);
+    let card_of = |start: &'a StoredEvent| {
+        s(start, "proposalId")
+            .and_then(|p| last("ORC.TOOL.APPROVAL_REQUIRED", "proposalId", p, start))
+    };
+    let message_of = |start: &'a StoredEvent| {
+        let id =
+            s(start, "messageId").or_else(|| card_of(start).and_then(|c| s(c, "messageId")))?;
+        last("ORC.MESSAGE.SUBMITTED", "messageId", id, start)
+    };
+    // The chat thread a start was asked from: its own tag, its card's, or its message's.
+    let thread_of = |start: &'a StoredEvent| {
+        start
+            .tag("orcId")
+            .or_else(|| card_of(start).and_then(|c| c.tag("orcId")))
+            .or_else(|| message_of(start).and_then(|m| m.tag("orcId")))
+    };
+    let done = *events
+        .iter()
+        .find(|e| is(e, "ORC.TOOL.COMPLETED") && s(e, "workflowId") == Some(wf))?;
+    let card = card_of(done);
+    let trigger_id = s(done, "messageId").or_else(|| card.and_then(|c| s(c, "messageId")));
+    let thread = match message_of(done) {
+        None => Vec::new(),
+        Some(trigger) => match trigger.tag("orcId") {
+            None => vec![trigger],
+            Some(orc) => {
+                // An earlier start asked from the same thread closes the request before it.
+                let after = events
+                    .iter()
+                    .copied()
+                    .filter(|e| e.seq < trigger.seq && is_start(e))
+                    .filter(|e| s(e, "workflowId") != Some(wf) && thread_of(e) == Some(orc))
+                    .map(|e| e.seq)
+                    .max();
+                events
+                    .iter()
+                    .copied()
+                    .filter(|e| is(e, "ORC.MESSAGE.SUBMITTED") && e.tag("orcId") == Some(orc))
+                    .filter(|e| e.seq <= trigger.seq && after.is_none_or(|a| e.seq > a))
+                    .collect()
+            }
+        },
+    };
     Some(Request {
-        first,
-        replies: thread,
-        trigger_id,
-        card,
         done,
+        card,
+        trigger_id,
+        thread,
     })
 }
 
@@ -502,14 +525,21 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     // The request that started the run: the first message of the chat thread that asked.
     let sorted: Vec<&StoredEvent> = evs.iter().map(|e| e.e).collect();
     let req = request(wf, &sorted);
-    let trigger = req.as_ref().map(|r| r.trigger_id);
+    let trigger = req.as_ref().and_then(|r| r.trigger_id);
     let message = req
         .as_ref()
-        .and_then(|r| parse_ms(&r.first.recorded_at))
+        .and_then(|r| r.thread.first())
+        .and_then(|m| parse_ms(&m.recorded_at))
         .filter(|ms| *ms <= wf_start);
-    let (start, start_source) = match message {
-        Some(ms) => (ms, "request_message"),
-        None => (wf_start, "workflow_started"),
+    let card_ms = req
+        .as_ref()
+        .and_then(|r| r.card)
+        .and_then(|c| parse_ms(&c.recorded_at))
+        .filter(|ms| *ms <= wf_start);
+    let (start, start_source) = match (message, card_ms) {
+        (Some(ms), _) => (ms, "request_message"),
+        (None, Some(ms)) => (ms, "start_card"),
+        (None, None) => (wf_start, "workflow_started"),
     };
     // The "Start the work?" card, from its ask to the start the click made.
     let start_card = req.as_ref().and_then(|r| {
@@ -667,7 +697,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             None,
             start,
             wf_start,
-            "request_message",
+            start_source,
         );
     }
     if let Some(run) = &req_run {
@@ -1322,6 +1352,9 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             } else if kind == "paused" {
                 person.pauses += 1;
                 person.pause_ms += ms;
+            } else if kind == "reply" {
+                person.replies += 1;
+                person.reply_ms += ms;
             } else {
                 person.cards += 1;
                 person.card_ms += ms;
@@ -1585,13 +1618,17 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     unpaired += open_marks.len() as u32;
     // The person's replies in the request thread: from the end of the last turn since the
     // message before each reply to that reply.
+    // A reply sent while a turn still runs waits on nothing: the agent was working.
     let thread: Vec<i64> = req
         .iter()
-        .flat_map(|r| std::iter::once(r.first).chain(r.replies.iter().copied()))
+        .flat_map(|r| &r.thread)
         .filter_map(|m| parse_ms(&m.recorded_at))
         .collect();
     for pair in thread.windows(2) {
         let (before, to) = (pair[0], pair[1]);
+        if turn_intervals.iter().any(|(a, e, _)| *a < to && to < *e) {
+            continue;
+        }
         let from = turn_intervals
             .iter()
             .map(|(_, e, _)| *e)
@@ -1602,8 +1639,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 &mut intervals,
                 &mut delays,
                 &mut answers,
-                "question",
-                "reply in the request thread".to_owned(),
+                "reply",
+                "request thread".to_owned(),
                 from,
                 to,
                 "person".to_owned(),

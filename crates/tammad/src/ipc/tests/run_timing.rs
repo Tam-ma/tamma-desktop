@@ -187,6 +187,50 @@ fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
 }
 
 #[test]
+fn a_card_whose_message_is_not_stored_is_read_from_before_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with(dir.path(), "[]", Vec::new());
+    let ev = |ty: &str, payload: serde_json::Value, tags: &[(&str, &str)]| {
+        let mut n = NewEvent::new(EventType::parse(ty).unwrap(), payload);
+        for (k, v) in tags {
+            n = n.with_tag(k, v).unwrap();
+        }
+        n
+    };
+    let wf = "wf-01a24adf-0000-7000-8000-000000000001";
+    let run = &[("workflowId", wf), ("projectId", "default")];
+    let events = vec![
+        ev(
+            "ORC.TOOL.APPROVAL_REQUIRED",
+            json!({"messageId": "gone", "proposalId": "p-1", "flowKind": "issue"}),
+            &[("orcId", "orc-1"), ("projectId", "default")],
+        ),
+        ev("WORKFLOW.RUN.STARTED", json!({"workflow_id": wf}), run),
+        ev(
+            "ORC.TOOL.COMPLETED",
+            json!({"tool": "workflow.start", "workflowId": wf, "proposalId": "p-1"}),
+            &[("projectId", "default")],
+        ),
+        ev(
+            "WORKFLOW.RUN.COMPLETED",
+            json!({"workflow_id": wf, "status": "completed"}),
+            run,
+        ),
+    ];
+    store.append(AppendRequest::events(events)).unwrap();
+    let v = call(&store, wf).unwrap();
+    assert_eq!(v["start_source"], "start_card");
+    let cards: Vec<&serde_json::Value> = v["delays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "card")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["cause"], "start: issue");
+}
+
+#[test]
 fn remote_devices_cannot_ask_for_a_run_s_timing() {
     assert!(tamma_saqr::allowlist::check_live(METHOD).is_err());
     assert!(tamma_saqr::allowlist::check_offline(METHOD).is_err());

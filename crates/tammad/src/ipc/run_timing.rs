@@ -187,8 +187,17 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
         chat.sort_by_key(|e| e.seq);
         chat.dedup_by_key(|e| e.seq);
         let refs: Vec<&StoredEvent> = chat.iter().collect();
+        // From the thread's first message, or the card when the message isn't stored.
         let lead = request(wf, &refs)
-            .map(|r| r.first.seq)
+            .and_then(|r| {
+                let card = r.card.map(|c| c.seq);
+                r.thread
+                    .first()
+                    .map(|m| m.seq)
+                    .into_iter()
+                    .chain(card)
+                    .min()
+            })
             .filter(|s| *s < first);
         if let Some(lead) = lead {
             events.extend(window(before(lead), Some(before(first)))?);

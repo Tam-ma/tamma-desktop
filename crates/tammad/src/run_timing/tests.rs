@@ -844,7 +844,6 @@ fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
     assert_eq!(resumed, 24);
 }
 
-/// An event `ms` after 10:00:00 with the given tags.
 /// The gridcalc-sort benchmark run on v0.1.46, trimmed like the others. Its start was a
 /// "Start the work?" card, answered through the card's proposal id (no message id).
 const GRIDCALC_46: &str = include_str!("fixtures/gridcalc-sort-v0146.events.json");
@@ -873,7 +872,8 @@ fn the_third_recorded_run_agrees_with_the_supervisor_s_rows() {
         (at(d.started_at_ms), at(d.started_at_ms + d.ms))
     };
     // The person's reply in the thread: from the orchestrator's last turn to 01:15.
-    assert_eq!(delay("question", "reply"), (secs(0, 28), secs(1, 15)));
+    assert_eq!(delay("reply", "request thread"), (secs(0, 28), secs(1, 15)));
+    assert_eq!((t.person.replies, t.person.reply_ms / 1000), (1, 47));
     // The "Start the work?" card, from 01:29 to the start its click made (04:54: no click
     // event, so the start stands for it).
     assert_eq!(delay("card", "start"), (secs(1, 29), secs(4, 54)));
@@ -939,6 +939,7 @@ fn the_third_recorded_run_agrees_with_the_supervisor_s_rows() {
     assert_eq!(chat, 4);
 }
 
+/// An event `ms` after 10:00:00 with the given tags.
 fn at(seq: u64, ty: &str, ms: i64, payload: Value, tags: &[(&str, &str)]) -> StoredEvent {
     let base = OffsetDateTime::parse("2026-12-06T10:00:00Z", &Rfc3339).unwrap();
     let when = base + time::Duration::milliseconds(ms);
@@ -1131,85 +1132,149 @@ fn only_the_run_s_own_project_s_chat_turns_count() {
     assert_adds_up(&t);
 }
 
-#[test]
-fn a_carded_start_walks_back_its_thread_and_each_reply_waits_from_the_last_turn() {
-    let orc = &[("orcId", "orc-1"), ("projectId", "p1")];
-    let msg = |seq, ms, id: &str| {
+/// A chat message in thread `orc` of project p1, `ms` after 10:00:00.
+fn msg(seq: u64, ms: i64, id: &str, orc: &str) -> StoredEvent {
+    at(
+        seq,
+        "ORC.MESSAGE.SUBMITTED",
+        ms,
+        json!({"messageId": id}),
+        &[("orcId", orc), ("projectId", "p1")],
+    )
+}
+
+/// `workflow.start` for `wf` at `ms`, naming a message or a card's proposal.
+fn started(seq: u64, ms: i64, wf: &str, by: (&str, &str)) -> StoredEvent {
+    at(
+        seq,
+        "ORC.TOOL.COMPLETED",
+        ms,
+        json!({"tool": "workflow.start", "workflowId": wf, by.0: by.1}),
+        &[("projectId", "p1")],
+    )
+}
+
+/// The "Start the work?" card in thread `orc`, asked for message `id`.
+fn card(seq: u64, ms: i64, id: Option<&str>, proposal: &str, orc: &str) -> StoredEvent {
+    at(
+        seq,
+        "ORC.TOOL.APPROVAL_REQUIRED",
+        ms,
+        json!({"messageId": id, "proposalId": proposal, "flowKind": "issue"}),
+        &[("orcId", orc), ("projectId", "p1")],
+    )
+}
+
+/// wf-x's start at `start` and its end at `end`.
+fn run_x(seq: u64, start: i64, end: i64) -> [StoredEvent; 2] {
+    [
         at(
             seq,
-            "ORC.MESSAGE.SUBMITTED",
-            ms,
-            json!({"messageId": id}),
-            orc,
-        )
-    };
-    let events = vec![
-        // An earlier request in the same thread, closed by the start it asked for.
-        msg(1, 0, "m0"),
-        at(
-            2,
-            "ORC.TOOL.COMPLETED",
-            5_000,
-            json!({"tool": "workflow.start", "workflowId": "wf-old", "messageId": "m0"}),
-            &[("projectId", "p1")],
-        ),
-        msg(3, 10_000, "m1"),
-        turn_at(4, 20_000, 10_000, "orc-default", &[("projectId", "p1")]),
-        // The person replies at 40 s, then again at 50 s with no turn between: one wait only.
-        msg(5, 40_000, "m2"),
-        msg(6, 50_000, "m3"),
-        at(
-            7,
-            "ORC.TOOL.APPROVAL_REQUIRED",
-            55_000,
-            json!({"messageId": "m3", "proposalId": "p-1", "flowKind": "issue"}),
-            orc,
-        ),
-        at(
-            8,
             "WORKFLOW.RUN.STARTED",
-            70_000,
+            start,
             json!({"workflow_id": "wf-x"}),
             WFX,
         ),
-        // The click: the start names the card's proposal, not a message.
         at(
-            9,
-            "ORC.TOOL.COMPLETED",
-            70_000,
-            json!({"tool": "workflow.start", "workflowId": "wf-x", "proposalId": "p-1"}),
-            &[("projectId", "p1")],
-        ),
-        at(
-            10,
+            seq + 50,
             "WORKFLOW.RUN.COMPLETED",
-            100_000,
+            end,
             json!({"workflow_id": "wf-x", "status": "completed"}),
             WFX,
         ),
-    ];
-    let t = build("wf-x", &events).unwrap();
-    assert_adds_up(&t);
-    assert_eq!(t.start_source, "request_message");
-    assert_eq!(t.wall_ms, 90_000);
-    let waits: Vec<(&str, &str, i64, i64)> = t
-        .delays
+    ]
+}
+
+/// The person waits as (kind, cause, from, to), in ms from the run's start.
+fn person_waits(t: &RunTiming) -> Vec<(&'static str, String, i64, i64)> {
+    t.delays
         .iter()
         .filter(|d| d.answered_by.as_deref() == Some("person"))
         .map(|d| {
             let from = d.started_at_ms - t.started_at_ms;
-            (d.kind, d.cause.as_str(), from, from + d.ms)
+            (d.kind, d.cause.clone(), from, from + d.ms)
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_carded_start_walks_back_its_thread_and_each_reply_waits_from_the_last_turn() {
+    let chat = &[("projectId", "p1")];
+    let mut events = vec![
+        // An earlier request in the same thread, closed by the start it asked for.
+        msg(1, 0, "m0", "orc-1"),
+        started(2, 5_000, "wf-old", ("messageId", "m0")),
+        msg(3, 10_000, "m1", "orc-1"),
+        turn_at(4, 20_000, 10_000, "orc-default", chat),
+        // A start asked from another thread (through its card) does not close this one.
+        msg(5, 22_000, "o1", "orc-2"),
+        card(6, 24_000, Some("o1"), "p-o", "orc-2"),
+        started(7, 26_000, "wf-other", ("proposalId", "p-o")),
+        // The person replies at 40 s, then again at 50 s with no turn between: one wait only.
+        msg(8, 40_000, "m2", "orc-1"),
+        msg(9, 50_000, "m3", "orc-1"),
+        card(10, 55_000, Some("m3"), "p-1", "orc-1"),
+        // After the message that asked: not a reply, though a turn ended before it.
+        turn_at(11, 58_000, 2_000, "orc-default", chat),
+        msg(12, 62_000, "m4", "orc-1"),
+        // The click: the start names the card's proposal, not a message.
+        started(14, 70_000, "wf-x", ("proposalId", "p-1")),
+    ];
+    events.extend(run_x(13, 70_000, 100_000));
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.start_source, "request_message");
+    assert_eq!(t.wall_ms, 90_000);
     assert_eq!(
-        waits,
+        person_waits(&t),
         [
-            ("question", "reply in the request thread", 10_000, 30_000),
-            ("card", "start: issue", 45_000, 60_000),
+            ("reply", "request thread".to_owned(), 10_000, 30_000),
+            ("card", "start: issue".to_owned(), 45_000, 60_000),
         ]
     );
+    assert_eq!((t.person.replies, t.person.reply_ms), (1, 20_000));
+    assert_eq!((t.person.cards, t.person.card_ms), (1, 15_000));
     assert_eq!(t.buckets.person_ms, 35_000);
     assert_eq!(t.buckets.agent_ms, 10_000);
+}
+
+#[test]
+fn a_reply_while_a_turn_runs_is_not_a_wait() {
+    let chat = &[("projectId", "p1")];
+    let mut events = vec![
+        msg(1, 0, "m1", "orc-1"),
+        turn_at(2, 3_000, 2_000, "orc-default", chat),
+        // Sent at 6 s, while the turn from 4 s to 10 s still runs.
+        msg(3, 6_000, "m2", "orc-1"),
+        turn_at(4, 10_000, 6_000, "orc-default", chat),
+        started(6, 15_000, "wf-x", ("messageId", "m2")),
+    ];
+    events.extend(run_x(5, 15_000, 30_000));
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.wall_ms, 30_000);
+    assert!(person_waits(&t).is_empty());
+    assert_eq!(t.person.replies, 0);
+    assert_eq!(t.buckets.agent_ms, 8_000);
+}
+
+#[test]
+fn a_card_whose_message_is_not_stored_still_waits_on_the_person() {
+    let mut events = vec![
+        card(1, 5_000, Some("gone"), "p-1", "orc-1"),
+        started(3, 20_000, "wf-x", ("proposalId", "p-1")),
+    ];
+    events.extend(run_x(2, 20_000, 40_000));
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    // The run starts at the card, the earliest sign of the request.
+    assert_eq!(t.start_source, "start_card");
+    assert_eq!(t.wall_ms, 35_000);
+    assert_eq!(
+        person_waits(&t),
+        [("card", "start: issue".to_owned(), 0, 15_000)]
+    );
+    assert_eq!(t.buckets.person_ms, 15_000);
 }
 
 #[test]

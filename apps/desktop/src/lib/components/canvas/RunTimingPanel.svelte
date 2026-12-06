@@ -95,6 +95,13 @@
                 <td dir="ltr" class="text-end tabular-nums">{fmtDuration(run.person.cardMs)}</td>
                 <td></td>
               </tr>
+              {#if run.person.replies > 0}
+                <tr class="text-faint" data-testid="run-timing-replies">
+                  <th scope="row" class="ps-3 text-start font-normal">{t("runTiming.replies", { count: run.person.replies })}</th>
+                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(run.person.replyMs)}</td>
+                  <td></td>
+                </tr>
+              {/if}
               {#if run.person.pauses > 0}
                 <tr class="text-faint">
                   <th scope="row" class="ps-3 text-start font-normal">{t("runTiming.pauses", { count: run.person.pauses })}</th>

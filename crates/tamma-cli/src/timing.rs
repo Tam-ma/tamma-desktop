@@ -164,6 +164,13 @@ pub fn human(v: &Value) -> String {
         dur(ms(p, "card_ms")),
         String::new(),
     ]);
+    if p["replies"].as_u64().unwrap_or(0) > 0 {
+        rows.push(vec![
+            format!("  {} reply(ies) in the request chat", p["replies"]),
+            dur(ms(p, "reply_ms")),
+            String::new(),
+        ]);
+    }
     if p["pauses"].as_u64().unwrap_or(0) > 0 {
         rows.push(vec![
             format!("  {} pause(s) until resumed", p["pauses"]),
@@ -463,6 +470,28 @@ mod tests {
         assert!(out.contains("!contradicts_inputs:product_owner"));
         assert!(out.contains("!routing_role:planner"));
         assert!(out.contains("note: stage_start_inferred"));
+    }
+
+    #[test]
+    fn the_person_s_replies_in_the_request_chat_have_their_own_row() {
+        let events: Vec<StoredEvent> = serde_json::from_str(include_str!(
+            "../../tammad/src/run_timing/fixtures/gridcalc-sort-v0146.events.json"
+        ))
+        .unwrap();
+        let t =
+            tammad::run_timing::build("wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6", &events).unwrap();
+        let out = human(&serde_json::to_value(t).unwrap());
+        let row = out
+            .lines()
+            .find(|l| l.contains("reply(ies) in the request chat"))
+            .unwrap();
+        assert!(
+            row.starts_with("  1 reply(ies)") && row.contains("47s"),
+            "{row}"
+        );
+        // The cards row no longer counts the reply.
+        assert!(out.contains("6 question(s), card(s), gate(s)"));
+        assert!(!human(&gridcalc()).contains("reply(ies)"));
     }
 
     /// Seconds in a shown duration (`<1s` and `-` are none).

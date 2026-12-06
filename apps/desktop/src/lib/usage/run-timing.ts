@@ -93,7 +93,16 @@ export interface RunTiming {
   endedAtMs: number;
   wallMs: number;
   buckets: TimingBuckets;
-  person: { toolApprovals: number; toolApprovalMs: number; cards: number; cardMs: number; pauses: number; pauseMs: number };
+  person: {
+    toolApprovals: number;
+    toolApprovalMs: number;
+    cards: number;
+    cardMs: number;
+    pauses: number;
+    pauseMs: number;
+    replies: number;
+    replyMs: number;
+  };
   toolsSeparable: boolean;
   phases: TimingPhase[];
   delays: TimingDelay[];
@@ -132,6 +141,8 @@ export function parseRunTiming(raw: unknown): RunTiming {
       cardMs: n(p["card_ms"]),
       pauses: n(p["pauses"]),
       pauseMs: n(p["pause_ms"]),
+      replies: n(p["replies"]),
+      replyMs: n(p["reply_ms"]),
     },
     toolsSeparable: b(o["tools_separable"]),
     phases: arr(o["phases"]).map((raw) => {
@@ -287,6 +298,7 @@ export const BUCKETS: readonly { key: BucketKey; label: MessageKey }[] = [
 const DELAY_KEYS: Record<string, MessageKey> = {
   tool_approval: "runTiming.delay.toolApproval",
   question: "runTiming.delay.question",
+  reply: "runTiming.delay.reply",
   card: "runTiming.delay.card",
   gate: "runTiming.delay.gate",
   repair: "runTiming.delay.repair",
