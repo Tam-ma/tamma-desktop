@@ -8700,7 +8700,7 @@ mod ask_reasons {
     #[test]
     fn every_ask_names_the_guard_or_floor_that_fired() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
         std::fs::write(root.join("a.txt"), "").unwrap();
@@ -8851,11 +8851,13 @@ mod ask_reasons {
     #[test]
     fn every_scope_guard_names_its_own_reason() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
         std::fs::write(root.join("a.txt"), "").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        let outside = std::fs::canonicalize(elsewhere.path()).unwrap();
+        // Paths as an agent spells them: on Windows `C:\...`, never the verbatim `\\?\C:\...`
+        // that `std::fs::canonicalize` returns (the floor reads that as an MSYS folder).
+        let outside = tamma_core::paths::canonicalize(elsewhere.path()).unwrap();
         std::fs::write(outside.join("a.txt"), "").unwrap();
         let r = Some(root.as_path());
         let edits = policy(75, true);
@@ -8934,7 +8936,9 @@ mod ask_reasons {
     #[test]
     fn a_mounted_scratch_guard_names_outside_the_checkout() {
         let tmp = tempfile::tempdir().unwrap();
-        let run = std::fs::canonicalize(tmp.path()).unwrap().join("project");
+        let run = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("project");
         let scratch = run.parent().unwrap().join("scratch");
         // The link leaves the scratch for a folder the run may read (inside the checkout), so
         // the search reaches its scratch arm, which fails closed on the escape.
@@ -8973,7 +8977,7 @@ mod ask_reasons {
     #[test]
     fn no_ask_is_left_without_a_reason() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let commands = [
             "ls",
             "rm -rf src",
@@ -9023,7 +9027,7 @@ mod ask_reasons {
     #[test]
     fn a_changed_project_check_names_itself() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let manifest = |test: &str| {
             std::fs::write(
                 root.join("package.json"),
