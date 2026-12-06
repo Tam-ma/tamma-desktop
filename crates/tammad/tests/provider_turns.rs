@@ -670,65 +670,26 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
             daemon.shutdown().await;
             continue;
         }
-        let authored = factory.account("a").requests();
-        assert_eq!(authored.len(), 3, "{run}");
-        assert!(authored[2]
-            .input
-            .contains("Role: planner / action: plan-work"));
+        // The other provider reviews first. It cannot take the review, so the review gives way
+        // to the next reviewer, another model of the author's account in a fresh session; the
+        // run never stops on one failing reviewer.
         let reviewed = factory.account("b").requests();
-        assert_eq!(reviewed.len(), 1, "{run}");
         assert!(reviewed[0]
             .input
             .contains("Role: reviewer / action: review"));
-        let reason = "Review fixture stopped after dispatch";
-        assert!(
-            run["escalation"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(reason),
-            "{run}"
+        let authored = factory.account("a").requests();
+        assert!(authored[2]
+            .input
+            .contains("Role: planner / action: plan-work"));
+        let review = &authored[3];
+        assert!(review.input.contains("Role: reviewer / action: review"));
+        assert_ne!(
+            review.model, "sonnet",
+            "not the model the plan was written with"
         );
-        let replay = client
-            .call("events.replay", json!({"after_seq":"0","limit":512}))
-            .await
-            .unwrap();
-        for kind in [
-            "WORKFLOW.RUN.FAILED",
-            "WORKFLOW.STAGE.FAILED",
-            "SUBTHREAD.STATUS.CHANGED",
-        ] {
-            assert!(
-                replay["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|event| event["type"] == kind
-                        && event["payload"]["failure"]["message"]
-                            .as_str()
-                            .is_some_and(|s| s.contains(reason))),
-                "{kind}"
-            );
-        }
-        let docs = client
-            .call(
-                "document.list",
-                json!({"workflow_id":run["workflow_id"], "document_type":"plan"}),
-            )
-            .await
-            .unwrap();
-        let plan = &docs["documents"][0]["envelope"];
-        let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
-            "subject":{"kind":"document","id":plan["documentId"],"revision":plan["revision"].to_string()}});
-        factory
-            .account("b")
-            .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
-        client
-            .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
-            .await
-            .unwrap();
-        common::assert_run_ended(&mut client, &run["workflow_id"]).await;
-        assert_eq!(factory.account("a").requests().len(), 3);
-        assert_eq!(factory.account("b").requests().len(), 2);
+        assert!(review.native_thread_id.is_none(), "fresh session");
+        assert!(review.handoff.is_none(), "no handoff of the author's turns");
+        assert_ne!(run["status"], "failed", "{run}");
         daemon.shutdown().await;
     }
 }
