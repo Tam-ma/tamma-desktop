@@ -21,8 +21,7 @@ fn same_folder(a: &str, b: &Path) -> bool {
 #[ignore = "requires the Windows CI provider installation"]
 fn an_officially_installed_provider_is_found_versioned_and_lists_models() {
     let driver = std::env::var("PARITY_DRIVER").unwrap();
-    // `listed`: models without signing in; `signed-out`: the tool needs a sign-in to list;
-    // `not-checked`: the model list is checked elsewhere (printed only).
+    // `listed`: models without signing in; `signed-out`: the tool needs a sign-in to list.
     let models_expected = std::env::var("PARITY_MODELS").unwrap();
     let install_dir = std::path::PathBuf::from(std::env::var("PARITY_INSTALL_DIR").unwrap());
     let inherited = std::env::var("PATH").unwrap();
@@ -80,7 +79,6 @@ fn an_officially_installed_provider_is_found_versioned_and_lists_models() {
             assert!(!account["models"].as_array().unwrap().is_empty());
         }
         "signed-out" => assert_eq!(account["discovery_error"], "not signed in"),
-        "not-checked" => {}
         other => panic!("unknown PARITY_MODELS {other}"),
     }
 }
