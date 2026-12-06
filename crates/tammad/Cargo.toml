@@ -13,6 +13,7 @@ tamma-decide.workspace = true
 tamma-core.workspace = true
 tamma-sandbox.workspace = true
 tamma-store.workspace = true
+tamma-context.workspace = true
 tamma-git.workspace = true
 tamma-pty.workspace = true
 tamma-providers.workspace = true
