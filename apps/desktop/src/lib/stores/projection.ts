@@ -196,6 +196,12 @@ export function seqGreater(a: string, b: string): boolean {
   return x.length !== y.length ? x.length > y.length : x > y;
 }
 
+/** The cards of a failed start by the daemon's closed code (`ORC.START.*`). */
+const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }>([
+  ["ORC.START.BAD_ARGUMENTS", { label: "chat.startRefused.label", detail: "chat.startRefused.detail" }],
+  ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
+]);
+
 const TOOL_ACTIVITY: Record<string, string> = {
   "workflow.list": "Tamma looked up available flows",
   "workflow.start": "Tamma started work",
@@ -1097,6 +1103,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Events carry ids and closed codes only (never paths, commands, or free text);
       // OrcRow fetches proposal details through the local-only `orc_start_proposal` IPC.
       const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
+      // A start refused for its argument shape, or for a missing project folder, says what it
+      // means by its closed code; every other failure keeps the general card.
+      const startCard = ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start"
+        ? START_FAILURES.get(String(p["code"])) : undefined;
+      if (startCard) {
+        pushThread(state, projectId, {
+          kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t(startCard.label), projectId,
+          proposalId: null, details: [i18n.t(startCard.detail)], runId: null,
+        });
+        return;
+      }
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
