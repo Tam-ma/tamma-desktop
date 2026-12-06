@@ -11,9 +11,7 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { obj, s } from "../../ipc/daemon-ops";
-  import { codingStatusLines, formatStartProposalDetails, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
-  import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
+  import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
@@ -22,6 +20,7 @@
   import PeerMessageRow from "./PeerMessageRow.svelte";
   import QuotaSwitchOffer from "./QuotaSwitchOffer.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
+  import StartProposalCard from "./StartProposalCard.svelte";
 
   let { item }: { item: OrcItem } = $props();
 
@@ -45,108 +44,29 @@
   let actionText = $state("");
   let busy = $state(false);
   async function openAction() {
-    if (item.kind !== "activity" || busy) return;
+    if (item.kind !== "activity" || !item.runId || busy) return;
     busy = true;
     try {
-      if (item.proposalId) {
-        if (!canApproveProposal) return;
-        // The first run asks who does each kind of work instead of silently using one account.
-        if (await rolesPrompt.ensure(item.projectId)) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
-      }
-      else if (item.runId) {
-        const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown};
-        actionText = [formatStatusLabel(run.status), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
-      }
+      const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown};
+      actionText = [formatStatusLabel(run.status), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
     } catch (cause) {
-      if (!rolesPrompt.handle(cause, item.kind === "activity" ? item.projectId : undefined)) actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
+      actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
     }
     finally { busy = false; }
   }
-
-  let proposalDetails = $state<string[] | null>(null);
-  let proposalStatus = $state<"idle" | "loading" | "loaded" | "error">("idle");
-  let proposalState = $state<string | null>(null);
-  let proposalError = $state("");
-  let proposalRetry = $state(0);
-  let proposalFetchSeq = 0;
-  const canApproveProposal = $derived(
-    item.kind === "activity" && Boolean(item.proposalId) && proposalStatus === "loaded" && proposalState === "recorded",
-  );
-  const shownDetails = $derived(item.kind === "activity" ? (proposalDetails ?? item.details) : []);
-  $effect(() => {
-    void proposalRetry;
-    if (item.kind !== "activity" || !item.proposalId) {
-      proposalFetchSeq += 1;
-      proposalStatus = "idle";
-      proposalState = null;
-      proposalDetails = null;
-      proposalError = "";
-      return;
-    }
-    const projectId = item.projectId;
-    const proposalId = item.proposalId;
-    const seq = ++proposalFetchSeq;
-    proposalStatus = "loading";
-    proposalState = null;
-    proposalDetails = null;
-    proposalError = "";
-    void daemon.call({ op: "orc_start_proposal", project_id: projectId, proposal_id: proposalId }).then(
-      (raw) => {
-        if (
-          seq !== proposalFetchSeq
-          || item.kind !== "activity"
-          || item.proposalId !== proposalId
-          || item.projectId !== projectId
-        ) return;
-        const p = obj(raw);
-        const state = s(p["state"]);
-        if (s(p["proposal_id"]) !== proposalId || s(p["project_id"]) !== projectId || !state) {
-          proposalStatus = "error";
-          proposalState = null;
-          proposalError = "Could not load proposal details.";
-          return;
-        }
-        const details = formatStartProposalDetails(raw);
-        proposalDetails = details.length ? details : null;
-        proposalState = state;
-        proposalStatus = "loaded";
-        const repoPath = s(p["repo_path"]);
-        if (repoPath) {
-          const project = daemon.state.projects.find((proj) => proj.id === projectId);
-          if (project && !project.repoPath) project.repoPath = repoPath;
-        }
-      },
-      (cause: unknown) => {
-        if (
-          seq !== proposalFetchSeq
-          || item.kind !== "activity"
-          || item.proposalId !== proposalId
-          || item.projectId !== projectId
-        ) return;
-        proposalStatus = "error";
-        proposalState = null;
-        proposalDetails = null;
-        proposalError = startFailureMessage(cause, "Could not load proposal details.");
-      },
-    );
-  });
 </script>
 
 {#if item.kind === "review"}
   <div class="thread-col py-1"><ReviewThread workflowId={item.workflowId} kind={item.reviewKind} version={item.version} /></div>
 {:else if item.kind === "completion"}
   <div class="thread-col py-1.5"><RunCompletionCard completion={item} /></div>
+{:else if item.kind === "activity" && item.proposalId}
+  <!-- A start waiting on you is a card, not a passing note. -->
+  <div class="thread-col py-1.5"><StartProposalCard {item} proposalId={item.proposalId} /></div>
 {:else if item.kind === "activity"}
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}
-    {#if shownDetails.length}<p class="whitespace-pre-wrap" data-testid="orc-proposal-details">{shownDetails.join("\n")}</p>{/if}
-    {#if item.proposalId && proposalStatus === "loading"}<p class="text-2xs text-faint" data-testid="orc-proposal-loading">Loading proposal details…</p>{/if}
-    {#if item.proposalId && proposalStatus === "error"}
-      <div class="mt-1 flex items-center gap-2" role="alert" data-testid="orc-proposal-error">
-        <span class="text-danger">{proposalError}</span>
-        <button type="button" class="btn btn-sm" onclick={() => { proposalRetry += 1; }} data-testid="orc-proposal-retry">Retry</button>
-      </div>
-    {/if}
+    {#if item.details.length}<p class="whitespace-pre-wrap" data-testid="orc-proposal-details">{item.details.join("\n")}</p>{/if}
     {#if liveRun}
       <div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="activity-run-stages">
         <span
@@ -181,7 +101,7 @@
         </p>
       {/if}
     {/if}
-    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy || (Boolean(item.proposalId) && !canApproveProposal)} onclick={openAction} data-testid="orc-row-action">{item.proposalId ? "Approve and start" : i18n.t("activity.viewRequest")}</button>{/if}
+    {#if item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction} data-testid="orc-row-action">{i18n.t("activity.viewRequest")}</button>{/if}
     {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
   </div>
 {:else if item.kind === "divider"}
