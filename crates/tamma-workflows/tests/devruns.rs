@@ -3611,6 +3611,44 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
     );
 }
 
+/// Verify's test runner could not start: green is told the tests could not run, not that
+/// the red tests changed (review of #553: the hash was left unset on that path, so it never
+/// matched the accepted one).
+#[test]
+fn tests_that_could_not_run_at_verify_are_not_called_an_edit_of_the_red_tests() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    f.runner
+        .push_unstarted("spawn failed: operation not permitted");
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens: Vec<String> = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert!(greens.len() >= 2, "verify sent the run back to green");
+    assert!(
+        greens[1].contains("could not run the project's tests"),
+        "{}",
+        greens[1]
+    );
+    assert!(
+        !greens[1].contains(coding::RED_TESTS_CHANGED_LATE_NOTE),
+        "{}",
+        greens[1]
+    );
+}
+
 /// Tamma's test runner could not start: the card does not say the tests passed or failed,
 /// and neither does the hand-off.
 #[test]
