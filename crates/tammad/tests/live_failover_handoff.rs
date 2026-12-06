@@ -37,6 +37,8 @@
 //!   worktree and is told what A did. On v0.1.44 the turn stops and waits for a person.
 //! - S4: S1 with B on the same provider (no `--resume` of A's session), and with B on OpenCode
 //!   when it is set up.
+// The rig wraps each provider in a /bin/sh script, so this e2e is Unix-only.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
