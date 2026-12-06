@@ -550,7 +550,10 @@ impl LiveTurn {
             }
         }
         body.insert("inputBytes".into(), json!(bytes_of(input)));
-        let gate = self.lock().act.gates.get(call_id).cloned();
+        // A harness that names no call reports `""`: such a call has no id to pair or look up
+        // by, so it is recorded with `toolCallId: null` and kept out of the open calls.
+        let id = (!call_id.is_empty()).then_some(call_id);
+        let gate = id.and_then(|id| self.lock().act.gates.get(id).cloned());
         let (decision, by) = match &gate {
             Some(g) => (g.decision, "tamma"),
             None => (Decision::Pending, "harness"),
@@ -561,9 +564,9 @@ impl LiveTurn {
         {
             let mut st = self.lock();
             st.act.calls = st.act.calls.saturating_add(1);
-            if st.act.open.len() < MAX_OPEN {
+            if let Some(id) = id.filter(|_| st.act.open.len() < MAX_OPEN) {
                 st.act.open.insert(
-                    call_id.to_owned(),
+                    id.to_owned(),
                     OpenCall {
                         started: Instant::now(),
                         action_id: aid.clone(),
@@ -576,7 +579,7 @@ impl LiveTurn {
         }
         self.act_emit(
             act::TOOL_STARTED,
-            Some(call_id),
+            id,
             GateFields::Full(&aid, lvl, decision, by),
             body,
         );
@@ -590,11 +593,12 @@ impl LiveTurn {
         is_error: bool,
         exit_code: Option<i32>,
     ) {
+        let id = (!call_id.is_empty()).then_some(call_id);
         let (open, gate, observe, evicted) = {
             let mut st = self.lock();
             let evicted = st.act.gates_evicted;
-            let open = st.act.open.remove(call_id);
-            let gate = st.act.gates.remove(call_id);
+            let open = id.and_then(|id| st.act.open.remove(id));
+            let gate = id.and_then(|id| st.act.gates.remove(id));
             if gate.is_some() {
                 st.act.gate_order.retain(|k| k != call_id);
             }
@@ -650,7 +654,7 @@ impl LiveTurn {
         } else {
             GateFields::Full(&action_id, level, decision, by)
         };
-        self.act_emit(act::TOOL_COMPLETED, Some(call_id), fields, body);
+        self.act_emit(act::TOOL_COMPLETED, id, fields, body);
         if sandbox_off {
             let mut body = Map::new();
             // Tamma never turns its sandbox off for one command: an allowed request runs with
@@ -658,13 +662,13 @@ impl LiveTurn {
             body.insert("honored".into(), json!(false));
             self.act_emit(
                 act::SANDBOX_BYPASSED,
-                Some(call_id),
+                id,
                 GateFields::Full("shell.run.unsandboxed", level, decision, by),
                 body,
             );
         }
         if observe == Some(true) {
-            self.act_observe(Some(call_id), (&action_id, level, decision, by));
+            self.act_observe(id, (&action_id, level, decision, by));
         }
     }
 
