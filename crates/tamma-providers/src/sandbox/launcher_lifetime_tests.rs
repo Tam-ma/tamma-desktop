@@ -157,6 +157,21 @@ fn a_ticket_is_redeemed_once_only_when_fresh_written_by_tamma_and_for_its_comman
         &files,
         &shaped(&with_local_server_ticket("npm test", &other))
     ));
+    // A nonce must be 32 lowercase hex characters: not a path out of the tickets folder, not a
+    // name a little off. Each names a file that would otherwise pass: the right digest, fresh.
+    let outside = format!("../{}", &random_hex(16).unwrap()[..29]);
+    let near = format!("{}.", &random_hex(16).unwrap()[..31]);
+    let upper = random_hex(16).unwrap().to_uppercase();
+    for bad in [&outside, &near, &upper] {
+        assert_eq!(bad.len(), 32);
+        let path = files.tickets_dir.join(bad);
+        write_ticket(&path, &command_digest("npm test")).unwrap();
+        assert!(
+            !redeem_ticket(&files, &shaped(&with_local_server_ticket("npm test", bad))),
+            "{bad}"
+        );
+        assert!(path.exists(), "{bad} is never claimed");
+    }
     // The ticket Tamma wrote works once, inside Claude Code's command shape.
     let with = shaped(&with_local_server_ticket("npm test", &nonce));
     assert_eq!(

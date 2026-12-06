@@ -798,10 +798,8 @@ impl TurnSandboxController {
             .local_server
             .as_ref()
             .map(|f| f.refused_marker.clone());
-        marker.is_some_and(|m| {
-            std::fs::symlink_metadata(&m)
-                .is_ok_and(|meta| meta.is_file() && owned_by_current_user(&meta))
-        })
+        // Tamma creates the launchers folder owner-only: no one else can put a marker there.
+        marker.is_some_and(|m| std::fs::symlink_metadata(&m).is_ok_and(|meta| meta.is_file()))
     }
 
     /// Writes a one-use ticket for `request_id`'s `command` (once; later calls keep the first).
@@ -965,9 +963,10 @@ fn redeem_ticket(files: &LocalServerFiles, cmd_args: &[OsString]) -> bool {
     if std::fs::rename(files.tickets_dir.join(nonce), &claimed).is_err() {
         return false;
     }
+    // No owner check: Tamma creates the tickets folder owner-only, inside the owner-only
+    // launchers folder, so only this user (or root, whom no check stops) can put a file there.
     let fresh = std::fs::symlink_metadata(&claimed).is_ok_and(|m| {
         m.is_file()
-            && owned_by_current_user(&m)
             && m.modified()
                 .ok()
                 .and_then(|t| t.elapsed().ok())

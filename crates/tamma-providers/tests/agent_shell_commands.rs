@@ -199,12 +199,12 @@ fn a_failing_command_still_reports_its_own_exit_code(turn: &Turn) {
 
 /// A test that runs a server on a port the kernel picks, the way the roombook and gridcalc
 /// tests do (`server.listen(0)`), with python3 standing in for Node. One plain command with no
-/// quote, like a confirmed test command; [`write_server`] puts the script in the run folder.
+/// quote, like a confirmed test command; [`write_server`] puts the script in a folder.
 const SERVER_TEST: &str = "python3 serve.py";
 
-fn write_server(turn: &Turn) {
+fn write_server(dir: &Path) {
     std::fs::write(
-        turn.run.join("serve.py"),
+        dir.join("serve.py"),
         "import socket\n\
          s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
          c = socket.create_connection(('127.0.0.1', s.getsockname()[1]), 2)\n\
@@ -214,7 +214,7 @@ fn write_server(turn: &Turn) {
 }
 
 fn a_turn_without_the_local_server_setting_changes_nothing(turn: &Turn) {
-    write_server(turn);
+    write_server(&turn.run);
     let cwd_file = turn.launcher.scratch().join("claude-off-cwd");
     let command = turn.claude_command(SERVER_TEST, &cwd_file);
     let (code, stdout, stderr) = turn.shell(Some("/bin/zsh"), &command);
@@ -235,7 +235,7 @@ fn write_ticket(dir: &Path, nonce: &str, command: &str) {
 }
 
 fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
-    write_server(turn);
+    write_server(&turn.run);
     let files = turn.launcher.local_server().unwrap().clone();
     let cwd_file = turn.launcher.scratch().join("claude-ls-cwd");
     // 1. No ticket: the listen is refused, the agent hears why, and Tamma records it.
@@ -294,21 +294,38 @@ fn only_a_ticketed_command_runs_a_local_test_server(turn: &Turn) {
             "{attack}: {stderr}"
         );
     }
-    // 5. A ticket from a subfolder of the run is spent but not honoured.
+    // 5. A ticket from a subfolder of the run is spent but not honoured: the server script is
+    //    there too, so only the run-folder check refuses it. The same launch from the run
+    //    folder, with a fresh ticket, serves.
     let sub = turn.run.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
-    let ticket2 = ticket.replace('a', "c");
-    write_ticket(&files.tickets_dir, &ticket2, SERVER_TEST);
-    let mut cmd = Command::new(turn.launcher.script_path());
-    cmd.arg(turn.claude_command(
-        &tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, &ticket2),
-        &cwd_file,
-    ))
-    .current_dir(&sub)
-    .env("SHELL", "/bin/zsh");
-    let out = cmd.output().unwrap();
-    assert_ne!(out.status.code(), Some(0));
-    assert!(!files.tickets_dir.join(&ticket2).exists());
+    write_server(&sub);
+    let from = |dir: &Path, nonce: &str| {
+        write_ticket(&files.tickets_dir, nonce, SERVER_TEST);
+        let out = Command::new(turn.launcher.script_path())
+            .arg(turn.claude_command(
+                &tamma_providers::sandbox::with_local_server_ticket(SERVER_TEST, nonce),
+                &cwd_file,
+            ))
+            .current_dir(dir)
+            .env("SHELL", "/bin/zsh")
+            .output()
+            .unwrap();
+        assert!(!files.tickets_dir.join(nonce).exists(), "spent");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, stdout, stderr) = from(&sub, &ticket.replace('a', "c"));
+    assert_ne!(code, Some(0), "{stdout}");
+    assert!(
+        stderr.contains(tamma_providers::sandbox::LOCAL_SERVER_REFUSED_NOTE),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = from(&turn.run, &ticket.replace('a', "e"));
+    assert_eq!((code, stdout.as_str()), (Some(0), "served\n"), "{stderr}");
     // 6. The file limits hold for the ticketed command, and it can't create links.
     let ticket3 = ticket.replace('a', "d");
     write_ticket(&files.tickets_dir, &ticket3, "ln -s /etc l");
