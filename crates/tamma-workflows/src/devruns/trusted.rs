@@ -1312,6 +1312,9 @@ pub struct RunChange {
     /// Git is told to hide changes to some tracked files (assume-unchanged or skip-worktree),
     /// so the change cannot be read in full.
     hidden: bool,
+    /// A git command failed, or a path is not UTF-8 (so it could not be handed back to git
+    /// as it is): what was read is not the whole change.
+    unreadable: bool,
 }
 
 /// The repository an `n/a` reason is checked against: the run's base commit and its worktree.
@@ -1332,58 +1335,68 @@ impl NaRepo<'_> {
             .map(|o| o.stdout)
     }
 
-    /// The run's change against the base commit (new files included).
+    /// The run's change against the base commit (new files included). Any git command that
+    /// fails, or a path that is not UTF-8, makes the change unreadable, never empty.
     pub fn change(&self) -> RunChange {
+        self.read_change().unwrap_or(RunChange {
+            unreadable: true,
+            ..RunChange::default()
+        })
+    }
+
+    fn read_change(&self) -> Option<RunChange> {
         // New files show in the diff once they are known to the index (intent to add only).
         let _ = self
             .git
             .cmd(self.root)
             .args(["add", "-N", "--", "."])
             .run_allow_fail();
-        let listed = self.git_out(&["ls-files", "-v", "-z"]).unwrap_or_default();
+        let listed = self.git_out(&["ls-files", "-v", "-z"])?;
         // `ls-files -v` tags an assume-unchanged file in lowercase and a skip-worktree file `S`.
         let hidden = listed
             .split(|b| *b == 0)
             .filter_map(|e| e.first())
             .any(|t| t.is_ascii_lowercase() || *t == b'S');
-        let raw = self
-            .git_out(&["diff", "--raw", "-z", "--no-renames", self.base, "--"])
-            .unwrap_or_default();
+        let raw = self.git_out(&["diff", "--raw", "-z", "--no-renames", self.base, "--"])?;
         // ":<mode> <mode> <oid> <oid> <status>\0<path>\0", one path each with --no-renames.
         let mut fields = raw.split(|b| *b == 0);
         let mut files = Vec::new();
         while let (Some(_meta), Some(path)) = (fields.next(), fields.next()) {
-            let path = String::from_utf8_lossy(path).into_owned();
-            let lines = self.changed_lines(&path);
+            let path = String::from_utf8(path.to_vec()).ok()?;
+            let lines = self.changed_lines(&path)?;
             files.push((path, lines));
         }
-        RunChange { files, hidden }
+        Some(RunChange {
+            files,
+            hidden,
+            unreadable: false,
+        })
     }
 
     /// The lines a diff of one path adds or removes, forced to text. (Every pathspec is
     /// literal: `tamma_git` sets `GIT_LITERAL_PATHSPECS`.)
-    fn changed_lines(&self, path: &str) -> Vec<String> {
-        let out = self
-            .git_out(&[
-                "diff",
-                "--text",
-                "--no-textconv",
-                "--no-ext-diff",
-                "--no-color",
-                "-U0",
-                self.base,
-                "--",
-                path,
-            ])
-            .unwrap_or_default();
+    fn changed_lines(&self, path: &str) -> Option<Vec<String>> {
+        let out = self.git_out(&[
+            "diff",
+            "--text",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-color",
+            "-U0",
+            self.base,
+            "--",
+            path,
+        ])?;
         let text = String::from_utf8_lossy(&out);
         // Everything before the first hunk is the header (whatever its prefixes); after it,
         // every `+` or `-` line is a change, an added line that starts with `++` included.
-        text.lines()
-            .skip_while(|l| !l.starts_with("@@"))
-            .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
-            .map(str::to_owned)
-            .collect()
+        Some(
+            text.lines()
+                .skip_while(|l| !l.starts_with("@@"))
+                .filter_map(|l| l.strip_prefix('+').or_else(|| l.strip_prefix('-')))
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 
     /// A regular file tracked at the base commit, as text: no link, no folder, no file over
@@ -1688,6 +1701,9 @@ pub fn na_refusal(
     let Some(repo) = repo else {
         return refuse("Tamma has no repository to check the reason against.".into());
     };
+    if change.is_some_and(|c| c.unreadable) {
+        return refuse("Tamma could not read the whole change from git (a git command failed, or a path is not UTF-8).".into());
+    }
     if change.is_some_and(|c| c.hidden) {
         return refuse("git is told to hide changes to tracked files here (assume-unchanged or skip-worktree), so Tamma cannot read the whole change.".into());
     }
@@ -2829,6 +2845,96 @@ mod tests {
             "{note}"
         );
         assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A change Tamma cannot read whole is never an empty one: a git command that fails (here
+    /// a base that does not exist, or a broken index) or a path that is not UTF-8 refuses the
+    /// n/a instead of passing it.
+    #[test]
+    fn a_change_git_cannot_give_whole_is_refused() {
+        let why = "Tamma could not read the whole change from git";
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/a.js", "db.save(sheet);\n");
+        let missing = NaRepo {
+            base: "0000000000000000000000000000000000000001",
+            ..repo.at()
+        };
+        refused(
+            na_refusal(&untouched("data"), Some(&missing.change()), Some(&missing)),
+            why,
+        );
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        std::fs::write(repo.dir.path().join(".git/index"), "not an index").unwrap();
+        refused(repo.verdict(&untouched("data")), why);
+    }
+
+    /// Each of git's reads failing on its own (the hidden-file listing, the list of changed
+    /// paths, one path's lines) makes the change unreadable: git here is a wrapper that fails
+    /// that one command and runs every other.
+    #[cfg(unix)]
+    #[test]
+    fn any_one_git_read_failing_makes_the_change_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        repo.write("src/a.js", "module.exports = 2;\n");
+        let bin = tempfile::tempdir().unwrap();
+        for (n, fails_on) in ["ls-files", "--raw", "--no-textconv"]
+            .into_iter()
+            .enumerate()
+        {
+            let wrapper = bin.path().join(format!("git{n}"));
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\ncase \" $* \" in *\" {fails_on} \"*) exit 1;; esac\nexec '{}' \"$@\"\n",
+                    repo.git.binary().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let git = tamma_git::Git::with_binary(wrapper).unwrap();
+            let r = NaRepo {
+                git: &git,
+                ..repo.at()
+            };
+            refused(
+                na_refusal(&untouched("data"), Some(&r.change()), Some(&r)),
+                "Tamma could not read the whole change from git",
+            );
+        }
+        // The same change read by plain git passes: only the failing read refuses it.
+        assert_eq!(repo.verdict(&untouched("data")), None);
+    }
+
+    /// A path that is not UTF-8 (committed through the index: the file system may refuse
+    /// the name) cannot be handed back to git as it is, so the change is not readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_makes_the_change_unreadable() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = Repo::new(&[("src/a.js", "module.exports = 1;\n")]);
+        let oid = repo
+            .git
+            .cmd(repo.dir.path())
+            .args(["hash-object", "-w", "src/a.js"])
+            .run()
+            .unwrap()
+            .stdout;
+        let oid = String::from_utf8(oid).unwrap();
+        let mut entry = format!("100644,{},src/", oid.trim()).into_bytes();
+        entry.extend_from_slice(b"caf\xe9.js");
+        repo.git
+            .cmd(repo.dir.path())
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(std::ffi::OsStr::from_bytes(&entry))
+            .run()
+            .unwrap();
+        repo.git(&["commit", "-q", "-m", "latin-1 name"]);
+        // The name is in the base commit and not on disk: the run deleted it.
+        refused(
+            repo.verdict(&untouched("data")),
+            "Tamma could not read the whole change from git",
+        );
     }
 
     /// A write git would print as binary, or hide, still counts: the diff is forced to text,
