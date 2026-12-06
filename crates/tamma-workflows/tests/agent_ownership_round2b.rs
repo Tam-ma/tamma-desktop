@@ -73,6 +73,9 @@ fn approvals_for_standalone_turns_reach_the_recorded_project_or_the_default_inbo
             Arc::new(move |e| {
                 if e.event_type == "AUDIT.CHECKPOINT.READY" {
                     let _ = committed.send(e.payload["turn"].clone());
+                    // The delivering flush keeps reading the outbox after this returns. The
+                    // pause lets the test emit its next marker meanwhile, as a slow machine can.
+                    std::thread::sleep(Duration::from_millis(200));
                 }
                 Ok(())
             }),
@@ -104,7 +107,11 @@ fn approvals_for_standalone_turns_reach_the_recorded_project_or_the_default_inbo
         };
         // The recording worker flushes the outbox after committing its approval. Each
         // marker lets us inspect the inbox after that exact delivery, including redelivery.
+        // A flush keeps draining after it delivers a marker, so the next marker is emitted
+        // only once that flush is done (`flush` waits for it): then only the worker's flush,
+        // after it commits the next approval, can deliver it.
         for _ in 0..2 {
+            wf.flush();
             tamma_workflows::events::ev("AUDIT.CHECKPOINT.READY", json!({"turn":turn}))
                 .emit(&db)
                 .unwrap();
