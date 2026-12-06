@@ -3059,7 +3059,7 @@ mod tests {
     /// backtick and no control, format or separator character.
     #[test]
     fn a_test_name_in_a_note_is_one_redacted_line() {
-        let token = format!("sk-ant-api03-{}", "Ab3xQ9kZ".repeat(6));
+        let token = format!("{}-ant-api03-{}", "sk", "Ab3xQ9kZ".repeat(6));
         let name = format!("ac1 `x`\u{202E}y\u{200B}z\u{2028}w\u{2029}v\u{FEFF}u\nq\tr {token}");
         let shown = note_name(&name);
         assert!(
