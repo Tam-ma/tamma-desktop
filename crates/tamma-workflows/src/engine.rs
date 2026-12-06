@@ -1635,6 +1635,32 @@ pub(crate) fn sync_coding_sub_thread(
     )
 }
 
+/// What started a run, as the closed code every `WORKFLOW.*` run event carries in `origin`.
+/// It lets a reader tell the person's own work from what Tamma runs by itself:
+///
+/// - `schedule`: a schedule fired it (the weekly repository check too).
+/// - `orchestrator`: Tamma started it for the person's request in chat, or from a start
+///   proposal the person approved. This wins over `input.trigger`, which a model can write.
+/// - `project_added` / `project_opened`: Tamma's repository check when a project was added
+///   or opened.
+/// - `agent`: an agent's commit or push.
+/// - `direct`: any other caller started it directly (the desktop, the CLI, another run, a
+///   standalone Tamma AI run).
+pub fn run_origin(wf: &WorkflowRow) -> &'static str {
+    if wf.occurrence_id.is_some() {
+        return "schedule";
+    }
+    if crate::orc::orc_run(wf) {
+        return "orchestrator";
+    }
+    match wf.params["input"]["trigger"].as_str() {
+        Some("project-added") => "project_added",
+        Some("project-opened") => "project_opened",
+        Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
+        _ => "direct",
+    }
+}
+
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -1649,6 +1675,7 @@ fn wf_event(
         "issue_id": wf.issue_id,
         "project_id": wf.project_id,
         "generation": wf.generation,
+        "origin": run_origin(wf),
     });
     if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
         o.extend(e);
@@ -5601,6 +5628,7 @@ impl Workflows {
             review_author_models: Vec::new(),
             user_reviews: self.user_reviews(wf)?,
             workflow_id: wf.workflow_id.clone(),
+            origin: run_origin(wf),
             issue_id: wf.issue_id.clone(),
             project_id: wf.project_id.clone(),
             repo_id: wf.params["repo_id"].as_str().map(str::to_owned),
@@ -8447,6 +8475,83 @@ mod settle_declarations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_origin_names_what_started_the_run() {
+        let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.triage".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: Map::new(),
+            escalation: None,
+            occurrence_id: occurrence.map(str::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cases = [
+            (
+                json!({"input": {"trigger": "project-added"}}),
+                Some("occ-1"),
+                "schedule",
+            ),
+            (
+                json!({"input": {"trigger": "project-added"}}),
+                None,
+                "project_added",
+            ),
+            (
+                json!({"input": {"trigger": "project-opened"}}),
+                None,
+                "project_opened",
+            ),
+            (json!({"input": {"trigger": "agent-commit"}}), None, "agent"),
+            (json!({"input": {"trigger": "agent-push"}}), None, "agent"),
+            // A trigger the model wrote never relabels the Orchestrator's run.
+            (
+                json!({"input": {"trigger": "agent-commit"}, "started_by": "orc:proj:orc-1"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"trigger": "project-added", "original_request": "Build it"}}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"trigger": "chat-request"}, "started_by": "orc:proj:orc-1"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"original_request": "Build it"}, "started_by": "local:test"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"trigger": "chat-request"}, "started_by": "local:test"}),
+                None,
+                "direct",
+            ),
+            (json!({"started_by": "desktop"}), None, "direct"),
+        ];
+        for (params, occurrence, want) in cases {
+            assert_eq!(
+                run_origin(&row(params.clone(), occurrence)),
+                want,
+                "{params}"
+            );
+        }
+    }
 
     #[test]
     fn coding_revision_fallback_keeps_completion_repair_review_identity() {
