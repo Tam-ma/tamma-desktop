@@ -1188,8 +1188,10 @@ fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
     if is_test_path(path) {
         return bytes;
     }
-    let lines: Vec<String> = bytes
-        .split_inclusive(|b| *b == b'\n')
+    // Offsets count the raw bytes; the lossy text (where invalid UTF-8 grows) is only read.
+    let raw: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+    let lines: Vec<String> = raw
+        .iter()
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
     let mut at = 0;
@@ -1198,7 +1200,7 @@ fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
         if test_module_at(&lines, i) || test_markers(t) > 0 {
             return &bytes[at..];
         }
-        at += line.len();
+        at += raw[i].len();
     }
     bytes
 }
@@ -1623,6 +1625,15 @@ mod tests {
                 "{attr}"
             );
         }
+    }
+
+    /// Invalid UTF-8 above the tests does not shift where the guarded part starts.
+    #[test]
+    fn invalid_utf8_above_the_tests_keeps_the_start_exact() {
+        let mut text = b"pub fn a() -> &'static [u8] { b\"\xff\xfe\xfd\xfc\" }\n".to_vec();
+        let tests = b"#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n}\n";
+        text.extend_from_slice(tests);
+        assert_eq!(test_part("src/lib.rs", &text), &tests[..]);
     }
 
     /// Test data, doubles and the test runner's config are guarded with the tests.
