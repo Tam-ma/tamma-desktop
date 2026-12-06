@@ -51,6 +51,9 @@ pub const ROLES_SET_UP: &str = "PROVIDER_FAILOVER.ROLES_SETUP.COMPLETED";
 /// been offered (metadata: account id, work roles, chains revision).
 pub const ROLES_ACCOUNT_APPENDED: &str = "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED";
 pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
+/// A turn completed. `model` is the model routing asked for; `actualModel` is present only when
+/// the tool reported the model it ran; `resolvedModel` is the usage record's model, with
+/// `modelSource` saying where it came from. None of these is filled from another.
 pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
 pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
 pub const CREDIT_REDEEMED: &str = "QUOTA.CREDIT.SUCCEEDED";

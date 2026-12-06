@@ -105,12 +105,9 @@ pub const ALL_TYPES: &[&str] = &[
 /// The one tag every act event carries: its thread.
 pub const TAG_THREAD: &str = "threadId";
 
-/// Payload fields every act event carries.
+/// The ids every act event has, never removed to fit the size cap. `workflowId` and
+/// `toolCallId` may be left out for their defaults ([`slim`]).
 pub const REQUIRED_FIELDS: &[&str] = &["workflowId", "turnId", "toolCallId"];
-
-/// The gate's fields, which a tool call's start and the acts it causes carry. A completion carries
-/// only `decision` (the final answer), unless no start was recorded for it.
-pub const GATE_FIELDS: &[&str] = &["actionId", "level", "decision", "decidedBy"];
 
 /// Most paths listed in one event; the rest are counted in `more`.
 pub const MAX_PATHS: usize = 50;
@@ -233,11 +230,27 @@ enum Token {
     Op(String),
 }
 
+/// The index after the line continuations (`\` then `\n` or `\r\n`) that start at `at`: `at`
+/// itself when none does. The shell removes them before it reads words and operators.
+fn after_continuations(chars: &[char], mut at: usize) -> usize {
+    while chars.get(at) == Some(&'\\') {
+        match (chars.get(at + 1), chars.get(at + 2)) {
+            (Some('\n'), _) => at += 2,
+            (Some('\r'), Some('\n')) => at += 3,
+            _ => break,
+        }
+    }
+    at
+}
+
 /// Splits a command into words and operators as a POSIX shell reads it: a quoted word may span
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
 /// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
-/// escape (`C:\Users\<name>`), and a word holding one is never shown.
+/// escape (`C:\Users\<name>`), and a word holding one is never shown. A continuation may end
+/// in `\r\n`; any other `\r`, like every other control or BiDi character, is part of its word
+/// as it is to the shell (only a space or a tab separates words), so that word is never shown
+/// and a heredoc line holding one isn't its delimiter.
 fn tokens(command: &str) -> Vec<Token> {
     /// A heredoc delimiter no line equals: a line never holds a newline.
     const UNMATCHED_DELIMITER: &str = "\n";
@@ -249,8 +262,11 @@ fn tokens(command: &str) -> Vec<Token> {
         /// The next word is a heredoc's delimiter; `Some(true)` for `<<-`, whose lines lose
         /// their leading tabs before they are compared.
         want_delim: Option<bool>,
-        /// Delimiters whose bodies start after the current line, and whether tabs are dropped.
-        heredocs: Vec<(String, bool)>,
+        /// Delimiters whose bodies start after the current line, whether tabs are dropped, and
+        /// whether the delimiter was quoted.
+        heredocs: Vec<(String, bool, bool)>,
+        /// The word holds `$'…'` or `$"…"`, whose quotes the shell removes with the `$`.
+        dollar_quoted: bool,
     }
     impl Words {
         fn flush(&mut self) {
@@ -258,14 +274,15 @@ fn tokens(command: &str) -> Vec<Token> {
                 let text = std::mem::take(&mut self.word);
                 if let Some(tabs) = self.want_delim.take() {
                     // A delimiter holding a backslash ends at a line the shell decides by
-                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
+                    // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`), and one
+                    // written `$'EOF'` at a line the word here doesn't spell: neither can be
                     // told here, so the body runs to the end of the input (fail closed).
-                    let delim = if text.contains('\\') {
+                    let delim = if text.contains('\\') || self.dollar_quoted {
                         UNMATCHED_DELIMITER.into()
                     } else {
                         text.clone()
                     };
-                    self.heredocs.push((delim, tabs));
+                    self.heredocs.push((delim, tabs, self.quoted));
                 }
                 self.out.push(Token::Word {
                     text,
@@ -274,6 +291,7 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             self.quoted = false;
             self.in_word = false;
+            self.dollar_quoted = false;
         }
     }
     let chars: Vec<char> = command.chars().collect();
@@ -284,6 +302,7 @@ fn tokens(command: &str) -> Vec<Token> {
         in_word: false,
         want_delim: None,
         heredocs: Vec::new(),
+        dollar_quoted: false,
     };
     let mut i = 0;
     while i < chars.len() {
@@ -304,6 +323,7 @@ fn tokens(command: &str) -> Vec<Token> {
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 w.in_word = true;
                 w.quoted = true;
+                w.dollar_quoted = true;
                 let close = chars[i + 2..]
                     .iter()
                     .position(|x| matches!(x, '\'' | '\\'))
@@ -315,6 +335,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 i = close;
             }
             '"' => {
+                w.dollar_quoted |= w.word.ends_with('$');
                 w.in_word = true;
                 w.quoted = true;
                 i += 1;
@@ -338,7 +359,9 @@ fn tokens(command: &str) -> Vec<Token> {
             }
             '\\' => match chars.get(i + 1) {
                 // A line continuation joins the lines.
-                Some('\n') => i += 1,
+                Some('\n' | '\r') if after_continuations(&chars, i) > i => {
+                    i = after_continuations(&chars, i) - 1;
+                }
                 Some(n) => {
                     w.in_word = true;
                     w.word.push('\\');
@@ -357,7 +380,7 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.out.push(Token::Op(";".into()));
                 // Heredoc bodies follow the line that opened them; none of it is kept.
                 let mut pos = i + 1;
-                for (delim, tabs) in std::mem::take(&mut w.heredocs) {
+                for (delim, tabs, quoted) in std::mem::take(&mut w.heredocs) {
                     while pos < chars.len() {
                         let end = chars[pos..]
                             .iter()
@@ -365,6 +388,14 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
+                        // An unquoted delimiter's body joins a line ending in an odd run of `\`
+                        // to the next (an even run is escaped backslashes), so where it ends
+                        // isn't a line here: it runs to the end (fail closed).
+                        let trailing = line.chars().rev().take_while(|c| *c == '\\').count();
+                        if !quoted && trailing % 2 == 1 {
+                            pos = chars.len() + 1;
+                            break;
+                        }
                         // The shell ends the body only at the delimiter exactly (after leading
                         // tabs for `<<-`): an indented or padded one is still body.
                         let line = if tabs {
@@ -379,7 +410,9 @@ fn tokens(command: &str) -> Vec<Token> {
                 }
                 i = pos - 1;
             }
-            c if c.is_whitespace() => w.flush(),
+            // Only a space or a tab separates words: any other blank (a non-breaking space) is
+            // part of the word to the shell, so a delimiter followed by one isn't the plain word.
+            ' ' | '\t' => w.flush(),
             // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) or a parameter
             // expansion (`${…}`) is one word, kept with its delimiters so that it is never shown.
             '`' => {
@@ -412,16 +445,24 @@ fn tokens(command: &str) -> Vec<Token> {
                     w.flush();
                     String::new()
                 };
+                let fd_len = op.len();
                 op.push(c);
-                while let Some(n) = chars.get(i + 1) {
-                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && op != ";" {
-                        op.push(*n);
-                        i += 1;
-                    } else {
-                        break;
+                // Only a shell operator's own characters join it, so a heredoc after `|`, `&`
+                // or `(` is an operator of its own (`x|<<EOF`). A line continuation inside one
+                // is removed first (`<\⏎<EOF` is `<<EOF`).
+                loop {
+                    let next = after_continuations(&chars, i + 1);
+                    match chars.get(next) {
+                        Some(&n) if joins(&op[fd_len..], n) => {
+                            op.push(n);
+                            i = next;
+                        }
+                        _ => break,
                     }
                 }
-                w.want_delim = (op.starts_with("<<") && op != "<<<").then_some(op == "<<-");
+                // The operator after its fd (`3<<EOF`, `10<<-EOF`, `0<<<word`).
+                let bare = &op[fd_len..];
+                w.want_delim = (bare.starts_with("<<") && bare != "<<<").then_some(bare == "<<-");
                 w.out.push(Token::Op(op));
             }
             c => {
@@ -433,6 +474,21 @@ fn tokens(command: &str) -> Vec<Token> {
     }
     w.flush();
     w.out
+}
+
+/// Whether `n` continues the shell operator `op` (its fd left off): `||`, `|&`, `&&`, `&>`,
+/// `&>>`, `<<`, `<<-`, `<<<`, `<&`, `<&-`, `<>`, `>>`, `>&`, `>&-`, `>|`.
+fn joins(op: &str, n: char) -> bool {
+    match op {
+        "|" => matches!(n, '|' | '&'),
+        "&" => matches!(n, '&' | '>'),
+        "&>" | ">" if n == '>' => true,
+        "<" => matches!(n, '<' | '&' | '>'),
+        "<<" => matches!(n, '<' | '-'),
+        "<&" | ">&" => n == '-',
+        ">" => matches!(n, '&' | '|'),
+        _ => false,
+    }
 }
 
 /// The index of the close of the expansion that starts at `chars[at]` (`$(`, `${`, `<(`, `>(`
@@ -602,10 +658,27 @@ const FIND_PRIMARIES: &[&str] = &[
     "exec", "execdir", "ok", "okdir",
 ];
 
+/// A control or BiDi character. A URL parser drops some (a tab, `\n`, `\r`) wherever they are,
+/// so `SECRET\rhttps://h` would parse with `SECRET` in its scheme: a URL holding one is not
+/// read as a URL, and its word is hidden whole.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
 /// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
 pub fn url_target(raw: &str) -> Option<(String, String, String)> {
-    let url = url::Url::parse(raw.trim()).ok()?;
+    // Blanks around the URL are dropped; a control or BiDi character inside it isn't read past.
+    let raw = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    // A URL parser reads a backslash as a path separator; a shell or a client may not.
+    if raw.contains('\\') || raw.chars().any(invisible) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
     let host = url
         .host_str()
         .filter(|h| !h.is_empty())?
@@ -634,6 +707,9 @@ fn plain(text: &str) -> bool {
 /// a secret: a webhook's, a signed link's). No credentials, query or fragment. `None` when it
 /// doesn't parse as a URL with a host.
 fn url_host(raw: &str) -> Option<String> {
+    if raw.chars().any(invisible) {
+        return None;
+    }
     let url = url::Url::parse(raw.trim()).ok()?;
     let host = url.host_str().filter(|h| !h.is_empty())?;
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -646,10 +722,13 @@ fn url_host(raw: &str) -> Option<String> {
 }
 
 /// A shown argument: a URL's scheme and host ([`url_host`]); a plain word, with a login
-/// (`name@host`, `name:password@host`) and an scp-style path (`host:path`) hidden; anything else
-/// `<arg>`, including a word with more than one `@` and another user's home (`~name/…`).
+/// (`name@host`) and an scp-style path (`host:path`, which shows neither part) hidden; anything
+/// else `<arg>`, including a word with more than one `@`, `name:password@host`, a word holding a
+/// backslash and another user's home (`~name/…`).
 fn shown_word(text: &str) -> String {
-    if substitutes(text) {
+    // A backslash is a shell escape here, but a URL parser reads it as a path separator
+    // (`https://u:1234\@h` would show `u:1234` as a host and port).
+    if substitutes(text) || text.contains('\\') {
         return "<arg>".into();
     }
     if text.contains("://") {
@@ -658,10 +737,11 @@ fn shown_word(text: &str) -> String {
     if !plain(text) || text.starts_with('~') && !(text == "~" || text.starts_with("~/")) {
         return "<arg>".into();
     }
-    // A login shows its host, and an scp-style path (`host:path`) its host only. A word with
-    // more than one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding
-    // `@`), can't be split safely: it is hidden.
+    // A login shows its host, and a login's scp-style path its host only. A word with more than
+    // one `@`, or with a `:` before its `@` (`user:password@host`, or a path holding `@`), can't
+    // be split safely: it is hidden, as is an scp-style path with no login (`host:path`).
     let host = match text.matches('@').count() {
+        0 if text.contains(':') => return "<arg>".into(),
         0 => text,
         1 => match text.split_once('@') {
             Some((login, host)) if !login.contains(':') => host,
@@ -698,14 +778,16 @@ fn option_name(text: &str, flags: &str) -> String {
         };
     }
     let letters = &text[1..];
-    if numeric(text)
-        || letters
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
+    if letters
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() && flags.contains(c))
     {
         return text.to_owned();
     }
     match letters.chars().next() {
+        // A digit may start a number given as an option (`-123456`), which may be a PIN: none
+        // of it is shown (a count is [`count`]'s).
+        Some(first) if first.is_ascii_digit() => "-<arg>".into(),
         Some(first) if first.is_ascii_alphanumeric() && letters.chars().count() == 1 => {
             format!("-{first}")
         }
@@ -714,10 +796,12 @@ fn option_name(text: &str, flags: &str) -> String {
     }
 }
 
-/// A count given as a short option (`head -20`), at most 4 digits: shown, and it takes no value.
-/// A longer number may be a PIN or a code.
-fn numeric(text: &str) -> bool {
-    (2..=5).contains(&text.len()) && text[1..].chars().all(|c| c.is_ascii_digit())
+/// A count given as a short option to a program that takes one (`head -20`), at most 4 digits:
+/// shown, and it takes no value. A longer number, or any other program's, may be a PIN or a code.
+fn count(program: &str, text: &str) -> bool {
+    matches!(program, "head" | "tail")
+        && (2..=5).contains(&text.len())
+        && text[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 /// A command line as an act event shows it: default deny. Shown: each program, operators and
@@ -774,7 +858,7 @@ fn rendered(command: &str) -> String {
                     cmd = Simple::default();
                 }
                 redirect_target = redirect;
-                here_string = op == "<<<";
+                here_string = op.trim_start_matches(|c: char| c.is_ascii_digit()) == "<<<";
                 if !(out.last().is_some_and(|l| l == ";") && op == ";") {
                     out.push(op);
                 }
@@ -944,6 +1028,9 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             return text.to_owned();
         }
     }
+    if count(program, text) {
+        return text.to_owned();
+    }
     let flags = flag_letters(program);
     let values = value_letters(program);
     if !text.starts_with("--") && !values.is_empty() {
@@ -960,8 +1047,7 @@ fn option(cmd: &mut Simple, program: &str, text: &str) -> String {
             }
         }
     }
-    let flags_only =
-        !text.starts_with("--") && (numeric(text) || text[1..].chars().all(|c| flags.contains(c)));
+    let flags_only = !text.starts_with("--") && text[1..].chars().all(|c| flags.contains(c));
     if !(flags_only || text.starts_with("--") && text.contains('=')) {
         // It may take the next word as its value.
         cmd.unsure = true;
@@ -1193,6 +1279,9 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
             "exitCode",
             "sandboxed",
             "observed",
+            "changed",
+            "stageId",
+            "phase",
         ],
         FILES_CHANGED => &["files", "count", "more", "truncated"],
         GIT_COMMITTED => &["sha", "parents", "branch", "via", "truncated"],
@@ -1292,42 +1381,20 @@ fn longest_string(v: &Value) -> usize {
     }
 }
 
-/// Defaults an act event leaves out: the value a reader restores when the field is absent.
-/// `decidedBy` and `actor` default to `"tamma"` only on Tamma's own act types.
-const DEFAULT_DECISION: &str = "auto";
-
-/// Tamma's own act types: `decidedBy` and `actor` are `"tamma"` when absent.
+/// Tamma's own act types (outside any run): `decidedBy` and `actor` are `"tamma"` when absent.
 fn own_type(event_type: &str) -> bool {
     matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
 }
 
-/// The stored form of an act event's payload, small: drops every `null` field,
-/// `decision: "auto"`, and on Tamma's own types `decidedBy`/`actor: "tamma"`. A reader takes an
-/// absent field as that default (`null`, `"auto"`, `"tamma"`). Shared by every act family, so
-/// all of them can store one envelope shape.
-pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>) {
-    payload.retain(|_, v| !v.is_null());
-    if payload.get("decision").and_then(Value::as_str) == Some(DEFAULT_DECISION) {
-        payload.remove("decision");
-    }
-    if own_type(event_type) {
-        for field in ["decidedBy", "actor"] {
-            if payload.get(field).and_then(Value::as_str) == Some("tamma") {
-                payload.remove(field);
-            }
-        }
-    }
-}
-
 /// The reader's form of a stored act event, for tests: [`slim`] undone. Fills `decision` with
-/// its default, each absent one of [`REQUIRED_FIELDS`] with `null`, and on Tamma's own types
+/// its type's default ([`default_decision`]), each absent one of [`REQUIRED_FIELDS`] with `null`, and on Tamma's own types
 /// `decidedBy` and `actor`. An event stored before slimming, with every field written out,
 /// comes back as it is.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn full(event_type: &str, payload: &Value) -> Value {
     let mut out = payload.as_object().cloned().unwrap_or_default();
     out.entry("decision")
-        .or_insert_with(|| Value::String(DEFAULT_DECISION.into()));
+        .or_insert_with(|| Value::String(default_decision(event_type).into()));
     if own_type(event_type) {
         for field in ["decidedBy", "actor"] {
             out.entry(field)
@@ -1350,23 +1417,189 @@ fn longest_list(v: &Value) -> usize {
     }
 }
 
-/// The required fields missing from an act event's payload (empty for a valid event): the ids
-/// every event carries, the gate's fields on a tool call's start and on what a call caused, and
-/// the final decision on a completion.
-/// Takes the reader's form: a stored event goes through [`full`] first.
+/// The required fields missing from an act event's payload (empty for a valid event): the turn,
+/// and the gate's action and level on a tool call's start and on what a call caused. The other
+/// ids and the decision may be left out for their defaults ([`slim`]); an event written in full
+/// is valid too. Tamma's own acts are checked in the reader's form ([`full`]).
 pub fn missing_fields(event_type: &str, payload: &Value) -> Vec<&'static str> {
-    let gate: &[&'static str] = match event_type {
-        TOOL_COMPLETED => &["decision"],
-        SESSION_STARTED | SESSION_ENDED | MCP_CONFIGURED | MCP_STATUS | PLUGINS_LOADED
-        | SANDBOX_CREATED | PROCESS_STARTED | ACTS_DROPPED => &[],
-        _ => GATE_FIELDS,
-    };
-    REQUIRED_FIELDS
+    let gate: &[&'static str] =
+        if carries_decision(event_type) && event_type != TOOL_COMPLETED && !own_type(event_type) {
+            &["actionId", "level"]
+        } else {
+            &[]
+        };
+    ["turnId"]
         .iter()
         .chain(gate)
         .copied()
         .filter(|f| payload.get(*f).is_none())
         .collect()
+}
+
+/// Whether an event of this type carries the gate's decision (every type but the turn's own
+/// facts: session, MCP, plugins, sandbox).
+fn carries_decision(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        SESSION_STARTED
+            | SESSION_ENDED
+            | MCP_CONFIGURED
+            | MCP_STATUS
+            | PLUGINS_LOADED
+            | SANDBOX_CREATED
+    )
+}
+
+/// The decision an event of this type that carries one and leaves it out has: `pending` on a
+/// tool call's start (the gate hadn't answered, or wasn't asked), `auto` on everything after.
+pub fn default_decision(event_type: &str) -> &'static str {
+    if event_type == TOOL_STARTED {
+        "pending"
+    } else {
+        "auto"
+    }
+}
+/// Who decided, for an event with the gate's fields that leaves it out: the harness, or Tamma
+/// on its own acts.
+pub const DEFAULT_DECIDED_BY: &str = "harness";
+
+/// [`DEFAULT_DECIDED_BY`] for this type: `"tamma"` on Tamma's own acts.
+fn default_decided_by(event_type: &str) -> &'static str {
+    if own_type(event_type) {
+        "tamma"
+    } else {
+        DEFAULT_DECIDED_BY
+    }
+}
+
+/// The workflow a thread tag names: a delegated thread's (`{workflow}:{stage}`) part before its
+/// first `:`, else the whole tag (a workflow run's own thread).
+fn workflow_of_thread(thread: &str) -> &str {
+    thread
+        .split_once(':')
+        .map_or(thread, |(workflow, _)| workflow)
+}
+
+/// Leaves out of an act event's payload what a reader fills in ([`envelope`], [`sandboxed`],
+/// [`full`]): null fields, the type's default `decision` ([`default_decision`]) and `decidedBy`
+/// (`harness`; `tamma` on Tamma's own acts, which also drop `actor: "tamma"`), `sandboxed:
+/// false`, and `workflowId` when the event's thread tag (`thread`; own acts have none) names
+/// it. A completion's `toolName: null` is kept: it says no start was recorded for the call, so
+/// the completion isn't taken for one that pairs. Shared by every writer of act-shaped events, so
+/// all are read one way.
+pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>, thread: Option<&str>) {
+    payload.retain(|k, v| {
+        (event_type == TOOL_COMPLETED && k == "toolName")
+            || !v.is_null() && !(k == "sandboxed" && *v == Value::Bool(false))
+    });
+    let is = |p: &serde_json::Map<String, Value>, k: &str, v: &str| {
+        p.get(k).and_then(Value::as_str) == Some(v)
+    };
+    if is(payload, "decision", default_decision(event_type)) {
+        payload.remove("decision");
+    }
+    if is(payload, "decidedBy", default_decided_by(event_type)) {
+        payload.remove("decidedBy");
+    }
+    if own_type(event_type) && is(payload, "actor", "tamma") {
+        payload.remove("actor");
+    }
+    if thread.is_some_and(|t| is(payload, "workflowId", workflow_of_thread(t))) {
+        payload.remove("workflowId");
+    }
+}
+
+/// Whether a completed call ran in Tamma's verified sandbox (`sandboxed`, left out when false).
+pub fn sandboxed(payload: &Value) -> bool {
+    payload
+        .get("sandboxed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The ids and the gate's answer every act event has, as written in full or [`slim`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope<'a> {
+    pub workflow_id: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+    /// `None`: a fact about the turn, or a call its harness gave no id.
+    pub tool_call_id: Option<&'a str>,
+    /// `None` for the turn's own facts, which carry no decision.
+    pub decision: Option<&'a str>,
+    /// `None` where the event carries no gate fields (a completion whose start was recorded).
+    pub decided_by: Option<&'a str>,
+}
+
+/// The files an act event says changed, read the same from either place a file list is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFiles<'a> {
+    /// `[{path, kind, from?}]`, at most [`MAX_PATHS`].
+    pub files: &'a [Value],
+    /// How many files changed, listed or not; `None` when the checkout couldn't be read.
+    pub total: Option<u64>,
+    /// `git status` output was cut, or the checkout couldn't be read.
+    pub truncated: bool,
+    /// `fs.delete` when every file was deleted, else `fs.write`.
+    pub action_id: &'a str,
+}
+
+/// The files an act event says changed: a tool call's own changes, carried by its
+/// `ACT.TOOL.COMPLETED` as `changed`, or an `ACT.FILES.CHANGED` (what the turn's end read, a
+/// change found after no tool call, or a read that failed). `None` for an event naming none.
+pub fn changed_files<'a>(event_type: &str, payload: &'a Value) -> Option<ChangedFiles<'a>> {
+    let (list, total, truncated) = match event_type {
+        TOOL_COMPLETED => {
+            let changed = payload.get("changed")?;
+            let files = changed.get("files")?.as_array()?;
+            let more = changed.get("more").and_then(Value::as_u64).unwrap_or(0);
+            let truncated = changed.get("truncated").and_then(Value::as_bool);
+            (files, Some(files.len() as u64 + more), truncated)
+        }
+        FILES_CHANGED => {
+            let files = payload.get("files")?.as_array()?;
+            let total = payload.get("count").and_then(Value::as_u64);
+            (
+                files,
+                total,
+                payload.get("truncated").and_then(Value::as_bool),
+            )
+        }
+        _ => return None,
+    };
+    let deleted = !list.is_empty()
+        && list
+            .iter()
+            .all(|f| f.get("kind").and_then(Value::as_str) == Some("deleted"));
+    let derived = if deleted { "fs.delete" } else { "fs.write" };
+    Some(ChangedFiles {
+        files: list,
+        total,
+        truncated: truncated.unwrap_or(false),
+        action_id: match event_type {
+            FILES_CHANGED => payload
+                .get("actionId")
+                .and_then(Value::as_str)
+                .unwrap_or(derived),
+            _ => derived,
+        },
+    })
+}
+
+/// An act event's envelope (`thread` is its thread tag), with the defaults [`slim`] leaves out
+/// filled back in.
+pub fn envelope<'a>(event_type: &str, payload: &'a Value, thread: Option<&'a str>) -> Envelope<'a> {
+    let field = |k: &str| payload.get(k).and_then(Value::as_str);
+    let decision = carries_decision(event_type)
+        .then(|| field("decision").unwrap_or(default_decision(event_type)));
+    // The gate's fields always include the action: an event without one has no `decidedBy`.
+    let gate = payload.get("actionId").is_some();
+    Envelope {
+        workflow_id: field("workflowId").or(thread.map(workflow_of_thread)),
+        turn_id: field("turnId"),
+        tool_call_id: field("toolCallId"),
+        decision,
+        decided_by: gate.then(|| field("decidedBy").unwrap_or(default_decided_by(event_type))),
+    }
 }
 
 /// The first items that fit both caps (`max_items`, and `max_bytes` of JSON), and how many were
@@ -1547,6 +1780,9 @@ mod tests {
         let name = ["al", "ice"].concat();
         let win = ["C:", "Users", &name, "bin", "x.exe"].join("\\");
         let win_file = ["C:", "Users", &name, "f"].join("\\");
+        let nbsp = '\u{a0}';
+        let pin = ["12", "34"].concat();
+        let token = ["gh", "p_", &"Ab3".repeat(12)].concat();
         let cases: Vec<(String, &str)> = vec![
             // Shown: programs, operators, option names, variable names, URLs without their
             // credentials, query and fragment.
@@ -1832,11 +2068,13 @@ mod tests {
                 format!("git clone u@h:/a@{pw} && ssh a@b@{pw} && ls u:{pw}@h:/x@y"),
                 "git clone <arg> && ssh <arg> && ls <arg>",
             ),
-            // An scp-style path without a login shows its host only.
+            // An scp-style path without a login shows neither part.
             (
                 format!("git clone host:{pw} && ssh host:{pw}"),
-                "git clone host:<arg> && ssh host:<arg>",
+                "git clone <arg> && ssh <arg>",
             ),
+            // A login with a password, as a bare word, is hidden whole.
+            (format!("ls {login}@host.example"), "ls <arg>"),
             // A `:` before the `@`: a password or a path holding `@`, hidden whole.
             (
                 format!("git clone h:/repo@{pw} && ls zq:{pw}@host.example"),
@@ -1861,7 +2099,124 @@ mod tests {
                 "cargo test -p tamma-core <arg> && make build",
             ),
             ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
-            (format!("head -{} src/a.rs", "1234567"), "head -1<arg> <arg>"),
+            ("tail -100 a.log".into(), "tail -100 a.log"),
+            // A longer number is no count: none of it is shown.
+            (format!("head -{} src/a.rs", "1234567"), "head -<arg> <arg>"),
+            // Only `head`'s and `tail`'s counts are shown; another program's number may be a
+            // PIN, and a flag a program is known to take stays shown.
+            (format!("kill -{} 42 && ls -1 src", "4321"), "kill -<arg> <arg> && ls -1 src"),
+            ("git log -20".into(), "git log -<arg>"),
+            // A word holding a backslash is never read as a URL (a URL parser takes the
+            // backslash for a path separator and the password for a host).
+            (
+                format!("curl https://u:{}\\@h.example/x", ["48", "21"].concat()),
+                "curl <arg>",
+            ),
+            // Round 4 of #539's copy (`record_command.rs`), spelled as there so the two tables
+            // stay comparable. A `:` before the `@` is a login with its password, or a path
+            // holding `@`.
+            (format!("ls u:p@{pw}"), "ls <arg>"),
+            (format!("ssh u:{pw}@h.example"), "ssh <arg>"),
+            (format!("git clone u:{pw}@h.example:r"), "git clone <arg>"),
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>"),
+            // A heredoc or here-string after a fd number.
+            (format!("x 3<<EOF\n{pw}\nEOF\nls src"), "x 3<< EOF ; ls src"),
+            (format!("exec 3<<EOF\n{pw}\nEOF"), "exec 3<< EOF"),
+            (format!("cat 0<<-EOF\n\t{pw}\n\tEOF\nls src"), "cat 0<<- EOF ; ls src"),
+            (format!("cat >f 1<<EOF\n{pw}\nEOF"), "cat > f 1<< EOF"),
+            (format!("cat 0<<<{pw}"), "cat 0<<< <arg>"),
+            (format!("cat 10<<EOF\n{pw}\nEOF"), "cat 10<< EOF"),
+            // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
+            (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
+            (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
+            // A control character is part of its word, which is hidden whole: it neither joins
+            // two words nor splits one.
+            (format!("echo\u{b}{pw}"), "<arg>"),
+            // A number given as an option is shown only as `head`'s or `tail`'s count, at most 4
+            // digits.
+            (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
+            (format!("tool -{pin}"), "tool -<arg>"),
+            (format!("tail -{pin} f"), "tail -1234 f"),
+            (format!("head -{pin}5 f"), "head -<arg> <arg>"),
+            // End of #539's round 4. A BiDi mark is part of its word too, and such a word never
+            // splits into a shown part.
+            (format!("echo\u{202e}{pw}"), "<arg>"),
+            (
+                format!("API_KEY=\u{1b}{pw} make build"),
+                "API_KEY=[REDACTED] make build",
+            ),
+            (format!("ls x\u{1b}{pw}dir"), "ls <arg>"),
+            (format!("cat a\u{0}{pw}"), "cat <arg>"),
+            (
+                format!("git checkout main\u{1b}feature/{pw}"),
+                "git checkout <arg>",
+            ),
+            (format!("ssh {name}\u{1b}@h.example"), "ssh <arg>"),
+            (format!("git push origin main\u{1b}{pw}"), "git push origin <arg>"),
+            ("ls src\u{1b} && ls b".into(), "ls <arg> && ls b"),
+            // A continuation may end in `\r\n`, so the option keeps its value.
+            (
+                format!("curl -u \\\r\n {pw} https://h.example/x"),
+                "curl -u <arg> https://h.example/<arg>",
+            ),
+            // Any other `\r` is part of its word, as it is to the shell, so a heredoc opened by
+            // a `\n` line doesn't end at a line spelled with `\r`: the body runs on.
+            ("ls a\r\nls b".into(), "ls <arg> ; ls b"),
+            (format!("cat <<EOF\nEOF\r\n{pw}\nEOF\nls src"), "cat << EOF ; ls src"),
+            (
+                format!("cat <<EOF\nEOF\r\ngit push origin {token}\nEOF"),
+                "cat << EOF",
+            ),
+            // One opened by a `\r\n` line ends at its `\r\n` line.
+            (
+                format!("cat <<EOF\r\n{pw}\r\nEOF\r\nls src\r\n"),
+                "cat << <arg> ; ls <arg>",
+            ),
+            // A URL parser drops a tab, `\n` or `\r` inside a URL: a word holding a control or
+            // BiDi character is never read as one, so nothing before it lands in the scheme.
+            (format!("curl {pw}\rhttps://h.example"), "curl <arg>"),
+            (format!("curl {pw}\u{b}https://h.example/x"), "curl <arg>"),
+            (format!("curl https://h.example/\u{202e}{pw}"), "curl <arg>"),
+            // A backslash before a lone `\r` is no continuation: the word keeps both, hidden.
+            (format!("ls src\\\r{pw}"), "ls <arg>"),
+            (format!("ls src\\\n\r{pw}"), "ls <arg>"),
+            // Two continuations in a row inside an operator.
+            (
+                format!("cat <\\\n\\\n<EOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
+            // An unquoted delimiter's body line ending in `\` joins the next line, so the body
+            // runs to the end; a quoted delimiter's doesn't.
+            (format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            // Two backslashes are one escaped backslash: the body still ends at `EOF`.
+            ("cat <<EOF\nfoo\\\\\nEOF\nls src".to_string(), "cat << EOF ; ls src"),
+            // Three: an escaped backslash, then a continuation.
+            (format!("cat <<EOF\nfoo\\\\\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            (format!("cat <<'EOF'\n{pw}\\\nEOF\nls src"), "cat << EOF ; ls src"),
+            // Two different control characters never spell the same delimiter.
+            (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),
+            // A continuation inside an operator is removed before the operator is read.
+            (format!("cat <\\\n<EOF |\n{pw}\nEOF"), "cat << EOF |"),
+            (format!("cat 3<\\\n<EOF |\n{pw}\nEOF"), "cat 3<< EOF |"),
+            (
+                format!("cat <\\\r\n<EOF\n{pw}\nEOF\nls src"),
+                "cat << EOF ; ls src",
+            ),
+            // A heredoc or here-string right after another operator is an operator of its own.
+            (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
+            (format!("x&<<EOF\n{pw}\nEOF\nls"), "x & << EOF ; ls"),
+            (format!("(<<EOF\n{pw}\nEOF\n) ; ls"), "( << EOF ; ) ; ls"),
+            (format!("cat |<<<{pw} && ls"), "cat | <<< <arg> && ls"),
+            // A delimiter followed by a non-breaking space ends only at a line spelled so.
+            (
+                format!("cat <<EOF{nbsp}\nEOF\ngit push origin {pw}\nEOF{nbsp}\nls"),
+                "cat << <arg> ; ls",
+            ),
+            // A `$'…'` or `$"…"` delimiter: the body runs to the end.
+            (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF\nls {pw}"), "cat << <arg>"),
+            (format!("cat <<$\"EOF\"\n$EOF\n{pw}\nEOF\nls {pw}"), "cat << <arg>"),
+            // A backslash delimiter whose escaped spelling appears as a body line.
+            (format!("cat <<\\EOF\n\\EOF\n{pw}"), "cat << <arg>"),
             ("cargo build -p ../x".into(), "cargo build -p <arg>"),
         ];
         // A failure names the case by its place and what was wanted, never the input or the
@@ -1873,6 +2228,121 @@ mod tests {
             .map(|(i, (_, shown))| format!("case #{i}: want {shown}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A tool call's own file changes (folded into its completion) and a standalone
+    /// `ACT.FILES.CHANGED` read as the same files, totals and action.
+    #[test]
+    fn folded_and_standalone_file_changes_read_the_same() {
+        let files = json!([{"path": "a.txt", "kind": "modified"}, {"path": "b.txt", "kind": "renamed", "from": "c.txt"}]);
+        let standalone = json!({"turnId": "t", "actionId": "fs.write", "level": 25,
+            "files": files, "count": 5, "more": 3, "truncated": false});
+        let folded = json!({"turnId": "t", "toolCallId": "c1", "status": "ok",
+            "changed": {"files": files, "more": 3}});
+        let read = changed_files(FILES_CHANGED, &standalone).unwrap();
+        assert_eq!(read, changed_files(TOOL_COMPLETED, &folded).unwrap());
+        assert_eq!(
+            (read.files.len(), read.total, read.truncated, read.action_id),
+            (2, Some(5), false, "fs.write")
+        );
+        // Every file deleted: `fs.delete`, derived for the folded form.
+        let gone = json!([{"path": "a.txt", "kind": "deleted"}]);
+        let standalone = json!({"actionId": "fs.delete", "files": gone, "count": 1, "more": 0,
+            "truncated": true});
+        let folded = json!({"changed": {"files": gone, "truncated": true}});
+        let read = changed_files(FILES_CHANGED, &standalone).unwrap();
+        assert_eq!(read, changed_files(TOOL_COMPLETED, &folded).unwrap());
+        assert_eq!((read.action_id, read.truncated), ("fs.delete", true));
+        // A read that failed (slim: its null count left out) knows no total.
+        let unread = json!({"actionId": "fs.write", "files": [], "more": 0, "truncated": true});
+        assert_eq!(changed_files(FILES_CHANGED, &unread).unwrap().total, None);
+        // A completion that changed nothing, and other types, name no files.
+        assert!(changed_files(TOOL_COMPLETED, &json!({"status": "ok"})).is_none());
+        assert!(changed_files(TOOL_STARTED, &folded).is_none());
+    }
+
+    /// An event written in full (as before [`slim`]) and its slim form read the same, and the
+    /// slim form stores none of the defaults.
+    #[test]
+    fn full_and_slim_events_read_the_same() {
+        let full = |decision: &str| {
+            serde_json::json!({
+                "workflowId": "wf-1", "turnId": "t-1", "toolCallId": null, "actionId": "fs.read",
+                "level": 1, "decision": decision, "decidedBy": "harness", "exitCode": null,
+                "sandboxed": false, "status": "ok",
+            })
+        };
+        let slimmed = |t: &str, v: &Value, thread: &str| {
+            let mut p = v.as_object().cloned().unwrap();
+            slim(t, &mut p, Some(thread));
+            Value::Object(p)
+        };
+        // Each type's own default decision is left out: `pending` on a start, `auto` after.
+        for (t, decision) in [(TOOL_STARTED, "pending"), (FILES_CHANGED, "auto")] {
+            let full = full(decision);
+            let slim_form = slimmed(t, &full, "wf-1");
+            assert_eq!(
+                slim_form,
+                serde_json::json!({"turnId": "t-1", "actionId": "fs.read", "level": 1, "status": "ok"})
+            );
+            let read = envelope(t, &full, Some("wf-1"));
+            assert_eq!(read, envelope(t, &slim_form, Some("wf-1")));
+            assert_eq!(
+                read,
+                Envelope {
+                    workflow_id: Some("wf-1"),
+                    turn_id: Some("t-1"),
+                    tool_call_id: None,
+                    decision: Some(decision),
+                    decided_by: Some("harness"),
+                }
+            );
+            assert_eq!(sandboxed(&full), sandboxed(&slim_form));
+            assert!(missing_fields(t, &slim_form).is_empty());
+        }
+        // Another type's default is no default here: `auto` on a start is kept.
+        assert_eq!(
+            slimmed(TOOL_STARTED, &full("auto"), "wf-1")["decision"],
+            "auto"
+        );
+        // A delegated thread (`{workflow}:{stage}`) names its workflow too.
+        let staged = slimmed(TOOL_STARTED, &full("pending"), "wf-1:plan");
+        assert!(staged.get("workflowId").is_none());
+        assert_eq!(
+            envelope(TOOL_STARTED, &staged, Some("wf-1:plan")).workflow_id,
+            Some("wf-1")
+        );
+        // A workflow the thread doesn't name, and answers that aren't the defaults, are kept.
+        let mut other = full("denied");
+        other["decidedBy"] = "tamma".into();
+        other["sandboxed"] = true.into();
+        let other = slimmed(TOOL_STARTED, &other, "thread-9");
+        let read = envelope(TOOL_STARTED, &other, Some("thread-9"));
+        assert_eq!(
+            (read.workflow_id, read.decision, read.decided_by),
+            (Some("wf-1"), Some("denied"), Some("tamma"))
+        );
+        assert!(sandboxed(&other));
+        // A completion whose start was recorded names no decider; a turn's fact no decision.
+        let done = serde_json::json!({"turnId": "t-1", "toolCallId": "c1", "status": "ok"});
+        let read = envelope(TOOL_COMPLETED, &done, Some("wf-1"));
+        assert_eq!((read.decision, read.decided_by), (Some("auto"), None));
+        // A completion with no recorded start keeps its null `toolName`, marking it unpaired.
+        let mut startless =
+            serde_json::json!({"turnId": "t-1", "toolName": null, "exitCode": null})
+                .as_object()
+                .cloned()
+                .unwrap();
+        slim(TOOL_COMPLETED, &mut startless, Some("wf-1"));
+        assert_eq!(
+            Value::Object(startless),
+            serde_json::json!({"turnId": "t-1", "toolName": null})
+        );
+        let fact = serde_json::json!({"turnId": "t-1"});
+        assert_eq!(
+            envelope(SESSION_STARTED, &fact, Some("wf-1")).decision,
+            None
+        );
     }
 
     #[test]
@@ -1977,11 +2447,18 @@ mod tests {
 
     #[test]
     fn required_fields_depend_on_the_type() {
-        let ids = json!({"workflowId": "w", "turnId": "t", "toolCallId": null});
+        // The decision, `workflowId` and `toolCallId` may be left out for their defaults.
+        let ids = json!({"turnId": "t"});
         assert!(missing_fields(SESSION_ENDED, &ids).is_empty());
-        assert_eq!(missing_fields(TOOL_COMPLETED, &ids), vec!["decision"]);
-        assert_eq!(missing_fields(TOOL_STARTED, &ids), GATE_FIELDS.to_vec());
-        assert_eq!(missing_fields(FILES_CHANGED, &json!({})).len(), 7);
+        assert!(missing_fields(TOOL_COMPLETED, &ids).is_empty());
+        assert_eq!(
+            missing_fields(TOOL_STARTED, &ids),
+            vec!["actionId", "level"]
+        );
+        assert_eq!(
+            missing_fields(FILES_CHANGED, &json!({})),
+            vec!["turnId", "actionId", "level"]
+        );
     }
 
     #[test]
@@ -2025,7 +2502,37 @@ mod tests {
         );
         assert_eq!(url_host("not a url"), None);
         assert_eq!(url_target("not a url"), None);
+        // A backslash is no path separator here: such a URL isn't read at all.
+        assert_eq!(
+            url_target(&format!(
+                "https://u:{}\\@h.example/x",
+                ["48", "21"].concat()
+            )),
+            None
+        );
         assert_eq!(url_target("file:///etc"), None);
+        // A parser drops a tab, `\n` or `\r` anywhere: what came before one would be the scheme.
+        let lead = ["sek", "rit"].concat();
+        let bidi = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
+        ]
+        .into_iter()
+        .chain([
+            '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ]);
+        for sep in ['\t', '\n', '\r', '\u{1b}'].into_iter().chain(bidi) {
+            assert_eq!(url_target(&format!("{lead}{sep}https://h.example/x")), None);
+            assert_eq!(url_host(&format!("{lead}{sep}https://h.example/x")), None);
+            // Inside the path too, where a parser would take it: the word is hidden whole.
+            assert_eq!(url_target(&format!("https://h.example/{sep}x")), None);
+            assert_eq!(url_host(&format!("https://h.example/{sep}x")), None);
+        }
+        // Blanks at either end are dropped, so a fetch keeps its host; inside, they aren't.
+        assert_eq!(
+            url_target(" https://x.example/\n"),
+            Some(("https".into(), "x.example".into(), "/".into()))
+        );
+        assert_eq!(url_target("https://x.ex\nample/"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
         assert_eq!(
@@ -2059,7 +2566,7 @@ mod tests {
         let mut keys = content_keys(&bad);
         keys.sort();
         assert_eq!(keys, vec!["body", "stdout"]);
-        assert!(missing_fields(SESSION_STARTED, &json!({})).len() == REQUIRED_FIELDS.len());
+        assert_eq!(missing_fields(SESSION_STARTED, &json!({})), vec!["turnId"]);
         assert_eq!(Decision::Auto.as_str(), "auto");
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
@@ -2083,7 +2590,7 @@ mod tests {
         assert_eq!(full(PROCESS_STARTED, &old), old);
         assert!(missing_fields(PROCESS_STARTED, &full(PROCESS_STARTED, &old)).is_empty());
         let mut slimmed = old.as_object().unwrap().clone();
-        slim(PROCESS_STARTED, &mut slimmed);
+        slim(PROCESS_STARTED, &mut slimmed, None);
         assert_eq!(
             Value::Object(slimmed.clone()),
             json!({"actionId": "git.read", "level": 1, "workflowId": "wf-1", "threadId": "th-1",
@@ -2099,7 +2606,7 @@ mod tests {
         // A non-default decision stays.
         let mut kept = old.as_object().unwrap().clone();
         kept.insert("decision".into(), json!("asked"));
-        slim(PROCESS_STARTED, &mut kept);
+        slim(PROCESS_STARTED, &mut kept, None);
         assert_eq!(kept["decision"], "asked");
         // A tool call's start as a turn writes it: no `actor` or `decidedBy` it never had.
         let tool = json!({"actionId": "fs.read", "level": 1, "decidedBy": "harness",
