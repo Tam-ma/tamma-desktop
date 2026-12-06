@@ -142,6 +142,7 @@ fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Opt
         next_and: false,
         cd_chain: false,
         sure_cd: false,
+        negated: false,
         newline_value: false,
     };
     let mut parts = Vec::new();
@@ -1137,6 +1138,9 @@ struct State {
     /// Set after a literal `cd` that is the line's first part, outside any branch, into a folder
     /// that exists and can be entered: the part right after its `&&` runs as surely as the `cd`.
     sure_cd: bool,
+    /// Set by `!` for the command after it: its exit status is turned around, so a `cd` there
+    /// that succeeds stops the `&&` chain after it.
+    negated: bool,
     /// Set when the word being expanded took a value with a line break (written as a space).
     newline_value: bool,
 }
@@ -1164,6 +1168,7 @@ impl State {
             // folder) into a folder that is there and can be entered: looking up `.` in it
             // needs search permission, as `cd` does; listing it needs only read.
             self.sure_cd = self.cond == 0
+                && !self.negated
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
                     std::fs::read_dir(d).is_ok()
@@ -1371,7 +1376,10 @@ impl State {
                     opened -= 1;
                     i += 1;
                 }
-                Tok::Word(w) if w == "!" => i += 1,
+                Tok::Word(w) if w == "!" => {
+                    self.negated = true;
+                    i += 1;
+                }
                 Tok::Word(w) if matches!(w.as_str(), "{" | "if" | "while" | "until") => {
                     self.cond += 1;
                     opened += 1;
@@ -1439,6 +1447,7 @@ impl State {
                         self.chain += 1;
                     }
                     let r = self.simple(&toks[i..end], sep, depth, parts);
+                    self.negated = false;
                     if chained {
                         self.cond -= 1;
                         self.chain -= 1;

@@ -89,3 +89,23 @@ fn a_cd_into_a_folder_that_cannot_be_entered_does_not_rebind() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(got, ("fs.read.outside".to_owned(), 90));
 }
+
+/// `! cd DIR` turns the `cd`'s success into a failure, so the part after `&&` never runs and `$f`
+/// keeps what it held, whatever the folder.
+#[test]
+fn a_negated_cd_does_not_rebind() {
+    let repo = Repo::new();
+    for line in [
+        "f=/etc/passwd; ! cd build && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; !  cd build && f=README.md; cat \"$f\"",
+    ] {
+        assert_eq!(
+            repo.classify(line),
+            ("fs.read.outside".to_owned(), 90),
+            "{line}"
+        );
+    }
+    let line = format!("! cd '{}' && f=README.md; cat \"$f\"", repo.root.display());
+    let (action, level) = repo.classify(&line);
+    assert!(level >= 85, "{line}: {action} {level}");
+}
