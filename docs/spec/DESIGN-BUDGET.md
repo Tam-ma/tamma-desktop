@@ -33,8 +33,17 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `estimated`; $0 and `unknown` with no price). A pending row counts toward the month. If that
   row cannot be written, for any reason (an unreadable price, a missing table, a locked
   database), the create is not sent: the answer is `needs_you` with `reason:
-  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). That answer
-  never carries `approved_by` or the budget's `state`, since nothing ran. When the budget had
+  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). The message
+  and the design step's card name the cause:
+  - **Records Tamma could not read** (a stored value Tamma never writes): the records are
+    named, and the card says to fix or remove them.
+  - **A spend Tamma could not write** (a missing table, a locked, full or damaged database):
+    the message says the database refused the write, and the card says to answer once Tamma
+    can write to its database. It never blames the budget records.
+
+  An answer for a create that did not run never carries `approved_by` or the budget's `state`.
+  That covers a create that could not be put on record and one with no Juice on this computer
+  (outcome `unavailable`): only a create that was sent says the budget approved it. When the budget had
   answered the ask, its `DESIGN.BUDGET.APPROVED` event and decision record are already written
   (governance commits them before the reserve) and stay: they record the budget's answer, not a
   create. No `DESIGN.BUDGET.SPENT` follows them. After Juice

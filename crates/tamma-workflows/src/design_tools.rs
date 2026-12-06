@@ -512,7 +512,7 @@ impl Workflows {
             match self.design_budget_state(&project_id, self.now_ms())? {
                 Ok(state) => Some(state),
                 Err(crate::design_budget::Unreadable) => {
-                    return Ok(self.stop_on_unreadable_budget(access, base));
+                    return Ok(self.stop_unrecorded(access, base, NotKept::Unreadable));
                 }
             }
         } else {
@@ -587,14 +587,6 @@ impl Workflows {
         };
         // Proceeding with a verdict means the budget answered the ask.
         let approved_by_budget = verdict.is_some();
-        // A create that cannot be put on record is never sent, so its answer does not say the
-        // budget approved it: that answer is built from the base as governance returned it.
-        let unsent = base.clone();
-        let mut base = base;
-        if let (Some((v, _)), Some(map)) = (&verdict, base.as_object_mut()) {
-            map.insert("approved_by".into(), json!("budget"));
-            map.insert("budget".into(), v.to_json());
-        }
         // 3. Juice.
         let ran =
             match (&juice, creates) {
@@ -613,12 +605,20 @@ impl Workflows {
                     },
                 ) {
                     Ok(ran) => ran,
-                    Err(NotKept) => return Ok(self.stop_on_unreadable_budget(access, unsent)),
+                    Err(not_kept) => return Ok(self.stop_unrecorded(access, base, not_kept)),
                 },
                 (Some(juice), false) => self.run_design(juice, &project_id, op, &juice_args)?,
                 (None, _) => Err(JuiceError::new(JuiceFailure::Unavailable)
                     .with("reason", "connector_unavailable")),
             };
+        // Only a create that was sent says the budget approved it. One with no Juice to go to,
+        // or one that could not be put on record, never ran: its answer is the base as
+        // governance returned it.
+        let mut base = base;
+        if let (Some(_), Some((v, _)), Some(map)) = (&juice, &verdict, base.as_object_mut()) {
+            map.insert("approved_by".into(), json!("budget"));
+            map.insert("budget".into(), v.to_json());
+        }
         let outcome = match &ran {
             Ok(_) => DesignOutcome::Ok,
             Err(error) => DesignOutcome::Failed(error.failure),
@@ -649,16 +649,18 @@ impl Workflows {
         })
     }
 
-    /// A create whose budget records are unreadable: nothing is sent, the designer is told it
-    /// needs the person, and a design step stops with a card that says why.
-    fn stop_on_unreadable_budget(&self, access: &DesignAccess, base: Value) -> Value {
-        let message = crate::design_budget::UNREADABLE;
+    /// A create that was not sent because its budget records could not be read or its spend
+    /// could not be written: the designer is told it needs the person, and a design step stops
+    /// with a card that names the cause and what fixes it.
+    fn stop_unrecorded(&self, access: &DesignAccess, base: Value, cause: NotKept) -> Value {
+        let message = cause.message();
         if let Some(workflow_id) = access.workflow_id.as_deref() {
             crate::service::lock(&self.design_stops).insert(
                 workflow_id.to_owned(),
                 DesignStop {
                     question: format!(
-                        "{message} Nothing was sent to Juice and nothing was charged. The design step stopped so it does not design without Juice. Fix or remove the budget records, then answer here to run the design step again."
+                        "{message} Nothing was sent to Juice and nothing was charged. The design step stopped so it does not design without Juice. {}",
+                        cause.next_step()
                     ),
                     budget: None,
                 },
@@ -722,8 +724,9 @@ impl Workflows {
             })
             .map_err(|error| {
                 tracing::warn!(error = %error, "a Juice create was not sent: its spend could not be put on record");
-                NotKept
-            })?;
+                NotKept::Unwritten
+            })?
+            .map_err(|crate::design_budget::Unreadable| NotKept::Unreadable)?;
         let ran = juice.call(JuiceOp::CreateGeneration, settle.args);
         let settled = (|| -> Result<()> {
             let charge = match &ran {
@@ -785,7 +788,7 @@ impl Workflows {
             ));
         };
         let before = self.read_account(&juice)?;
-        let Ok(ran) = self.create_and_settle(
+        let ran = match self.create_and_settle(
             &juice,
             &Settle {
                 project_id: &allowed.project_id,
@@ -794,11 +797,15 @@ impl Workflows {
                 decision_id: &allowed.decision_id,
                 answered_by: "person",
             },
-        ) else {
-            return Ok(Some(format!(
-                "The person allowed the Juice design you asked for, but {} Tamma could not put the design's spend on record, so it sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person the budget records need fixing.",
-                crate::design_budget::UNREADABLE
-            )));
+        ) {
+            Ok(ran) => ran,
+            Err(cause) => {
+                return Ok(Some(format!(
+                    "The person allowed the Juice design you asked for, but {} Tamma sent nothing to Juice and nothing was made or charged. Do not create it again; tell the person {}.",
+                    cause.message(),
+                    cause.tell_the_person()
+                )));
+            }
         };
         let outcome = match &ran {
             Ok(_) => DesignOutcome::Ok,
@@ -976,9 +983,43 @@ fn warn_unrecorded_event(event: Result<()>) {
     }
 }
 
-/// A create whose spend could not be put on record before it was sent: it was not sent.
-#[derive(Debug)]
-struct NotKept;
+/// Why a create was not sent: its spend could not be put on record first.
+#[derive(Debug, Clone, Copy)]
+enum NotKept {
+    /// The budget records hold a value Tamma never writes. Only the person can fix them.
+    Unreadable,
+    /// The records are fine but the database refused the write (locked, full or damaged).
+    Unwritten,
+}
+
+impl NotKept {
+    fn message(self) -> &'static str {
+        match self {
+            NotKept::Unreadable => crate::design_budget::UNREADABLE,
+            NotKept::Unwritten => crate::design_budget::UNWRITTEN,
+        }
+    }
+
+    /// The last sentence of the design step's card: what clears the stop.
+    fn next_step(self) -> &'static str {
+        match self {
+            NotKept::Unreadable => {
+                "Fix or remove the budget records, then answer here to run the design step again."
+            }
+            NotKept::Unwritten => {
+                "Answer here to run the design step again once Tamma can write to its database."
+            }
+        }
+    }
+
+    /// What the designer tells the person after an allowed create was not sent.
+    fn tell_the_person(self) -> &'static str {
+        match self {
+            NotKept::Unreadable => "the budget records need fixing",
+            NotKept::Unwritten => "Tamma could not write to its database",
+        }
+    }
+}
 
 /// One approved create to run and settle.
 struct Settle<'a> {

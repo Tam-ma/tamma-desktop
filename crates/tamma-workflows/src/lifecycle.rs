@@ -3429,11 +3429,9 @@ impl Workflows {
             run.context.bookmark_id = None;
             run.context.gate = None;
             // Allow on a held Juice design's card approves exactly that create, once: the step
-            // runs it before its next turn.
-            if gate == "escalation"
-                && decision == "accept"
-                && bm.request["evidence"]["designBudget"].is_object()
-            {
+            // runs it before its next turn. A card always names its ask; an escalation without
+            // a Juice card names none.
+            if gate == "escalation" && decision == "accept" {
                 let card = bm.request["evidence"]["designBudget"]["decision_id"].as_str();
                 if let (Some(person), Some(card)) = (
                     bm.consumed_by

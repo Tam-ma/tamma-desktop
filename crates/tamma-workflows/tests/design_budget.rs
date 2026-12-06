@@ -889,11 +889,54 @@ fn unreadable_budget_records_stop_the_design_step_with_a_card_that_says_so() {
     let evidence = &task["subject"]["evidence"];
     let question = evidence["question"].as_str().unwrap();
     assert!(
-        question.contains("budget records") && question.contains("Nothing was sent to Juice"),
+        question.contains("budget records")
+            && question.contains("Nothing was sent to Juice")
+            && question.contains("Fix or remove the budget records"),
         "{task}"
     );
     // Not a budget card: there is no create to allow.
     assert!(evidence.get("designBudget").is_none(), "{task}");
+    assert_eq!(f.fake.count("create_generation"), 0);
+}
+
+/// R8-2: the budget answers a design step's create, and the database refuses its spend row.
+/// The card says the write failed and what clears it; it does not blame the budget records.
+#[test]
+fn a_spend_the_database_refused_stops_the_design_step_without_blaming_the_records() {
+    let (h, repo) = Harness::new().with_git();
+    ui_project(&repo);
+    let f = fx_on(h);
+    f.set_budget(json!(5));
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_spend BEFORE INSERT ON design_spend
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+    let (workflow_id, approval) = run_at_design(&f, &repo);
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let (caller, access) = designer(Some(&workflow_id));
+    let out =
+        f.wf.design_tool_call(
+            &caller,
+            &access,
+            CREATE,
+            json!({"prompt": "A settings screen"}),
+        )
+        .unwrap();
+    held(&out);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    assert!(out.get("approved_by").is_none(), "{out}");
+    let after = respond(&f.wf, &approval, "accept", json!({}));
+    status(&f.wf, after["workflow"]["workflow_id"].as_str().unwrap());
+    let task = pending_task(&f.wf, &workflow_id);
+    let question = task["subject"]["evidence"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("could not put this design's spend on record")
+            && question.contains("once Tamma can write to its database")
+            && !question.contains("budget records"),
+        "{task}"
+    );
     assert_eq!(f.fake.count("create_generation"), 0);
 }
 
@@ -1612,10 +1655,38 @@ fn allow_whose_spend_cannot_be_put_on_record_sends_nothing_and_says_so() {
     }));
     assert_eq!(f.fake.count("create_generation"), 0);
     assert!(
-        design_prompts(&f.h)
-            .iter()
-            .any(|p| p.contains("sent nothing to Juice and nothing was made or charged")),
-        "the designer was not told"
+        design_prompts(&f.h).iter().any(|p| p
+            .contains("sent nothing to Juice and nothing was made or charged")
+            && p.contains("Tamma could not write to its database")
+            && !p.contains("budget records")),
+        "the designer was not told, or was told the wrong cause"
+    );
+}
+
+/// R8-2: Allow whose reserve finds a stored price Tamma never writes (the account names no
+/// price, so the stored one is used): nothing is sent, and the designer is told the budget
+/// records need fixing.
+#[test]
+fn allow_whose_stored_price_is_unreadable_sends_nothing_and_names_the_records() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.fake.set_account_money(false, false);
+    f.db()
+        .execute(
+            "INSERT OR REPLACE INTO design_price (id, per_design_micros, source, at)
+             VALUES (1, 0, 'account', '2026-11-30T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        design_prompts(&f.h).iter().any(|p| p
+            .contains("sent nothing to Juice and nothing was made or charged")
+            && p.contains("the budget records need fixing")),
+        "the designer was not told the records need fixing"
     );
 }
 
@@ -1684,4 +1755,143 @@ fn r7_a_create_that_could_not_be_reserved_is_not_answered_as_approved_by_the_bud
         out["approved_by"]
     );
     assert_ne!(out["budget"]["state"], "within", "{out}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// R8.
+// ---------------------------------------------------------------------------------------------
+
+/// R8-1: the spend cannot be put on record because the database refuses the write (as a locked
+/// or full one would; DESIGN-BUDGET.md lists "a locked database" among the causes), and the
+/// budget's records are fine: `get` reads them. The answer and the design step's card still say
+/// "Tamma could not read this project's Juice budget records: they hold a value Tamma never
+/// writes", and the card tells the person to fix or remove the budget records. Nothing the
+/// person can do to those records changes anything; the message names the wrong cause.
+#[test]
+fn r8_a_create_whose_spend_could_not_be_written_does_not_blame_the_budget_records() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_spend BEFORE INSERT ON design_spend
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    // The records are readable.
+    assert_eq!(f.budget()["state"], "within");
+    let out = f.design(1);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    let said = out["message"].as_str().unwrap_or_default();
+    assert!(
+        !said.contains("could not read") && !said.contains("never writes"),
+        "the budget records read fine, yet the answer says: {said}"
+    );
+}
+
+/// R8-6: Juice is not available on this computer (its connector did not open) and the budget
+/// answers the ask. Nothing is reserved and nothing is sent, as when a reserve fails, yet the
+/// answer says `approved_by: "budget"` with the budget `within` and this create counted in
+/// `used_usd`, while the month's own total (`design_budget_get`) says nothing was spent. DESIGN-
+/// BUDGET.md: an answer for a create that did not run "never carries `approved_by` or the
+/// budget's `state`, since nothing ran".
+#[test]
+fn r8_a_create_with_no_juice_on_this_computer_is_not_answered_as_approved_by_the_budget() {
+    let h = Harness::new();
+    let wf = h.open();
+    let f = without_juice(h, wf);
+    f.h.clock.set(LATE_NOVEMBER);
+    dial(&f.wf, 75);
+    f.set_budget(json!(5));
+    f.db()
+        .execute(
+            "INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, 40000, 'account', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let out = f.design(1);
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert_eq!(f.budget()["used_usd"], 0.0, "nothing was spent");
+    assert_eq!(out["outcome"], "unavailable", "{out}");
+    assert!(
+        out.get("approved_by").is_none() && out["budget"]["used_usd"] != 0.04,
+        "nothing ran, yet: approved_by = {}, budget = {}",
+        out["approved_by"],
+        out["budget"]
+    );
+}
+
+/// R8-4: the person-only guard on Allow. The card's accept approves the held create only when a
+/// person gave it (`by_person`). Answered as the orchestrator (`orc:`), nothing is sent. This
+/// branch ran in no test of this PR: coverage shows the `if let` taken 12 of 12 times.
+#[test]
+fn r8_accept_on_the_card_from_the_orchestrator_does_not_run_the_design() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let card = pending_task(&f.wf, run["workflow_id"].as_str().unwrap());
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    let _ = f.wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "cmd-orc-accept",
+            "response": "accept",
+        }),
+        "orc:resident",
+    );
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty());
+}
+
+/// R8-5 support: `count` 0 is refused before anything is reserved, so a reserved row always has
+/// at least one design and `designs.max(1)` in `settle_design_spend` never changes anything.
+#[test]
+fn r8_a_count_of_zero_is_refused_so_a_spend_always_has_a_design() {
+    let f = fx();
+    f.set_budget(json!(5));
+    let (caller, access) = designer(None);
+    let r = f.wf.design_tool_call(
+        &caller,
+        &access,
+        CREATE,
+        json!({"prompt": "A pricing page", "count": 0}),
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(spend_outcomes(&f), vec![]);
+}
+
+/// R8 probe (passes): one bad pending row is skipped and the count says how many were settled.
+#[test]
+fn r8_recovery_counts_only_the_rows_it_settled() {
+    let f = fx();
+    f.set_budget(json!(5));
+    for (id, usd, at) in [
+        ("s-bad", -5_i64, "2026-11-01T00:00:00Z"),
+        ("s-good-1", 40_000, "2026-11-02T00:00:00Z"),
+        ("s-good-2", 40_000, "2026-11-03T00:00:00Z"),
+    ] {
+        f.db()
+            .execute(
+                "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+                 VALUES (?1, ?2, '2026-11', 1, ?3, 'estimated', 'budget', ?1, 'pending', ?4)",
+                rusqlite::params![id, PROJECT, usd, at],
+            )
+            .unwrap();
+    }
+    assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 2);
+    assert_eq!(f.spent().len(), 2);
+    // The bad row stays pending; a second start settles nothing more.
+    assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 0);
+}
+
+/// R8 probe (passes): the start-up settle cannot read the pending rows (the table is gone), and
+/// recovery still goes on: `design_spends_settled` is 0 and the rest of `recover` runs. Before
+/// this test no test of the PR ran that arm of `recover` (`service.rs`, "settling pending Juice
+/// spends failed").
+#[test]
+fn r8_recovery_goes_on_when_the_pending_spends_cannot_be_read() {
+    let f = fx();
+    f.db().execute("DROP TABLE design_spend", []).unwrap();
+    let report = f.wf.recover().unwrap();
+    assert_eq!(report["design_spends_settled"], 0, "{report}");
+    assert!(report.get("orc").is_some(), "{report}");
 }

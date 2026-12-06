@@ -330,3 +330,165 @@ impl Fx {
         self._h.events_of(ty)
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// R8.
+// ---------------------------------------------------------------------------------------------
+
+/// R8-2: a file whose name holds spaces ("design_budget.rs design_tools.rs service.rs", empty)
+/// was committed into `src/`: a stray from a shell command, not Rust.
+#[test]
+fn r8_no_source_file_has_a_space_in_its_name() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let odd: Vec<String> = std::fs::read_dir(&src)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(' '))
+        .collect();
+    assert!(odd.is_empty(), "stray file(s) in src/: {odd:?}");
+}
+
+fn is_initialize(req: &HttpRequest) -> bool {
+    req.body
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .is_some_and(|b| b["method"] == "initialize")
+}
+
+/// A transport that loses the reply to every `initialize` (sent, no reply back), and panics on
+/// a create when told to.
+#[derive(Debug)]
+struct Lossy {
+    inner: Arc<Net>,
+    lose_initialize: std::sync::atomic::AtomicBool,
+    panic_on_create: std::sync::atomic::AtomicBool,
+}
+
+impl HttpTransport for Lossy {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.lose_initialize.load(SeqCst) && is_initialize(req) {
+            let _ = self.inner.send(req);
+            return Err(TransportError::LostAfterSend("timed out".into()));
+        }
+        if self.panic_on_create.load(SeqCst) && is_create(req) {
+            panic!("the transport blew up on a create");
+        }
+        self.inner.send(req)
+    }
+}
+
+fn lossy_fx() -> (Fx, Arc<Lossy>) {
+    let f = fx(Mode::Pass);
+    let lossy = Arc::new(Lossy {
+        inner: f.net.clone(),
+        lose_initialize: Default::default(),
+        panic_on_create: Default::default(),
+    });
+    let juice = Juice::new(lossy.clone(), Some(Arc::new(MemoryVault::new())));
+    juice
+        .set_api_key(&format!("ms_live_{}", "budget_review_fixture_0001"))
+        .unwrap();
+    f.wf.set_design_service(juice);
+    // The price is known (as after any earlier create), so a create has an estimate.
+    rusqlite::Connection::open(&f.net.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, 40000, 'account', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    (f, lossy)
+}
+
+/// R8-3: Juice's reply to `initialize` (the session opening that comes before the create) is
+/// lost. The create was never sent: `fake.count("create_generation")` is 0. The spend is still
+/// settled `outcome_unknown` at the full estimate, because the lost reply is mapped to
+/// `OutcomeUnknown` and `may_have_charged` takes it for a lost create reply. The month then
+/// shows $0.04 spent that Juice never saw.
+#[test]
+fn r8_a_lost_session_opening_is_not_a_create_that_may_have_been_charged() {
+    let (f, lossy) = lossy_fx();
+    budget(&f.wf, "shop", 1.0);
+    lossy
+        .lose_initialize
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = design(&f.wf, "shop");
+    assert_eq!(f.fake.count("create_generation"), 0, "{out}");
+    assert_eq!(
+        rows(&f),
+        vec![("not_charged".to_owned(), 0)],
+        "nothing was sent to Juice, yet the month counts it: {out}"
+    );
+}
+
+/// R8 probe (passes): a create whose transport panics leaves nothing on the in-flight list, so
+/// the next `recover()` settles its row.
+#[test]
+fn r8_a_create_that_panics_after_reserving_is_settled_by_the_next_recovery() {
+    let (f, lossy) = lossy_fx();
+    budget(&f.wf, "shop", 1.0);
+    lossy
+        .panic_on_create
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| design(&f.wf, "shop")));
+    assert!(r.is_err());
+    assert_eq!(rows(&f), vec![("pending".to_owned(), 40_000)]);
+    assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 1);
+    assert_eq!(rows(&f), vec![("outcome_unknown".to_owned(), 40_000)]);
+}
+
+/// R8 probe: creates on many threads while `recover()` runs in a loop never lose a create's own
+/// result to recovery and recovery never reports a spend it did not own.
+#[test]
+fn r8_recovery_in_a_loop_never_takes_a_live_creates_row() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    let f = fx(Mode::Pass);
+    budget(&f.wf, "shop", 100.0);
+    let stop = AtomicBool::new(false);
+    let settled = AtomicUsize::new(0);
+    let outcomes: Mutex<Vec<Value>> = Mutex::default();
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        s.spawn(|| {
+            while !stop.load(SeqCst) {
+                let n = f.wf.recover().unwrap()["design_spends_settled"]
+                    .as_u64()
+                    .unwrap() as usize;
+                settled.fetch_add(n, SeqCst);
+            }
+        });
+        let makers: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(|| {
+                    for _ in 0..3 {
+                        let out = design(&f.wf, "shop");
+                        outcomes.lock().unwrap().push(out);
+                    }
+                })
+            })
+            .collect();
+        for m in makers {
+            m.join().unwrap();
+        }
+    });
+    assert_eq!(settled.load(SeqCst), 0);
+    let bad: Vec<Value> = outcomes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|o| o["outcome"] != "ok")
+        .cloned()
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    let all = rows(&f);
+    assert_eq!(all.len(), 9, "{all:?}");
+    assert!(all.iter().all(|(o, _)| o == "ok"), "{all:?}");
+}

@@ -222,6 +222,10 @@ pub struct Unreadable;
 /// What the person and the designer are told about [`Unreadable`] records.
 pub const UNREADABLE: &str = "Tamma could not read this project's Juice budget records: they hold a value Tamma never writes.";
 
+/// What the person and the designer are told when a create's spend could not be written (a
+/// locked, full or damaged database): the budget records themselves are not at fault.
+pub const UNWRITTEN: &str = "Tamma could not put this design's spend on record: its database refused the write (it may be locked, full or damaged).";
+
 /// A project's budget this month and the known per-design price, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -601,16 +605,22 @@ impl Workflows {
 
     /// Puts a create on record before it is sent: a `pending` spend at its estimate, which
     /// counts toward the month until it is settled. A create whose record cannot be written
-    /// (for any reason, unreadable price included) must not be sent. The spend is in flight
-    /// from the moment its row is written until the returned [`InFlight`] is dropped.
-    pub(crate) fn reserve_design_spend(&self, r: &Reserve<'_>) -> Result<InFlight<'_>> {
+    /// must not be sent: `Ok(Err(Unreadable))` when the stored price is a value Tamma never
+    /// writes, `Err` when the write itself failed. The spend is in flight from the moment its
+    /// row is written until the returned [`InFlight`] is dropped.
+    pub(crate) fn reserve_design_spend(
+        &self,
+        r: &Reserve<'_>,
+    ) -> Result<std::result::Result<InFlight<'_>, Unreadable>> {
         let (period, _) = period(self.now_ms())?;
         let now = self.now();
         let spend_id = crate::service::new_id();
         // Held while the row is written, so recovery never sees it pending and not in flight.
         let mut in_flight = crate::service::lock(&self.design_in_flight);
-        self.tx(|tx| {
-            let price = checked_price(tx)?.map_err(|Unreadable| WorkflowError::internal(UNREADABLE))?;
+        Ok(self.tx(|tx| {
+            let Ok(price) = checked_price(tx)? else {
+                return Ok(Err(Unreadable));
+            };
             let (usd_micros, source) = estimate(r.designs, price);
             tx.execute(
                 "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
@@ -627,13 +637,15 @@ impl Workflows {
                     now,
                 ],
             )?;
-            Ok(())
-        })?;
-        in_flight.insert(spend_id.clone());
-        Ok(InFlight {
-            workflows: self,
-            spend_id,
-        })
+            Ok(Ok(()))
+        })?
+        .map(|()| {
+            in_flight.insert(spend_id.clone());
+            InFlight {
+                workflows: self,
+                spend_id,
+            }
+        }))
     }
 
     /// Settles a create put on record by [`Self::reserve_design_spend`]: the measured drop, or
@@ -682,7 +694,7 @@ impl Workflows {
             };
             let (usd_spent, source) = match measured(*before, *after) {
                 Some(drop) => {
-                    learn_price(tx, drop / designs.max(1), "measured", &now)?;
+                    learn_price(tx, drop / designs, "measured", &now)?;
                     (drop, Source::Measured.as_str().to_owned())
                 }
                 None => (estimated, source),
