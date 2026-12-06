@@ -533,6 +533,8 @@ pub struct AcpDriver {
     limits: RpcLimits,
     pool: Arc<ConnPool>,
     health: HarnessDriver,
+    /// The wall clock the quiet usage read judges cache age and resets by.
+    clock: Arc<dyn crate::clock::Clock>,
 }
 
 impl AcpDriver {
@@ -545,7 +547,15 @@ impl AcpDriver {
             launcher: Arc::new(ProcessLauncher),
             limits: RpcLimits::default(),
             pool: Arc::new(ConnPool::default()),
+            clock: Arc::new(crate::clock::SystemClock),
         }
+    }
+
+    /// Reads the usage cache's time from `clock` instead of the system clock, so a test can
+    /// pass a reset without waiting for it.
+    pub fn with_clock(mut self, clock: Arc<dyn crate::clock::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn with_launcher(mut self, launcher: Arc<dyn RpcLauncher>) -> Self {
@@ -638,7 +648,7 @@ impl AcpDriver {
                         cwd: &launch.cwd,
                         agent_pids: &ctx.agent_pids,
                     },
-                    crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+                    self.clock.now_ms(),
                     &account_models(ctx),
                     fresh,
                 );
@@ -646,7 +656,7 @@ impl AcpDriver {
         }
         // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
         if let DriverKind::AcpRegistry(slug) = &self.kind {
-            let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+            let now = self.clock.now_ms();
             let home = |var: &str, fallback: &str| {
                 ctx.env
                     .get(var)
@@ -694,10 +704,7 @@ impl AcpDriver {
                 Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
                 Err(e) => return Err(call_error(&method, e, conn)),
             };
-            crate::probers::acp_quota_snapshot(
-                &result,
-                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
-            )
+            crate::probers::acp_quota_snapshot(&result, self.clock.now_ms())
         })
     }
 
