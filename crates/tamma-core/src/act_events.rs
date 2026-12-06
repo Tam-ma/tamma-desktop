@@ -620,11 +620,22 @@ const FIND_PRIMARIES: &[&str] = &[
     "exec", "execdir", "ok", "okdir",
 ];
 
+/// A control or BiDi character. A URL parser drops some (a tab, `\n`, `\r`) wherever they are,
+/// so `SECRET\rhttps://h` would parse with `SECRET` in its scheme: a URL holding one is not
+/// read as a URL, and its word is hidden whole.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
 /// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
 pub fn url_target(raw: &str) -> Option<(String, String, String)> {
     // A URL parser reads a backslash as a path separator; a shell or a client may not.
-    if raw.contains('\\') {
+    if raw.contains('\\') || raw.chars().any(invisible) {
         return None;
     }
     let url = url::Url::parse(raw.trim()).ok()?;
@@ -656,6 +667,9 @@ fn plain(text: &str) -> bool {
 /// a secret: a webhook's, a signed link's). No credentials, query or fragment. `None` when it
 /// doesn't parse as a URL with a host.
 fn url_host(raw: &str) -> Option<String> {
+    if raw.chars().any(invisible) {
+        return None;
+    }
     let url = url::Url::parse(raw.trim()).ok()?;
     let host = url.host_str().filter(|h| !h.is_empty())?;
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -1881,6 +1895,11 @@ mod tests {
                 format!("cat <<EOF\r\n{pw}\r\nEOF\r\nls src\r\n"),
                 "cat << <arg> ; ls <arg>",
             ),
+            // A URL parser drops a tab, `\n` or `\r` inside a URL: a word holding a control or
+            // BiDi character is never read as one, so nothing before it lands in the scheme.
+            (format!("curl {pw}\rhttps://h.example"), "curl <arg>"),
+            (format!("curl {pw}\u{b}https://h.example/x"), "curl <arg>"),
+            (format!("curl https://h.example/\u{202e}{pw}"), "curl <arg>"),
             // Two different control characters never spell the same delimiter.
             (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),
             // A continuation inside an operator is removed before the operator is read.
@@ -2199,6 +2218,12 @@ mod tests {
             None
         );
         assert_eq!(url_target("file:///etc"), None);
+        // A parser drops a tab, `\n` or `\r` anywhere: what came before one would be the scheme.
+        let lead = ["sek", "rit"].concat();
+        for sep in ['\t', '\n', '\r', '\u{1b}', '\u{202e}'] {
+            assert_eq!(url_target(&format!("{lead}{sep}https://h.example/x")), None);
+            assert_eq!(url_host(&format!("{lead}{sep}https://h.example/x")), None);
+        }
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
         assert_eq!(
