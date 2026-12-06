@@ -2,7 +2,9 @@
   @component
   The install's terminal: the provider's installer runs in a daemon terminal the person watches
   and types into (a licence, terms or question the installer shows is theirs to answer). Streams
-  output with `pty_read`, sends input with `pty_write`, and reports the exit code.
+  output with `pty_read`, sends input with `pty_write`, and reports the exit code. When the
+  terminal can't be read `maxFailures` times in a row, it stops following it and says so
+  (`onLost`), rather than showing "Installing…" for ever.
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
@@ -18,19 +20,26 @@
     type RingLine,
   } from "../../../terminal/session";
   import Icon from "../../primitives/Icon.svelte";
+  import { plainText } from "../../../text-entry";
 
   let {
     terminalId,
     toolLabel,
     command,
     pollMs = 250,
+    maxFailures = 12,
     onExit,
+    onLost,
   }: {
     terminalId: string;
     toolLabel: string;
     command: string;
     pollMs?: number;
+    /** Reads in a row that may fail before Tamma stops following the terminal. */
+    maxFailures?: number;
     onExit: (exitCode: number | null) => void;
+    /** Tamma stopped following the terminal; the reason is the last error. */
+    onLost: (reason: string) => void;
   } = $props();
 
   let lines = $state<RingLine[]>([]);
@@ -44,6 +53,7 @@
   let timer: ReturnType<typeof setInterval> | null = null;
   let busy = false;
   let destroyed = false;
+  let failures = 0;
   const ring = new ScrollbackRing(1000, 256_000);
 
   function stop(): void {
@@ -76,6 +86,7 @@
       const info = normalizeTerminals(await daemon.request("daemon_call", { op: { op: "pty_list" } })).find(
         (t) => t.id === terminalId,
       );
+      failures = 0;
       if (info?.exited) {
         running = false;
         stop();
@@ -83,6 +94,12 @@
       }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+      failures += 1;
+      if (failures >= maxFailures && running) {
+        running = false;
+        stop();
+        onLost(error);
+      }
     } finally {
       busy = false;
     }
@@ -162,11 +179,11 @@
   {#if running}
     <form class="flex items-center gap-1.5" onsubmit={(e) => void submit(e)}>
       <input
+        {...plainText}
         type="text"
         class="field !h-7 flex-1 font-mono text-xs"
         aria-label={i18n.t("provider.install.input")}
         autocomplete="off"
-        spellcheck="false"
         bind:value={inputText}
         data-testid="provider-install-input"
       />

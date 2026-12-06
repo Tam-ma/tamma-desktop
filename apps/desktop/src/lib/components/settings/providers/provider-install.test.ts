@@ -6,8 +6,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { daemon } from "../../../stores/daemon.svelte";
 import AddProviderInstanceDialog from "./AddProviderInstanceDialog.svelte";
+import ProviderInstallTerminal from "./ProviderInstallTerminal.svelte";
 import ToolNotFound from "./ToolNotFound.svelte";
-import { installRequest, needsConfirmation, normalizeInstallPlan } from "./providerInstall";
+import { argvLine, installRequest, needsConfirmation, normalizeInstallPlan } from "./providerInstall";
 import { normalizeDetection } from "./providerStatus";
 import { providerSettingsStore } from "./providerStore.svelte";
 
@@ -21,7 +22,7 @@ const CLAUDE_PLAN = {
   driver: "claudeAgent",
   platform: "windows",
   command: "irm https://claude.ai/install.ps1 | iex",
-  argv: [String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-NoProfile", "-Command", "irm https://claude.ai/install.ps1 | iex"],
+  argv: [String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-Command", "irm https://claude.ai/install.ps1 | iex"],
   docs_url: "https://code.claude.com/docs/en/setup",
   terms_url: "https://code.claude.com/docs/en/legal-and-compliance",
   elevated: false,
@@ -40,7 +41,10 @@ interface Fake {
 }
 
 /** A daemon whose terminal prints a line and exits with `exitCode` once the install starts. */
-function fakeDaemon(planReply: unknown | Error, opts: { exitCode?: number; detect?: (op: Op, fake: Fake) => unknown } = {}): Fake {
+function fakeDaemon(
+  planReply: unknown | Error,
+  opts: { exitCode?: number; detect?: (op: Op, fake: Fake) => unknown; ptyListFails?: boolean } = {},
+): Fake {
   const fake: Fake = { calls: [], installs: [], exited: false };
   vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
     if (!("op" in args)) return [];
@@ -59,6 +63,7 @@ function fakeDaemon(planReply: unknown | Error, opts: { exitCode?: number; detec
       case "pty_read":
         return { epoch: "e1", from: 0, next: 12, data: btoa("Installed!\r\n"), more: false };
       case "pty_list":
+        if (opts.ptyListFails) throw new Error("daemon unreachable");
         return { terminals: [{ terminal_id: "t1", epoch: "e1", exit: fake.exited ? { code: opts.exitCode ?? 0 } : null }] };
       case "provider_tools_refresh":
         return {};
@@ -98,9 +103,27 @@ describe("the install plan", () => {
       missing: null,
     });
     expect(p.argv).toEqual(CLAUDE_PLAN.argv);
+    expect(p.docsUrl).toBe("https://code.claude.com/docs/en/setup");
+    expect(p.npm).toBe(false);
+    expect(p.node).toBeNull();
     // An unknown decision is "ask"; a plan without a command is no plan.
     expect(normalizeInstallPlan(plan({}, "maybe"))!.decision).toBe("ask");
     expect(normalizeInstallPlan({ driver: "x" })).toBeNull();
+  });
+
+  it("shows what starts as one line, quoting arguments with spaces", () => {
+    expect(argvLine(["/bin/bash", "-c", "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"])).toBe(
+      '/bin/bash -c "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"',
+    );
+    expect(argvLine([String.raw`C:\Program Files\nodejs\npm.cmd`, "install", "-g", 'a"b'])).toBe(
+      String.raw`"C:\Program Files\nodejs\npm.cmd" install -g "a\"b"`,
+    );
+  });
+
+  it("reads a Node.js that is too old, with what the provider needs and what was found", () => {
+    const p = normalizeInstallPlan(plan({ missing: "node_too_old", npm: true, node: { required: "22.19", found: "v20.11.1" } }))!;
+    expect(p).toMatchObject({ missing: "node_too_old", npm: true, node: { required: "22.19", found: "v20.11.1" } });
+    expect(normalizeInstallPlan(plan({ missing: "node_too_old", node: { required: "22.19" } }))!.node).toEqual({ required: "22.19", found: null });
   });
 
   it("asks the person to confirm above the dial, for terms that bind on installing, and as an administrator", () => {
@@ -137,7 +160,7 @@ describe("Install beside How to install", () => {
     expect(refresh).toBeGreaterThan(fake.calls.findIndex((c) => c.op === "provider_cli_install"));
     expect(fake.calls[refresh]).toEqual({ op: "provider_tools_refresh", force: true });
     // Still not found afterwards: say so, and offer Install again.
-    expect(await screen.findByTestId("provider-install-after")).toHaveTextContent("still can't find Claude");
+    expect(await screen.findByTestId("provider-install-after")).toHaveTextContent("Tamma can't find Claude. Check the installer's output above first");
     // A second try starts a fresh terminal, which reports its own exit.
     await fireEvent.click(screen.getByTestId("provider-install-btn"));
     await waitFor(() => expect(onInstalled).toHaveBeenCalledTimes(2));
@@ -211,6 +234,69 @@ describe("Install beside How to install", () => {
     render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled: async () => {} });
     await fireEvent.click(await screen.findByTestId("provider-install-btn"));
     expect(await screen.findByTestId("provider-install-after")).toHaveTextContent("exit code 3");
+  });
+});
+
+describe("what the person sees around the install", () => {
+  it("shows exactly what starts beside the documented command, and links the page it comes from", async () => {
+    fakeDaemon(plan());
+    render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled: async () => {} });
+    expect(await screen.findByTestId("provider-install-argv")).toHaveTextContent(
+      String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command "irm https://claude.ai/install.ps1 | iex"`,
+    );
+    await fireEvent.click(screen.getByTestId("provider-install-source"));
+    expect(openExternal).toHaveBeenCalledWith("https://code.claude.com/docs/en/setup");
+  });
+
+  it("says which Node.js the provider needs and which one this computer has", async () => {
+    fakeDaemon(plan({ driver: "pi", command: "npm install -g --ignore-scripts @earendil-works/pi-coding-agent", npm: true, missing: "node_too_old", node: { required: "22.19", found: "v20.11.1" } }));
+    render(ToolNotFound, { detection: { ...missing, driver: "pi" }, toolLabel: "Pi", onInstalled: async () => {} });
+    expect(await screen.findByTestId("provider-install-btn")).toBeDisabled();
+    expect(screen.getByTestId("provider-install-needs-node")).toHaveTextContent("Pi needs Node.js 22.19 or newer, and this computer has v20.11.1");
+  });
+
+  it("a failed npm install says npm stopped and what to look for in its output", async () => {
+    fakeDaemon(plan({ driver: "gemini", command: "npm install -g @google/gemini-cli", npm: true }), { exitCode: 243 });
+    render(ToolNotFound, { detection: { ...missing, driver: "gemini" }, toolLabel: "Gemini", onInstalled: async () => {} });
+    await fireEvent.click(await screen.findByTestId("provider-install-btn"));
+    expect(await screen.findByTestId("provider-install-after")).toHaveTextContent("npm stopped (exit code 243). npm's messages are above. EACCES");
+  });
+
+  it("a detection that fails afterwards is shown, not left unhandled", async () => {
+    fakeDaemon(plan());
+    const onInstalled = vi.fn(async () => {
+      throw new Error("detect broke");
+    });
+    render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled });
+    await fireEvent.click(await screen.findByTestId("provider-install-btn"));
+    expect(await screen.findByTestId("provider-install-error")).toHaveTextContent("Tamma couldn't look for Claude again: detect broke");
+    expect(screen.getByTestId("provider-install-after")).toBeVisible();
+    expect(screen.getByTestId("provider-install-btn")).toBeEnabled();
+  });
+
+  it("a terminal that can't be read stops showing Installing… and says Tamma lost the installer", async () => {
+    fakeDaemon(plan(), { ptyListFails: true });
+    const onInstalled = vi.fn(async () => {});
+    render(ToolNotFound, { detection: missing, toolLabel: "Claude", onInstalled });
+    await fireEvent.click(await screen.findByTestId("provider-install-btn"));
+    expect(await screen.findByTestId("provider-install-after", {}, { timeout: 6000 })).toHaveTextContent(
+      "Tamma lost contact with the installer (daemon unreachable). It may still be running.",
+    );
+    expect(screen.getByTestId("provider-install-terminal")).toHaveAttribute("data-running", "false");
+    expect(screen.queryByTestId("provider-install-stop")).toBeNull();
+    expect(onInstalled).toHaveBeenCalledTimes(1);
+  }, 10_000);
+
+  it("the terminal gives up after its reads fail in a row, and not before", async () => {
+    fakeDaemon(plan(), { ptyListFails: true });
+    const onLost = vi.fn();
+    const onExit = vi.fn();
+    render(ProviderInstallTerminal, { terminalId: "t1", toolLabel: "Claude", command: "x", pollMs: 5, maxFailures: 3, onExit, onLost });
+    await waitFor(() => expect(onLost).toHaveBeenCalledWith("daemon unreachable"));
+    expect(onLost).toHaveBeenCalledTimes(1);
+    expect(onExit).not.toHaveBeenCalled();
+    const reads = vi.mocked(daemon.request).mock.calls.filter(([, a]) => (a as { op?: Op }).op?.op === "pty_list").length;
+    expect(reads).toBe(3);
   });
 });
 

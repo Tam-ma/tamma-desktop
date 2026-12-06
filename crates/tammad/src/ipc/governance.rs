@@ -262,6 +262,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.account.login.submit_code" => Some("sign in to an account"),
         // `provider.cli.install`: installs software for the person, who sees the command first.
         "provider.cli.install" => Some("install a provider's command-line tool"),
+        // Its plan says whether Tamma runs as an administrator, where npm is and how the dial
+        // decides: only Settings shows it, never an agent.
+        "provider.cli.install.plan" => Some("see a provider tool's install command"),
         // Changes the program every Antigravity account runs.
         "provider.account.agy.update" => Some("update agy"),
         // `account.credentials.change` (locked): an account's agent variables hold its API keys,
@@ -953,6 +956,7 @@ mod tests {
             "provider.account.login.submit_code",
             "provider.account.agy.update",
             "provider.cli.install",
+            "provider.cli.install.plan",
             "provider.account.env.set",
             "provider.account.env.remove",
             "provider.account.credential.set",

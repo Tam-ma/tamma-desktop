@@ -17,7 +17,7 @@
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderInstallTerminal from "./ProviderInstallTerminal.svelte";
-  import { installRequest, needsConfirmation, normalizeInstallPlan, type InstallPlan } from "./providerInstall";
+  import { argvLine, installRequest, needsConfirmation, normalizeInstallPlan, type InstallPlan } from "./providerInstall";
 
   let {
     driver,
@@ -37,6 +37,8 @@
   let allowElevation = $state(false);
   let terminalId = $state<string | null>(null);
   let exitCode = $state<number | null>(null);
+  /** Why Tamma stopped following the installer's terminal, when it lost it. */
+  let lost = $state<string | null>(null);
   let error = $state<string | null>(null);
 
   async function loadPlan(): Promise<void> {
@@ -79,8 +81,10 @@
     }
   }
 
-  async function finished(code: number | null): Promise<void> {
+  /** The installer exited (or Tamma lost its terminal): read the tool PATH again and detect. */
+  async function finished(code: number | null, lostReason: string | null = null): Promise<void> {
     exitCode = code;
+    lost = lostReason;
     phase = "checking";
     try {
       await daemon.request("daemon_call", { op: { op: "provider_tools_refresh", force: true } });
@@ -89,12 +93,22 @@
     }
     try {
       await onInstalled();
+    } catch (e) {
+      error = i18n.t("provider.install.detectFailed", { tool: toolLabel, error: toTransportError(e).message });
     } finally {
       phase = "after";
     }
   }
 
-  async function openTerms(url: string): Promise<void> {
+  function afterMessage(p: InstallPlan): string {
+    if (lost !== null) return i18n.t("provider.install.lost", { tool: toolLabel, error: lost });
+    if (exitCode !== 0 && exitCode !== null) {
+      return p.npm ? i18n.t("provider.install.npmFailed", { code: exitCode }) : i18n.t("provider.install.failed", { code: exitCode });
+    }
+    return i18n.t("provider.install.stillMissing", { tool: toolLabel });
+  }
+
+  async function openLink(url: string): Promise<void> {
     try {
       await openExternal(url);
     } catch (e) {
@@ -102,6 +116,15 @@
     }
   }
 </script>
+
+{#snippet starts(p: InstallPlan)}
+  {#if p.argv.length > 0}
+    <p class="flex flex-wrap items-baseline gap-1.5 text-2xs text-muted" data-testid="provider-install-argv">
+      {i18n.t("provider.install.starts")}
+      <code class="font-mono break-all text-faint select-all">{argvLine(p.argv)}</code>
+    </p>
+  {/if}
+{/snippet}
 
 {#if plan}
   {@const p = plan}
@@ -119,22 +142,36 @@
         </button>
         <span class="text-2xs text-muted">{i18n.t("provider.install.runs")}</span>
         <code class="font-mono text-2xs break-all text-fg select-all" data-testid="provider-install-command">{p.command}</code>
+        {#if p.docsUrl}
+          {@const docs = p.docsUrl}
+          <button type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" data-testid="provider-install-source" onclick={() => void openLink(docs)}>
+            <Icon name="external" size={11} />{i18n.t("provider.install.source", { tool: toolLabel })}
+          </button>
+        {/if}
       </div>
+      {@render starts(p)}
       {#if p.decision === "refuse"}
         <p class="text-xs text-muted" data-testid="provider-install-refused">{i18n.t("provider.install.refused")}</p>
       {:else if p.missing === "npm"}
         <p class="text-xs text-warn" data-testid="provider-install-needs-node">{i18n.t("provider.install.needsNode", { tool: toolLabel })}</p>
+      {:else if p.missing === "node_too_old"}
+        <p class="text-xs text-warn" data-testid="provider-install-needs-node">
+          {p.node?.found
+            ? i18n.t("provider.install.needsNewerNode", { tool: toolLabel, required: p.node.required, found: p.node.found })
+            : i18n.t("provider.install.needsNewerNodeUnread", { tool: toolLabel, required: p.node?.required ?? "" })}
+        </p>
       {/if}
     {:else if phase === "confirm"}
       <div class="flex flex-col gap-2 rounded-lg border border-accent/40 bg-surface-2 p-3 text-xs" data-testid="provider-install-confirm">
         {#if p.decision === "ask"}<p class="text-fg">{i18n.t("provider.install.asks")}</p>{/if}
         <code class="block rounded bg-bg px-2 py-1 font-mono text-2xs break-all text-fg select-all" data-testid="provider-install-confirm-command">{p.command}</code>
+        {@render starts(p)}
         {#if p.termsOnInstall}
           <p class="text-warn" data-testid="provider-install-terms-notice">{i18n.t("provider.install.termsOnInstall", { tool: toolLabel })}</p>
         {/if}
         {#if p.termsUrl}
           {@const terms = p.termsUrl}
-          <button type="button" class="btn btn-sm btn-ghost !h-7 self-start text-2xs" data-testid="provider-install-terms" onclick={() => void openTerms(terms)}>
+          <button type="button" class="btn btn-sm btn-ghost !h-7 self-start text-2xs" data-testid="provider-install-terms" onclick={() => void openLink(terms)}>
             <Icon name="external" size={11} />{i18n.t("provider.install.terms", { tool: toolLabel })}
           </button>
         {/if}
@@ -164,17 +201,19 @@
 
     {#if terminalId && (phase === "running" || phase === "checking" || phase === "after")}
       {#key terminalId}
-        <ProviderInstallTerminal {terminalId} {toolLabel} command={p.command} onExit={(code) => void finished(code)} />
+        <ProviderInstallTerminal
+          {terminalId}
+          {toolLabel}
+          command={p.command}
+          onExit={(code) => void finished(code)}
+          onLost={(reason) => void finished(null, reason)}
+        />
       {/key}
     {/if}
     {#if phase === "checking"}
       <p class="text-xs text-muted" role="status">{i18n.t("provider.install.checking", { tool: toolLabel })}</p>
     {:else if phase === "after"}
-      <p class="text-xs text-warn" role="status" data-testid="provider-install-after">
-        {exitCode !== 0 && exitCode !== null
-          ? i18n.t("provider.install.failed", { code: exitCode })
-          : i18n.t("provider.install.stillMissing", { tool: toolLabel })}
-      </p>
+      <p class="text-xs text-warn" role="status" data-testid="provider-install-after">{afterMessage(p)}</p>
     {/if}
     {#if error}<p class="text-xs text-danger" role="alert" data-testid="provider-install-error">{error}</p>{/if}
   </div>

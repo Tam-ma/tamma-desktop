@@ -80,6 +80,8 @@ pub mod suggestions;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;
+#[cfg(windows)]
+mod win_elevation;
 
 pub use error::HubError;
 pub use events::{EventSink, ProviderEvent};

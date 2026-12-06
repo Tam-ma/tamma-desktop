@@ -12,12 +12,17 @@ export interface InstallPlan {
   readonly driver: string;
   /** The command as the provider documents it. */
   readonly command: string;
-  /** Exactly what Tamma starts (empty while something it needs is missing). */
+  /** Exactly what Tamma starts, shown beside the command (empty while npm is missing). */
   readonly argv: readonly string[];
+  /** The provider's page that shows the command. */
   readonly docsUrl: string | null;
   readonly termsUrl: string | null;
-  /** Something the install needs first: `npm` (Node.js). */
-  readonly missing: "npm" | null;
+  /** The install runs npm: a failure is npm's, and the message says what to look for. */
+  readonly npm: boolean;
+  /** Something the install needs first: `npm` (Node.js), or a newer Node.js. */
+  readonly missing: "npm" | "node_too_old" | null;
+  /** With `node_too_old`: the version the provider needs, and the one found (null: unreadable). */
+  readonly node: { readonly required: string; readonly found: string | null } | null;
   /** Tamma runs as an administrator, so the installer would too. */
   readonly elevated: boolean;
   /** Installing is accepting the provider's terms: the person always confirms. */
@@ -33,18 +38,34 @@ export function normalizeInstallPlan(raw: unknown): InstallPlan | null {
   const driver = typeof o["driver"] === "string" ? o["driver"] : "";
   if (!command || !driver) return null;
   const decision = obj(o["governance"])["decision"];
+  const missing = o["missing"] === "npm" || o["missing"] === "node_too_old" ? o["missing"] : null;
   return {
     driver,
     command,
     argv: arr(o["argv"]).filter((a): a is string => typeof a === "string"),
     docsUrl: https(o["docs_url"]),
     termsUrl: https(o["terms_url"]),
-    missing: o["missing"] === "npm" ? "npm" : null,
+    npm: o["npm"] === true,
+    missing,
+    node: missing === "node_too_old" ? normalizeNode(o["node"]) : null,
     elevated: o["elevated"] === true,
     termsOnInstall: o["terms_on_install"] === true,
     // An unknown answer is treated as the strictest one that still lets the person act.
     decision: decision === "run" || decision === "refuse" ? decision : "ask",
   };
+}
+
+function normalizeNode(raw: unknown): { required: string; found: string | null } {
+  const n = obj(raw);
+  return {
+    required: typeof n["required"] === "string" ? n["required"] : "",
+    found: typeof n["found"] === "string" ? n["found"] : null,
+  };
+}
+
+/** `argv` as one line, each argument with spaces or quotes in double quotes, as a shell shows it. */
+export function argvLine(argv: readonly string[]): string {
+  return argv.map((a) => (a === "" || /[\s"]/.test(a) ? `"${a.replaceAll('"', '\\"')}"` : a)).join(" ");
 }
 
 /** Whether the person confirms in a panel before it starts (otherwise the click starts it). */

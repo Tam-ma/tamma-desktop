@@ -8944,11 +8944,35 @@ impl ProviderHub {
         driver: &str,
     ) -> Result<crate::cli_install::InstallPlan, HubError> {
         let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let node = self.cli_install_node(recipe, &env);
         Ok(crate::cli_install::InstallPlan::new(
             recipe,
-            &self.ambient_vars(),
+            &env,
             crate::cli_install::running_elevated(),
+            node,
         ))
+    }
+
+    /// [`crate::cli_install::Recipe::node_shortfall`], reading `node --version` the way tool
+    /// versions are read.
+    fn cli_install_node(
+        &self,
+        recipe: &crate::cli_install::Recipe,
+        env: &[(String, String)],
+    ) -> Option<crate::cli_install::NodeShortfall> {
+        recipe.node_shortfall(env, |node| {
+            let out = crate::detect::run_probe_command(
+                &node.display().to_string(),
+                &["--version".to_owned()],
+                env,
+                None,
+                crate::detect::VERSION_PROBE_TIMEOUT,
+                &self.agent_pids.for_quiet_checks(),
+            )
+            .ok()?;
+            crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+        })
     }
 
     /// What `provider.cli.install` starts for `driver`: the reviewed command in the person's own
@@ -8958,9 +8982,12 @@ impl ProviderHub {
         let env = self.ambient_vars();
         let launch = recipe
             .launch(&env)
-            .map_err(|crate::cli_install::Missing::Npm| {
+            .map_err(|crate::cli_install::NpmNotFound| {
                 HubError::not_found("Install Node.js first: this provider installs with npm.")
             })?;
+        if let Some(short) = self.cli_install_node(recipe, &env) {
+            return Err(HubError::not_found(short.message()));
+        }
         let home = env
             .iter()
             .find(|(k, _)| {

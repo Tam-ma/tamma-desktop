@@ -4,7 +4,12 @@
 //!
 //! Tamma runs the command exactly as the provider documents it: the provider's install script
 //! fetched from the provider's own site at that moment, or the provider's own npm package.
-//! Nothing is bundled, mirrored, cached or changed. The command runs in a terminal the person
+//! Nothing is bundled, mirrored, cached or changed. Two things are added, and Settings shows the
+//! exact program and arguments ([`InstallPlan::argv`]) beside the documented line: a macOS or
+//! Linux `curl … | bash` line runs under `bash` with `set -o pipefail`, so a failed download is
+//! a failed install rather than an empty script that "succeeds"; and on Windows the line runs in
+//! Windows PowerShell from the Windows folder (with the person's own profile, as when they paste
+//! it into a PowerShell window). The command runs in a terminal the person
 //! watches and can type into, so a licence, terms or question the installer or the tool shows is
 //! theirs to answer: no flag that accepts terms or answers "yes" is ever passed, and nothing is
 //! piped into the installer. A provider or platform without an official command that installs
@@ -13,7 +18,10 @@
 //!
 //! Never elevated: no entry uses `sudo`, `runas` or an administrator prompt, and the daemon asks
 //! the person first when Tamma itself runs as an administrator ([`running_elevated`]), because
-//! the installer would then run as one too.
+//! the installer would then run as one too. When that can't be read, Tamma counts itself as an
+//! administrator and asks.
+
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -50,7 +58,8 @@ pub enum Method {
     /// Windows PowerShell runs the documented script line (`irm <url> | iex`), with
     /// `-ExecutionPolicy ByPass` only where the provider's own command passes it.
     PowerShell { script: &'static str, bypass: bool },
-    /// `/bin/sh -c` runs the documented line (`curl -fsSL <url> | bash`).
+    /// `/bin/bash -c` runs the documented line (`curl -fsSL <url> | bash`) after
+    /// `set -o pipefail`, so a download that fails fails the install.
     Shell(&'static str),
     /// `npm <args>` (`install -g <package>`): the provider's own npm package. Needs Node.js.
     Npm(&'static [&'static str]),
@@ -72,11 +81,16 @@ pub struct Recipe {
     /// The provider's terms say installing is agreeing to them: the person always confirms,
     /// with the terms in front of them, whatever the dial says.
     pub terms_on_install: bool,
+    /// The oldest Node.js (major, minor) the provider's docs say the tool needs, for an npm
+    /// install.
+    pub min_node: Option<(u32, u32)>,
 }
 
 const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
 const CLAUDE_TERMS: &str = "https://code.claude.com/docs/en/legal-and-compliance";
 const CODEX_DOCS: &str = "https://learn.chatgpt.com/docs/codex/cli";
+/// The Windows command is in the project's README, not on the docs page.
+const CODEX_WINDOWS_DOCS: &str = "https://github.com/openai/codex/blob/main/README.md";
 const CODEX_TERMS: &str = "https://github.com/openai/codex/blob/main/LICENSE";
 const GEMINI_DOCS: &str = "https://geminicli.com/docs/get-started/installation/";
 const GEMINI_TERMS: &str = "https://geminicli.com/docs/resources/tos-privacy/";
@@ -85,7 +99,7 @@ const OPENCODE_TERMS: &str = "https://opencode.ai/legal/terms-of-service";
 const PI_DOCS: &str =
     "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md";
 const PI_TERMS: &str = "https://pi.dev/terms";
-const AGY_DOCS: &str = "https://antigravity.google/docs/install?tab=cli";
+const AGY_DOCS: &str = "https://antigravity.google/download";
 const AGY_TERMS: &str = "https://antigravity.google/terms/";
 const KIMI_DOCS: &str = "https://github.com/MoonshotAI/kimi-code";
 const KIMI_TERMS: &str = "https://github.com/MoonshotAI/kimi-code/blob/main/LICENSE";
@@ -97,6 +111,9 @@ const PI_NPM: &[&str] = &[
     "--ignore-scripts",
     "@earendil-works/pi-coding-agent",
 ];
+
+/// Pi's README: "Requires Node.js 22.19.0 or newer".
+const PI_NODE: Option<(u32, u32)> = Some((22, 19));
 
 const fn entry(
     driver: &'static str,
@@ -114,6 +131,7 @@ const fn entry(
         docs,
         terms,
         terms_on_install: false,
+        min_node: None,
     }
 }
 
@@ -159,7 +177,7 @@ pub const RECIPES: &[Recipe] = &[
             bypass: true,
         },
         r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#,
-        CODEX_DOCS,
+        CODEX_WINDOWS_DOCS,
         CODEX_TERMS,
     ),
     entry(
@@ -220,32 +238,42 @@ pub const RECIPES: &[Recipe] = &[
         OPENCODE_DOCS,
         OPENCODE_TERMS,
     ),
-    // Pi: its documented npm install. Its install scripts can install Node with sudo, and on
-    // Windows accept winget agreements for the person, so they are not used.
-    entry(
-        "pi",
-        Platform::Windows,
-        Method::Npm(PI_NPM),
-        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
-        PI_DOCS,
-        PI_TERMS,
-    ),
-    entry(
-        "pi",
-        Platform::Macos,
-        Method::Npm(PI_NPM),
-        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
-        PI_DOCS,
-        PI_TERMS,
-    ),
-    entry(
-        "pi",
-        Platform::Linux,
-        Method::Npm(PI_NPM),
-        "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
-        PI_DOCS,
-        PI_TERMS,
-    ),
+    // Pi: the npm install its README gives as the alternative to its install scripts, which can
+    // install Node with sudo, and on Windows accept winget agreements for the person, so they are
+    // not used. The README says Pi needs Node.js 22.19 or newer.
+    Recipe {
+        min_node: PI_NODE,
+        ..entry(
+            "pi",
+            Platform::Windows,
+            Method::Npm(PI_NPM),
+            "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+            PI_DOCS,
+            PI_TERMS,
+        )
+    },
+    Recipe {
+        min_node: PI_NODE,
+        ..entry(
+            "pi",
+            Platform::Macos,
+            Method::Npm(PI_NPM),
+            "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+            PI_DOCS,
+            PI_TERMS,
+        )
+    },
+    Recipe {
+        min_node: PI_NODE,
+        ..entry(
+            "pi",
+            Platform::Linux,
+            Method::Npm(PI_NPM),
+            "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+            PI_DOCS,
+            PI_TERMS,
+        )
+    },
     // Antigravity: Google's CLI installer. Its terms bind on installing, so the person always
     // confirms with the terms shown.
     Recipe {
@@ -330,12 +358,59 @@ pub struct InstallLaunch {
     pub env: Vec<(String, String)>,
 }
 
+/// `npm` (Node.js) isn't found, so an npm install can't be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpmNotFound;
+
 /// Why an install can't start yet: something it needs isn't on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Missing {
     /// `npm` (Node.js) isn't found.
     Npm,
+    /// The Node.js `npm` runs with is older than the provider requires, or its version can't be
+    /// read ([`NodeShortfall`]).
+    NodeTooOld,
+}
+
+/// The provider needs a newer Node.js than the one `npm` runs with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NodeShortfall {
+    /// The oldest version the provider's docs allow (`22.19`).
+    pub required: String,
+    /// What `node --version` printed, when it could be read.
+    pub found: Option<String>,
+}
+
+impl NodeShortfall {
+    /// The refusal `provider.cli.install` gives.
+    pub fn message(&self) -> String {
+        match &self.found {
+            Some(found) => format!(
+                "This provider needs Node.js {} or newer, and this computer has {found}. Update Node.js, then install.",
+                self.required
+            ),
+            None => format!(
+                "This provider needs Node.js {} or newer, and Tamma couldn't read this computer's Node.js version. Update Node.js, then install.",
+                self.required
+            ),
+        }
+    }
+}
+
+/// Whether `version` (`v22.19.0`, `22.19.1`) is at least `min` (major, minor).
+pub fn node_at_least(version: &str, min: (u32, u32)) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let num = |p: Option<&str>| {
+        p.and_then(|p| {
+            let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u32>().ok()
+        })
+    };
+    match (num(parts.next()), num(parts.next())) {
+        (Some(major), Some(minor)) => (major, minor) >= min,
+        _ => false,
+    }
 }
 
 /// The environment variable the Windows `cmd.exe` indirection reads the quoted `npm.cmd` path
@@ -361,23 +436,26 @@ fn windows_program(env: &[(String, String)], rel: &str) -> String {
 impl Recipe {
     /// Builds what to start, from `env` (the person's own environment, with the tool PATH).
     /// Windows PowerShell and `cmd.exe` come from the Windows folder, never from `PATH`.
-    pub fn launch(&self, env: &[(String, String)]) -> Result<InstallLaunch, Missing> {
+    pub fn launch(&self, env: &[(String, String)]) -> Result<InstallLaunch, NpmNotFound> {
         let windows = self.platform == Platform::Windows;
         let mut env = env.to_vec();
         let argv = match self.method {
             Method::PowerShell { script, bypass } => {
                 let ps = windows_program(&env, r"System32\WindowsPowerShell\v1.0\powershell.exe");
-                let mut argv = vec![ps, "-NoProfile".to_owned()];
+                let mut argv = vec![ps];
                 if bypass {
                     argv.extend(["-ExecutionPolicy".to_owned(), "ByPass".to_owned()]);
                 }
                 argv.extend(["-Command".to_owned(), script.to_owned()]);
                 argv
             }
-            Method::Shell(line) => vec!["/bin/sh".to_owned(), "-c".to_owned(), line.to_owned()],
+            Method::Shell(line) => vec![
+                "/bin/bash".to_owned(),
+                "-c".to_owned(),
+                format!("set -o pipefail; {line}"),
+            ],
             Method::Npm(args) => {
-                let npm = crate::detect::resolve_executable_in_env("npm", &env, windows)
-                    .ok_or(Missing::Npm)?;
+                let npm = self.npm(&env).ok_or(NpmNotFound)?;
                 let mut argv = if windows && crate::detect::is_windows_batch_shim(&npm) {
                     let cmd = windows_program(&env, r"System32\cmd.exe");
                     env.retain(|(k, _)| !k.eq_ignore_ascii_case(NPM_SHIM_VAR));
@@ -398,38 +476,72 @@ impl Recipe {
         };
         Ok(InstallLaunch { argv, env })
     }
+
+    fn npm(&self, env: &[(String, String)]) -> Option<PathBuf> {
+        crate::detect::resolve_executable_in_env("npm", env, self.platform == Platform::Windows)
+    }
+
+    /// The Node.js `npm` runs with: the one beside `npm` (as npm's own launcher picks), else
+    /// the first on `PATH`.
+    fn node_for(&self, npm: &Path, env: &[(String, String)]) -> Option<PathBuf> {
+        let windows = self.platform == Platform::Windows;
+        let beside = npm.with_file_name(if windows { "node.exe" } else { "node" });
+        if beside.is_file() {
+            return Some(beside);
+        }
+        crate::detect::resolve_executable_in_env("node", env, windows)
+    }
+
+    /// When the provider needs a newer Node.js than the one `npm` runs with (`node_version`
+    /// reads `node --version` of the program it is given), what is needed and what was found.
+    /// `None` when the recipe needs no particular version, `npm` isn't found (that is
+    /// [`Missing::Npm`]), or the version is new enough. A version that can't be read is a
+    /// shortfall: the install would otherwise start and fail later, when the tool runs.
+    pub fn node_shortfall(
+        &self,
+        env: &[(String, String)],
+        node_version: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<NodeShortfall> {
+        let min = self.min_node?;
+        let npm = self.npm(env)?;
+        let found = self.node_for(&npm, env).and_then(|n| node_version(&n));
+        if found.as_deref().is_some_and(|v| node_at_least(v, min)) {
+            return None;
+        }
+        Some(NodeShortfall {
+            required: format!("{}.{}", min.0, min.1),
+            found,
+        })
+    }
 }
 
 /// Whether this process runs with administrator rights (root, or an elevated Windows token).
 /// An installer Tamma starts would then run with them too, so the person is asked first.
 pub fn running_elevated() -> bool {
+    elevated_unless_known_not(read_elevation())
+}
+
+/// A failure to read whether Tamma is an administrator counts as "it is": the person is asked,
+/// rather than an installer getting administrator rights without their yes.
+pub fn elevated_unless_known_not(read: std::io::Result<bool>) -> bool {
+    read.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "couldn't read whether Tamma runs as an administrator; asking before installing");
+        true
+    })
+}
+
+fn read_elevation() -> std::io::Result<bool> {
     #[cfg(unix)]
     {
-        nix::unistd::geteuid().is_root()
+        Ok(nix::unistd::geteuid().is_root())
     }
     #[cfg(windows)]
     {
-        // The High (or System) mandatory level is present only in an elevated token.
-        let whoami = windows_program(
-            &[(
-                "SystemRoot".to_owned(),
-                std::env::var("SystemRoot").unwrap_or_default(),
-            )],
-            r"System32\whoami.exe",
-        );
-        std::process::Command::new(whoami)
-            .args(["/groups", "/fo", "csv", "/nh"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains("S-1-16-12288") || text.contains("S-1-16-16384")
-            })
+        crate::win_elevation::token_elevated()
     }
     #[cfg(not(any(unix, windows)))]
     {
-        false
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -440,13 +552,19 @@ pub struct InstallPlan {
     pub platform: Platform,
     /// The command as the provider documents it.
     pub command: String,
-    /// Exactly what Tamma starts.
+    /// Exactly what Tamma starts, shown beside the documented command.
     pub argv: Vec<String>,
+    /// The provider's page that shows the command, linked beside it.
     pub docs_url: &'static str,
     pub terms_url: &'static str,
-    /// Something the install needs first (then `argv` is empty).
+    /// The install runs `npm` (its failures are npm's: Settings says so).
+    pub npm: bool,
+    /// Something the install needs first (with [`Missing::Npm`], `argv` is empty).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing: Option<Missing>,
+    /// With [`Missing::NodeTooOld`]: the Node.js needed and the one found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeShortfall>,
     /// Tamma runs as an administrator: the installer would too, so the person is asked.
     pub elevated: bool,
     /// Installing is agreeing to the provider's terms: the person always confirms.
@@ -454,12 +572,18 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
-    /// The plan for `recipe` in `env`.
-    pub fn new(recipe: &Recipe, env: &[(String, String)], elevated: bool) -> Self {
+    /// The plan for `recipe` in `env`; `node` is [`Recipe::node_shortfall`]'s answer.
+    pub fn new(
+        recipe: &Recipe,
+        env: &[(String, String)],
+        elevated: bool,
+        node: Option<NodeShortfall>,
+    ) -> Self {
         let (argv, missing) = match recipe.launch(env) {
-            Ok(l) => (l.argv, None),
-            Err(m) => (Vec::new(), Some(m)),
+            Ok(l) => (l.argv, node.as_ref().map(|_| Missing::NodeTooOld)),
+            Err(NpmNotFound) => (Vec::new(), Some(Missing::Npm)),
         };
+        let node = node.filter(|_| missing == Some(Missing::NodeTooOld));
         InstallPlan {
             driver: recipe.driver.to_owned(),
             platform: recipe.platform,
@@ -467,7 +591,9 @@ impl InstallPlan {
             argv,
             docs_url: recipe.docs,
             terms_url: recipe.terms,
+            npm: matches!(recipe.method, Method::Npm(_)),
             missing,
+            node,
             elevated,
             terms_on_install: recipe.terms_on_install,
         }

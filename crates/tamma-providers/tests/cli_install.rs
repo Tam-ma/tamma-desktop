@@ -7,7 +7,8 @@
 use std::path::Path;
 
 use tamma_providers::cli_install::{
-    recipe, InstallPlan, Method, Missing, Platform, Recipe, NPM_SHIM_VAR, RECIPES,
+    elevated_unless_known_not, node_at_least, recipe, InstallPlan, Method, Missing, NodeShortfall,
+    NpmNotFound, Platform, Recipe, NPM_SHIM_VAR, RECIPES,
 };
 use tamma_providers::ids::DriverKind;
 
@@ -19,7 +20,7 @@ struct Expected {
     driver: &'static str,
     platform: Platform,
     documented: &'static str,
-    /// The arguments after the program (PowerShell, `/bin/sh` or npm).
+    /// The arguments after the program (PowerShell, `/bin/bash` or npm).
     args: &'static [&'static str],
     docs: &'static str,
     terms: &'static str,
@@ -89,6 +90,8 @@ const CODEX: (&str, &str) = (
     "https://learn.chatgpt.com/docs/codex/cli",
     "https://github.com/openai/codex/blob/main/LICENSE",
 );
+/// Codex's Windows command is in its README, not on the docs page.
+const CODEX_WINDOWS_DOCS: &str = "https://github.com/openai/codex/blob/main/README.md";
 const GEMINI: (&str, &str) = (
     "https://geminicli.com/docs/get-started/installation/",
     "https://geminicli.com/docs/resources/tos-privacy/",
@@ -102,7 +105,7 @@ const PI: (&str, &str) = (
     "https://pi.dev/terms",
 );
 const AGY: (&str, &str) = (
-    "https://antigravity.google/docs/install?tab=cli",
+    "https://antigravity.google/download",
     "https://antigravity.google/terms/",
 );
 const KIMI: (&str, &str) = (
@@ -128,11 +131,7 @@ fn expected() -> Vec<Expected> {
         ps(
             "claudeAgent",
             "irm https://claude.ai/install.ps1 | iex",
-            &[
-                "-NoProfile",
-                "-Command",
-                "irm https://claude.ai/install.ps1 | iex",
-            ],
+            &["-Command", "irm https://claude.ai/install.ps1 | iex"],
             CLAUDE.0,
             CLAUDE.1,
         ),
@@ -154,13 +153,12 @@ fn expected() -> Vec<Expected> {
             "codex",
             r#"powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex""#,
             &[
-                "-NoProfile",
                 "-ExecutionPolicy",
                 "ByPass",
                 "-Command",
                 "irm https://chatgpt.com/codex/install.ps1 | iex",
             ],
-            CODEX.0,
+            CODEX_WINDOWS_DOCS,
             CODEX.1,
         ),
         sh(
@@ -243,7 +241,6 @@ fn expected() -> Vec<Expected> {
             "antigravity",
             "irm https://antigravity.google/cli/install.ps1 | iex",
             &[
-                "-NoProfile",
                 "-Command",
                 "irm https://antigravity.google/cli/install.ps1 | iex",
             ],
@@ -268,7 +265,6 @@ fn expected() -> Vec<Expected> {
             "acpRegistry:kimi-code",
             "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
             &[
-                "-NoProfile",
                 "-Command",
                 "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
             ],
@@ -350,7 +346,9 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
                 );
             }
             Method::Shell(line) => {
-                assert_eq!(argv, ["/bin/sh", "-c", e.documented], "{what}");
+                // A failed download fails the install: the pipeline's status is curl's too.
+                let piped = format!("set -o pipefail; {}", e.documented);
+                assert_eq!(argv, ["/bin/bash", "-c", piped.as_str()], "{what}");
                 assert_eq!(line, e.documented, "{what}");
                 assert_eq!(
                     launch.env, env,
@@ -392,6 +390,7 @@ fn every_provider_and_platform_runs_exactly_its_documented_command() {
             assert_eq!(format!("npm {}", args.join(" ")), e.documented, "{what}");
         } else {
             let script = argv.last().unwrap();
+            let script = script.strip_prefix("set -o pipefail; ").unwrap_or(script);
             assert!(e.documented.contains(script), "{what}: {started}");
         }
     }
@@ -559,8 +558,8 @@ fn npm_installs_need_node_first() {
     // Windows resolution reads only this environment, so nothing on the test computer leaks in.
     let r = recipe(&DriverKind::Gemini, Platform::Windows).unwrap();
     let env = env_for(Platform::Windows, empty.path());
-    assert_eq!(r.launch(&env), Err(Missing::Npm));
-    let plan = InstallPlan::new(r, &env, false);
+    assert_eq!(r.launch(&env), Err(NpmNotFound));
+    let plan = InstallPlan::new(r, &env, false, None);
     assert_eq!(plan.missing, Some(Missing::Npm));
     assert!(plan.argv.is_empty());
     assert_eq!(plan.command, "npm install -g @google/gemini-cli");
@@ -570,7 +569,7 @@ fn npm_installs_need_node_first() {
 fn the_plan_shows_the_documented_command_what_starts_and_the_terms() {
     let bin = npm_folder();
     let r = recipe(&DriverKind::Antigravity, Platform::Windows).unwrap();
-    let plan = InstallPlan::new(r, &env_for(Platform::Windows, bin.path()), true);
+    let plan = InstallPlan::new(r, &env_for(Platform::Windows, bin.path()), true, None);
     let v = serde_json::to_value(&plan).unwrap();
     assert_eq!(v["driver"], "antigravity");
     assert_eq!(v["platform"], "windows");
@@ -579,11 +578,95 @@ fn the_plan_shows_the_documented_command_what_starts_and_the_terms() {
         "irm https://antigravity.google/cli/install.ps1 | iex"
     );
     assert_eq!(v["argv"][0], PS);
+    assert_eq!(v["docs_url"], "https://antigravity.google/download");
     assert_eq!(v["terms_url"], "https://antigravity.google/terms/");
+    assert_eq!(v["npm"], false);
     assert_eq!(v["terms_on_install"], true);
     assert_eq!(v["elevated"], true);
     assert!(v.get("missing").is_none());
     for r in RECIPES {
         assert_eq!(driver(r).wire(), r.driver);
     }
+}
+
+#[test]
+fn not_knowing_whether_tamma_is_an_administrator_counts_as_being_one() {
+    assert!(elevated_unless_known_not(Err(std::io::Error::other(
+        "the token couldn't be read"
+    ))));
+    assert!(elevated_unless_known_not(Ok(true)));
+    assert!(!elevated_unless_known_not(Ok(false)));
+}
+
+#[test]
+fn node_versions_compare_by_major_then_minor() {
+    assert!(node_at_least("v22.19.0", (22, 19)));
+    assert!(node_at_least("22.20.1\n", (22, 19)));
+    assert!(node_at_least("v24.0.0", (22, 19)));
+    assert!(!node_at_least("v22.18.9", (22, 19)));
+    assert!(!node_at_least("v20.11.1", (22, 19)));
+    assert!(!node_at_least("not a version", (22, 19)));
+    assert!(!node_at_least("v22", (22, 19)));
+}
+
+#[test]
+fn pi_needs_node_22_19_and_says_what_it_found() {
+    let bin = npm_folder();
+    std::fs::write(bin.path().join("node"), "#!/bin/sh\n").unwrap();
+    let env = env_for(Platform::Linux, bin.path());
+    let pi = recipe(&DriverKind::Pi, Platform::Linux).unwrap();
+    let short = pi
+        .node_shortfall(&env, |_| Some("v20.11.1".to_owned()))
+        .unwrap();
+    assert_eq!(
+        short,
+        NodeShortfall {
+            required: "22.19".to_owned(),
+            found: Some("v20.11.1".to_owned()),
+        }
+    );
+    assert!(short.message().contains("22.19"), "{}", short.message());
+    assert!(short.message().contains("v20.11.1"), "{}", short.message());
+
+    // The plan says so, still shows what would start, and names the npm install.
+    let plan = InstallPlan::new(pi, &env, false, Some(short));
+    let v = serde_json::to_value(&plan).unwrap();
+    assert_eq!(v["missing"], "node_too_old");
+    assert_eq!(v["node"]["required"], "22.19");
+    assert_eq!(v["node"]["found"], "v20.11.1");
+    assert_eq!(v["npm"], true);
+    assert!(!plan.argv.is_empty());
+
+    // New enough: nothing is missing.
+    assert_eq!(
+        pi.node_shortfall(&env, |_| Some("v22.19.0".to_owned())),
+        None
+    );
+    // A version that can't be read is a shortfall, not a pass.
+    let unread = pi.node_shortfall(&env, |_| None).unwrap();
+    assert_eq!(unread.found, None);
+    assert!(unread.message().contains("couldn't read"));
+    // Gemini names no minimum, so its Node isn't checked.
+    let gemini = recipe(&DriverKind::Gemini, Platform::Linux).unwrap();
+    assert_eq!(gemini.node_shortfall(&env, |_| panic!("not read")), None);
+    // Without npm, that is what is missing, and Node isn't read.
+    let empty = tempfile::tempdir().unwrap();
+    let none = env_for(Platform::Linux, empty.path());
+    assert_eq!(pi.node_shortfall(&none, |_| panic!("not read")), None);
+    let plan = InstallPlan::new(pi, &none, false, None);
+    assert_eq!(plan.missing, Some(Missing::Npm));
+}
+
+#[test]
+fn the_node_checked_is_the_one_beside_npm_when_there_is_one() {
+    let bin = npm_folder();
+    std::fs::write(bin.path().join("node"), "#!/bin/sh\n").unwrap();
+    let env = env_for(Platform::Macos, bin.path());
+    let pi = recipe(&DriverKind::Pi, Platform::Macos).unwrap();
+    let mut asked = None;
+    pi.node_shortfall(&env, |node| {
+        asked = Some(node.to_path_buf());
+        Some("v22.19.0".to_owned())
+    });
+    assert_eq!(asked, Some(bin.path().join("node")));
 }

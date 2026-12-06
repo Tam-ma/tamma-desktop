@@ -2,11 +2,17 @@ name: Provider install (Windows)
 # Settings' Install button for real: each provider's official Windows install command, fetched
 # from the provider's own site, run through `provider.cli.install` by the built tammad started
 # with a Start-menu environment, then detection finds the tool. One provider per job. Kept apart
-# from "Provider detection (Windows)" so the two can change independently.
+# from "Provider detection (Windows)" so the two can change independently. Also weekly, because
+# the providers' pages and scripts change without a change here (a moved script, a new host, a
+# new question), and by hand.
 on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
   pull_request:
     paths:
       - 'crates/tamma-providers/src/cli_install.rs'
+      - 'crates/tamma-providers/src/win_elevation.rs'
       - 'crates/tamma-providers/tests/cli_install.rs'
       - 'crates/tammad/src/ipc/cli_install.rs'
       - 'crates/tammad/tests/windows_provider_install.rs'
