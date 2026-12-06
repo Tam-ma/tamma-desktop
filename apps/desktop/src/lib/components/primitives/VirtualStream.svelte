@@ -27,6 +27,8 @@
     onScrolled?: () => void;
     /** Incrementing key to re-pin scroll to the bottom (e.g. re-selecting a project). */
     resetScrollKey?: number;
+    /** Changes when a new last row needs the person: follow the tail again so it is in view. */
+    revealKey?: string | null;
   }
 
   let {
@@ -42,6 +44,7 @@
     scrollToId = null,
     onScrolled = undefined,
     resetScrollKey = undefined,
+    revealKey = null,
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
@@ -275,6 +278,14 @@
         schedulePinToBottom();
       }
     });
+  });
+
+  let lastRevealKey: string | null = untrack(() => revealKey);
+  $effect(() => {
+    const key = revealKey;
+    if (key === lastRevealKey) return;
+    lastRevealKey = key;
+    if (key !== null) untrack(jumpToLatest);
   });
 
   const virtualRows = $derived($virtualizer.getVirtualItems());

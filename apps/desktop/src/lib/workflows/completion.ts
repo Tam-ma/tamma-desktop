@@ -4,7 +4,7 @@
  */
 import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
-import type { CompletionNextStep, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type { CompletionNextStep, OrcItem, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -17,6 +17,21 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   if (completion.askedItems.some((item) => !item.done)) return false;
   if ((completion.missingItems?.length ?? 0) > 0) return false;
   return true;
+}
+
+/** True while a run's last check left it unfinished with a step the person has to take. */
+export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
+  return !completion.resumed && completion.nextStep !== null && !isCompletionAllDone(completion);
+}
+
+/**
+ * The conversation as shown: the thread, then the reply still streaming, then every card
+ * whose run waits on the person, so its action stays the newest thing in the thread even
+ * when Tamma writes more after it.
+ */
+export function orderForPerson(thread: readonly OrcItem[], streaming: readonly OrcItem[]): OrcItem[] {
+  const awaits = (item: OrcItem) => item.kind === "completion" && completionAwaitsPerson(item);
+  return [...thread.filter((item) => !awaits(item)), ...streaming, ...thread.filter(awaits)];
 }
 
 /** Plain reason shown for `not_finished` runs. */

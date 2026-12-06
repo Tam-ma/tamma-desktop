@@ -12,10 +12,16 @@
   import { requirements } from "../../requirements/requirements.svelte";
   import DevRunCard from "./DevRunCard.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
+  import { completionAwaitsPerson, orderForPerson } from "../../workflows/completion";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
-  const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
+  const items = $derived(orderForPerson(daemon.activeThread, streamItems));
+  // A card that waits on the person ends the thread; each new one scrolls back to it.
+  const waiting = $derived(items.at(-1));
+  const revealKey = $derived(
+    waiting?.kind === "completion" && completionAwaitsPerson(waiting) ? `${waiting.id}:${waiting.at}` : null,
+  );
   const gathering = $derived(requirements.inProject(projectId));
   const hunting = $derived(devruns.inProject(projectId));
   const DEFAULT_COMPOSER_HEIGHT = 96;
@@ -71,6 +77,7 @@
         estimateSize={52}
         bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
+        {revealKey}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
       >

@@ -20,7 +20,12 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
+  import {
+    completionAwaitsPerson,
+    isCompletionAllDone,
+    localizedNextStepLabel,
+    notFinishedReason,
+  } from "../../workflows/completion";
   import { missingToolFromMessage } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
@@ -41,6 +46,8 @@
     !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
   );
   const reason = $derived(notFinishedReason(completion));
+  // An unfinished run that waits on the person carries the warning border, like other notices.
+  const awaitsPerson = $derived(!ready && completionAwaitsPerson(completion));
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
@@ -116,7 +123,7 @@
 </script>
 
 <article
-  class="rounded-card border border-line bg-surface px-4 py-3.5 text-xs"
+  class="rounded-card border bg-surface px-4 py-3.5 text-xs {awaitsPerson ? 'border-warn/40' : 'border-line'}"
   data-testid="run-completion-card"
   data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}

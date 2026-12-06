@@ -332,6 +332,8 @@ export interface RunCompletionItem {
   summary: string;
   nextStep: CompletionNextStep | null;
   readyToMerge?: ReadyToMerge | null;
+  /** The workflow ran again after this check, so its next step no longer waits on the person. */
+  resumed?: boolean;
   at: number;
 }
 

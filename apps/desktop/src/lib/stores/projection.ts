@@ -844,6 +844,14 @@ export function ensureProject(state: DaemonState, id: string, name?: string | nu
   return p;
 }
 
+/** The run works again, so its last completion card stops waiting on the person. */
+function markCompletionResumed(state: DaemonState, projectId: string, workflowId: string): void {
+  const record = state.completions[workflowId];
+  if (record) record.resumed = true;
+  const row = state.threads[projectId]?.find((item) => item.id === `completion-${workflowId}`);
+  if (row?.kind === "completion") row.resumed = true;
+}
+
 export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
   ensureProject(state, projectId);
   if (!state.threads[projectId]) state.threads[projectId] = [];
@@ -1864,6 +1872,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
+      markCompletionResumed(state, run.projectId, run.workflowId);
       delete run.failure;
       delete run.reason;
       delete run.waitingForLimits;
@@ -2176,7 +2185,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         at: at(ev),
       };
       state.completions[workflowId] = item;
-      if (projectId) pushThread(state, projectId, item);
+      if (projectId) {
+        // A later check of the same run is news: it goes to the end, not back where the first one was.
+        const thread = state.threads[projectId];
+        if (thread) state.threads[projectId] = thread.filter((row) => row.id !== item.id);
+        pushThread(state, projectId, item);
+      }
       return;
     }
     case "THREAD.MESSAGE.DELIVERED": {
