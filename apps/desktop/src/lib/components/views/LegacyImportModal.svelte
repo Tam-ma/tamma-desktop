@@ -5,6 +5,7 @@
   never carry live credentials, so each needs a fresh sign-in.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { normalizeImport, normalizeImportStatus, reauthProgress, type ImportResult, type ReauthItem } from "../../config/layers";
   import { daemon } from "../../stores/daemon.svelte";
@@ -87,7 +88,7 @@
         </ol>
         {#if step === "pick"}
           <Dialog.Description class="mb-2 text-muted">Tamma verifies the export's signature before anything is written. A dry run changes nothing.</Dialog.Description>
-          <input data-testid="legacy-import-path" class="field font-mono text-xs" placeholder="/absolute/path/to/export.tamma-export" bind:value={path} aria-label="Export archive path" spellcheck="false" />
+          <input {...plainText} data-testid="legacy-import-path" class="field font-mono text-xs" placeholder="/absolute/path/to/export.tamma-export" bind:value={path} aria-label="Export archive path" />
         {:else if step === "preview" && preview}
           <p class="flex items-center gap-1.5 {preview.verified ? 'text-ok' : 'text-danger'}"><Icon name="shield" size={14} />{preview.verified ? `Signature verified · key ${preview.keyId}` : "Signature NOT verified"}</p>
           <p class="mt-1 text-2xs text-faint">Export {preview.exportId}</p>
