@@ -18,6 +18,10 @@ closed code of the guard that asked ([ACT-EVENTS.md](ACT-EVENTS.md#decisionappro
 recorded under ([ACT-EVENTS.md](ACT-EVENTS.md#tammas-own-acts)): every git subcommand Tamma runs,
 `model.turn` for an agent CLI it starts, `test.run`, `preview.run`, `deps.install`, and
 `shell.run.local` for any other program. A terminal the person opens is `human.channel`
+(plumbing, off the dial, so not in this table).
+
+## Every action id
+
 | action id | level | what it is | event today | event after |
 |---|---|---|---|---|
 | `agent.analyze` | 1 | A thinking step that only produces a draft: triage, research, ambiguity, scope, task br… | DECISION.AUDIT.MADE; WORKFLOW.STAGE.COMPLETED/FAILED | WORKFLOW.STAGE.COMPLETED/FAILED |

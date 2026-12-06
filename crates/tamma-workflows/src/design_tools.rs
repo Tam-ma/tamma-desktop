@@ -587,6 +587,9 @@ impl Workflows {
         };
         // Proceeding with a verdict means the budget answered the ask.
         let approved_by_budget = verdict.is_some();
+        // A create that cannot be put on record is never sent, so its answer does not say the
+        // budget approved it: that answer is built from the base as governance returned it.
+        let unsent = base.clone();
         let mut base = base;
         if let (Some((v, _)), Some(map)) = (&verdict, base.as_object_mut()) {
             map.insert("approved_by".into(), json!("budget"));
@@ -610,7 +613,7 @@ impl Workflows {
                     },
                 ) {
                     Ok(ran) => ran,
-                    Err(NotKept) => return Ok(self.stop_on_unreadable_budget(access, base)),
+                    Err(NotKept) => return Ok(self.stop_on_unreadable_budget(access, unsent)),
                 },
                 (Some(juice), false) => self.run_design(juice, &project_id, op, &juice_args)?,
                 (None, _) => Err(JuiceError::new(JuiceFailure::Unavailable)
@@ -710,7 +713,7 @@ impl Workflows {
         settle: &Settle<'_>,
     ) -> std::result::Result<std::result::Result<Value, JuiceError>, NotKept> {
         let designs = crate::design_budget::designs_for(settle.args);
-        let spend_id = self
+        let spend = self
             .reserve_design_spend(&crate::design_budget::Reserve {
                 project_id: settle.project_id,
                 decision_id: settle.decision_id,
@@ -724,19 +727,18 @@ impl Workflows {
         let ran = juice.call(JuiceOp::CreateGeneration, settle.args);
         let settled = (|| -> Result<()> {
             let charge = match &ran {
-                // A finished create and one whose reply was lost may both have been charged.
+                // A finished create, one whose reply was lost, and one Juice's filter stopped may
+                // all have been charged.
                 Ok(_) => crate::design_budget::Charge::Charged {
                     outcome: DesignOutcome::Ok.as_str(),
                     before: settle.before.balance,
                     after: self.read_account(juice)?.balance,
                 },
-                Err(error) if error.failure == JuiceFailure::OutcomeUnknown => {
-                    crate::design_budget::Charge::Charged {
-                        outcome: DesignOutcome::Failed(JuiceFailure::OutcomeUnknown).as_str(),
-                        before: settle.before.balance,
-                        after: self.read_account(juice)?.balance,
-                    }
-                }
+                Err(error) if error.may_have_charged() => crate::design_budget::Charge::Charged {
+                    outcome: DesignOutcome::Failed(JuiceFailure::OutcomeUnknown).as_str(),
+                    before: settle.before.balance,
+                    after: self.read_account(juice)?.balance,
+                },
                 Err(error) => {
                     if error.failure == JuiceFailure::OutOfCredits {
                         if let Some(price) = crate::design_budget::usd_micros(
@@ -748,10 +750,10 @@ impl Workflows {
                     crate::design_budget::Charge::NotCharged
                 }
             };
-            self.settle_design_spend(&spend_id, &charge)
+            self.settle_design_spend(&spend.spend_id, &charge)
         })();
         if let Err(error) = settled {
-            tracing::warn!(spend_id = %spend_id, error = %error, "a Juice create's spend stays pending at its estimate until the next start");
+            tracing::warn!(spend_id = %spend.spend_id, error = %error, "a Juice create's spend stays pending at its estimate until the next start");
         }
         Ok(ran)
     }

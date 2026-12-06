@@ -428,6 +428,20 @@ pub(crate) fn answer(tx: &Connection, ask: Ask<'_>) -> Result<Verdict> {
     })
 }
 
+/// A reserved create's spend while that create is live in this process. Dropping it (after
+/// the create's own settle, or when the create ends any other way) hands an unsettled row to
+/// start-up recovery.
+pub(crate) struct InFlight<'a> {
+    workflows: &'a Workflows,
+    pub(crate) spend_id: String,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        crate::service::lock(&self.workflows.design_in_flight).remove(&self.spend_id);
+    }
+}
+
 /// A create about to be sent, put on record first.
 pub(crate) struct Reserve<'a> {
     pub project_id: &'a str,
@@ -587,11 +601,14 @@ impl Workflows {
 
     /// Puts a create on record before it is sent: a `pending` spend at its estimate, which
     /// counts toward the month until it is settled. A create whose record cannot be written
-    /// (for any reason, unreadable price included) must not be sent.
-    pub(crate) fn reserve_design_spend(&self, r: &Reserve<'_>) -> Result<String> {
+    /// (for any reason, unreadable price included) must not be sent. The spend is in flight
+    /// from the moment its row is written until the returned [`InFlight`] is dropped.
+    pub(crate) fn reserve_design_spend(&self, r: &Reserve<'_>) -> Result<InFlight<'_>> {
         let (period, _) = period(self.now_ms())?;
         let now = self.now();
         let spend_id = crate::service::new_id();
+        // Held while the row is written, so recovery never sees it pending and not in flight.
+        let mut in_flight = crate::service::lock(&self.design_in_flight);
         self.tx(|tx| {
             let price = checked_price(tx)?.map_err(|Unreadable| WorkflowError::internal(UNREADABLE))?;
             let (usd_micros, source) = estimate(r.designs, price);
@@ -612,7 +629,11 @@ impl Workflows {
             )?;
             Ok(())
         })?;
-        Ok(spend_id)
+        in_flight.insert(spend_id.clone());
+        Ok(InFlight {
+            workflows: self,
+            spend_id,
+        })
     }
 
     /// Settles a create put on record by [`Self::reserve_design_spend`]: the measured drop, or
@@ -699,8 +720,13 @@ impl Workflows {
     }
 
     /// On start: every create still pending (the daemon stopped, or its settle failed) may have
-    /// been charged, so each is settled at its estimate as `outcome_unknown`.
+    /// been charged, so each is settled at its estimate as `outcome_unknown`. A create still
+    /// live in this process settles its own spend, so its row is left to it. A row that cannot
+    /// be settled stays pending and does not stop the others. Returns how many were settled.
     pub(crate) fn settle_pending_design_spends(&self) -> Result<usize> {
+        // Held from the read to the last settle: a create joins this set as its row is written
+        // and leaves it only after its own settle, so no row read here stops being pending.
+        let in_flight = crate::service::lock(&self.design_in_flight);
         let pending: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT spend_id FROM design_spend WHERE outcome = 'pending' ORDER BY at",
@@ -715,10 +741,16 @@ impl Workflows {
             before: None,
             after: None,
         };
-        for id in &pending {
-            self.settle_design_spend(id, &charge)?;
+        let mut settled = 0;
+        for id in pending.iter().filter(|id| !in_flight.contains(*id)) {
+            match self.settle_design_spend(id, &charge) {
+                Ok(()) => settled += 1,
+                Err(error) => {
+                    tracing::warn!(spend_id = %id, error = %error, "a pending Juice spend could not be settled; it stays pending at its estimate")
+                }
+            }
         }
-        Ok(pending.len())
+        Ok(settled)
     }
 
     /// Holds a design step's create for the person's Allow.

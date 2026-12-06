@@ -1534,6 +1534,25 @@ fn a_create_juice_refused_is_on_record_as_not_charged_and_counts_for_nothing() {
     assert_eq!(f.budget()["designs"], 0);
 }
 
+/// R7-5: `CONTENT_FILTERED` is not a refused create: Juice's docs list it only as a job error,
+/// a filter that stopped the design, maybe partway, after Juice took the create. They never say
+/// a filtered design is not charged, so a create answered with it counts as `outcome_unknown`,
+/// like any other create that may have been charged. A `403` refusal stays not charged.
+#[test]
+fn a_create_juice_filtered_counts_as_maybe_charged_not_as_not_charged() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.fake.bill_then_fail_creates_with(Some("CONTENT_FILTERED"));
+    let out = f.confirmed(1);
+    assert_eq!(out["outcome"], "prompt_refused", "{out}");
+    let rows = spend_outcomes(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "outcome_unknown", "{rows:?}");
+    assert!(rows[0].1 > 0, "{rows:?}");
+    assert_eq!(f.spent().len(), 1);
+    assert_eq!(f.budget()["designs"], 1);
+}
+
 #[test]
 fn a_create_left_pending_is_settled_at_its_estimate_on_the_next_start() {
     let f = fx();
@@ -1598,4 +1617,71 @@ fn allow_whose_spend_cannot_be_put_on_record_sends_nothing_and_says_so() {
             .any(|p| p.contains("sent nothing to Juice and nothing was made or charged")),
         "the designer was not told"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// R7. Reserve before send, settle after.
+// ---------------------------------------------------------------------------------------------
+
+/// R7-2: restart recovery settles every pending spend, but it stops at the first one it cannot
+/// settle. A pending row holding a value Tamma never writes (a negative amount, here the oldest
+/// row) makes `settle_design_spend` fail on reading it, `?` leaves the loop, and every later,
+/// well-formed pending row stays `pending` for ever: no `outcome_unknown`, no `DESIGN.BUDGET.SPENT`.
+/// "Settling never needs the other records" (DESIGN-BUDGET.md): one bad row must not strand the rest.
+#[test]
+fn r7_one_unsettleable_pending_row_does_not_strand_the_others() {
+    let f = fx();
+    f.set_budget(json!(5));
+    let insert = |id: &str, usd: i64, at: &str| {
+        f.db()
+            .execute(
+                "INSERT INTO design_spend (spend_id, project_id, period, designs, usd_micros, source, answered_by, decision_id, outcome, at)
+                 VALUES (?1, ?2, '2026-11', 1, ?3, 'estimated', 'budget', ?1, 'pending', ?4)",
+                rusqlite::params![id, PROJECT, usd, at],
+            )
+            .unwrap();
+    };
+    insert("s-bad", -5, "2026-11-01T00:00:00Z");
+    insert("s-good", 40_000, "2026-11-02T00:00:00Z");
+    let _ = f.wf.recover().unwrap();
+    let good: String = f
+        .db()
+        .query_row(
+            "SELECT outcome FROM design_spend WHERE spend_id = 's-good'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        good, "outcome_unknown",
+        "the well-formed pending row was left pending behind an unreadable one"
+    );
+    assert_eq!(f.spent().len(), 1, "{:?}", f.spent());
+}
+
+/// R7-3: the spend cannot be put on record on the budget's own path (here a trigger refuses the
+/// insert, as a locked or full database would), so nothing is sent and the answer is `needs_you`
+/// with `budget_unreadable`. The answer still carries `approved_by: "budget"` and a budget in the
+/// `within` state, copied onto it before the create was tried: one answer says both "the budget
+/// approved this" and "nothing was approved", and an agent reading `approved_by` will believe
+/// the design was made.
+#[test]
+fn r7_a_create_that_could_not_be_reserved_is_not_answered_as_approved_by_the_budget() {
+    let f = fx();
+    f.set_budget(json!(5));
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_spend BEFORE INSERT ON design_spend
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let out = f.design(1);
+    assert_eq!(out["reason"], "budget_unreadable", "{out}");
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(
+        out.get("approved_by").is_none(),
+        "needs_you / budget_unreadable, and yet approved_by = {}: {out}",
+        out["approved_by"]
+    );
+    assert_ne!(out["budget"]["state"], "within", "{out}");
 }

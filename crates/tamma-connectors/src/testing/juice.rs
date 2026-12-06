@@ -64,6 +64,7 @@ struct State {
     max_active: usize,
     checks_to_finish: u32,
     job_error: Option<String>,
+    create_error: Option<String>,
     generations: BTreeMap<String, Generation>,
     calls: Vec<(String, Value)>,
     log: Vec<HttpRequest>,
@@ -363,6 +364,9 @@ impl State {
         self.balance_micros = self
             .balance_micros
             .saturating_sub(count * self.price_micros);
+        if let Some(code) = self.create_error.clone() {
+            return tool_error(&code, json!({}));
+        }
         let mut made = Vec::new();
         for _ in 0..count {
             let id = format!("gen_{:04}", self.generations.len() + 1);
@@ -436,6 +440,7 @@ impl FakeJuice {
                 max_active: 12,
                 checks_to_finish: 1,
                 job_error: None,
+                create_error: None,
                 generations: BTreeMap::new(),
                 calls: Vec::new(),
                 log: Vec::new(),
@@ -496,6 +501,12 @@ impl FakeJuice {
     /// Jobs end as failed with this job error code instead of completing.
     pub fn fail_jobs_with(&self, code: Option<&str>) -> &Self {
         self.lock().job_error = code.map(str::to_owned);
+        self
+    }
+
+    /// Creates are billed and then answered with this error code instead of their jobs.
+    pub fn bill_then_fail_creates_with(&self, code: Option<&str>) -> &Self {
+        self.lock().create_error = code.map(str::to_owned);
         self
     }
 

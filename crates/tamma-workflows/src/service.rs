@@ -329,6 +329,9 @@ pub struct Workflows {
     /// Held across a design's budget check, the Juice call and its spend record, so two
     /// designs at once cannot both fit in the last of a budget.
     pub(crate) design_spend: Mutex<()>,
+    /// Spend ids of the creates live in this process, from the reserve to their own settle:
+    /// start-up recovery leaves these rows to the create that owns them.
+    pub(crate) design_in_flight: Mutex<std::collections::HashSet<String>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
@@ -402,6 +405,7 @@ impl Workflows {
             design: Mutex::new(None),
             design_stops: Mutex::new(HashMap::new()),
             design_spend: Mutex::new(()),
+            design_in_flight: Mutex::new(std::collections::HashSet::new()),
             models: Mutex::new(None),
             thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(

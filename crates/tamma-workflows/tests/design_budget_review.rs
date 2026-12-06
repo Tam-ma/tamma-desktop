@@ -275,3 +275,58 @@ fn a_create_charged_while_the_database_is_locked_is_still_on_record() {
     assert_eq!(f.wf.recover().unwrap()["design_spends_settled"], 1);
     assert_eq!(used(&f.wf, "shop"), 0.04);
 }
+
+/// R7-1: `recover()` is `pub` and runs on a background thread while the daemon already serves
+/// calls (`start_workflow_background` spawns it before `serve`). A create that has reserved its
+/// spend and is waiting on Juice in this same process is "pending" to it, so recover settles the
+/// create's own row as `outcome_unknown` at the estimate, and the create's own settle then finds
+/// no pending row and is dropped with a warning: the real result (`ok`, the measured drop) never
+/// reaches the record, and a start-up recover reports a spend it did not own.
+#[test]
+fn r7_recover_does_not_settle_the_spend_of_a_create_still_in_flight() {
+    let f = fx(Mode::HoldFirst);
+    budget(&f.wf, "shop", 1.0);
+    let (out, report, mid) = std::thread::scope(|s| {
+        let create = s.spawn(|| design(&f.wf, "shop"));
+        while f.net.flight.lock().unwrap().arrived == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = f.wf.recover().unwrap();
+        let mid: Vec<(String, i64)> = rows(&f);
+        (create.join().unwrap(), report, mid)
+    });
+    assert_eq!(
+        report["design_spends_settled"], 0,
+        "recover settled a spend whose create was still waiting on Juice: {mid:?}"
+    );
+    assert_eq!(out["outcome"], "ok", "{out}");
+    assert_eq!(
+        rows(&f),
+        vec![("ok".to_owned(), 40_000)],
+        "the create's own result was lost to recover"
+    );
+    let spent = f.wf_events("DESIGN.BUDGET.SPENT");
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    assert_eq!(
+        (&spent[0]["outcome"], &spent[0]["source"]),
+        (&json!("ok"), &json!("measured")),
+        "{spent:?}"
+    );
+}
+
+fn rows(f: &Fx) -> Vec<(String, i64)> {
+    let conn = rusqlite::Connection::open(&f.net.db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT outcome, usd_micros FROM design_spend ORDER BY at")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+impl Fx {
+    fn wf_events(&self, ty: &str) -> Vec<Value> {
+        self._h.events_of(ty)
+    }
+}

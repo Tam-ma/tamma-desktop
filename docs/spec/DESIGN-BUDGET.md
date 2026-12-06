@@ -33,12 +33,23 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   `estimated`; $0 and `unknown` with no price). A pending row counts toward the month. If that
   row cannot be written, for any reason (an unreadable price, a missing table, a locked
   database), the create is not sent: the answer is `needs_you` with `reason:
-  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). After Juice
+  "budget_unreadable"`, on every path (the budget, a person-confirmed create, Allow). That answer
+  never carries `approved_by` or the budget's `state`, since nothing ran. When the budget had
+  answered the ask, its `DESIGN.BUDGET.APPROVED` event and decision record are already written
+  (governance commits them before the reserve) and stay: they record the budget's answer, not a
+  create. No `DESIGN.BUDGET.SPENT` follows them. After Juice
   answers, the row is settled (below) and `DESIGN.BUDGET.SPENT` is emitted; after a definite
   refusal it is marked `not_charged` at $0 and counts for nothing. Nothing after the send fails
   the call: when the settle cannot be written, the row stays pending at its estimate, counted,
   and the next start (`recover`, `design_spends_settled`) settles every pending row at its
   estimate as `outcome_unknown`. So a create Juice may have charged for is always on record.
+  - **Recovery leaves live creates alone.** A create whose answer is still on its way in this
+    process settles its own row, so recovery skips it: a create joins an in-flight set in the
+    same step as its row is written and leaves it only after its own settle, and recovery holds
+    that set from its read of the pending rows to its last settle.
+  - **One bad row strands nothing.** A pending row recovery cannot settle (a value Tamma never
+    writes) is logged and stays pending; recovery goes on to the rest. `design_spends_settled`
+    counts only the rows it settled.
 - **Spend.** Measured as the drop in `balance_usd` from `get_account` (a read-only call) before
   and after the create; source `measured`. When the drop can't be measured (the balance was not
   readable, or did not drop), it is designs × the known price; source `estimated`. With neither,
@@ -48,7 +59,11 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   definite refusal: a lost reply, an unreadable page (even with status 200), a server error, or
   any failure Juice reports other than 401, 402, 403, 429 or an invalid request (400, 413,
   422) (`tamma-connectors` `mcp::sent_and_unclear`). Only those definite refusals spend
-  nothing: their rows are `not_charged`.
+  nothing: their rows are `not_charged`. `CONTENT_FILTERED` is not one of them, even though
+  the designer is told the brief was refused: Juice's docs list it only as a job error (a
+  filter stopped the design, maybe partway, after Juice took the create) and never say a
+  filtered design is not charged. A create answered with it is `outcome_unknown`
+  (`JuiceError::may_have_charged`).
 - **Period.** The calendar month in UTC, from the daemon's clock (`YYYY-MM`). Used resets at
   `00:00:00Z` on the first.
 - **One at a time.** A create holds a lock across the account read, the budget check, the Juice
