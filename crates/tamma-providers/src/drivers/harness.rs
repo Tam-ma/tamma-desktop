@@ -280,8 +280,8 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     // A JSON body right after the labels, where the first line's `{` is.
     let body_at = first.find('{').filter(|&b| error_label(&first[..b]));
     // Whether a match at `at` on the first line is in the error: after labels only, or in its
-    // body.
-    let in_error = |at: usize| error_label(&first[..at]) || body_at.is_some_and(|b| b <= at);
+    // body (a match before the body is among the labels).
+    let in_error = |at: usize| error_label(&first[..at]) || body_at.is_some();
     let short = !trimmed.contains('\n') && trimmed.len() <= 120;
     let refused = |c: &regex::Captures| {
         let quoted = !c[1].is_empty();
@@ -297,10 +297,10 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
             return false;
         };
         let text = |at: &str| body.pointer(at).and_then(serde_json::Value::as_str);
-        matches!(
-            text("/error/code").or(text("/error/type")),
-            Some("model_not_found" | "invalid_model")
-        ) || text("/name") == Some("providermodelnotfounderror")
+        ["/error/code", "/error/type"]
+            .iter()
+            .any(|at| matches!(text(at), Some("model_not_found" | "invalid_model")))
+            || text("/name") == Some("providermodelnotfounderror")
             || text("/error/type") == Some("not_found_error")
                 && text("/error/message").is_some_and(|m| m.starts_with("model:"))
             || text("/error/message").is_some_and(|m| {
@@ -1090,6 +1090,13 @@ mod tests {
             "{\n  \"error\": {\n    \"message\": \"The model `gpt-8` does not exist\"\n  }\n}",
             r#"Error: {"error":{"message":"unknown model 'gpt-9'"}}"#,
             r#"unexpected status 404 Not Found: {"error":{"message":"The model x is gone","code":"model_not_found","#,
+            // Bodies cut short, by Anthropic's error or OpenCode's name; one whose code is
+            // something else, by its type.
+            r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x""#,
+            r#"{"name":"ProviderModelNotFoundError","data":{"#,
+            // Cut short before its code, by the sentence in its message.
+            r#"unexpected status 404 Not Found: {"error":{"message":"The model `gpt-8` does not exist or you do"#,
+            "{\n  \"error\": {\n    \"code\": \"bad_request\",\n    \"type\": \"invalid_model\"\n  }\n}",
             // Bodies over several lines, by their name, Anthropic's error, or a message.
             "{\n  \"name\": \"ProviderModelNotFoundError\",\n  \"data\": {}\n}",
             "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"model: claude-x\"\n  }\n}",
