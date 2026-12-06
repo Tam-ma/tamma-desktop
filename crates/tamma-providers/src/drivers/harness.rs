@@ -177,27 +177,35 @@ pub(crate) fn run_bounded(
 /// - a vendor's own sentence or error name (Claude Code's plan, deployment and selected-model
 ///   messages, OpenCode's, OpenAI's and Anthropic's errors);
 /// - a short message that is the whole text ("Model is unavailable.");
-/// - a short phrase followed by a word shaped like a model id: letters with a digit, `-` or `/`
-///   (`model not found: qwen-x`, `unknown model 'gpt-x'`, `unknown model gpt-4o`).
+/// - a short phrase followed, on the same line, by a word shaped like a model id: letters and a
+///   digit, not a file name (`model not found: qwen3-coder`, `unknown model 'gpt-9'`,
+///   `unknown model gpt-4o`).
 ///
 /// A tool's own output after it ran is not the account refusing a model: "unknown model flag
 /// --foo", "model not found in registry.json", "invalid model: expected struct Foo",
-/// "unknown model 3", or a test log with a line "Model is unavailable" in it.
+/// "unknown model 3", "unknown model: user-profile", "invalid model src/lib.rs:3:1", a test
+/// named `model_not_found`, or a test log with a line "Model is unavailable" in it.
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     use std::sync::OnceLock;
     static NAMED: OnceLock<regex::Regex> = OnceLock::new();
     static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
-    // The phrase, a colon or a space, maybe a quote, then the word after it.
+    static FILE: OnceLock<regex::Regex> = OnceLock::new();
+    // The phrase, a colon or a blank (never a line break), maybe a quote, then the word after it.
     let named = NAMED.get_or_init(|| {
         regex::Regex::new(
-            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::\s*|\s+)['"`]?([a-z0-9][a-z0-9._:/\-]*)"#,
+            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::[ \t]*|[ \t]+)['"`]?([a-z0-9][a-z0-9._:/\-]*)"#,
         )
         .expect("constant regex compiles")
     });
+    // A file name, maybe with a line and column, maybe followed by punctuation: `lib.rs:3:1.`.
+    let file = FILE.get_or_init(|| {
+        regex::Regex::new(r"\.[a-z][a-z0-9]{0,5}(?::[0-9]+)*[.,;:]*$")
+            .expect("constant regex compiles")
+    });
     let model_shaped = |id: &str| {
-        let id = id.trim_end_matches(['.', ',', ';', ':']);
         id.contains(|c: char| c.is_ascii_alphabetic())
-            && id.contains(|c: char| c.is_ascii_digit() || c == '-' || c == '/')
+            && id.contains(|c: char| c.is_ascii_digit())
+            && !file.is_match(id)
     };
     let anthropic = ANTHROPIC.get_or_init(|| {
         regex::Regex::new(r#""message"\s*:\s*"model:"#).expect("constant regex compiles")
@@ -214,8 +222,8 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
         "there's an issue with the selected model",
         "it may not exist or you may not have access to it",
         "api model not found:",
-        // OpenAI's and Codex's error code.
-        "model_not_found",
+        // OpenAI's and Codex's error code, as their JSON spells it.
+        "\"model_not_found\"",
     ]
     .iter()
     .any(|m| lc.contains(m))
@@ -962,8 +970,12 @@ mod tests {
             "API model not found: claude-x",
             r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
             "The model `gpt-x` does not exist or you do not have access to it.",
-            "Error: model not found: qwen-x",
-            "error: unknown model 'gpt-x'",
+            "Error: model not found: qwen3-coder",
+            "error: unknown model 'gpt-9'",
+            // Claude Code's own message, whatever the model's name.
+            "API model not found: sonnet",
+            // The error code in OpenAI's and Codex's JSON.
+            r#"{"error":{"code":"model_not_found"}}"#,
             "ProviderModelNotFoundError: unknown model",
             "Upstream request failed: Model is unavailable.",
             // Short messages that are the whole text.
@@ -972,7 +984,7 @@ mod tests {
             "Model not available on your plan.",
             // The phrase, then a word shaped like a model id.
             "unknown model gpt-4o",
-            "invalid model anthropic/claude-x",
+            "invalid model anthropic/claude-9",
             // Anthropic's error, written with spaces.
             r#"{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
         ];
@@ -987,6 +999,16 @@ mod tests {
             "running 3 tests\nModel is unavailable\ntest result: FAILED",
             "invalid model: expected struct Foo",
             "unknown model 3",
+            // A path, a file or a word with a `-` or `/` but no digit is not a model id.
+            "model not found: models/foo.bin",
+            "invalid model e-commerce/products.rs",
+            "unknown model: user-profile",
+            "invalid model src/lib.rs:3:1",
+            "invalid model src/v2.rs.",
+            // The phrase ends its line: the next line's word is not its model.
+            "invalid model\nstep-2 done",
+            // A test named after the error code.
+            "test api::model_not_found ... ok",
         ];
         // Every row is checked; a failure lists each wrong one.
         let wrong: Vec<String> = unavailable

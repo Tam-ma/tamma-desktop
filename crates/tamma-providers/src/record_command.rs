@@ -6,9 +6,10 @@
 //! - a word holding a backslash is never parsed as a URL;
 //! - an scp-style `host:path` shows neither part (#532 shows the host);
 //! - a number given as an option is shown only as `head`'s or `tail`'s count, at most 4 digits;
-//! - an operator keeps its fd number (`3<<EOF`, `10<<EOF`, `0<<<x` are a heredoc or here-string);
+//! - an operator keeps its fd number (`3<<EOF`, `10<<EOF`, `0<<<x` are a heredoc or here-string),
+//!   and a line continuation inside it is dropped (`<\⏎<EOF` is a heredoc);
 //! - a heredoc delimiter holding `$` (`<<$'EOF'`) has no end, like one holding `\`;
-//! - only a space or a tab separates words, and a control character becomes a space first.
+//! - only a space or a tab separates words (a no-break space stays in its word).
 //!
 //! Shown: each program, operators and redirections, option names, an environment variable's
 //! name, URLs without their credentials, path, query and fragment, and the few argument
@@ -20,7 +21,7 @@
 
 use tamma_core::redact::{redact, redact_personal};
 
-use crate::record_text::{clip_chars, spaced_controls};
+use crate::record_text::clip_chars;
 
 /// An operator without the fd number before it (`3<<` → `<<`).
 fn without_fd(op: &str) -> &str {
@@ -222,16 +223,23 @@ fn tokens(command: &str) -> Vec<Token> {
                 };
                 op.push(c);
                 // Not in #532's copy yet: the operator's length leaves out a fd number, so
-                // `10<<EOF` and `3<<-EOF` keep their whole operator.
-                while let Some(n) = chars.get(i + 1) {
-                    if matches!(n, '|' | '&' | '<' | '>' | '-')
-                        && without_fd(&op).len() < 3
-                        && op != ";"
-                    {
-                        op.push(*n);
-                        i += 1;
-                    } else {
-                        break;
+                // `10<<EOF` and `3<<-EOF` keep their whole operator, and a line continuation
+                // inside it is dropped as the shell drops it (`<\⏎<EOF` is `<<EOF`).
+                loop {
+                    let mut next = i + 1;
+                    while chars.get(next) == Some(&'\\') && chars.get(next + 1) == Some(&'\n') {
+                        next += 2;
+                    }
+                    match chars.get(next) {
+                        Some(n)
+                            if matches!(n, '|' | '&' | '<' | '>' | '-')
+                                && without_fd(&op).len() < 3
+                                && op != ";" =>
+                        {
+                            op.push(*n);
+                            i = next;
+                        }
+                        _ => break,
                     }
                 }
                 let bare = without_fd(&op);
@@ -826,12 +834,13 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
     )
 }
 
-/// A command line as a handoff record keeps it (see the module docs): control characters
-/// stripped, home folders as `~`, the line through the shared scrubs, at most `max` characters.
+/// A command line as a handoff record keeps it (see the module docs): a word holding a control
+/// or BiDi character hidden whole, home folders as `~`, the line through the shared scrubs, at
+/// most `max` characters.
 pub(crate) fn shown_command(command: &str, max: usize) -> String {
-    // A control or BiDi character becomes a space before the line is read, so it never joins
-    // two words into one (`echo\x0bSECRET`).
-    let line = rendered(&spaced_controls(command.trim()));
+    // A CRLF line break is a line break. Any other control or BiDi character stays in its word,
+    // which is then not plain and never shown (`ls x\x1bsecret` is `ls <arg>`, as in #532).
+    let line = rendered(&command.trim().replace("\r\n", "\n"));
     let line = tamma_core::homes::scrub_with_homes(&line, &[]);
     clip_chars(&redact_personal(&redact(&line)), max)
 }
@@ -1004,6 +1013,11 @@ mod tests {
             (format!("ls $(echo # )\n{pw}) && cat {pw}"), "ls <arg>"),
             (
                 format!("ls $(case x in a) {pw};; esac) && cat {pw}"),
+                "ls <arg>",
+            ),
+            // `case` is found next to any non-letter, not only a blank.
+            (
+                format!("ls $(!case x in a) {pw};; esac) && cat {pw}"),
                 "ls <arg>",
             ),
             (format!("ls \"$(cat \"f\"; ls {pw})\" && cat {pw}"), "ls <arg>"),
@@ -1184,13 +1198,27 @@ mod tests {
             (format!("cat >f 1<<EOF\n{pw}\nEOF"), "cat > f 1<< EOF"),
             (format!("cat 0<<<{pw}"), "cat 0<<< <arg>"),
             (format!("cat 10<<EOF\n{pw}\nEOF"), "cat 10<< EOF"),
+            // A line continuation inside an operator: still a heredoc.
+            (
+                format!("cat <\\\n<EOF |\n{pw}\nEOF\nwc -l"),
+                "cat << EOF | ; wc -l",
+            ),
             // A backslash delimiter: a line spelled like it doesn't end the body.
             (format!("cat <<\\EOF\n\\EOF\n{pw}"), "cat << <arg>"),
             // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
             (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
             (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
-            // A control character is a space, never a join.
-            (format!("echo\u{b}{pw}"), "echo <arg>"),
+            // A word holding a control or BiDi character is hidden whole, never split.
+            (format!("echo\u{b}{pw}"), "<arg>"),
+            (format!("ls x\u{1b}{pw}"), "ls <arg>"),
+            (format!("cat a\u{0}{pw}"), "cat <arg>"),
+            (format!("git checkout main\u{1b}feature/{pw}"), "git checkout <arg>"),
+            (format!("ls src\u{202e}{pw}"), "ls <arg>"),
+            // A CRLF line break still continues a line after `\`.
+            (
+                format!("curl -u \\\r\n  user:{pw} https://x.example"),
+                "curl -u <arg> https://x.example/",
+            ),
             // A number given as an option is shown only as `head`'s or `tail`'s count.
             (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
             (format!("tool -{pin}"), "tool -<arg>"),

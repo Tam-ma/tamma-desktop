@@ -691,21 +691,25 @@ fn work_then_stop(
             call_id: "1".into(),
             name: "Edit".into(),
             input: json!({"file_path": root.join("lib.rs")}),
+            tool_set: None,
         });
         sink.on_event(TurnEvent::ToolCallCompleted {
             call_id: "1".into(),
             output: String::new(),
             is_error: false,
+            exit_code: None,
         });
         sink.on_event(TurnEvent::ToolCallStarted {
             call_id: "2".into(),
             name: "Bash".into(),
             input: json!({"command": "cargo test"}),
+            tool_set: None,
         });
         sink.on_event(TurnEvent::ToolCallCompleted {
             call_id: "2".into(),
             output: "\ntest result: ok. 3 passed\n".into(),
             is_error: false,
+            exit_code: None,
         });
     });
     rig.factory.account("a").fail_next_turn(error);
@@ -848,6 +852,7 @@ fn a_read_only_review_moves_on_after_reading_files() {
             call_id: "1".into(),
             name: "Read".into(),
             input: json!({"file_path": "src/lib.rs"}),
+            tool_set: None,
         });
     });
     rig.factory

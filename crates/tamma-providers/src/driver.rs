@@ -1526,6 +1526,7 @@ impl TurnEventSink for RateLimitTap {
                 call_id,
                 name,
                 input,
+                ..
             } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
                 if let Ok(mut log) = self.tool_log.lock() {
@@ -1545,6 +1546,7 @@ impl TurnEventSink for RateLimitTap {
                 call_id,
                 output,
                 is_error,
+                ..
             } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
                 if let Ok(mut log) = self.tool_log.lock() {
@@ -1789,6 +1791,7 @@ mod streaming_tests {
                 call_id: id.into(),
                 name: name.into(),
                 input,
+                tool_set: None,
             });
         };
         let done = |id: &str, output: &str, is_error: bool| {
@@ -1796,6 +1799,7 @@ mod streaming_tests {
                 call_id: id.into(),
                 output: output.into(),
                 is_error,
+                exit_code: None,
             });
         };
         start(
@@ -1899,11 +1903,13 @@ mod streaming_tests {
                 call_id: i.to_string(),
                 name: "Bash".into(),
                 input: serde_json::json!({ "command": command }),
+                tool_set: None,
             });
             exec.sink.on_event(TurnEvent::ToolCallCompleted {
                 call_id: i.to_string(),
                 output: format!("using --token {fake}"),
                 is_error: false,
+                exit_code: None,
             });
         }
         let log = exec.take_tool_log();

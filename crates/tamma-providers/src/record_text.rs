@@ -192,13 +192,23 @@ fn scrub_command_line(text: &str) -> String {
         let mut joined = all[at].to_owned();
         at += 1;
         // A line that opens a heredoc is followed by its body, never by more of the command.
-        while at < all.len() && continues(&joined) && heredoc(&joined).is_none() {
-            if joined.ends_with('\\') {
+        // Only the newly joined text is searched for one (with the three characters before it,
+        // so a `<<` split over the join is seen), keeping the join linear in the input.
+        let mut opens_heredoc = heredoc(&joined).is_some();
+        while at < all.len() && !opens_heredoc && continues(&joined) {
+            if continued_word(&joined) {
+                // The shell drops `\` and the line break: the two halves are one word.
                 joined.pop();
+            } else {
+                joined.push(' ');
             }
-            joined.push(' ');
+            let mut from = joined.len().saturating_sub(3);
+            while !joined.is_char_boundary(from) {
+                from -= 1;
+            }
             joined.push_str(all[at]);
             at += 1;
+            opens_heredoc = heredoc(&joined[from..]).is_some();
         }
         let line = joined.as_str();
         let mut hide_next = false;
@@ -276,8 +286,9 @@ fn scrub_command_line(text: &str) -> String {
 
 /// `text` with each control character (other than a line break or a tab) and each BiDi
 /// control replaced by a space: removing one would join two words into one (`--password\x0bx`
-/// would become a single option name), and the scrubs read words.
-pub(crate) fn spaced_controls(text: &str) -> String {
+/// would become a single option name), and these scrubs read words. (A command a tool ran keeps
+/// such a word whole instead, and hides it: see `record_command::shown_command`.)
+fn spaced_controls(text: &str) -> String {
     text.chars()
         .map(|c| {
             let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
@@ -293,8 +304,13 @@ pub(crate) fn spaced_controls(text: &str) -> String {
 /// Whether a line goes on into the next: it ends in an unescaped `\`, or in `|`, `&&` or `||`.
 fn continues(line: &str) -> bool {
     let trimmed = line.trim_end();
+    continued_word(line) || trimmed.ends_with('|') || trimmed.ends_with("&&")
+}
+
+/// Whether a line ends in an unescaped `\` (a line continuation).
+fn continued_word(line: &str) -> bool {
     let backslashes = line.len() - line.trim_end_matches('\\').len();
-    backslashes % 2 == 1 || trimmed.ends_with('|') || trimmed.ends_with("&&")
+    backslashes % 2 == 1
 }
 
 /// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
@@ -311,7 +327,8 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
 /// module docs), control characters stripped, line breaks shown as ` ⏎ `, at most `max`
 /// characters.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    let clean = spaced_controls(text.trim());
+    // A CRLF line break is a line break: its `\r` must not end a `\` continuation.
+    let clean = spaced_controls(&text.trim().replace("\r\n", "\n"));
     let scrubbed = scrub_command_line(&clean);
     let redacted = redact(&scrubbed);
     let personal = redact_personal(&redacted);
@@ -478,6 +495,30 @@ mod tests {
                 format!("cat <<\\EOF\n{fake}\nEOF\nls src"),
                 "cat <<\\EOF ⏎ <heredoc: 3 line(s) hidden>",
             ),
+            (
+                format!("cat <<$EOF\n$EOF\n{fake}"),
+                "cat <<$EOF ⏎ <heredoc: 2 line(s) hidden>",
+            ),
+            // A CRLF line break still continues a line after `\`.
+            (
+                format!("curl -u \\\r\n  user:{fake} https://x.example"),
+                "curl -u <hidden> https://x.example",
+            ),
+            // `\` and a line break inside a word: the shell reads one word.
+            (
+                format!("curl -u us\\\ner:{fake} https://x.example"),
+                "curl -u <hidden> https://x.example",
+            ),
+            // A heredoc opened on a line that goes on: its body comes first, never joined.
+            (
+                format!("cat <<EOF |\n{fake}\nEOF\nwc -l"),
+                "cat <<EOF | ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ wc -l",
+            ),
+            // The same with the `<<` split over a `\` join.
+            (
+                format!("cat <\\\n<EOF |\n{fake}\nEOF\nwc -l"),
+                "cat <<EOF | ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ wc -l",
+            ),
         ];
         // Every row is checked, and a failure names each wrong row by its place and what was
         // wanted, never the input or the output: either may hold the dummy value.
@@ -502,6 +543,23 @@ mod tests {
             let got = shown(&format!("cat {home}/notes/plan.md"), 500);
             assert!(!got.contains(&home), "the home folder is still there");
         }
+    }
+
+    #[test]
+    fn a_long_chain_of_continued_lines_is_read_in_linear_time() {
+        // Each `|` at a line's end joins the next line: 1 MiB of them. Searching the whole
+        // joined text for a heredoc after each join took over a minute for 2 MiB (and 5 s for
+        // 128 KiB); one pass takes a few seconds at most, so the bound catches only the
+        // quadratic form.
+        let text = "a |\n".repeat(256 * 1024);
+        let started = std::time::Instant::now();
+        let got = shown(&text, 100);
+        assert!(got.starts_with("a | a |"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "reading the chain took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
