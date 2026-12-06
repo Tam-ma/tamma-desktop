@@ -651,13 +651,20 @@ pub fn declared_tests(added: &str) -> Declared {
         return declared;
     };
     for c in re.captures_iter(added) {
+        // A function is a test only under a test marker (or named as one, `def test_…`,
+        // `func TestX(t *testing.T)`): a helper red adds names no test.
+        if let Some(f) = c.get(1) {
+            if !function_is_test(added, f.start(), f.as_str()) {
+                continue;
+            }
+        }
         // Only a backtick title is a template literal; in quotes `${x}` is plain text.
         if let Some(t) = c
             .get(4)
             .map(|m| m.as_str().trim())
             .filter(|t| t.contains("${"))
         {
-            declared.templates.insert(t.to_owned());
+            declared.templates.insert(unescape(t));
         } else if let Some(n) = (1..=4)
             .find_map(|i| c.get(i))
             .map(|m| unescape(m.as_str().trim()))
@@ -669,16 +676,78 @@ pub fn declared_tests(added: &str) -> Declared {
     declared
 }
 
-/// A quoted title as the test runner prints it: `\'` is `'`, `\\` is `\`.
+/// Whether the function named `name`, declared at byte `at` of `text`, is a test: under a
+/// test attribute or annotation (`#[test]`, `#[tokio::test]`, `@Test`, `[Fact]`, …, on the
+/// lines of attributes just above it or before it on its line), or named as a test where the
+/// name is the marker (`def test_…`, `func TestX(t *testing.T)`).
+fn function_is_test(text: &str, at: usize, name: &str) -> bool {
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let line = &text[line_start..line_end];
+    if name.starts_with("test_") && line.trim_start().split_whitespace().any(|w| w == "def") {
+        return true;
+    }
+    if name.starts_with("Test") && line.contains("*testing.T") {
+        return true;
+    }
+    let marked = |t: &str| test_markers(t.trim_start()) > 0 || t.contains("#[rstest");
+    if marked(&text[line_start..at]) {
+        return true;
+    }
+    // The attribute lines right above (other attributes and comments may sit between).
+    text[..line_start]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .take_while(|l| l.starts_with("#[") || l.starts_with('@') || l.starts_with('[') || l.starts_with("//"))
+        .any(marked)
+}
+
+/// A quoted title as the test runner prints it, with JavaScript's string escapes read:
+/// `\'` is `'`, `\n` a new line, `\t` a tab, `\xNN` and `\uXXXX` / `\u{X…}` the character
+/// with that code, and any other escaped character itself. An escape that does not form a
+/// character is kept as written.
 fn unescape(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
-    let mut chars = title.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.extend(chars.next()),
-            c => out.push(c),
+    let mut rest = title;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let mut chars = after.chars();
+        let Some(c) = chars.next() else {
+            out.push('\\');
+            rest = "";
+            break;
+        };
+        let hex = |digits: &str| u32::from_str_radix(digits, 16).ok().and_then(char::from_u32);
+        let (decoded, used): (Option<char>, usize) = match c {
+            'n' => (Some('\n'), 1),
+            't' => (Some('\t'), 1),
+            'r' => (Some('\r'), 1),
+            'b' => (Some('\u{8}'), 1),
+            'f' => (Some('\u{c}'), 1),
+            'v' => (Some('\u{b}'), 1),
+            '0' if !after[1..].starts_with(|d: char| d.is_ascii_digit()) => (Some('\0'), 1),
+            'x' => (after.get(1..3).filter(|d| d.len() == 2).and_then(hex), 3),
+            'u' if after[1..].starts_with('{') => match after[2..].find('}') {
+                Some(close) => (hex(&after[2..2 + close]), close + 3),
+                None => (None, 0),
+            },
+            'u' => (after.get(1..5).and_then(hex), 5),
+            c => (Some(c), c.len_utf8()),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = after;
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -880,6 +949,10 @@ pub struct RedInput<'a> {
     /// Test markers red added, and the lines it added, in the files it changed.
     pub added_markers: u32,
     pub added_text: &'a str,
+    /// The base version of the files red changed. A title declared there names an old test,
+    /// for a runner that does not print the tests it ran too (Jest, Vitest, pytest and go test
+    /// without verbose output leave [`RedInput::baseline_ran`] empty).
+    pub before_text: &'a str,
     /// Red changed test files only (production code is as it was).
     pub only_tests_changed: bool,
     /// The failed build names a file red changed.
@@ -1030,7 +1103,10 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         let new: Vec<&String> = now.difference(before).collect();
         // A test that ran before red is never red's, whatever title red's lines give: a
         // template may fit its name, and red may declare its title again.
-        let ran_before = |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n));
+        let existing = declared_tests(inp.before_text);
+        let ran_before = |n: &str| {
+            inp.baseline_ran.is_some_and(|r| r.contains(n)) || named_in(n, &existing)
+        };
         let undeclared: Vec<String> = new
             .iter()
             .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
@@ -1072,14 +1148,17 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
 /// ran before red is an old test red touched, not a new one.
 pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
     let declared = declared_tests(inp.added_text);
+    let existing = declared_tests(inp.before_text);
     let failing: Vec<&str> = inp.after_failing.iter().map(|n| leaf_of(n)).collect();
     let ran_before = |d: &str| {
         let one = Declared {
             names: BTreeSet::from([d.to_owned()]),
             templates: BTreeSet::new(),
         };
-        inp.baseline_ran
-            .is_some_and(|r| r.iter().any(|n| one.exact(n)))
+        named_in(d, &existing)
+            || inp
+                .baseline_ran
+                .is_some_and(|r| r.iter().any(|n| one.exact(n)))
     };
     let names = declared.names.iter().filter(|d| {
         let one = Declared {
@@ -1564,6 +1643,7 @@ mod tests {
             after_failing,
             added_markers: 0,
             added_text: "",
+            before_text: "",
             only_tests_changed: true,
             output_names_red_file: false,
         }
