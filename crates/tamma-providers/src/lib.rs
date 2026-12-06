@@ -39,6 +39,7 @@ mod acp_catalog;
 pub mod antigravity_usage;
 pub mod approvals;
 pub mod chains;
+pub mod cli_install;
 pub mod clock;
 mod codex_overlay;
 pub mod cost;
@@ -80,6 +81,8 @@ pub mod tool_actions;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;
+#[cfg(windows)]
+mod win_elevation;
 
 pub use error::HubError;
 pub use events::{EventSink, ProviderEvent};

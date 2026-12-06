@@ -3968,6 +3968,19 @@ where    = ["remote", "out"]
 note     = "Outside the project, but done by a package manager that can undo it. Kept at 90; see section 4."
 
 [[action]]
+id       = "provider.cli.install"
+level    = 90
+about    = "Install an AI provider's command-line tool with the provider's own official install command."
+examples = ["Install on Settings > Providers", "irm https://claude.ai/install.ps1 | iex", "npm install -g @openai/codex"]
+match    = ["rpc(provider.cli.install)"]
+traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["command", "network", "mutating"] }
+app      = "system"
+verb     = ["read", "write"]
+where    = ["remote", "out"]
+aliases  = ["tool:provider.cli.install"]
+note     = "New. Only the reviewed command for the provider and platform (tamma-providers `cli_install`), shown to the person before it runs, in a terminal they watch and can answer. Never elevated without asking. At the same level as system.package.install."
+
+[[action]]
 id       = "system.service.control"
 level    = 90
 about    = "Start, stop or restart a service on the computer."
