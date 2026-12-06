@@ -31,16 +31,6 @@ Rule 3 is the only rule that answers today. The Orchestrator:
   read-only and may not change project files. Write scratch files under $TMPDIR instead, or leave
   the change to the implement step", and the turn continues.
 
-Under automation the accepted delay for an approval is 100 ms (owner, 2026-12-06). The
-Orchestrator's own answers are made by the rules alone, synchronously on the turn's approval
-path: no model is asked (the fast-decisions point is skipped for them), and nothing waits on the
-Orchestrator's own session or any other turn. The audit's `routing.delayMs` is the time from the
-request reaching the turn to the answer; one over 100 ms is logged as a warning.
-
-Its allow is checked again when the tool call is dispatched, as the rules' own allow is. If the
-answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
-the new decision recorded: a refusal, or a card to the person.
-
 Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
 remembered decision may answer an ask above the dial, but never an always-ask action or an ask
 the rules cannot settle (`unclear`).
@@ -51,6 +41,32 @@ read-only, and the rules cannot tell whether it matters. The owner's rule (2026-
 Orchestrator's model judges these, as automation: it answers, or decides a person is needed and
 asks in the main chat. That path is a follow-up. Until it lands, an unclear ask goes to the person,
 and its audit says `rule: unclear`, so every one is on record as the model path's.
+
+## No delay under the threshold
+
+Under automation the accepted delay for an approval is 100 ms, and once an action is known to be
+under the threshold nothing may delay it (owner, 2026-12-06). So:
+
+1. The decision engine classifies the action.
+2. A known action under the dial that the rules allow runs at once. So does an ask the
+   Orchestrator answers itself (rule 3). Both are decided by the rules alone, synchronously on
+   the turn's approval path. No model is asked: neither the fast-decisions point (P4) nor its
+   acting decider. Nothing waits on the Orchestrator's session, another turn or another open
+   ask. The dispatch recheck below is a local path check, inside the same budget.
+3. The model may still review what the rules do not allow (above the dial). The unclear case
+   (rule 4) is for the Orchestrator's model, a follow-up.
+
+Every automatic answer's audit carries `delayMs`: the time from the request reaching the turn
+to the answer. The read-only summary carries the slowest of the calls it batches. A delay over
+100 ms is logged, and `workflow.timing` counts it per phase as `slow_auto_approvals`, a defect.
+#552's request and answer events are to carry the same delay, with a `slow_auto_approval`
+reason, once it lands.
+
+## Checked again at dispatch
+
+The Orchestrator's allow is checked again when the tool call is dispatched, as the rules' own
+allow is. If the answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
+the new decision recorded: a refusal, or a card to the person.
 
 ## What is recorded
 

@@ -31,9 +31,9 @@ use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
 use tamma_decide::decision::{
-    ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
-    DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
-    OrchestratorAnswer, ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    ActionShape, ActionTrait, AskedBy, AuditEvent, ChoiceId, DeciderKind, DecisionKind,
+    DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, OrchestratorAnswer,
+    ReasonCode, RouteTo, Routing, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -354,6 +354,11 @@ struct DecisionMeta {
     routing: Option<Routing>,
 }
 
+/// Milliseconds since `since`.
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The Orchestrator's own answer to a routed ask: `None` when it passed the ask to the person.
 fn orchestrator_disposition(routing: &Routing) -> Option<Disposition> {
     match (routing.to, routing.answer) {
@@ -388,21 +393,6 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
     }
 }
 
-#[derive(Debug)]
-struct FastDecisionsTighten;
-
-impl Decider for FastDecisionsTighten {
-    fn kind(&self) -> DeciderKind {
-        DeciderKind::FastDecisions
-    }
-
-    fn choose(&self, _req: &DecisionRequest, _dial: u8, _baseline: &ChoiceId) -> DeciderOutcome {
-        DeciderOutcome::Escalate {
-            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
-        }
-    }
-}
-
 struct ReviewSlot {
     fingerprint: [u8; 32],
     review: Arc<OnceLock<(ApprovalReview, DecisionMeta)>>,
@@ -418,7 +408,8 @@ struct TurnState {
     /// Per-turn aggregation of auto-allowed read-only tool calls:
     /// `(action_id, action_label, decider) -> (level, count)`. Flushed as one summary audit event
     /// when the turn finishes so read-heavy turns do not flood the event store.
-    readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32)>,
+    /// The value is `(level, count, slowest answer in ms)`.
+    readonly_auto_allowed: BTreeMap<(String, String, DeciderKind), (u8, u32, u64)>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
     next_seq: u64,
@@ -597,8 +588,27 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
-        let mut event = ProviderEvent::new(DECISION_MADE_EVENT, audit.to_payload())
+    /// Records `audit`. `answered_in` is set for an automatic answer (no person): the time
+    /// from the request reaching the turn to the answer, recorded as `delayMs`; one over the
+    /// accepted delay is logged.
+    fn emit_decision_audit(
+        &self,
+        audit: &AuditEvent,
+        request_id: Option<&str>,
+        answered_in: Option<u64>,
+    ) {
+        let mut payload = audit.to_payload();
+        if let Some(delay_ms) = answered_in {
+            payload["delayMs"] = json!(delay_ms);
+            if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                tracing::warn!(
+                    delay_ms,
+                    action = %audit.action_id,
+                    "an automatic approval took longer than the accepted delay"
+                );
+            }
+        }
+        let mut event = ProviderEvent::new(DECISION_MADE_EVENT, payload)
             .tag(ev::TAG_WORKFLOW, &self.workflow_id)
             .tag("decisionId", &audit.audit_id);
         if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
@@ -638,7 +648,6 @@ impl LiveTurn {
         req: &ApprovalRequest,
         mut audit: AuditEvent,
         local_server_level: Option<u8>,
-        asked_at: Instant,
     ) -> (AuditEvent, Routing) {
         let mut ask = crate::orchestrator_route::Ask::from_rules(
             policy,
@@ -652,16 +661,8 @@ impl LiveTurn {
             ask.level = level;
             ask.guard = ReasonCode::ExceedsDial;
         }
-        let mut routing = crate::orchestrator_route::route(&ask);
+        let routing = crate::orchestrator_route::route(&ask);
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
-            let delay_ms = u64::try_from(asked_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
-                tracing::warn!(
-                    delay_ms,
-                    "the Orchestrator's answer to an agent's ask took longer than the accepted delay"
-                );
-            }
-            routing.delay_ms = Some(delay_ms);
             let allow = answer != OrchestratorAnswer::ProjectWrite;
             audit.decider = DeciderKind::Orchestrator;
             audit.escalate = false;
@@ -699,9 +700,9 @@ impl LiveTurn {
         );
         let (_, audit) =
             DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req);
-        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None, asked_at);
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
         orchestrator_disposition(&routing)?;
-        self.emit_decision_audit(&audit, Some(&req.request_id));
+        self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
         let mut meta = decision_meta(&decision_req);
         meta.routing = Some(routing);
         Some((
@@ -735,8 +736,9 @@ impl LiveTurn {
             self.cwd.as_deref(),
             req,
         );
-        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None, asked_at);
-        self.emit_decision_audit(&audit, Some(&req.request_id));
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
+        let automatic = orchestrator_disposition(&routing).map(|_| elapsed_ms(asked_at));
+        self.emit_decision_audit(&audit, Some(&req.request_id), automatic);
         Some(routing)
     }
 
@@ -878,21 +880,27 @@ impl LiveTurn {
                     return answered;
                 }
             }
-            // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
-            // reflected accurately in the emitted decision audit.
-            let mut review = ApprovalReview::evaluate(
-                self.decisions.as_ref(),
-                &crate::tool_actions::canonical(req),
-                baseline,
-                self.policy.dial,
-            );
-            let mut final_disposition = if review.disposition == Disposition::Run {
+            // A known action under the dial that the rules allow runs at once: no model (the
+            // fast-decisions point or its acting decider) is asked, and nothing delays it
+            // (owner, 2026-12-06). The model may still tighten what the rules do not allow.
+            let review = if baseline == Disposition::Run {
+                ApprovalReview {
+                    disposition: Disposition::Run,
+                    hint: None,
+                }
+            } else {
+                ApprovalReview::evaluate(
+                    self.decisions.as_ref(),
+                    &crate::tool_actions::canonical(req),
+                    baseline,
+                    self.policy.dial,
+                )
+            };
+            let final_disposition = if review.disposition == Disposition::Run {
                 baseline
             } else {
                 review.disposition
             };
-            let tightened_by_fast_decisions =
-                baseline == Disposition::Run && review.disposition == Disposition::Ask;
 
             let project_id = self.project_id.as_deref().unwrap_or("");
             // H6: flagged data to a site on the warn list moves the site to the block list.
@@ -911,25 +919,6 @@ impl LiveTurn {
                 decision_meta(&decision_req)
             };
 
-            let mut jev_decision_audit: Option<AuditEvent> = None;
-            if final_disposition == Disposition::Run && self.decisions.decision_module_act_enabled()
-            {
-                let decider = Arc::new(tamma_decide::decision::JevDecider::from_engine(
-                    self.decisions.clone(),
-                ));
-                let (governed, audit) =
-                    DecisionModule::new(self.policy.dial, decider, Arc::new(NoopAuditSink))
-                        .decide_with_audit(&decision_req);
-                if governed.escalate {
-                    final_disposition = Disposition::Ask;
-                    review.disposition = Disposition::Ask;
-                } else if governed.is_refused() {
-                    final_disposition = Disposition::Refuse;
-                    review.disposition = Disposition::Refuse;
-                }
-                jev_decision_audit = Some(audit);
-            }
-
             let is_readonly_auto_allowed = final_disposition == Disposition::Run
                 && decision_req
                     .abstract_view
@@ -937,23 +926,19 @@ impl LiveTurn {
                     .contains(&ActionTrait::ReadOnly);
 
             if is_readonly_auto_allowed {
-                let ro_decider = jev_decision_audit
-                    .as_ref()
-                    .map_or(DeciderKind::Rules, |a| a.decider);
                 let mut st = self.lock();
                 let entry = st
                     .readonly_auto_allowed
                     .entry((
                         meta.action_id.clone(),
                         meta.action_label.clone(),
-                        ro_decider,
+                        DeciderKind::Rules,
                     ))
-                    .or_insert((meta.level, 0));
+                    .or_insert((meta.level, 0, 0));
                 entry.1 = entry.1.saturating_add(1);
+                entry.2 = entry.2.max(elapsed_ms(asked_at));
             } else {
-                let audit = if let Some(audit) = jev_decision_audit {
-                    audit
-                } else if final_disposition == Disposition::Refuse {
+                let audit = if final_disposition == Disposition::Refuse {
                     // Keep the environment floor's own refusal reason when it is the cause.
                     if !decision_req.action.all_entries().any(|e| e.refused) {
                         decision_req.action.primary.refused = true;
@@ -963,14 +948,6 @@ impl LiveTurn {
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
                         .1
-                } else if tightened_by_fast_decisions {
-                    DecisionModule::new(
-                        self.policy.dial,
-                        Arc::new(FastDecisionsTighten),
-                        Arc::new(NoopAuditSink),
-                    )
-                    .decide_with_audit(&decision_req)
-                    .1
                 } else {
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
@@ -982,14 +959,24 @@ impl LiveTurn {
                         req,
                         audit,
                         local.asks().then_some(local_level),
-                        asked_at,
                     );
                     meta.routing = Some(routing);
                     audit
                 } else {
                     audit
                 };
-                self.emit_decision_audit(&audit, Some(&req.request_id));
+                // No person answers it: the rules ran or refused it, or the Orchestrator did.
+                let automatic = meta
+                    .routing
+                    .as_ref()
+                    .map_or(final_disposition != Disposition::Ask, |r| {
+                        orchestrator_disposition(r).is_some()
+                    });
+                self.emit_decision_audit(
+                    &audit,
+                    Some(&req.request_id),
+                    automatic.then(|| elapsed_ms(asked_at)),
+                );
             }
 
             (review, meta)
@@ -1593,7 +1580,8 @@ impl ApprovalHandler for RegistryApprovals {
                     decider: DeciderKind::Rules,
                     count: 1,
                 };
-                self.turn.emit_decision_audit(&audit, Some(&req.request_id));
+                self.turn
+                    .emit_decision_audit(&audit, Some(&req.request_id), None);
             }
             self.turn.push(json!({
                 "type": "approval_resolved", "request_id": req.request_id,
@@ -2070,7 +2058,7 @@ impl ActiveTurnRegistry {
             std::mem::take(&mut st.readonly_auto_allowed)
         };
         let project_id = turn.project_id.as_deref().unwrap_or("");
-        for ((action_id, action_label, decider), (level, count)) in readonly_summary {
+        for ((action_id, action_label, decider), (level, count, slowest)) in readonly_summary {
             if count > 0 {
                 let audit = AuditEvent::read_only_summary(
                     project_id,
@@ -2082,7 +2070,7 @@ impl ActiveTurnRegistry {
                     count,
                 )
                 .with_decider(decider);
-                turn.emit_decision_audit(&audit, None);
+                turn.emit_decision_audit(&audit, None, Some(slowest));
             }
         }
         turn.act_finish(status);
@@ -2299,7 +2287,7 @@ impl ActiveTurnRegistry {
                 outcome,
                 choice_id,
             );
-            turn.emit_decision_audit(&audit, Some(request_id));
+            turn.emit_decision_audit(&audit, Some(request_id), None);
         }
         turn.push(json!({
             "type": "approval_resolved", "request_id": request_id,
@@ -2793,18 +2781,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_approval_audits_reflect_fast_decisions_tightening_human_resolution_and_readonly_batching(
-    ) {
+    fn tool_approval_audits_reflect_no_model_under_the_dial_human_resolution_and_readonly_batching()
+    {
         use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
 
-        #[derive(Debug)]
-        struct TightenToAskEngine;
+        #[derive(Debug, Default)]
+        struct TightenToAskEngine(std::sync::atomic::AtomicUsize);
         impl DecisionEngine for TightenToAskEngine {
             fn configure(&self, point: &mut DecisionPoint) {
                 point.mode = DecisionMode::Act;
                 point.thresholds.insert("ask".into(), 0.5);
             }
             fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 let mut answers = BTreeMap::new();
                 answers.insert(
                     "disposition".into(),
@@ -2839,8 +2828,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), "hello").unwrap();
 
-        // 1. Fast decisions tightening Run -> Ask records escalate + decider=fast_decisions,
-        //    and human resolution records decider=user + choice=allow_session without leaking reason.
+        // 1. A known action under the dial that the rules allow runs at once: the model is not
+        //    asked, so it cannot tighten it (owner, 2026-12-06). An ask the rules escalate is
+        //    resolved by the person: decider=user, without leaking the person's comment.
         let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
         let cap = stored.clone();
         let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
@@ -2859,9 +2849,10 @@ mod tests {
             commands: Vec::new(),
             ..Default::default()
         };
+        let engine = Arc::new(TightenToAskEngine::default());
         let (turn, exec) = registry
             .register(
-                Arc::new(TightenToAskEngine),
+                engine.clone(),
                 &spec,
                 None,
                 true,
@@ -2870,16 +2861,30 @@ mod tests {
                 None,
             )
             .unwrap();
-        let req = ApprovalRequest {
-            request_id: "req-tighten".into(),
+        let in_scope = ApprovalRequest {
+            request_id: "req-in-scope".into(),
             tool_name: "Read".into(),
             input: json!({"file_path": root.path().join("a.txt")}),
             tool_use_id: None,
             suggestions: None,
             tool_set: None,
         };
+        assert_eq!(exec.decide(&in_scope), ApprovalDecision::AllowOnce);
+        assert_eq!(engine.0.load(Ordering::SeqCst), 0, "a model was asked");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("b.txt"), "x").unwrap();
+        let req = ApprovalRequest {
+            request_id: "req-tighten".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": outside.path().join("b.txt")}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
         exec.sink
             .on_event(TurnEvent::ApprovalRequested(req.clone()));
+        // Above the dial: the model may still review what the rules do not allow.
+        assert!(engine.0.load(Ordering::SeqCst) > 0);
 
         {
             let audits: Vec<_> = stored
@@ -2893,8 +2898,8 @@ mod tests {
             assert_eq!(audits[0].payload["projectId"], "proj-real");
             assert_eq!(audits[0].payload["outcome"], "escalate");
             assert_eq!(audits[0].payload["escalate"], true);
-            assert_eq!(audits[0].payload["decider"], "fast_decisions");
-            assert_eq!(audits[0].payload["reasonCode"], "fast_decisions_tightened");
+            assert_eq!(audits[0].payload["decider"], "rules");
+            assert_eq!(audits[0].payload["reasonCode"], "exceeds_dial");
             assert!(audits[0].payload.get("choice").is_none());
         }
 
@@ -2994,6 +2999,8 @@ mod tests {
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+        // The slowest of the batched automatic answers.
+        assert!(summary_events[0].payload["delayMs"].is_u64());
 
         // 2b. Read-only auto-allowed calls when fast decisions acting is ON are also aggregated
         //     into ONE per-turn summary audit event with decider=fast_decisions.
@@ -3094,7 +3101,8 @@ mod tests {
             .collect();
         assert_eq!(jev_ro_summary.len(), 1);
         assert_eq!(jev_ro_summary[0].payload["count"], 4);
-        assert_eq!(jev_ro_summary[0].payload["decider"], "fast_decisions");
+        // Acting fast decisions are not asked about a read the rules allow.
+        assert_eq!(jev_ro_summary[0].payload["decider"], "rules");
         assert_eq!(jev_ro_summary[0].payload["reasonCode"], "read_only_summary");
 
         // 3. Non-interactive turn (timeout=None) records outcome=refuse, escalate=false, choice=deny.

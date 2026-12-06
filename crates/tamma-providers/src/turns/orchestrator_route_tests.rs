@@ -729,10 +729,7 @@ fn the_orchestrators_own_answers_ask_no_model_and_return_at_once() {
         assert!(took < Duration::from_secs(1), "{answer} took {took:?}");
         let a = run.audits().pop().unwrap();
         assert_eq!(a["routing"]["answer"], answer, "{a}");
-        assert!(
-            a["routing"]["delayMs"].as_u64().is_some_and(|ms| ms < 1000),
-            "{a}"
-        );
+        assert!(a["delayMs"].as_u64().is_some_and(|ms| ms < 1000), "{a}");
     }
     assert!(!carded(&turn, "auto-scratch") && !carded(&turn, "auto-local"));
     assert_eq!(
@@ -740,19 +737,123 @@ fn the_orchestrators_own_answers_ask_no_model_and_return_at_once() {
         0,
         "a model was asked on the automated path"
     );
-    // The same engine is asked for a request the Orchestrator does not answer: the count
-    // above is not zero because the engine is never used.
+    // A known action under the dial that the rules allow outright runs at once too.
     let edits = Run::with_engine(counter.clone());
     let (_turn, exec) = edits.step("wf-auto-edit", "green", true);
-    exec.decide(&write("edit", &edits.root_path().join("src/cli.js"), "y\n"));
+    let started = Instant::now();
+    assert_eq!(
+        exec.decide(&write("edit", &edits.root_path().join("src/cli.js"), "y\n")),
+        ApprovalDecision::AllowOnce
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let a = edits.audits().pop().unwrap();
+    assert_eq!(a["decider"], "rules", "{a}");
+    assert!(a["delayMs"].as_u64().is_some_and(|ms| ms < 1000), "{a}");
+    // The card path's two calls: the ask is published, then dispatched. The dispatch call
+    // runs the recheck, which stays within the bound.
+    let req = bash("auto-recheck", "npm run lint 2>&1 | tail -3");
+    exec_dispatch_after_publish(&run, "wf-auto-recheck", &req);
+    assert_eq!(
+        counter.calls(),
+        0,
+        "a model was asked on the automated path"
+    );
+    // The same engine is asked about an ask the rules do not allow (above the dial): the
+    // count above is zero because the path asks none, not because the engine is unused.
+    let outside = tempfile::tempdir().unwrap();
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(ApprovalRequest {
+            request_id: "above".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": outside.path().join("n.txt")}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        }));
     assert!(counter.calls() > 0);
 }
 
+/// Publishes `req` in a new read-only step of `run`, then dispatches it: the second call
+/// rechecks the Orchestrator's allow. Both are answered within the bound, no card.
+fn exec_dispatch_after_publish(run: &Run, workflow: &str, req: &ApprovalRequest) {
+    let (turn, exec) = run.step(workflow, "verify", false);
+    let started = Instant::now();
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    assert_eq!(exec.decide(req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!carded(&turn, &req.request_id));
+}
+
+/// A known action under the dial is answered at once, with no model asked, while another ask
+/// is open and unanswered (owner, 2026-12-06: under the threshold it is never delayed).
+#[test]
+fn an_under_dial_action_is_not_delayed_by_another_open_ask() {
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
+    let outside = tempfile::tempdir().unwrap();
+    let above = |id: &str| ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("notes.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    // A read-only step (the Orchestrator answers) and a step that may edit (the rules run it).
+    let read_only = run.step("wf-open-ro", "verify", false);
+    let editing = run.step("wf-open-edit", "green", true);
+    let cases = [
+        (read_only, bash("ro-lint", "npm run lint 2>&1 | tail -3")),
+        (
+            editing,
+            write("edit-cli", &run.root_path().join("src/cli.js"), "y\n"),
+        ),
+    ];
+    for (i, ((turn, exec), req)) in cases.into_iter().enumerate() {
+        let open = format!("open-{i}");
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(above(&open)));
+        assert!(turn.lock().pending.contains_key(&open), "no open ask");
+        let before = counter.calls();
+        let started = Instant::now();
+        assert_eq!(
+            exec.decide(&req),
+            ApprovalDecision::AllowOnce,
+            "{}",
+            req.request_id
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            counter.calls(),
+            before,
+            "a model was asked for {}",
+            req.request_id
+        );
+        assert!(
+            turn.lock().pending.contains_key(&open),
+            "the open ask was answered first"
+        );
+        let a = run.audits().pop().unwrap();
+        assert!(a["delayMs"].as_u64().is_some(), "{a}");
+    }
+}
+
 /// An Orchestrator answer never waits behind another turn: the Orchestrator's own turn is busy
-/// (parked on a person's answer) while a read-only step's ask is answered.
+/// (parked on a person's answer) while a read-only step's ask, and a known action a step that
+/// may edit runs, are answered at once with no model asked.
 #[test]
 fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
-    let run = Run::new();
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
     let (orc, orc_exec) = run.step("orc:proj", "orchestrator", true);
     let outside = tempfile::tempdir().unwrap();
     let busy = ApprovalRequest {
@@ -772,6 +873,7 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let before = counter.calls();
     let (_turn, exec) = run.step("wf-busy", "verify", false);
     let started = Instant::now();
     let req = bash("while-busy", "npm run lint 2>&1 | tail -3");
@@ -780,6 +882,24 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
         started.elapsed()
+    );
+    let (_turn, exec) = run.step("wf-busy-edit", "green", true);
+    let started = Instant::now();
+    let req = write(
+        "while-busy-edit",
+        &run.root_path().join("src/cli.js"),
+        "y\n",
+    );
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        counter.calls(),
+        before,
+        "a model was asked while the Orchestrator was busy"
     );
     assert!(
         orc.lock().pending.contains_key("orc-busy"),

@@ -72,7 +72,6 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         guard,
         answer,
         asked_by: ask.asked_by.clone(),
-        delay_ms: None,
     };
     let always_ask = ask.level >= ALWAYS_HUMAN
         || matches!(
