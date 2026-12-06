@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
+import { ar } from "../../i18n/catalog.ar";
 import { en } from "../../i18n/catalog.en";
 import { daemon } from "../../stores/daemon.svelte";
 import DevRunCard from "../canvas/DevRunCard.svelte";
@@ -135,6 +136,55 @@ describe("DevRunCard", () => {
     await rerender({ run: normalizeRun(denied)! });
     expect(screen.getByTestId("devrun-approval")).toHaveTextContent(en["devruns.approval.deniedTitle"]);
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
+  });
+
+  it("says why Tamma did not accept the failing tests while red runs again", async () => {
+    const run = {
+      run_id: "cod-r",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "red",
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 72, tests_failed: 0, red_refused: "old_test_broke" },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    const why = screen.getByTestId("devrun-red-refused");
+    expect(why).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(why).toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    expect(why.dataset["code"]).toBe("old_test_broke");
+    expect(why).not.toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    // Once Tamma stops and asks, the card keeps the reason and says it is asking, not that it will.
+    const asking = {
+      ...run,
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-red-1", stage_id: "red", kind: "escalation", reason_code: "repeating", question: "The failing tests were not accepted.", options: [{ id: "more_info" }, { id: "abort" }], questions: [] },
+    };
+    await rerender({ run: normalizeRun(asking)! });
+    const asked = screen.getByTestId("devrun-red-refused");
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefused.old_test_broke"]);
+    expect(asked).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(asked).not.toHaveTextContent(en["devruns.coding.redRefusedHint"]);
+    // The step limit stops red with the same wait reason, after any mix of results: the hint
+    // claims no count and no repeated result, so it is true at either wait.
+    const stepLimit = {
+      ...asking,
+      wait: { ...asking.wait, wait_id: "wait-red-2", question: "Writing failing tests: the run took 40 steps without finishing. Tamma stopped instead of going on the same way." },
+    };
+    await rerender({ run: normalizeRun(stepLimit)! });
+    expect(screen.getByTestId("devrun-red-refused")).toHaveTextContent(en["devruns.coding.redRefusedAsked"]);
+    expect(en["devruns.coding.redRefusedAsked"]).not.toMatch(/three|3|same result/i);
+    expect(ar["devruns.coding.redRefusedAsked"]).not.toMatch(/ثلاث|3|النتيجة نفسها/);
+    // Accepted, or past red: nothing to explain.
+    await rerender({ run: normalizeRun({ ...run, summary: { tests_written: 72, tests_failed: 72 } })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
+    await rerender({ run: normalizeRun({ ...run, stage: "green" })! });
+    expect(screen.queryByTestId("devrun-red-refused")).toBeNull();
   });
 
   it("stops at a broken agent shell with what it saw, and says tests that did not run did not run", async () => {
