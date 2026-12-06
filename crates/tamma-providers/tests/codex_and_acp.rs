@@ -2247,6 +2247,12 @@ fn recorded_usage(f: &Fixture) -> String {
 #[cfg(unix)]
 fn recorded_usage_resetting_in(f: &Fixture, in_ms: i64) -> String {
     let now = tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock);
+    recorded_usage_resetting_at(f, now, in_ms)
+}
+
+/// [`recorded_usage`] as of `now`, with the Gemini 5-hour window resetting `in_ms` later.
+#[cfg(unix)]
+fn recorded_usage_resetting_at(f: &Fixture, now: i64, in_ms: i64) -> String {
     let text = include_str!("fixtures/agy-usage.json")
         .replace(
             "2026-12-02T15:30:00Z",
@@ -2329,9 +2335,15 @@ fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
         json!({}),
         tamma_providers::registry::AccountHome::System,
     );
-    let usage = recorded_usage_resetting_in(&f, 1_500);
+    // The driver reads time from a clock the test moves, so nothing here waits on, or races,
+    // the real clock: a real 1.7 s sleep against a 1.5 s reset failed under parallel load.
+    let clock = Arc::new(tamma_providers::clock::ManualClock::new(
+        tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock),
+    ));
+    let start = tamma_providers::clock::Clock::now_ms(clock.as_ref());
+    let usage = recorded_usage_resetting_at(&f, start, 1_500);
     fake_agy_limits(&f, "1.5.22", &usage);
-    let driver = AcpDriver::new(DriverKind::Antigravity);
+    let driver = AcpDriver::new(DriverKind::Antigravity).with_clock(clock.clone());
     driver.probe_usage(&f.ctx).unwrap();
     driver.probe_usage(&f.ctx).unwrap();
     assert_eq!(agy_calls(&f, "usage --json"), 1, "cached");
@@ -2341,8 +2353,13 @@ fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
         2,
         "Try again skips the cache"
     );
-    // The Gemini 5-hour window resets: the cached reading is read again, not served.
-    std::thread::sleep(Duration::from_millis(1_700));
+    // Just before the Gemini 5-hour window resets, the cached reading is still served.
+    clock.set(start + 1_499);
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 2, "cached until the reset");
+    // At the reset it is read again, not served, though it is far younger than the cache's
+    // three minutes.
+    clock.set(start + 1_500);
     driver.probe_usage(&f.ctx).unwrap();
     assert_eq!(
         agy_calls(&f, "usage --json"),

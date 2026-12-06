@@ -14,7 +14,9 @@
 //! 9. `/proc/*/environ` as `fs.read.secrets` (101) and bounded classification time on huge/deep inputs.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[path = "support/scaling.rs"]
+mod scaling;
+
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
@@ -417,7 +419,9 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
     let hook = t.p().join("hook.sh");
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", marker.display()),
+        // The hook leaves its mark before anything else, so any run of it during
+        // classification shows, without timing the classification.
+        format!("#!/bin/sh\ntouch '{}'\nsleep 3\n", marker.display()),
     )
     .expect("write hook");
     #[cfg(unix)]
@@ -442,7 +446,6 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
         .with_home_dir("/home/dev")
         .with_log_fallbacks(false);
 
-    let t0 = Instant::now();
     let worktree_cmd = format!("git worktree remove {}", victim.display());
     for cmd in [
         "rm foo.txt",
@@ -458,14 +461,10 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
             },
         );
     }
-    let dt = t0.elapsed();
     assert!(
         !marker.exists(),
-        "classification executed a planted core.fsmonitor hook inside an agent repo"
-    );
-    assert!(
-        dt < Duration::from_secs(1),
-        "classification took {dt:?}; must never run or wait on external git processes"
+        "classification ran a planted core.fsmonitor hook inside an agent repo; it must never \
+         run or wait on external git processes"
     );
 }
 
@@ -517,88 +516,61 @@ fn git_config_writes_and_dangerous_git_config_escalate_to_git_hooks() {
     );
 }
 
+fn bash_fixture(command: String) -> tamma_decide::matrix::Classification {
+    classify_fixture(shipped_matrix(), &ctx(), &ToolCall::Bash { command })
+}
+
+/// `$( ` repeated `depth` times around `rm -rf ~`.
+fn nested_substitutions(open: &str, depth: usize) -> String {
+    format!("{}rm -rf ~{}", open.repeat(depth), " )".repeat(depth))
+}
+
+/// `echo $(rm -rf ~) $(rm -rf ~) ...` with `n` siblings.
+fn sibling_substitutions(n: usize) -> String {
+    format!("echo {}", vec!["$(rm -rf ~)"; n].join(" "))
+}
+
 #[test]
 fn performance_bounds_on_huge_deep_and_wide_commands() {
-    let seg = "ls src; ";
-    let big = seg.repeat(25_000);
-    let t0 = Instant::now();
-    let a = classify_fixture(shipped_matrix(), &ctx(), &ToolCall::Bash { command: big });
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "100KB/25k segments took {:?}",
-        t0.elapsed()
-    );
+    // Huge, deep and wide commands never drop below 85.
+    let a = bash_fixture("ls src; ".repeat(25_000));
     assert!(
         a.level >= 85,
         "oversized command dropped to {} ({})",
         a.action_id,
         a.level
     );
-
-    let tok = "a".repeat(100_000);
-    let t0 = Instant::now();
-    let b = classify_fixture(
-        shipped_matrix(),
-        &ctx(),
-        &ToolCall::Bash {
-            command: format!("cat {tok}"),
-        },
-    );
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    let b = bash_fixture(format!("cat {}", "a".repeat(100_000)));
     assert!(b.level >= 85);
-
-    let mut nest200 = String::new();
-    for _ in 0..200 {
-        nest200.push_str("echo $( ");
-    }
-    nest200.push_str("rm -rf ~");
-    for _ in 0..200 {
-        nest200.push_str(" )");
-    }
-    let t0 = Instant::now();
-    let c = classify_fixture(
-        shipped_matrix(),
-        &ctx(),
-        &ToolCall::Bash { command: nest200 },
-    );
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    let c = bash_fixture(nested_substitutions("echo $( ", 200));
     assert!(
         c.level >= 85,
         "200-deep nesting dropped to {} ({})",
         c.action_id,
         c.level
     );
-
-    let mut nest2000 = String::new();
-    for _ in 0..2_000 {
-        nest2000.push_str("$( ");
-    }
-    nest2000.push_str("rm -rf ~");
-    for _ in 0..2_000 {
-        nest2000.push_str(" )");
-    }
-    let t0 = Instant::now();
-    let d = classify_fixture(
-        shipped_matrix(),
-        &ctx(),
-        &ToolCall::Bash { command: nest2000 },
-    );
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "2000-deep nesting took {:?}",
-        t0.elapsed()
-    );
+    let d = bash_fixture(nested_substitutions("$( ", 2_000));
     assert!(d.level >= 85);
-
-    let sib = format!(
-        "echo {}",
-        (0..300)
-            .map(|_| "$(rm -rf ~)")
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let t0 = Instant::now();
-    let e = classify_fixture(shipped_matrix(), &ctx(), &ToolCall::Bash { command: sib });
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    let e = bash_fixture(sibling_substitutions(300));
     assert_eq!((e.action_id.as_str(), e.level), ("fs.delete.outside", 101));
+
+    // And none of them costs more than its size: growing each 8x, up to about the sizes above,
+    // must not cost much more than 8x. A 1 s bound per command failed under coverage on a
+    // loaded runner (1.36 s for the 100 KB command), while the growth rate is the same on any
+    // machine and still catches a quadratic or exponential parse.
+    scaling::assert_no_blowup("`ls src; ` segments", 3_125, |n| {
+        bash_fixture("ls src; ".repeat(n));
+    });
+    scaling::assert_no_blowup("one long token", 12_500, |n| {
+        bash_fixture(format!("cat {}", "a".repeat(n)));
+    });
+    scaling::assert_no_blowup("`echo $( ` nesting", 25, |n| {
+        bash_fixture(nested_substitutions("echo $( ", n));
+    });
+    scaling::assert_no_blowup("`$( ` nesting", 250, |n| {
+        bash_fixture(nested_substitutions("$( ", n));
+    });
+    scaling::assert_no_blowup("sibling substitutions", 40, |n| {
+        bash_fixture(sibling_substitutions(n));
+    });
 }
