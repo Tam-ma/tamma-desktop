@@ -715,6 +715,20 @@ pub enum DaemonOp {
         project_id: String,
         entry_id: String,
     },
+    /// Settings → Storage: the last measured sizes (measured in the background).
+    StorageReport,
+    /// Measure the sizes again, in the background.
+    StorageRefresh,
+    /// What clearing one row would remove, shown before the person confirms.
+    StorageClearPreview {
+        section: String,
+        row: String,
+    },
+    /// The person clears one expendable row after seeing its preview.
+    StorageClear {
+        section: String,
+        row: String,
+    },
     /// Whether the automation tutorial is finished (nothing runs by itself until it is).
     GovernanceTutorialStatus,
     /// The action levels the tutorial builds its lists from.
@@ -2832,6 +2846,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("targets".into(), environment_labels(targets)?);
             "governance.environments.set"
         }
+        DaemonOp::StorageReport => "storage.report",
+        DaemonOp::StorageRefresh => "storage.refresh",
+        DaemonOp::StorageClearPreview { section, row } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            "storage.clear.preview"
+        }
+        DaemonOp::StorageClear { section, row } => {
+            m.insert("section".into(), json!(id("section", section)?));
+            m.insert("row".into(), json!(id("row", row)?));
+            "storage.clear"
+        }
         DaemonOp::GovernanceHostsList { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "governance.hosts.list"
@@ -4250,7 +4276,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 13] = [
+const SURFACED_CODE_FAMILIES: [&str; 14] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4267,6 +4293,8 @@ const SURFACED_CODE_FAMILIES: [&str; 13] = [
     // The test command card's refusals (a lint command that isn't one), shown in the UI's
     // language.
     "TEST_COMMAND.",
+    // Settings → Storage: a clear refused because the thing is in use or kept for good.
+    "STORAGE.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -4699,6 +4727,16 @@ mod tests {
             (
                 json!({"op":"governance_hosts_list","project_id":"p1"}),
                 "governance.hosts.list",
+            ),
+            (json!({"op":"storage_report"}), "storage.report"),
+            (json!({"op":"storage_refresh"}), "storage.refresh"),
+            (
+                json!({"op":"storage_clear_preview","section":"logs","row":"old_logs"}),
+                "storage.clear.preview",
+            ),
+            (
+                json!({"op":"storage_clear","section":"worktrees","row":"worktree:wt-1"}),
+                "storage.clear",
             ),
             (
                 json!({"op":"governance_hosts_grant","project_id":"p1","host":"api.vendor.example",
@@ -5921,6 +5959,17 @@ mod tests {
             data: Some(json!({"code": "PAIRING.SAS_MISMATCH"})),
         }));
         assert_eq!(err.code, "PAIRING.SAS_MISMATCH");
+    }
+
+    #[test]
+    fn a_refused_storage_clear_keeps_its_reason() {
+        use crate::daemon_client::RpcError;
+        let err = client_error(ClientError::Rpc(RpcError {
+            code: -32009,
+            message: "the run is still going".into(),
+            data: Some(json!({"code": "STORAGE.ACTIVE"})),
+        }));
+        assert_eq!(err.code, "STORAGE.ACTIVE");
     }
 
     #[test]

@@ -34,6 +34,7 @@
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
   import ServiceDetails from "./ServiceDetails.svelte";
+  import StoragePanel from "./StoragePanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
@@ -280,6 +281,8 @@
         <PreferencesView page={page.id === "window" ? "window" : "theme"} />
       {:else if section.id === "keybindings"}
         <KeybindingsEditor />
+      {:else if section.id === "storage"}
+        <StoragePanel />
       {:else if section.id === "tamma-ai"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">

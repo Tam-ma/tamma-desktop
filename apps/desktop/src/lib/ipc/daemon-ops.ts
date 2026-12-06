@@ -42,6 +42,12 @@ export type DaemonOp =
   | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
   | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
   | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Settings → Storage: what Tamma keeps and how big each part is. Reading is cached and
+  // measured in the background; a clear shows its preview first and needs the person.
+  | { op: "storage_report" }
+  | { op: "storage_refresh" }
+  | { op: "storage_clear_preview"; section: string; row: string }
+  | { op: "storage_clear"; section: string; row: string }
   // The automation tutorial: nothing runs by itself until it is finished.
   | { op: "governance_tutorial_status" }
   | { op: "governance_tutorial_levels" }
