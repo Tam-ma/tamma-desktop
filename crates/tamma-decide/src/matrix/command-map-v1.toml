@@ -414,6 +414,9 @@ options = [
 ]
 positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "one_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_same_repo", "requires_clean_index", "requires_no_diff_program"]
+# Before this form a revision with paths matched no `git diff` form, and #315's read check
+# admitted the run's own commits; a failed guard leaves the line to that check as before.
+guards_step_aside = true
 examples = { match = ["git diff HEAD~1 -- src/app.js"], not_match = ["git diff --ext-diff HEAD~1", "git diff --textconv HEAD~1", "git diff --output=x HEAD~1"] }
 
 [[form]]

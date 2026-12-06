@@ -5345,10 +5345,17 @@ fn classify_bash(
         0,
     );
     // A process substitution (`<(…)`, `>(…)`) is outside the normalizer, so main's parser read
-    // the line without the run's scratch folder: its action may name a write outside that is
-    // only `$TMPDIR`. The line is opaque, and named so, at the higher of the two levels; the
-    // parts main's parser found stay in the audit.
-    if unread && strip_process_substitutions(command) != command {
+    // the line without the run's scratch folder: a read or write "outside" it names may be only
+    // `$TMPDIR`. Such a line is opaque, and named so, at the higher of the two levels; the parts
+    // main's parser found stay in the audit. Any other reading (a secret sent out, a script
+    // fetched and run) keeps its own name, or is `unknown` below.
+    if unread
+        && strip_process_substitutions(command) != command
+        && matches!(
+            whole.action_id.as_str(),
+            "fs.write.outside" | "fs.read.outside"
+        )
+    {
         if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
             let mut cls =
                 build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);

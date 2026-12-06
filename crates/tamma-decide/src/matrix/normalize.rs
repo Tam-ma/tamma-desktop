@@ -918,11 +918,13 @@ fn literal(word: &str) -> Option<String> {
                 let mut j = i + 1;
                 while j < b.len() && b[j] != b'"' {
                     match b[j] {
-                        // `$` that starts no expansion (`"^$"`, `"$ 5"`) is itself.
-                        // `$\` is not taken as text: a backslash-newline after it would
-                        // start an expansion.
+                        // `$` that starts no expansion (`"^$"`, `"$ 5"`, `"a$\\|b"`) is
+                        // itself. Before a backslash-newline it is not: the two go, and the `$`
+                        // meets what follows them.
                         b'$' if !b.get(j + 1).is_some_and(|n| {
-                            n.is_ascii_alphanumeric() || b"_{(?$!#*@-\\".contains(n)
+                            n.is_ascii_alphanumeric()
+                                || b"_{(?$!#*@-".contains(n)
+                                || *n == b'\\' && b.get(j + 2) == Some(&b'\n')
                         }) => {}
                         b'$' | b'`' => return None,
                         // A backslash-newline is a line continuation: both go.
@@ -2085,7 +2087,15 @@ fn substitute(value: &Value, in_double: bool) -> Option<String> {
             }
             let l = &l.replace(['\n', '\r'], " ");
             if in_double {
-                (!l.contains(['"', '\\', '$', '`'])).then(|| l.to_owned())
+                // Inside double quotes a backslash makes `"`, `\\`, `$` and `` ` `` themselves,
+                // so the value reads back as written: `"b \\"c\\""` as a loop word.
+                Some(l.chars().fold(String::new(), |mut out, c| {
+                    if matches!(c, '"' | '\\' | '$' | '`') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                    out
+                }))
             } else {
                 let splits = l.is_empty()
                     || l.starts_with(['-', '~'])
@@ -2476,6 +2486,40 @@ mod tests {
 
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    /// A loop word with quotes, a backslash, a `$` or a backtick in it is spliced into a
+    /// double-quoted word escaped, so it reads back as the same text and is never expanded:
+    /// the v0.1.44 roombook loop, whose last word was `"planMove keeps the given \"following\""`.
+    #[test]
+    fn a_loop_word_with_quotes_reads_back_inside_double_quotes() {
+        assert_eq!(
+            f(r#"for t in a "b \"c\""; do grep -n "^x $t\|^y ${t}" r.txt; done"#).as_deref(),
+            Some(r#"grep -n '^x a\|^y a' r.txt ; grep -n '^x b "c"\|^y b "c"' r.txt"#)
+        );
+        assert_eq!(
+            f(r#"for t in '$HOME' 'a`id`' 'b\'; do grep -n "$t" r.txt; done"#).as_deref(),
+            Some(r#"grep -n '$HOME' r.txt ; grep -n 'a`id`' r.txt ; grep -n 'b\' r.txt"#)
+        );
+    }
+
+    /// A `$` before a backslash in double quotes starts no expansion, so the word is text:
+    /// the v0.1.44 gridcalc grep. A backslash-newline after the `$` is a line continuation, and
+    /// the `$` then expands what follows it, so that word is never text.
+    #[test]
+    fn a_dollar_before_a_backslash_in_double_quotes_is_text() {
+        assert_eq!(
+            f(r#"grep -n "^/\*\*$\|^ \* Sort the rows" src/ops.js"#).as_deref(),
+            Some(r"grep -n '^/\*\*$\|^ \* Sort the rows' src/ops.js")
+        );
+        assert_eq!(f(r#"echo "$\\""#).as_deref(), Some(r"echo '$\'"));
+        for not_text in ["grep \"a$\\\nHOME\" x", "grep \"a$\\\n{HOME}\" x"] {
+            assert_eq!(
+                literal(&not_text[5..not_text.len() - 2]),
+                None,
+                "{not_text:?}"
+            );
+        }
     }
 
     /// A `sed` script on several lines is checked as written: on one line a `#` comment would
