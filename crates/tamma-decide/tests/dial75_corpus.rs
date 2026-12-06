@@ -662,6 +662,13 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "npm upgrade -g wrangler",
         "npm it -g",
         "npm install-test -g",
+        // npm turns a flag value off only for exactly `false`, and an environment value only
+        // for `false`, `0`, `null` or empty, case-sensitively: these all install globally.
+        "npm_config_global=FALSE npm i wrangler",
+        "npm_config_global=False npm i wrangler",
+        "npm i --global=FALSE wrangler",
+        "npm i -g=0 wrangler",
+        "npm i --global= wrangler",
     ] {
         let cls = bash(&run, &ctx, global);
         assert_eq!(
@@ -679,6 +686,9 @@ fn a_missing_cli_installs_into_the_run_folder_never_globally() {
         "FORCE_COLOR=0 npm install wrangler",
         "npm -g ls",
         "npm install -g=false wrangler",
+        "npm_config_global=0 npm install wrangler",
+        "npm_config_global=null npm install wrangler",
+        "npm_config_global= npm install wrangler",
         "export npm_config_global=false && npm i --no-save wrangler",
         "export FORCE_COLOR=0 && npm i --no-save wrangler",
         "npm update wrangler",

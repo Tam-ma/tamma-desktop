@@ -14687,8 +14687,8 @@ fn installs_globally(
             .strip_prefix("--global=")
             .or_else(|| a.strip_prefix("-g="))
         {
-            // nopt reads `-g=true` as `-g true`.
-            Some(v) => !npm_value_off(v),
+            // nopt reads `-g=true` as `-g true`, and only exactly `false` turns it off.
+            Some(v) => v != "false",
             // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
             None => a.strip_prefix('-').is_some_and(|c| {
                 !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
@@ -14705,15 +14705,16 @@ fn installs_globally(
     }
 }
 
-/// An npm setting value that turns a flag off (`""`, `false`, `0`).
-fn npm_value_off(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "0")
+/// An npm environment value that turns a flag off. npm reads only these, case-sensitively:
+/// `FALSE` or `False` leave it on.
+fn npm_env_value_off(v: &str) -> bool {
+    matches!(v, "" | "false" | "0" | "null")
 }
 
 /// Whether an environment assignment makes npm install for the whole computer.
 fn npm_env_global(key: &str, value: &str) -> bool {
     match key.to_ascii_lowercase().as_str() {
-        "npm_config_global" => !npm_value_off(value),
+        "npm_config_global" => !npm_env_value_off(value),
         "npm_config_location" => value.eq_ignore_ascii_case("global"),
         _ => false,
     }
