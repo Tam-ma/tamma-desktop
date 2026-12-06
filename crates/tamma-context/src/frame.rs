@@ -74,10 +74,13 @@ pub fn scan(bytes: &[u8]) -> Scan {
     }
 }
 
-/// The body length of a whole, valid frame at `pos`.
+/// The body length of a whole, valid frame at `pos`: its CRC matches, and its body starts as
+/// a JSON object, as every record does. The second rule matters: the CRC of nothing is 0, so
+/// without it any run of zero bytes, the usual leftover of a file extended but never written,
+/// would read as empty frames.
 fn frame_at(bytes: &[u8], pos: usize) -> Option<u32> {
     let head_end = pos + FRAME_HEAD as usize;
-    if bytes.len() < head_end {
+    if bytes.get(head_end) != Some(&b'{') {
         return None;
     }
     let len = u32_at(bytes, pos);
@@ -86,27 +89,30 @@ fn frame_at(bytes: &[u8], pos: usize) -> Option<u32> {
     (whole && crc32fast::hash(&bytes[head_end..end]) == u32_at(bytes, pos + 4)).then_some(len)
 }
 
-/// The first valid frame at or after `from` whose body is a JSON object, as every record is.
-/// Finds where frames resume after a damaged one, whose own length cannot be trusted.
+/// The first valid frame at or after `from`. Finds where frames resume after a damaged one,
+/// whose own length cannot be trusted.
 fn next_frame(bytes: &[u8], from: usize) -> Option<usize> {
-    (from..bytes.len()).find(|&p| {
-        bytes.get(p + FRAME_HEAD as usize) == Some(&b'{') && frame_at(bytes, p).is_some()
-    })
+    (from..bytes.len()).find(|&p| frame_at(bytes, p).is_some())
+}
+
+/// The version a segment's header names, when it is newer than this build reads. Such a file
+/// was written by a newer Tamma and is never rewritten here.
+pub fn newer_version(bytes: &[u8]) -> Option<u32> {
+    (bytes.len() >= HEADER_LEN as usize && bytes[..8] == MAGIC[..])
+        .then(|| u32_at(bytes, 8))
+        .filter(|v| *v > VERSION)
 }
 
 /// Whether what follows `valid_end` is a torn tail, a write that never finished: a header
-/// shorter than 16 bytes that is a prefix of the real one, or a frame head that is cut short or
-/// whose length reaches the end of the file, with no valid frame anywhere after it. A length
-/// that reaches the end but has whole frames after it was damaged, and is not a tail.
+/// shorter than 16 bytes that is a prefix of the real one, or anything after the last whole
+/// frame (a cut frame, zero fill, a damaged length) with no valid frame anywhere after it.
+/// Bytes followed by a whole frame are damage in the middle, not a tail.
 pub fn torn_tail(bytes: &[u8], valid_end: u64) -> bool {
     let at = valid_end as usize;
     if at == 0 {
         return bytes.len() < HEADER_LEN as usize && header().starts_with(bytes);
     }
-    let head_end = at + FRAME_HEAD as usize;
-    let reaches_end =
-        head_end > bytes.len() || head_end + u32_at(bytes, at) as usize >= bytes.len();
-    reaches_end && next_frame(bytes, at + 1).is_none()
+    next_frame(bytes, at + 1).is_none()
 }
 
 /// Every whole frame of a damaged segment. Past a bad frame it searches for the next valid one.
@@ -150,6 +156,8 @@ pub fn body_at(bytes: &[u8], offset: u64, len: u32) -> Result<&[u8]> {
 mod tests {
     use super::*;
 
+    const RECORDS: [&[u8]; 4] = [b"{\"a\":1}", b"{\"b\":2}", b"{\"c\":3}", b"{\"d\":4}"];
+
     fn segment(bodies: &[&[u8]]) -> Vec<u8> {
         let mut seg = header().to_vec();
         for b in bodies {
@@ -160,7 +168,7 @@ mod tests {
 
     #[test]
     fn frames_round_trip() {
-        let seg = segment(&[b"{\"a\":1}", b"", b"{\"b\":2}"]);
+        let seg = segment(&[b"{\"a\":1}", b"{}", b"{\"b\":2}"]);
         let scan = scan(&seg);
         assert_eq!(scan.valid_end, seg.len() as u64);
         assert_eq!(scan.frames.len(), 3);
@@ -170,7 +178,7 @@ mod tests {
             .iter()
             .map(|f| body_at(&seg, f.offset, f.len).unwrap())
             .collect();
-        assert_eq!(bodies, vec![&b"{\"a\":1}"[..], b"", b"{\"b\":2}"]);
+        assert_eq!(bodies, vec![&b"{\"a\":1}"[..], b"{}", b"{\"b\":2}"]);
     }
 
     #[test]
@@ -183,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_torn_last_frame_ends_the_scan() {
-        let seg = segment(&[b"one", b"two"]);
+        let seg = segment(&RECORDS[..2]);
         let whole = scan(&seg);
         for cut in [
             seg.len() - 1,
@@ -198,12 +206,12 @@ mod tests {
 
     #[test]
     fn a_bad_crc_ends_the_scan() {
-        let mut seg = segment(&[b"one", b"two"]);
+        let mut seg = segment(&RECORDS[..2]);
         let last = seg.len() - 1;
         seg[last] ^= 0xff;
         let s = scan(&seg);
         assert_eq!(s.frames.len(), 1);
-        assert!(body_at(&seg, s.valid_end, 3).is_err());
+        assert!(body_at(&seg, s.valid_end, RECORDS[1].len() as u32).is_err());
     }
 
     #[test]
@@ -216,15 +224,13 @@ mod tests {
 
     #[test]
     fn a_torn_or_foreign_header_trusts_nothing() {
-        let seg = segment(&[b"one"]);
+        let seg = segment(&RECORDS[..1]);
         assert_eq!(scan(&seg[..5]).valid_end, 0);
         let mut foreign = seg.clone();
         foreign[0] = b'X';
         assert_eq!(scan(&foreign).valid_end, 0);
         assert!(scan(&foreign).frames.is_empty());
     }
-
-    const RECORDS: [&[u8]; 4] = [b"{\"a\":1}", b"{\"b\":2}", b"{\"c\":3}", b"{\"d\":4}"];
 
     #[test]
     fn a_torn_tail_is_told_from_damage_in_the_middle() {
@@ -291,8 +297,47 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_is_not_a_record_is_never_whole() {
+        // Zero fill: length 0, CRC 0, which is the CRC of nothing.
+        let mut zeros = segment(&RECORDS[..2]);
+        let whole = zeros.len() as u64;
+        zeros.extend([0u8; 40]);
+        let s = scan(&zeros);
+        assert_eq!((s.frames.len(), s.valid_end), (2, whole));
+        assert!(torn_tail(&zeros, s.valid_end));
+        // A body with a matching CRC that does not start a JSON object.
+        let mut text = header().to_vec();
+        text.extend(encode(b"one"));
+        assert_eq!(scan(&text).valid_end, HEADER_LEN);
+        // Zero fill in the middle: the frame after it is found, so it is damage, not a tail.
+        let mut mid = segment(&RECORDS[..1]);
+        mid.extend([0u8; 40]);
+        let at = mid.len() as u64;
+        mid.extend(encode(RECORDS[1]));
+        assert!(!torn_tail(&mid, scan(&mid).valid_end));
+        let kept: Vec<u64> = salvage(&mid).iter().map(|f| f.offset).collect();
+        assert_eq!(kept, vec![HEADER_LEN, at]);
+    }
+
+    #[test]
+    fn only_a_newer_version_is_reported() {
+        let seg = segment(&RECORDS[..1]);
+        assert_eq!(newer_version(&seg), None);
+        let mut newer = seg.clone();
+        newer[8] = 2;
+        assert_eq!(newer_version(&newer), Some(2));
+        let mut older = seg.clone();
+        older[8] = 0;
+        assert_eq!(newer_version(&older), None);
+        let mut foreign = newer.clone();
+        foreign[0] = b'X';
+        assert_eq!(newer_version(&foreign), None);
+        assert_eq!(newer_version(&newer[..10]), None);
+    }
+
+    #[test]
     fn body_at_refuses_a_wrong_length() {
-        let seg = segment(&[b"one"]);
+        let seg = segment(&RECORDS[..1]);
         assert!(matches!(
             body_at(&seg, HEADER_LEN, 2),
             Err(ContextError::Corrupt(_))

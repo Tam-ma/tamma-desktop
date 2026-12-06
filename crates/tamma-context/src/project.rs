@@ -342,6 +342,7 @@ impl Project {
         if let Some((zst, last)) = find_sealed(&sealed_dir, first)? {
             let stored = std::fs::read(&zst)?;
             let raw = zstd::stream::decode_all(&stored[..]).unwrap_or_default();
+            refuse_newer(&raw, &zst)?;
             if !frame::scan(&raw).frames.is_empty() {
                 // The seal got as far as its rename: finish it.
                 self.index_frames(dir, first, &raw, Some((last, stored.len() as u64)))?;
@@ -351,6 +352,7 @@ impl Project {
             std::fs::remove_file(&zst)?;
         }
         let bytes = std::fs::read(seg)?;
+        refuse_newer(&bytes, seg)?;
         let scan = frame::scan(&bytes);
         let whole = scan.valid_end == bytes.len() as u64;
         if !whole && !frame::torn_tail(&bytes, scan.valid_end) {
@@ -976,6 +978,19 @@ fn parse_live(name: &str) -> Option<u64> {
 }
 
 /// `<first_seq>-<last_seq>.zst`.
+/// Refuses a segment a newer Tamma wrote: it is never rewritten, truncated or deleted here, so
+/// the project stays closed until that version opens it again.
+fn refuse_newer(bytes: &[u8], path: &Path) -> Result<()> {
+    match frame::newer_version(bytes) {
+        Some(v) => Err(ContextError::Unavailable(format!(
+            "{} is segment format v{v}, newer than this build reads (v{})",
+            path.display(),
+            frame::VERSION
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn parse_sealed(name: &str) -> Option<(u64, u64)> {
     let (first, last) = name.strip_suffix(".zst")?.split_once('-')?;
     Some((first.parse().ok()?, last.parse().ok()?))

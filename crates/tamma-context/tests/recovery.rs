@@ -676,7 +676,9 @@ async fn a_rolled_back_index_that_knows_the_thread_still_skips_sealed_seqs() {
 
 #[tokio::test]
 async fn a_damaged_header_keeps_every_record() {
-    for byte in 0..16 {
+    // Bytes 9-11 are the high bytes of the version: a flip there names a version newer than
+    // this build, which is refused instead (see `a_segment_from_a_newer_format_is_left_alone`).
+    for byte in (0..16).filter(|b| !(9..12).contains(b)) {
         let dir = tempfile::tempdir().unwrap();
         let refs = {
             let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
@@ -703,4 +705,139 @@ async fn a_damaged_header_keeps_every_record() {
             .unwrap();
         assert_eq!(next.seq, 4, "header byte {byte}");
     }
+}
+
+#[tokio::test]
+async fn zero_fill_after_the_last_record_is_cut_away() {
+    for zeros in [8, 40, 4096] {
+        let dir = tempfile::tempdir().unwrap();
+        let refs = {
+            let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+            write_n(&store, "p", "t", 3).await
+        };
+        let seg = live_seg(&ctx(&dir), "p", "t");
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let whole = bytes.len() as u64;
+        bytes.extend(vec![0u8; zeros]);
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&seg).unwrap().len(),
+            whole,
+            "{zeros} zeros"
+        );
+        // A clean cut, not damage: nothing to keep a copy of.
+        assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
+        for (i, r) in refs.iter().enumerate() {
+            let rec = store.read(&r.context_ref()).await.unwrap();
+            assert_eq!(rec.data["text"], format!("entry {i}"), "{zeros} zeros");
+        }
+        let next = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(next.seq, 4, "{zeros} zeros");
+        let again = store
+            .submit_turn_output(out("p", "t", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(again.seq, 5, "{zeros} zeros");
+    }
+}
+
+#[tokio::test]
+async fn zero_fill_in_the_middle_keeps_every_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 4).await
+    };
+    let seg = live_seg(&ctx(&dir), "p", "t");
+    let bytes = std::fs::read(&seg).unwrap();
+    let at = frame_offsets(&bytes)[2];
+    let mut damaged = bytes[..at].to_vec();
+    damaged.extend([0u8; 40]);
+    damaged.extend_from_slice(&bytes[at..]);
+    std::fs::write(&seg, &damaged).unwrap();
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    for (i, r) in refs.iter().enumerate() {
+        let rec = store.read(&r.context_ref()).await.unwrap();
+        assert_eq!(rec.data["text"], format!("entry {i}"));
+    }
+    assert_eq!(
+        std::fs::read(&seg).unwrap(),
+        bytes,
+        "rebuilt without the zeros"
+    );
+    assert_eq!(
+        files(&thread_path(&ctx(&dir), "p", "quarantine", "t")).len(),
+        1
+    );
+    let next = store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(next.seq, 5);
+}
+
+/// Names segment format v2 in a segment's header.
+fn as_newer(bytes: &mut [u8]) {
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+}
+
+#[tokio::test]
+async fn a_segment_from_a_newer_format_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let refs = {
+        let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+        write_n(&store, "p", "t", 2).await
+    };
+    let seg = live_seg(&ctx(&dir), "p", "t");
+    let mut bytes = std::fs::read(&seg).unwrap();
+    as_newer(&mut bytes);
+    bytes.extend(b"newer layout");
+    std::fs::write(&seg, &bytes).unwrap();
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(matches!(
+        store.read(&refs[0].context_ref()).await,
+        Err(ContextError::Unavailable(_))
+    ));
+    assert!(matches!(
+        store.submit_turn_output(out("p", "t", json!({}))).await,
+        Err(ContextError::Unavailable(_))
+    ));
+    // Other projects are not held up.
+    assert_eq!(write_n(&store, "q", "t", 1).await[0].seq, 1);
+    assert_eq!(std::fs::read(&seg).unwrap(), bytes, "never rewritten");
+    assert!(!thread_path(&ctx(&dir), "p", "quarantine", "t").exists());
+}
+
+#[tokio::test]
+async fn a_half_sealed_segment_from_a_newer_format_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    sealed_three(&dir).await;
+    let zst = sealed(&ctx(&dir), "p", "t").remove(0);
+    let mut raw = zstd::stream::decode_all(&std::fs::read(&zst).unwrap()[..]).unwrap();
+    as_newer(&mut raw);
+    let stored = zstd::stream::encode_all(&raw[..], 3).unwrap();
+    std::fs::write(&zst, &stored).unwrap();
+    // The seal had renamed its file but not yet removed the live one.
+    let seg = thread_path(&ctx(&dir), "p", "live", "t").join(format!("{:020}.seg", 1));
+    std::fs::create_dir_all(seg.parent().unwrap()).unwrap();
+    std::fs::write(&seg, &raw).unwrap();
+
+    let store = ContextStore::open_with(&ctx(&dir), quick()).unwrap();
+    assert!(store
+        .submit_turn_output(out("p", "t", json!({})))
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(&zst).unwrap(),
+        stored,
+        "the sealed file is kept"
+    );
+    assert_eq!(std::fs::read(&seg).unwrap(), raw, "the live file is kept");
 }
