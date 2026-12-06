@@ -1296,8 +1296,6 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
     assert_eq!(ws.checkpoints(&rec.worktree_id).len(), 1);
 }
 
-/// A commit made on a detached HEAD is held by no branch or checkpoint: removing the checkout
-/// would lose it, so the clear refuses until something holds it.
 /// A worktree removal that fails after the checkout went (here the registry can't be saved
 /// afterwards) still counts what it freed, in the summary and in the item's act.
 #[cfg(unix)]
@@ -1339,6 +1337,8 @@ fn a_worktree_removal_that_fails_late_still_counts_what_went() {
     );
 }
 
+/// A commit made on a detached HEAD is held by no branch or checkpoint: removing the checkout
+/// would lose it, so the clear refuses until something holds it.
 #[test]
 fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
     let mut fx = Fixture::new();
