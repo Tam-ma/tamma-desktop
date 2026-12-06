@@ -3526,6 +3526,7 @@ dependencies = [
  "hex",
  "hmac",
  "indexmap",
+ "nix 0.28.0",
  "rand 0.9.5",
  "rcgen",
  "regex",

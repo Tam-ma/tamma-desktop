@@ -38,5 +38,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring","std"]
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 
+# The scaling checks in tests/support/scaling.rs time the test thread's CPU, not the wall clock.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["time"] }
+
 [lints]
 workspace = true
