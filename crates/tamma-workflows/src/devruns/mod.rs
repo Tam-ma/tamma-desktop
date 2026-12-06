@@ -40,6 +40,18 @@ pub use driver::{
     MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
+
+/// Every choice a debug or coding run's wait offers (`devruns.respond`). Desktop's shell checks
+/// the same list, and `tests/shell_contract.rs` keeps both equal to the waits' own choices.
+pub const RESPOND_CHOICES: &[&str] = &[
+    debug::CHOICE_ANSWER,
+    debug::CHOICE_PROCEED,
+    debug::CHOICE_MORE_INFO,
+    debug::CHOICE_NO_REPRO,
+    debug::CHOICE_ESCALATE,
+    coding::CHOICE_RETRY,
+    coding::CHOICE_ABORT,
+];
 pub use store::DevRunRow;
 
 use crate::error::Result;
