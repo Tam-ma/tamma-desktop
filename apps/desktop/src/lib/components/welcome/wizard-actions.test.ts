@@ -109,7 +109,7 @@ it("shows a coding tool found by its own check as ready before any account exist
     const installed = op.driver === "claudeAgent";
     return {
       driver: op.driver, binary_name: "claude", installed, auth_state: "required", auth_detail: "",
-      ...(installed ? { binary_path: "C:\\Users\\dev\\.local\\bin\\claude.exe", version: "2.1.337" } : {}),
+      ...(installed ? { binary_path: "D:\\Tools\\claude.exe", version: "2.1.337" } : {}),
       checked_at_ms: 1,
     };
   });
