@@ -56,6 +56,18 @@ impl Stream {
     }
 }
 
+/// The issue stream: synced with the others, and re-read after a single-issue update.
+pub const ISSUE_STREAM: Stream = Stream {
+    name: "issues",
+    kind: "issue",
+    operation: "Issues",
+    root: "issues",
+    query: "query Issues($first: Int!, $after: String, $updatedSince: DateTimeOrDuration) { issues(first: $first, after: $after, orderBy: updatedAt, filter: { updatedAt: { gte: $updatedSince } }) { nodes { id identifier title priority estimate url sortOrder updatedAt state { id name type } team { id } project { id } projectMilestone { id } cycle { id } parent { id } assignee { id name } labels(first: 20) { nodes { id name } } } pageInfo { hasNextPage endCursor } } }",
+    node_cost: 10 + 20 * 2,
+    desired_page: 100,
+    incremental: true,
+};
+
 /// Topology first, then work items, then evidence (D8-4 D2: the UI marks coverage while the
 /// issue graph hydrates).
 pub const STREAMS: &[Stream] = &[
@@ -129,16 +141,7 @@ pub const STREAMS: &[Stream] = &[
         desired_page: 250,
         incremental: false,
     },
-    Stream {
-        name: "issues",
-        kind: "issue",
-        operation: "Issues",
-        root: "issues",
-        query: "query Issues($first: Int!, $after: String, $updatedSince: DateTimeOrDuration) { issues(first: $first, after: $after, orderBy: updatedAt, filter: { updatedAt: { gte: $updatedSince } }) { nodes { id identifier title priority estimate url sortOrder updatedAt state { id name type } team { id } project { id } projectMilestone { id } cycle { id } parent { id } assignee { id name } labels(first: 20) { nodes { id name } } } pageInfo { hasNextPage endCursor } } }",
-        node_cost: 10 + 20 * 2,
-        desired_page: 100,
-        incremental: true,
-    },
+    ISSUE_STREAM,
     Stream {
         name: "relations",
         kind: "relation",
@@ -514,7 +517,7 @@ mod tests {
 
     #[test]
     fn priorities_are_preserved_natively() {
-        let stream = STREAMS.iter().find(|s| s.kind == "issue").unwrap();
+        let stream = &ISSUE_STREAM;
         for p in 0..=4 {
             let node = json!({"id": format!("i{p}"), "identifier": "ENG-1", "title": "t", "priority": p, "updatedAt": "2026-01-01T00:00:00.000Z", "state": {"id": "s", "type": "started", "name": "In Review"}});
             let (e, ..) = map_node(stream, "a", "w", &node, "now").unwrap();
