@@ -21,6 +21,7 @@
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
 //! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
 //! | `provider.account.agy.version` / `agy.hint` / `agy.update` | The installed `agy` version at once (with the newest one listed, when a recent reading is kept); the newest one listed, read when needed; `agy update` on the person's request (update: Desktop session only) |
+//! | `provider.cli.install.plan` / `provider.cli.install` | A provider's official install command for its CLI, then running it in a terminal, governed as action `provider.cli.install` (install: Desktop session only; see `cli_install.rs`) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -361,6 +362,20 @@ fn call(
                 .unwrap_or(false);
             Ok(crate::tool_path::refresh(force))
         }
+        "provider.cli.install.plan" => {
+            let gate = install_gate(state);
+            return super::cli_install::plan(hub, gate, params(raw)?);
+        }
+        "provider.cli.install" => {
+            let gate = install_gate(state);
+            return super::cli_install::start(
+                hub,
+                &super::cli_install::PtyRunner(&state.pty),
+                gate,
+                tamma_providers::cli_install::running_elevated(),
+                params(raw)?,
+            );
+        }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
             let Some(launch) = hub
@@ -564,6 +579,17 @@ fn probe_permit(method: &str) -> Result<Option<tokio::sync::SemaphorePermit<'sta
             "Other accounts are being checked. Try again shortly.",
         )
     })
+}
+
+/// How the dial decides `provider.cli.install` now (always ask without the workflow service).
+fn install_gate(state: &ServerState) -> super::cli_install::Gate {
+    state
+        .workflows
+        .as_ref()
+        .and_then(|w| w.effective_autonomy_policy().ok())
+        .map_or_else(super::cli_install::Gate::ask_always, |p| {
+            super::cli_install::Gate::from_policy(&p)
+        })
 }
 
 pub(crate) async fn dispatch(
