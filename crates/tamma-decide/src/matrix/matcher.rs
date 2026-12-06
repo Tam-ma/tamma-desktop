@@ -5510,6 +5510,21 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// The command as the part-by-part pass reads it, for a check that reads plain commands only:
+/// its parts joined back with their operators (`for` loops run once per listed word, `( … )`
+/// and `{ …; }` brackets removed, data heredoc bodies dropped, known substitutions replaced).
+/// `None` when the text is over the size limit or cannot be split into parts. With the brackets
+/// gone a `cd` inside a subshell reads as if it moved the commands after it. That is safe for
+/// the floor's reading (`shell_reach`): it keeps every folder a command may be in, and a `cd`
+/// adds a folder without dropping the one before, so a later path is still checked from the
+/// folder the shell really runs it in.
+pub fn shell_flat_text(command: &str) -> Option<String> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    Some(super::normalize::flatten(command, None, None)?.joined())
+}
+
 /// Result of stripping transparent and elevating shell wrappers from one command argv using the
 /// shipped v2 matrix rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7307,10 +7322,12 @@ fn classify_bash_depth(
         // S1 (H17): After any segment that changes filesystem or git state, every later segment
         // floors at `shell.run` (85), except a trailing run of `git commit ...` and/or a verified
         // `git push <configured-remote> tamma/...` when every earlier state change was `git add`
-        // or `git commit`. Deeper analysis still runs so 90/95/101 escalations always win.
-        let prior_state_change = prior_mutated_general
-            || prior_git_stage_or_commit
-            || prior_ran_code && !segment_reads_no_files(matrix, seg_clean);
+        // or `git commit`. A segment that reads no file (`| tail -5`, `echo done`) is exempt:
+        // there is no path for an earlier change to have turned into a link. Deeper analysis
+        // still runs so 90/95/101 escalations always win.
+        let prior_state_change =
+            (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
+                && !segment_reads_no_files(matrix, seg_clean);
         if prior_state_change && !s1_in_trailing_git_run {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
@@ -12105,6 +12122,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
             ArgKind::NonNegDecimal => super::command_map::is_non_neg_decimal(value),
+            ArgKind::DateFormat => super::command_map::is_date_format(value),
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
@@ -12125,16 +12143,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 }
                 true
             }
-            ArgKind::BranchName => {
-                !value.is_empty()
-                    && !value.starts_with('-')
-                    && value != "HEAD"
-                    && !value.contains("..")
-                    && !value.contains(':')
-                    && value.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')
-                    })
-            }
+            ArgKind::BranchName => super::command_map::is_branch_name(value),
+            ArgKind::CheckoutTarget => super::command_map::is_checkout_target(value),
             ArgKind::RemoteName => {
                 if !is_plain_git_remote_name(value) {
                     return false;
@@ -12340,6 +12350,24 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     || (self.eff_ctx.sandbox_verified
                         && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
+            }
+            FormGuard::RequiresLinkedWorktree => {
+                let Some(root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let Some(run) = resolve_git_repo_for_dir(root, self.eff_ctx) else {
+                    return false;
+                };
+                // The person's own checkout may itself be a linked worktree (tools that keep
+                // one per task): the run's checkout, found from any folder in it, must not be
+                // the project's.
+                let own = self
+                    .eff_ctx
+                    .project_root
+                    .as_deref()
+                    .and_then(|p| resolve_git_repo_for_dir(p, self.eff_ctx))
+                    .is_some_and(|project| project.git_dir == run.git_dir);
+                !own && run.git_dir != run.common_dir
             }
         }
     }
@@ -18681,6 +18709,19 @@ fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_flat_text_refuses_text_over_the_size_limit() {
+        // A data heredoc's body is dropped from the flat text, so only the size check keeps
+        // an oversized script out.
+        let script = |body: usize| format!("cat <<'EOF'\n{}\nEOF\n(ls)", "a".repeat(body));
+        let small = script(16);
+        assert!(small.len() <= super::MAX_BASH_SCRIPT_BYTES);
+        assert!(super::shell_flat_text(&small).is_some());
+        let big = script(super::MAX_BASH_SCRIPT_BYTES);
+        assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
+        assert_eq!(super::shell_flat_text(&big), None);
+    }
+
     use super::*;
     use crate::matrix::shipped_matrix;
 
