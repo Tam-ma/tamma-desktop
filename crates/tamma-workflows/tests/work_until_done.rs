@@ -1582,7 +1582,7 @@ fn revised_start_proposal_supersedes_earlier_pending_proposal() {
 
     let push_proposal = |brief: &str| {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: format!("Proposing: {brief}"),
             tool_calls: vec![ToolCall {
                 tool: "workflow.start".into(),

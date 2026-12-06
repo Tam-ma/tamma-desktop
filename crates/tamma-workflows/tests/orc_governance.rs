@@ -79,7 +79,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
     let wf = h.open();
     wf.recover().unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Alpha reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-alpha".into()),
@@ -92,7 +92,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
         )
         .unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Beta reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-beta".into()),
@@ -189,7 +189,7 @@ fn orc_chat_uses_only_the_governed_toolset() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting a triage and checking the inbox.".into(),
         tool_calls: vec![
             ToolCall {
@@ -294,7 +294,7 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Running the implementation.".into(),
         tool_calls: vec![
             ToolCall {
@@ -345,7 +345,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting a triage.".into(),
         tool_calls: vec![
             ToolCall {
@@ -381,7 +381,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     // A lint command inside `input` is lifted, checked like a top-level one, and an
     // unconfirmed one goes to the person as a proposal instead of running.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting with a lint check.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -421,7 +421,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
         "Triage ISSUE-9 with lint"
     );
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -443,7 +443,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     );
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -491,7 +491,7 @@ fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -542,7 +542,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -768,7 +768,7 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
     .unwrap();
     let call = |project: &str, tool: &str, args: serde_json::Value| {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: "ok".into(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -819,7 +819,7 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -876,7 +876,7 @@ fn a_refused_context_names_the_bad_field() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -936,7 +936,7 @@ fn a_start_without_a_folder_has_its_own_code() {
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -982,7 +982,7 @@ fn every_bad_start_argument_is_named_and_the_list_is_capped() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
