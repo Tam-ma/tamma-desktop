@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# Store B must never reach store A (`tamma-store`, `dcb_events`): `tests/no_store_a.rs` keeps it so.
+# Store B must never reach store A (`tamma-store`, the event log): `tests/no_store_a.rs` keeps it so.
 [dependencies]
 tamma-core.workspace = true
 crc32fast.workspace = true

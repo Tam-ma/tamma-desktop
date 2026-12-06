@@ -1,6 +1,6 @@
 //! Store B: the local context store for content.
 //!
-//! Store A (`tamma-store`, `dcb_events`) holds acts and ids and is never deleted or rewritten.
+//! Store A (`tamma-store`, the event log) holds acts and ids and is never deleted or rewritten.
 //! Store B holds what those acts said: turn output now, captured context later. It lives in
 //! `<state root>/context/`, one folder per project:
 //!
