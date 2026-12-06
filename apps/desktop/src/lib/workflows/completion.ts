@@ -21,7 +21,7 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
 
 /** The branch to merge when the work is finished and waits on its `tamma/` branch. */
 export function completionReadyToMerge(completion: RunCompletionItem): ReadyToMerge | null {
-  if (isCompletionAllDone(completion) || completion.verdict !== "ready_to_merge") return null;
+  if (completion.verdict !== "ready_to_merge") return null;
   return completion.readyToMerge ?? null;
 }
 
@@ -34,7 +34,6 @@ export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
   return (
     !completion.closed &&
     completion.nextStep !== null &&
-    !isCompletionAllDone(completion) &&
     completionReadyToMerge(completion) === null
   );
 }
