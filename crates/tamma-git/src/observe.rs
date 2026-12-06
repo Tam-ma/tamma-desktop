@@ -239,13 +239,40 @@ fn file_len(path: &Path) -> u64 {
         .map_or(0, |m| m.len())
 }
 
+/// `path` opened for reading, never through a link, and only when the opened handle is a regular
+/// file: the checks are made on what was opened, so a swap after them changes nothing.
+fn open_no_follow(path: &Path) -> Option<(std::fs::File, u64)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No link, and no blocking on a FIFO put where a file was.
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, which then isn't a regular file.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta.len()))
+}
+
 /// A small regular file's text, never through a link and never past [`MAX_META_BYTES`].
 fn read_meta(path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_META_BYTES {
+    use std::io::Read;
+    let (file, len) = open_no_follow(path)?;
+    if len > MAX_META_BYTES {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let mut text = String::new();
+    file.take(MAX_META_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_META_BYTES).then_some(text)
 }
 
 /// Whether `path` is a real folder (not a link to one).
@@ -329,12 +356,11 @@ fn linked_worktrees(common_dir: &Path) -> BTreeSet<String> {
 /// [`MAX_REFLOG_BYTES`]; never through a link.
 fn tail_lines(path: &Path, since: u64) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let len = file_len(path);
-    // A shorter log than before was rewritten: read its tail.
-    let start = if since > len { 0 } else { since }.max(len.saturating_sub(MAX_REFLOG_BYTES));
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Some((mut f, len)) = open_no_follow(path) else {
         return Vec::new();
     };
+    // A shorter log than before was rewritten: read its tail.
+    let start = if since > len { 0 } else { since }.max(len.saturating_sub(MAX_REFLOG_BYTES));
     let mut buf = Vec::new();
     if f.seek(SeekFrom::Start(start)).is_err() || f.take(len - start).read_to_end(&mut buf).is_err()
     {
@@ -813,5 +839,37 @@ impl RepoSnapshot {
             out.push(RepoChange::Files(files));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_is_read_only_from_a_regular_file_within_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gitdir");
+        std::fs::write(&file, "ok\n").unwrap();
+        assert_eq!(read_meta(&file).as_deref(), Some("ok\n"));
+
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'a'; MAX_META_BYTES as usize + 1]).unwrap();
+        assert_eq!(read_meta(&big), None, "over the bound");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(read_meta(&link), None, "never through a link");
+            assert!(tail_lines(&link, 0).is_empty(), "never through a link");
+
+            // A FIFO where a file was neither blocks nor reads.
+            let fifo = dir.path().join("fifo");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert_eq!(read_meta(&fifo), None);
+            assert!(tail_lines(&fifo, 0).is_empty());
+        }
+        assert_eq!(read_meta(dir.path()), None, "a folder is not a file");
     }
 }

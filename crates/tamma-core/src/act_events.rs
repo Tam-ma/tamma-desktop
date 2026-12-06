@@ -682,13 +682,14 @@ mod tests {
     fn commands_keep_their_shape_and_lose_every_value() {
         // Token-shaped values are built at run time: no secret-shaped literal in the source.
         let bearer = ["Bearer ", "sk", "-live-", "1234567890abcdef"].concat();
+        let cred = ["us", "er:p", "w"].concat();
         let cases: Vec<(String, &str)> = vec![
             (
                 format!("API_TOKEN=abc123 curl -H 'Authorization: {bearer}' /w/repo/src"),
                 "API_TOKEN=<arg> curl -H <arg> <arg>",
             ),
             (
-                "curl -u user:pw 'https://user:pw@api.vendor.example/v1?sig=abc&key=def#f'".into(),
+                format!("curl -u {cred} 'https://{cred}@api.vendor.example/v1?sig=abc&key=def#f'"),
                 "curl -u <arg> <arg>",
             ),
             // Unquoted, `&` ends the command (as the shell reads it): still no value is kept.
