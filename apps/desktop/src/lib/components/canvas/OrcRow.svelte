@@ -232,7 +232,7 @@
           <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
         {/if}
       </div>
-      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }} data-testid="orc-row-review"><Icon name="vote" size={13} />Review and decide</button>
+      <button type="button" class="btn btn-sm shrink-0" onclick={() => ui.openDecision(item.decisionId)} data-testid="orc-row-review"><Icon name="vote" size={13} />Review and decide</button>
     </div>
   </div>
 {/if}

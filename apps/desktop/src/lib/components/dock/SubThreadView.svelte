@@ -52,7 +52,10 @@
     async function poll() {
       try {
         const turns = obj(await daemon.call({op:"provider_turn_list"}))["turns"];
-        const active = Array.isArray(turns) && turns.map(obj).find(t => t["status"] === "running" && t["sub_thread_id"] === id && t["project_id"] === project);
+        // The daemon lists live and recently finished turns, oldest first. Show this child's
+        // newest turn even once it has finished: a view mounted after that (the maximised
+        // panel) has no earlier text of its own, and the child's output is often only here.
+        const active = Array.isArray(turns) && turns.map(obj).filter(t => t["sub_thread_id"] === id && t["project_id"] === project).at(-1);
         if (stopped || !active || typeof active["turn_id"] !== "string") return;
         if (turn !== active["turn_id"]) { turn = active["turn_id"]; cursor=0; liveText=""; }
         const page = normalizeTurnPage(await daemon.call({op:"provider_turn_events",turn_id:turn,after_seq:cursor,limit:200}));

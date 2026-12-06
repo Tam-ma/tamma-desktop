@@ -54,6 +54,14 @@
       .sort((a, b) => Number(b.projectId === daemon.state.activeProjectId) - Number(a.projectId === daemon.state.activeProjectId)),
   );
   const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length);
+  // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
+  // it to the cards in view), so bring the card into view each time a decision is asked for.
+  const decisionCards: Record<string, HTMLElement | null> = {};
+  $effect(() => {
+    void ui.focusDecisionRequest;
+    const id = ui.focusDecision;
+    if (id) decisionCards[id]?.scrollIntoView({ block: "nearest" });
+  });
 
   // -- Browser (persisted URL + device across sessions) -----------------------
   function loadPreview(): { url: string; device: DevicePreset } {
@@ -260,7 +268,7 @@
         {/if}
         {#if projectDecisions.length}
           {#each projectDecisions as d (d.id)}
-            <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
+            <div bind:this={decisionCards[d.id]}><DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} /></div>
           {/each}
         {:else if !projectApprovals.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
