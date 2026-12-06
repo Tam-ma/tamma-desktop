@@ -831,13 +831,16 @@ fn shown_command(argv: &[String]) -> String {
             let port = rest.contains('/')
                 && !before_path.is_empty()
                 && before_path.bytes().all(|b| b.is_ascii_digit());
-            // An IPv6 host: `[`, hex digits, and its `]` before any `/` with another `:` before
-            // it, since an IPv6 address always has two (`[::1]:8080/`, never `[bad:a]/`).
-            let ipv6 = host.strip_prefix('[').is_some_and(|digits| {
-                digits.bytes().all(|b| b.is_ascii_hexdigit())
-                    && before_path
-                        .find(']')
-                        .is_some_and(|close| before_path[..close].contains(':'))
+            // An IPv6 host: `[`, an address of hex digits and colons, an optional `%zone`, and
+            // its `]` before any `/`. The address has `::` or all eight groups (seven colons),
+            // so `[::1]:8080/` is kept and `[bad:a]/` or `[bad:a:b]/` is not.
+            let ipv6 = host.strip_prefix('[').is_some_and(|first| {
+                before_path.find(']').is_some_and(|close| {
+                    let inside = format!("{first}:{}", &before_path[..close]);
+                    let address = inside.split_once('%').map_or(&*inside, |(a, _)| a);
+                    address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+                        && (address.contains("::") || address.matches(':').count() == 7)
+                })
             });
             if port || ipv6 {
                 // Keep `scheme://host:` and search again right after it.
@@ -1294,8 +1297,8 @@ mod tests {
         assert_eq!(shown, format!("`run {}…`", "x".repeat(60)));
         let many: Vec<String> = (0..40).map(|i| format!("arg{i}")).collect();
         let shown = shown_command(&many);
-        assert_eq!(shown.chars().count(), 160 + 3, "{shown}");
-        assert!(shown.ends_with("…`"), "{shown}");
+        assert_eq!(shown.chars().count(), 160 + 3, "the shown command is wrong");
+        assert!(shown.ends_with("…`"), "the shown command is wrong");
     }
 
     #[test]
@@ -1305,15 +1308,16 @@ mod tests {
         let token = format!("gh{}_{}", 'p', "a1".repeat(40));
         let inline = format!("GH_TOKEN={token} npm test");
         let shown = shown_command(&argv(&["sh", "-c", &inline]));
-        assert!(!shown.contains("a1a1"), "{shown}");
-        assert!(shown.contains(tamma_core::redact::REDACTED), "{shown}");
-        let shown = shown_command(&argv(&["npm", "test", "--", &token]));
-        assert_eq!(
-            shown,
-            format!("`npm test -- {}`", tamma_core::redact::REDACTED)
+        assert!(!shown.contains("a1a1"), "the token is shown");
+        assert!(
+            shown.contains(tamma_core::redact::REDACTED),
+            "the token is not redacted"
         );
+        let shown = shown_command(&argv(&["npm", "test", "--", &token]));
+        let want = format!("`npm test -- {}`", tamma_core::redact::REDACTED);
+        assert!(shown == want, "the token argument is not redacted");
         let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
-        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("hunter2"), "the key is shown");
         // The round-2 review's inputs, each with the secret built here.
         let secret = format!("S3cr{}tVa1ue", 'e');
         let url = format!("https://user:{secret}@host.example/r.git");
@@ -1419,7 +1423,7 @@ mod tests {
         {
             let shown = shown_command(&argv(&["fetch", word.as_str()]));
             assert!(!shown.contains(&secret), "row {row} leaks its password");
-            assert!(shown.contains("h2/b"), "{shown}");
+            assert!(shown.contains("h2/b"), "the shown command is wrong");
         }
         // Thousands of kept addresses in one word, then a password: no stack overflow and
         // quick. (The shown line is clipped, so the stripping itself is checked above.)
@@ -1430,7 +1434,7 @@ mod tests {
         let started = std::time::Instant::now();
         let shown = shown_command(&argv(&["fetch", many.as_str()]));
         assert!(!shown.contains(&secret), "the password is shown");
-        assert!(shown.starts_with("`fetch"), "{shown}");
+        assert!(shown.starts_with("`fetch"), "the shown command is wrong");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",
@@ -1442,7 +1446,7 @@ mod tests {
         let wide = format!("{pad}é https://u:{secret}@h/r.git");
         let shown = shown_command(&argv(&["fetch", wide.as_str()]));
         assert!(!shown.contains(&secret), "the password is shown");
-        assert!(shown.starts_with("`fetch"), "{shown}");
+        assert!(shown.starts_with("`fetch"), "the shown command is wrong");
         // One word longer than the cut has no whole word to keep.
         assert_eq!(shown_command(&argv(&[&"a".repeat(5000)])), "` …`");
         // A password-only userinfo, a scheme glued to a word, and a user that only looks
@@ -1465,6 +1469,41 @@ mod tests {
         {
             let shown = shown_command(&argv(&["f", word.as_str()]));
             assert!(!shown.contains(&secret), "row {row} leaks its password");
+        }
+    }
+
+    /// A bracket is an IPv6 host only when it holds an address: hex digits and colons with `::`
+    /// or all eight groups, then an optional `%zone`. Anything else before the `@` is a
+    /// password (re-check of #555: `[bad:a:b]` passed as an address, and the colon had to sit
+    /// before the `]`, not after it).
+    #[test]
+    fn only_a_real_ipv6_address_keeps_its_bracket() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        for (row, word) in [
+            format!("https://[bad:a:b]/{secret}@h"),
+            format!("https://[:a:b]/{secret}@h"),
+            format!("https://[fe:a:b]/{secret}@h"),
+            format!("https://[bad:a]:1/{secret}@h"),
+            format!("https://[bad:a]:b/{secret}@h"),
+            format!("https://[1:2:3:4:5:6:7]/{secret}@h"),
+            format!("https://[fe80::g%25en0]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
+        }
+        for (row, url) in [
+            "https://[1:2:3:4:5:6:7:8]:8443/@scope/p",
+            "https://[fe80::1%25en0]/@s",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", url]));
+            assert!(shown.contains(url), "row {row} lost its address");
         }
     }
 
