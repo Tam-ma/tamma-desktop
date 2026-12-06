@@ -44,7 +44,8 @@ When all of these hold, the confirmed check also does not count as a change:
   this run (the sandbox's `$TMPDIR`, or its literal path), with links followed. The run folder
   itself is not enough: in a loop or in the background the check can run what it wrote
   (`while true; do npm test > index.js; cat index.js; done`), and a link left in scratch can
-  point at such a file. `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never
+  point at such a file. A target with more than one name (a hard link) is not scratch either:
+  following links does not reveal it. `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never
   means:
   - a shared temp folder (`/tmp`, `/var/tmp`, the person's own `TMPDIR`), even where the
     sandbox mounts the scratch folder on `/tmp`;
