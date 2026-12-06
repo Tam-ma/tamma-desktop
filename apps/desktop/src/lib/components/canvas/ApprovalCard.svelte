@@ -19,6 +19,7 @@
   keyboard can scroll it) and "Show every line" lifts the cap.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { tick } from "svelte";
   import {
     EDIT_PREVIEW_MAX_LINES,
@@ -337,7 +338,7 @@
     >
       <label class="flex flex-col gap-1 text-muted">
         <span>{i18n.t("approval.denyReasonLabel")}</span>
-        <textarea bind:this={reasonField} class="min-h-14 rounded-md border border-line bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" aria-describedby="{headingId}-room" aria-invalid={reasonRoom < 0} bind:value={denyReason} data-testid="approval-deny-reason-text"></textarea>
+        <textarea {...plainText} bind:this={reasonField} class="min-h-14 rounded-md border border-line bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" aria-describedby="{headingId}-room" aria-invalid={reasonRoom < 0} bind:value={denyReason} data-testid="approval-deny-reason-text"></textarea>
       </label>
       <p id="{headingId}-room" class="text-2xs {reasonRoom < 0 ? 'text-danger' : 'text-faint'}" data-testid="approval-deny-reason-room">
         {reasonRoom < 0 ? i18n.t("approval.denyReasonTooLong", { over: -reasonRoom }) : i18n.t("approval.denyReasonRoom", { left: reasonRoom })}

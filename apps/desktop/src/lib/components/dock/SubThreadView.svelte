@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { obj } from "../../ipc/daemon-ops";
   import { normalizeTurnPage } from "../../usage/provider-setup";
   import { readableOutput } from "../../lawh/document-view";
@@ -147,7 +148,7 @@
       void steer();
     }}
   >
-    <input
+    <input {...plainText}
       class="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface px-3.5 text-xs transition-colors placeholder:text-faint hover:border-border-strong focus:border-steer focus:outline-none"
       placeholder={i18n.t("chat.direct", { agent: sub.agent })}
       aria-label={i18n.t("chat.direct", { agent: sub.agent })}

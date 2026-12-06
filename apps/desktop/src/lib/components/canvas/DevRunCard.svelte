@@ -7,6 +7,7 @@
   tammad only.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import {
@@ -338,7 +339,7 @@
                 {/each}
               </div>
             {/if}
-            <textarea
+            <textarea {...plainText}
               id="{uid}-q{i}"
               class="field mt-1 min-h-10 w-full text-xs"
               aria-label={i18n.t("devruns.answerLabel", { question: q.text })}
@@ -353,7 +354,7 @@
       </ol>
     {/if}
     <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t(wait.questions.length ? "devruns.note" : "devruns.moreInfo")}</label>
-    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={locked} data-testid="devrun-note"></textarea>
+    <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={locked} data-testid="devrun-note"></textarea>
     <div class="mt-2 flex flex-wrap items-center gap-2">
       {#if offers.has("answer") || wait.questions.length}
         <button type="button" class="btn btn-sm btn-primary" disabled={locked || !canAnswer} onclick={() => void send("answer")} data-testid="devrun-send">{sending === "answer" ? i18n.t("devruns.sending") : i18n.t("devruns.send")}</button>
