@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1053,7 +1054,7 @@ pub fn run_probe_command(
     }
 
     agent_pids.ensure_sealed()?;
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_retrying()?;
     // Held until the child is reaped (below), so its PID can't be reused meanwhile.
     let _pid_guard = agent_pids.register(child.id());
     let out = child.stdout.take().map(read_probe_stream);

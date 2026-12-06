@@ -17,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1573,7 +1574,7 @@ impl ProcessRunner {
                 full_output: None,
             };
         }
-        let child = cmd.spawn();
+        let child = cmd.spawn_retrying();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {

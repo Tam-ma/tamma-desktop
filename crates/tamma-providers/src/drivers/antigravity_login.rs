@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use super::antigravity_layout;
 use crate::driver::{DriverContext, ErrorKind, ProviderError, TurnControl};
@@ -618,7 +619,7 @@ fn sign_in(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn_retrying().map_err(|e| {
         failed(
             ErrorKind::Unavailable,
             &format!("could not start agy: {}", e.kind()),

@@ -10,6 +10,7 @@
 //! shows what changed. Anything that cannot be read is treated as changed (fail closed).
 use std::collections::BTreeMap;
 use std::path::Path;
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -497,7 +498,7 @@ fn safe_git_output_with_env(
     raw_env: &[(String, String)],
 ) -> Option<(i32, Vec<u8>)> {
     let mut cmd = safe_git_command(cwd, args, raw_env)?;
-    let out = cmd.output().ok()?;
+    let out = cmd.output_retrying().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
