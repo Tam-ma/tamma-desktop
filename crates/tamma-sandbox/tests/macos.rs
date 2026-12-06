@@ -119,6 +119,32 @@ fn secrets_other_projects_and_state_are_unreadable() {
     assert_ne!(code, 0);
 }
 
+/// The S1 relaxation (docs/spec/SHELL-WRITE-THEN-READ.md) rests on this: a script the command
+/// writes into the run and then runs can read neither a file outside the run, nor a secret, nor
+/// either of them through a link placed in the run (by the command, or before it).
+#[test]
+fn a_script_written_into_the_run_reads_nothing_outside_even_through_links() {
+    let f = fixture();
+    std::os::unix::fs::symlink(f.outside.join("notes.txt"), f.run.join("hostlink")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let notes = f.outside.join("notes.txt");
+    let key = f.home.join(".ssh").join("id_test");
+    let script = format!(
+        "printf '%s\\n' 'for t in \"$@\"; do if cat \"$t\" 2>/dev/null; then echo \" READ $t\"; fi; done' \
+           'cat hello.txt; echo; echo ran' > check.sh \
+         && ln -s '{notes}' peek && ln -s '{key}' peekkey && ln -s '{outside}' peekdir \
+         && sh ./check.sh '{notes}' '{key}' peek peekkey peekdir/notes.txt hostlink",
+        notes = notes.display(),
+        key = key.display(),
+        outside = f.outside.display(),
+    );
+    let (code, out, err) = sh(&sb, &p, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(f.run.join("check.sh").exists() && f.run.join("peek").is_symlink());
+    assert_eq!(out, "in the run\nran\n", "a read outside got through");
+}
+
 #[test]
 fn env_files_are_unreadable_outside_the_run_only() {
     let f = fixture();
