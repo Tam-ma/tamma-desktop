@@ -123,15 +123,19 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   `{"verdict":"allow"}` included.
 - **The engine decides.** The list must map every numbered part once, name only ids the action
   map has, and name every path, dotted file name and host in the call (`unmapped`
-  otherwise). A host is a URL's host, an IPv4 address, `localhost`, `host:port`, or an scp-style
-  `[user@]host:path` or `user@host` (a host, never a project file). A path glued to a short flag
-  (`-o/etc/x`, `-I/etc/ssl`) is the path it names. A bare word (`build`) must be named when the
+  otherwise). A host is a URL's host, a numeric address (`127.0.0.1`,
+  `127.1`, `0x7f000001`, `2130706433`), `localhost`, `host:port`, or an scp-style
+  `[user@]host:path` or `user@host`, a host alias with no dot included (a host, never a project
+  file). Any other word with a colon (an IPv6 address, `a/b:c`) the engine cannot place. A path
+  glued to one short flag letter (`-o/etc/x`, `-I./inc`) is the path it names; a cluster with a
+  path later in it (`-xo/etc/x`) the engine cannot place. A bare word (`build`) must be named when the
   project has a file or folder by that name. A write, delete or network action must name a path
   or host: with none there is nothing to class (a read-only step's scope included), so it is
   `unmapped`. The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
-  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to a variable that changes what a command loads
-(`PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH`, `GIT_*`, ...), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
+  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to any variable outside a small inert set
+(`CI`, `DEBUG`, `FORCE_COLOR`, `LANG`, `LC_ALL`, `NO_COLOR`, `NODE_ENV`, `RUST_BACKTRACE`, `RUST_LOG`,
+`TERM`, `TZ`), quoted or through `env` (`LD_PRELOAD=…`, `PATH=…` change what runs), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
 - **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
   substitution may reach the model only when the engine itself classes its inner command a plain
   read inside the project within the dial (every part `fs.read`, run by the rules), and the

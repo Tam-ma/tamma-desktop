@@ -1288,3 +1288,46 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
     let mapped = f.map(&bash("printf 'src/a.txt' | xargs cat"), &list(&[&[READ_A]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
+
+/// Security review of the review fixes: words a shell reads differently from the coverage
+/// check. Each is not cleared by a list that names the word as written.
+#[test]
+fn words_a_shell_reads_differently_are_not_cleared() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for (command, named) in [
+        // `env` takes a quoted assignment; a variable outside the inert set fails closed.
+        ("env 'LD_PRELOAD=src/x.so' frobnicate src/x.so", "src/x.so"),
+        ("FROB_PLUGIN=src/x.so frobnicate src/x.so", "src/x.so"),
+        // A short-flag cluster: `o` takes `/etc/cron.d/x`, not `o/etc/cron.d/x`.
+        ("frobnicate -xo/etc/cron.d/x", "o/etc/cron.d/x"),
+        // A host alias with no dot, and an IPv6 or numeric address.
+        ("frobnicate myhost:/tmp/x", "myhost:/tmp/x"),
+        ("frobnicate ::1", "src/a.txt"),
+        ("frobnicate 0x7f000001", "src/a.txt"),
+        ("frobnicate 127.1", "src/a.txt"),
+        ("frobnicate 2130706433", "src/a.txt"),
+        ("frobnicate root@myhost", "root@myhost"),
+        ("frobnicate localhost", "src/a.txt"),
+        ("frobnicate -onotes.md src/a.txt", "src/a.txt"),
+        ("frobnicate src/a.txt:3", "src/a.txt:3"),
+    ] {
+        let mapped = f.map(&bash(command), &list(&[&[("fs.write", &[named], &[])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+    // An inert variable, or a long flag's value, is not a value the model needs to see.
+    for command in [
+        "NODE_ENV=test frobnicate src/a.txt",
+        "frobnicate --mode=fast src/a.txt",
+    ] {
+        let mapped = f.map(&bash(command), &list(&[&[READ_A]]));
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::Allowed,
+            "{command}: {mapped:?}"
+        );
+    }
+}

@@ -563,35 +563,10 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                     out.targets.push(Target::Path(long[i..].to_owned()));
                 }
             } else if let Some(flag) = w.strip_prefix('-') {
-                // A path glued to a short flag (`-o/etc/x`, `-Isrc`) is the path it names.
-                let mut chars = flag.chars();
-                if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
-                    out.targets.extend(place(chars.as_str()));
-                }
+                out.targets.extend(short_flag(flag));
             } else {
                 out.targets.extend(place(w));
             }
-        }
-    }
-    /// What a word that is not a flag names.
-    fn place(w: &str) -> Option<Target> {
-        if w.is_empty() {
-            None
-        } else if let Some((_, rest)) = w.split_once("://") {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let host = authority.rsplit('@').next().unwrap_or("");
-            Some(Target::Host(host_name(host)))
-        } else if let Some(host) = network_host(w) {
-            Some(Target::Host(host))
-        } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-            Some(Target::Path(w.to_owned()))
-        } else if w
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
-        {
-            Some(Target::Either(w.to_owned()))
-        } else {
-            Some(Target::Bare(w.to_owned()))
         }
     }
     let mut out = Words::default();
@@ -675,89 +650,113 @@ fn changes_folder(w: &str) -> bool {
             .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
 }
 
+/// What a word that is not a flag names.
+fn place(w: &str) -> Option<Target> {
+    if w.is_empty() {
+        None
+    } else if let Some((_, rest)) = w.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        Some(Target::Host(host_name(host)))
+    } else if let Some((left, _)) = w.split_once(':') {
+        // `host:port` or `[user@]host:path` (a host alias needs no dot). Any other word with a
+        // colon (an IPv6 address, `a/b:c`) the engine cannot place.
+        let host = left.rsplit('@').next().unwrap_or(left);
+        Some(if host_like(host) {
+            Target::Host(host.to_ascii_lowercase())
+        } else {
+            Target::Unresolvable
+        })
+    } else if let Some((_, host)) = w.rsplit_once('@').filter(|(_, h)| host_like(h)) {
+        // `user@host`.
+        Some(Target::Host(host.to_ascii_lowercase()))
+    } else if w.eq_ignore_ascii_case("localhost") || numeric_address(w) {
+        Some(Target::Host(w.to_ascii_lowercase()))
+    } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
+        Some(Target::Path(w.to_owned()))
+    } else if w
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
+    {
+        Some(Target::Either(w.to_owned()))
+    } else {
+        Some(Target::Bare(w.to_owned()))
+    }
+}
+
+/// What a short flag (`flag` without its `-`) names. A path glued to one flag letter
+/// (`-o/etc/x`, `-I./inc`) is that path. A cluster with a path later in it (`-xo/etc/x`: is it
+/// `o/etc/x`, or `/etc/x` for `-o`?) the engine cannot place, nor a flag that does not start
+/// with a letter yet names a path.
+fn short_flag(flag: &str) -> Option<Target> {
+    let mut chars = flag.chars();
+    let letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    let rest = chars.as_str();
+    let names_path = flag.contains(['/', '~']);
+    if letter && rest.starts_with(['/', '~', '.']) {
+        place(rest)
+    } else if names_path {
+        Some(Target::Unresolvable)
+    } else if letter {
+        place(rest)
+    } else {
+        None
+    }
+}
+
+/// Whether `h` is a plain host name or address: letters, digits, dots and dashes.
+fn host_like(h: &str) -> bool {
+    !h.is_empty()
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Whether `w` is a numeric address: dotted digits (`127.0.0.1`, `127.1`), a hex address
+/// (`0x7f000001`), or a long decimal one (`2130706433`).
+fn numeric_address(w: &str) -> bool {
+    let dotted = w.contains('.')
+        && w.contains(|c: char| c.is_ascii_digit())
+        && w.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let hex = w
+        .strip_prefix("0x")
+        .or_else(|| w.strip_prefix("0X"))
+        .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
+    let decimal = w.len() >= 8 && w.chars().all(|c| c.is_ascii_digit());
+    dotted || hex || decimal
+}
+
 /// `host` without its port, lowercased.
 fn host_name(host: &str) -> String {
     host.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
-/// The host a word names on the network, when it is one: an IPv4 address, `localhost`,
-/// `host:port`, or an scp-style `[user@]host:path`.
-fn network_host(w: &str) -> Option<String> {
-    let host_chars = |h: &str| {
-        !h.is_empty()
-            && h.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    };
-    let ipv4 = |h: &str| {
-        let octets = h.split('.').collect::<Vec<_>>();
-        octets.len() == 4
-            && octets
-                .iter()
-                .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
-    };
-    let (left, rest) = match w.split_once(':') {
-        Some((left, rest)) => (left, Some(rest)),
-        None => (w, None),
-    };
-    let (user, host) = match left.rsplit_once('@') {
-        Some((user, host)) => (Some(user), host),
-        None => (None, left),
-    };
-    if !host_chars(host) {
-        return None;
-    }
-    let named = host.eq_ignore_ascii_case("localhost") || ipv4(host);
-    let dotted = host.contains('.') && host.contains(|c: char| c.is_ascii_alphabetic());
-    let network = match rest {
-        // `host:port`, `[user@]host:path`.
-        Some(_) => named || dotted || user.is_some(),
-        // `user@host`, a bare address, `localhost`.
-        None => named || (user.is_some() && dotted),
-    };
-    network.then(|| host.to_ascii_lowercase())
-}
-
-/// Variables that change what a command loads or runs: a value the model cannot see the
-/// effect of.
-const CODE_LOADING_VARS: &[&str] = &[
-    "PATH",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "PROMPT_COMMAND",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "PYTHONHOME",
-    "PERL5LIB",
-    "PERL5OPT",
-    "PERLLIB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "CLASSPATH",
-    "LUA_PATH",
-    "LUA_CPATH",
-    "GEM_PATH",
-    "GEM_HOME",
-    "ZDOTDIR",
+/// Variables known not to change what a command loads or runs. Any other assignment
+/// (`LD_PRELOAD=…`, `PATH=…`, a program's own plugin variable) is a value whose effect the
+/// model cannot see.
+const INERT_VARS: &[&str] = &[
+    "CI",
+    "DEBUG",
+    "FORCE_COLOR",
+    "LANG",
+    "LC_ALL",
+    "NO_COLOR",
+    "NODE_ENV",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "TERM",
+    "TZ",
 ];
 
-/// Prefixes of variables that change what a command loads or runs.
-const CODE_LOADING_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_", "NPM_CONFIG_", "npm_config_"];
-
-/// Whether `s` assigns a variable that changes what a command loads (`LD_PRELOAD=…`,
-/// `PATH=…`).
+/// Whether `s` assigns a variable outside [`INERT_VARS`]: as a command's prefix, through
+/// `env` or `export`, quoted or not.
 fn loads_code(s: &str) -> bool {
     s.split(|c: char| c.is_whitespace() || ";|&(){}".contains(c))
+        .map(|w| w.trim_matches(['\'', '"']))
         .filter_map(|w| w.split_once('=').map(|(name, _)| name))
         .any(|name| {
-            CODE_LOADING_VARS.contains(&name)
-                || CODE_LOADING_PREFIXES.iter().any(|p| name.starts_with(p))
+            let assigns = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            assigns && !INERT_VARS.contains(&name)
         })
 }
 
