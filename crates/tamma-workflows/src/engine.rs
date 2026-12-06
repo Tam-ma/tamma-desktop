@@ -5610,7 +5610,9 @@ impl Workflows {
             have.insert(kind);
             out.push((kind, id.clone(), format!("{title} (given as data):"), text));
         }
-        // A Tamma AI issue cycle keeps its steps' outputs here, not as documents.
+        // A Tamma AI issue cycle keeps its steps' outputs here, not as documents. They stand in
+        // for the accepted plan and test spec, so they get the same bound
+        // (`documents::MAX_PROMPT_DOCUMENT_BYTES`); a longer output keeps its last part, marked.
         let kept = self.cloud_outputs(&wf.workflow_id)?;
         for (role, kind, title, tag) in [
             (
@@ -5638,7 +5640,7 @@ impl Workflows {
                     kind,
                     format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),
                     format!("{title} (given as data):"),
-                    fenced(tag, &s.text, MAX),
+                    fenced(tag, &s.text, crate::documents::MAX_PROMPT_DOCUMENT_BYTES),
                 ));
             }
         }
@@ -8351,6 +8353,36 @@ mod tests {
         assert!(work.contains("Newer resume") && work.contains("New document"));
         assert!(!work.contains("From start"));
         assert_eq!(work.matches("</tamma-supplied-context>").count(), 1);
+    }
+
+    /// A Tamma AI cycle's kept plan stands in for the accepted plan: a coding step gets it
+    /// whole up to the same bound, not only its last 32 KiB.
+    #[test]
+    fn a_kept_tamma_ai_plan_reaches_coding_steps_whole_within_the_document_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let service = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
+        let started = service
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "wait": false}),
+                "local:test",
+            )
+            .unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let row = service.read(|c| load_workflow(c, id)).unwrap();
+        let plan = format!("FIRST_TASK {} LAST_TASK", "p".repeat(40 * 1024));
+        service
+            .keep_cloud_output(&row, "planner", "plan", 1, &plan)
+            .unwrap();
+        let inputs = service.work_inputs(&row, None).unwrap();
+        let (_, _, _, text) = inputs
+            .iter()
+            .find(|(kind, _, _, _)| *kind == crate::inputs::InputKind::Plan)
+            .unwrap();
+        assert!(text.contains("FIRST_TASK") && text.contains("LAST_TASK"));
     }
 
     #[test]

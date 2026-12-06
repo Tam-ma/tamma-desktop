@@ -344,6 +344,16 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
+    // Green and refactor are told which files red froze (each step starts a fresh session).
+    for call in &f.agent.calls()[2..4] {
+        assert!(
+            call.prompt.contains("### The red tests (frozen)")
+                && call.prompt.contains("tests/greet_test.rs"),
+            "{} does not name the frozen red tests:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
     // Design asks for notes in `document`, not written to `design.md` in the run folder.
     assert!(!f.agent.calls()[0].prompt.contains("design.md"));
     assert!(!f.agent.calls()[0]
