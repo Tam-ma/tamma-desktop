@@ -28,7 +28,7 @@ impl Implementer for Escaping {
             derived: false,
             provider: None,
             provider_instance_id: None,
-            model: None,
+            models: Default::default(),
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
         })
@@ -257,7 +257,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // D4-4 orc.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "ok".into(),
         tool_calls: vec![
             ToolCall {
@@ -287,7 +287,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     .unwrap();
     // A start that fails, with nothing waiting: the work has not started.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting it.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -303,7 +303,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     .unwrap();
     // A start proposal the person dismisses.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "It waits for your approval.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -458,7 +458,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     )));
     let handoff = |project: &str, tool: &str, args: Value| {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: "ok".into(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -900,7 +900,7 @@ fn start_proposal_event_carries_no_path_or_commands() {
     let canary_brief = "CANARY_PROPOSAL_BRIEF_360";
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Please review and approve this start proposal.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),

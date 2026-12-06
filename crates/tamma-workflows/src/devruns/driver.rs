@@ -1760,9 +1760,12 @@ impl Workflows {
         let mut facts = parsed.facts.clone();
         facts.shell_failures = shell_streak;
         if let Some(id) = reply.provider_instance_id.clone() {
-            let author = (id, reply.model.clone().unwrap_or_default());
-            if !facts.authors.contains(&author) {
-                facts.authors.push(author);
+            let author = crate::ports::TurnAuthor {
+                provider_instance_id: id,
+                models: reply.models.clone(),
+            };
+            if !facts.turn_authors.iter().any(|a| a.same(&author)) {
+                facts.turn_authors.push(author);
             }
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
