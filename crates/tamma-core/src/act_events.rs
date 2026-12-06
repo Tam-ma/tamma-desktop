@@ -1379,7 +1379,11 @@ pub fn changed_files<'a>(event_type: &str, payload: &'a Value) -> Option<Changed
         FILES_CHANGED => {
             let files = payload.get("files")?.as_array()?;
             let total = payload.get("count").and_then(Value::as_u64);
-            (files, total, payload.get("truncated").and_then(Value::as_bool))
+            (
+                files,
+                total,
+                payload.get("truncated").and_then(Value::as_bool),
+            )
         }
         _ => return None,
     };
