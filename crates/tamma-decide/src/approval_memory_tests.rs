@@ -231,6 +231,57 @@ fn a_change_of_folder_is_never_remembered() {
     assert_eq!(refused_because(&req), NotRememberable::ChangesDirectory);
 }
 
+/// A remembered `curl https://a.example` must never answer `curl https://b.example`: the host
+/// is a value, so nothing that reaches a host, URL or page is remembered by shape.
+#[test]
+fn nothing_that_reaches_a_host_is_remembered() {
+    // The guard's control: the same request without the network facts is remembered.
+    let curl = || {
+        request(
+            ActionEntry::known("shell.run.local", "Run a local command", 85),
+            vec![part(
+                "curl",
+                None,
+                &["-s"],
+                &["option", "positional"],
+                "shell.run.local",
+            )],
+        )
+    };
+    ok(&curl());
+
+    let mut target = curl();
+    target.action.net_target = Some(crate::matrix::NetTargetEvent {
+        class: "public".into(),
+        kind: None,
+        method: "read".into(),
+        ident: "none".into(),
+        ident_result: "ok".into(),
+        family: "v4".into(),
+        port_class: None,
+    });
+    assert_eq!(refused_because(&target), NotRememberable::Network);
+
+    let mut scanned = curl();
+    scanned.action.parts[0].net = Some(
+        serde_json::from_value(serde_json::json!({"host_class": "unknown", "targets": 1})).unwrap(),
+    );
+    assert_eq!(refused_because(&scanned), NotRememberable::Network);
+
+    for action in [
+        "web.fetch",
+        "web.search",
+        "net.download",
+        "browser.open.public",
+    ] {
+        let req = request(ActionEntry::known(action, "reach", 40), Vec::new());
+        assert_eq!(refused_because(&req), NotRememberable::Network, "{action}");
+    }
+    let mut part_reaches = curl();
+    part_reaches.action.parts[0].action_id = "net.request.send".into();
+    assert_eq!(refused_because(&part_reaches), NotRememberable::Network);
+}
+
 #[test]
 fn only_tool_approvals_are_remembered() {
     let mut req = shell();

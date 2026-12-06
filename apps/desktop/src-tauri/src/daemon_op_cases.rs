@@ -133,6 +133,7 @@ cases! {
     OrcDismissStart "orc_dismiss_start" => "orc.dismiss_start", r#"{"project_id":"p1","proposal_id":"proposal-2"}"#;
     OrcStartProposal "orc_start_proposal" => "orc.start_proposal", r#"{"project_id":"p1","proposal_id":"prop-1"}"#;
     WorkflowStatus "workflow_status" => "workflow.status", r#"{"workflow_id":"wf-5"}"#;
+    WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcPeerSend "orc_peer_send" => "orc.peer.send", r#"{"from_project_id":"p1","to_project_id":"p2","text":"hi","message_id":"sent-id"}"#;
@@ -230,6 +231,8 @@ cases! {
     RolesSet "roles_set" => "provider.roles.set", r#"{"roles":[{"role":"developer","entries":[{"instance_id":"a","model":"m"}]}],"expected_revision":3}"#;
     RoutingSwitchingSet "routing_switching_set" => "provider.routing.switching.set", r#"{"threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0}"#
         => r#"{"auto_return_on_recovery":true,"expected_revision":0,"mode":"auto_within_tier","preemptive_threshold_pct":90}"#;
+    SandboxLocalServerGet "sandbox_local_server_get" => "provider.sandbox.local_server", "{}";
+    SandboxLocalServerSet "sandbox_local_server_set" => "provider.sandbox.local_server.set", r#"{"enabled":false}"#;
     ProjectTammaModelClear "project_tamma_model_clear" => "provider.routing.chain.remove", r#"{"project_id":"p"}"#
         => r#"{"chain_id":"desktop-orchestrator@p"}"#;
     TammaStatus "tamma_status" => "orc.status", "{}";

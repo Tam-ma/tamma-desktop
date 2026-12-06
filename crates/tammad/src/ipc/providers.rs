@@ -15,6 +15,7 @@
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
+//! | `provider.sandbox.local_server` / `.set` | Whether a confirmed test command may run a local test server (action `net.listen.local`), and what the sandbox can give it; set is the off switch (Desktop session only) |
 //! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
@@ -131,6 +132,12 @@ struct ListParams {
 struct SignInsParams {
     #[serde(default)]
     inherited: Vec<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalServerSetParams {
+    enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,6 +466,11 @@ fn call(
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
         "provider.routing.switching.set" => hub.set_switching(params::<SwitchingSetSpec>(raw)?),
+        "provider.sandbox.local_server" => Ok(hub.local_test_server()),
+        // Desktop only (see `governance::required_action`).
+        "provider.sandbox.local_server.set" => {
+            hub.set_local_test_server(params::<LocalServerSetParams>(raw)?.enabled)
+        }
         "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
         "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),

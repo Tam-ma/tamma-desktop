@@ -91,6 +91,9 @@ pub enum NotRememberable {
     Refused,
     /// A part changes folder: where the later parts run is not in the shape.
     ChangesDirectory,
+    /// It reaches a host, URL or page the shape does not name; a host is granted per host
+    /// (`net_grant`), never by shape.
+    Network,
 }
 
 impl NotRememberable {
@@ -107,6 +110,7 @@ impl NotRememberable {
             Self::OutOfScope => "out_of_scope",
             Self::Refused => "refused",
             Self::ChangesDirectory => "changes_directory",
+            Self::Network => "network",
         }
     }
 }
@@ -121,6 +125,13 @@ pub struct ShapeKey {
     pub shape: String,
     /// The deciding action.
     pub action_id: String,
+}
+
+/// Actions whose target (host, URL, page) is in the request's values, not its shape.
+const TARGETED: [&str; 3] = ["net.", "web.", "browser."];
+
+fn reaches_a_named_target(action_id: &str) -> bool {
+    TARGETED.iter().any(|p| action_id.starts_with(p))
 }
 
 /// The key and the guard: `Err` when this request's shape can't be trusted to stand for the
@@ -154,6 +165,20 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
     }
     if !req.action.additional.is_empty() {
         return Err(NotRememberable::Raised);
+    }
+    if req.action.net_target.is_some()
+        || req.action.parts.iter().any(|p| p.net.is_some())
+        || req
+            .action
+            .all_entries()
+            .any(|e| reaches_a_named_target(&e.action_id))
+        || req
+            .action
+            .parts
+            .iter()
+            .any(|p| reaches_a_named_target(&p.action_id))
+    {
+        return Err(NotRememberable::Network);
     }
     for p in &req.action.parts {
         if p.raised_by.is_some() {
