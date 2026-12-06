@@ -343,6 +343,10 @@ pub struct AgentOutput {
     /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
     #[serde(default)]
     pub reviewer_independence: Option<String>,
+    /// For a review: whether the reviewer ran a model Tamma suggests. `Some(false)`: no
+    /// suggested model could review, and the review says so.
+    #[serde(default)]
+    pub reviewer_model_listed: Option<bool>,
 }
 
 /// Produces or reviews typed documents.
@@ -519,6 +523,7 @@ impl Agent for HubAgent {
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
             reviewer_independence: v["reviewer_independence"].as_str().map(str::to_owned),
+            reviewer_model_listed: v["reviewer_model_listed"].as_bool(),
         })
     }
 }
@@ -664,6 +669,7 @@ pub struct ScriptedAgent {
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
+    reviewer_model_listed: Mutex<Option<bool>>,
     not_ready: Mutex<Option<crate::WorkflowError>>,
 }
 
@@ -698,6 +704,11 @@ impl ScriptedAgent {
     /// What reviews report as the reviewer's independence (as the provider hub would).
     pub fn set_reviewer_independence(&self, independence: Option<&str>) {
         *lock(&self.reviewer_independence) = independence.map(str::to_owned);
+    }
+
+    /// Whether reviews report the reviewer's model as one Tamma suggests (as the hub would).
+    pub fn set_reviewer_model_listed(&self, listed: Option<bool>) {
+        *lock(&self.reviewer_model_listed) = listed;
     }
 
     /// Default contract-valid body for a request.
@@ -829,6 +840,11 @@ impl Agent for ScriptedAgent {
                 None
             } else {
                 lock(&self.reviewer_independence).clone()
+            },
+            reviewer_model_listed: if req.review_authors.is_empty() {
+                None
+            } else {
+                *lock(&self.reviewer_model_listed)
             },
         })
     }
