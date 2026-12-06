@@ -244,8 +244,8 @@ a delimiter holding a backslash. Its author meant a continuation, though, so wha
 reads after it isn't what was meant (`curl -u \` CRLF `SECRET` runs `SECRET` as a program): no
 word after it is shown.
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
-heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
-`$"EOF"`. A
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or a `$` (`<<$EOF`, `$'EOF'`,
+`$"EOF"`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
