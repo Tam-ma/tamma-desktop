@@ -646,3 +646,66 @@ fn an_unknown_shell_request_keeps_its_part_in_the_audit_shape() {
     );
     assert!(ActionShape::for_action("unknown", &[]).is_none());
 }
+
+/// The three v0.1.44 gridcalc-sort lines that ran `npm run lint` as an unconfirmed command
+/// (`shell.run.local`), as the approval cards showed them. That run's `confirmed_commands`
+/// held only `npm run test`: the check-command card offered no lint command, so lint ran as
+/// the confirmed check only in turns that may edit (as the project's pinned lint script) and
+/// not in read-only ones once the worktree had changes. A command the person confirmed is the
+/// check in every turn of the run; one nobody confirmed asks; and a confirmation counts only
+/// in the run's own worktree, never in another project's folder.
+#[test]
+fn a_confirmed_lint_command_is_the_check_in_every_turn() {
+    let run = Run::new("gridcalc");
+    let lines = [
+        "git status --short; git log --oneline -1; npm test 2>&1 | tail -12; \
+         npm run lint 2>&1 | tail -3; grep -rn \"console\\.\\|logger\\|trace\" src | head",
+        "npm test 2>&1 | grep -E \"^✖|^ℹ (tests|pass|fail)|EPERM\" | sort -u; \
+         npm run lint 2>&1 | tail -1; git ls-files | grep -i json",
+        "npm test 2>&1 | grep -E \"^ℹ (tests|pass|fail)|EPERM\" | sort -u; \
+         npm run lint 2>&1 | tail -1; git diff --stat {FIRST}; git status --short; \
+         grep -rn \"console\\.\\|debugger\\|TODO\\|XXX\" src/ops.js src/engine.js src/app.js | head",
+    ];
+    let lint = |policy: &ReadPolicy, line: &str| -> String {
+        let d = policy.classify_decision("", "", Some(&run.worktree), &bash(line));
+        d.action
+            .parts
+            .iter()
+            .filter(|p| p.command == "npm" && p.subcommand.as_deref() == Some("run"))
+            .map(|p| p.action_id.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for edits in [false, true] {
+        let confirmed = ReadPolicy {
+            worktree_edits: edits,
+            ..run.policy(CHECKS)
+        };
+        let test_only = ReadPolicy {
+            worktree_edits: edits,
+            ..run.policy(&[&["npm", "run", "test"]])
+        };
+        for line in lines {
+            let line = run.fill(line);
+            assert_eq!(lint(&confirmed, &line), "test.run", "edits={edits}: {line}");
+            assert_eq!(
+                lint(&test_only, &line),
+                "shell.run.local",
+                "edits={edits}: {line}"
+            );
+            let (action, asks) = run.decide(&test_only, &bash(&line));
+            assert!(asks, "edits={edits}: {line}: {action}");
+        }
+        // Another project's folder: the same words are not this run's check there.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other.path().join("package.json"),
+            r#"{"scripts":{"lint":"node x.js"}}"#,
+        )
+        .unwrap();
+        let line = format!("cd {} && npm run lint", other.path().display());
+        assert_ne!(lint(&confirmed, &line), "test.run", "{line}");
+        let (action, asks) = run.decide(&confirmed, &bash(&line));
+        assert!(asks, "{line}: {action}");
+    }
+}

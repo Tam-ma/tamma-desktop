@@ -1439,6 +1439,61 @@ fn a_detached_head_fails_and_the_message_is_not_kept() {
     assert_eq!(head(&repo), before);
 }
 
+/// A run's worktree moved to another local branch (`git checkout other`, `git.switch.ref`) gets
+/// no commit: it would land on a branch the run does not own. The same check as the merge step.
+#[test]
+fn a_run_worktree_off_its_branch_fails_and_commits_nothing() {
+    let (h, repo) = Harness::new().with_git();
+    git(&repo, &["branch", "other"]);
+    let ws = h.workspace.clone().unwrap();
+    let rec = ws
+        .create(&tamma_git::CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-run".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: tamma_git::CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let wt = std::fs::canonicalize(&rec.worktree_path).unwrap();
+    let wf = h.open();
+    dial(&wf, 100);
+
+    git(&wt, &["checkout", "-q", "other"]);
+    std::fs::write(wt.join("notes.txt"), "x").unwrap();
+    git(&wt, &["add", "notes.txt"]);
+    let other = head(&wt);
+    let out = start_with(
+        &wf,
+        &wt,
+        "agent-commit",
+        false,
+        json!({"original_path": repo}),
+    );
+    assert_eq!(
+        (out["outcome"].as_str(), out["reason"].as_str()),
+        (Some("failed"), Some("off-branch")),
+        "{out}"
+    );
+    assert_eq!(head(&wt), other);
+
+    // Back on the run's branch, it commits.
+    let branch = rec.branch.clone().unwrap();
+    git(
+        &wt,
+        &["checkout", "-q", branch.trim_start_matches("refs/heads/")],
+    );
+    git(&wt, &["add", "notes.txt"]);
+    let out = start_with(
+        &wf,
+        &wt,
+        "agent-commit",
+        false,
+        json!({"original_path": repo}),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+}
+
 /// Owner's rule: decide by what the hooks run. A hook whose script calls curl asks at curl's
 /// level; the card lists the commands; events carry counts and closed codes only.
 #[cfg(unix)]

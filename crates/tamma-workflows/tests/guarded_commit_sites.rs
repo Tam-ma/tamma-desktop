@@ -243,3 +243,67 @@ fn brain_commit_never_records_a_secret_the_agent_committed_itself() {
     );
     assert_eq!(common::git(&repo, &["rev-parse", "main"]), main);
 }
+
+/// Brain's commit checks the worktree's branch as the merge step does: an agent that moved
+/// `HEAD` to another local branch (`git checkout other`, `git.switch.ref`) gets no commit, so
+/// nothing is recorded for the run on top of that branch.
+#[test]
+fn brain_commit_refuses_a_worktree_moved_off_the_runs_branch() {
+    let (h, repo) = Harness::new().with_git();
+    common::git(&repo, &["branch", "other"]);
+    let wf = h.open();
+    let cloud = std::sync::Arc::new(Cloud::default());
+    wf.set_cloud_planner(cloud.clone());
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.workflow_start(
+        json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "proj",
+               "repo_path": repo.to_string_lossy(), "brief": "Add a greeting.",
+               "title": "Add greeting"}),
+        "local:test",
+    )
+    .unwrap();
+    let row = cloud
+        .0
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the cloud stage started");
+    let ws = h.workspace.clone().unwrap();
+    let rec = match ws
+        .list(None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workflow_id == row.workflow_id)
+    {
+        Some(rec) => rec,
+        None => ws
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: row.workflow_id.clone(),
+                base_ref: "refs/heads/main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap(),
+    };
+    let wt = &rec.worktree_path;
+    common::git(wt, &["checkout", "-q", "other"]);
+    std::fs::write(wt.join("greeting.rs"), "pub fn greet() {}\n").unwrap();
+    let other = common::git(&repo, &["rev-parse", "other"]);
+
+    let err = wf.cloud_commit(&row, "turn-1").unwrap_err();
+    assert!(format!("{err}").contains("switched branches"), "{err}");
+    assert_eq!(common::git(&repo, &["rev-parse", "other"]), other);
+    let run = common::status(&wf, &row.workflow_id);
+    assert!(run["outputs"]["implement"]["head"].is_null(), "{run}");
+
+    // Back on the run's branch, the commit goes ahead.
+    let branch = rec.branch.clone().unwrap();
+    common::git(
+        wt,
+        &["checkout", "-q", branch.trim_start_matches("refs/heads/")],
+    );
+    let change = wf.cloud_commit(&row, "turn-2").unwrap();
+    assert!(change["head"].is_string(), "{change}");
+}
