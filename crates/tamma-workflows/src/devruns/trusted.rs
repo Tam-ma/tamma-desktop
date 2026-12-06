@@ -1184,109 +1184,270 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The part of a file that holds its tests: all of a test file; in another file (inline Rust
-/// tests), each `#[cfg(test)]` item above its tests (a helper, a `use`, a field) and, from its
-/// test module or its first test line, the rest of the file, so code above them that green
-/// must change is not guarded. A test module is a `mod` under a `#[cfg(…)]` whose predicate
-/// names `test` (`test`, `all(test, unix)`, `any(test, …)`; not `not(test)`), the attribute on
-/// one line or several, with other attributes and comments between it and the `mod`. A file
-/// with no test line is hashed whole.
+/// tests), its [`test_code`], or the whole file when it has none.
 fn test_part(path: &str, bytes: &[u8]) -> Vec<u8> {
     if is_test_path(path) {
         return bytes.to_vec();
     }
+    test_code(bytes).unwrap_or_else(|| bytes.to_vec())
+}
+
+/// The most lines one attribute is read over: one that runs longer is read as never closing,
+/// so a stray `#[cfg(` costs a bounded scan, not one to the end of the file.
+const MAX_ATTRIBUTE_LINES: usize = 200;
+
+/// The test code in a source file, if it has any: all of it under an inner `#![cfg(test)]`;
+/// otherwise each `#[cfg(test)]` item above its tests (a helper, a `use`, a field) and, from
+/// its test module or its first test line, the rest of the file, so code above them that green
+/// must change is not guarded. A test module is a `mod` under a `#[cfg(…)]` whose predicate
+/// names `test` outside any `not(…)` (`test`, `all(test, unix)`, `any(test, …)`; not
+/// `not(test)` or `not(any(test, …))`), the attribute on one line or several, with other
+/// attributes and comments between it and the `mod`. Each line is read once: lines inside an
+/// item already taken are not read again.
+fn test_code(bytes: &[u8]) -> Option<Vec<u8>> {
     // Offsets count the raw bytes; the lossy text (where invalid UTF-8 grows) is only read.
     let raw: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
     let lines: Vec<String> = raw
         .iter()
         .map(|l| String::from_utf8_lossy(l).into_owned())
         .collect();
+    if inner_cfg_test(&lines) {
+        return Some(bytes.to_vec());
+    }
     let mut items = Vec::new();
     let mut at = 0;
     let mut covered = 0;
     for (i, line) in lines.iter().enumerate() {
-        let t = line.trim_start();
-        if test_module_at(&lines, i) || test_markers(t) > 0 {
+        let outside = at >= covered;
+        if (outside && test_module_at(&lines, i)) || test_markers(line.trim_start()) > 0 {
             items.extend_from_slice(&bytes[at.max(covered)..]);
-            return items;
+            return Some(items);
         }
-        if at >= covered && cfg_names_test_at(&lines, i) {
+        if outside && cfg_names_test_at(&lines, i) {
             covered = item_end(bytes, at);
             items.extend_from_slice(&bytes[at..covered]);
         }
         at += raw[i].len();
     }
-    bytes.to_vec()
+    None
 }
 
-/// Whether the item at `from`, past its attributes and visibility, is a field or a variant
-/// (`name: T,`, `Name,`) rather than an item (`fn`, `const`, `impl`, …) whose generics or
-/// `where` clause hold commas. Unreadable text counts as an item, so it is read further.
-fn is_field(bytes: &[u8], from: usize) -> bool {
-    const ITEMS: &[&str] = &[
-        "fn",
-        "const",
-        "static",
-        "struct",
-        "enum",
-        "union",
-        "impl",
-        "mod",
-        "use",
-        "type",
-        "trait",
-        "extern",
-        "unsafe",
-        "async",
-        "macro_rules",
-        "let",
-    ];
-    let end = bytes.len().min(from.saturating_add(64 * 1024));
-    let text = strip_attributes_and_comments(&String::from_utf8_lossy(&bytes[from..end]));
-    let word: String = without_visibility(&text)
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    !word.is_empty() && !ITEMS.contains(&word.as_str())
-}
-
-/// Whether line `i` starts a `#[cfg(…)]` whose predicate names `test`.
-fn cfg_names_test_at(lines: &[String], i: usize) -> bool {
-    if !lines[i].trim_start().starts_with("#[cfg(") {
-        return false;
-    }
-    let mut text = String::new();
-    for l in &lines[i..] {
-        text.push_str(l.trim_start());
-        if let Some(end) = attribute_end(&text) {
-            return names_test(&text[..end]);
+/// Whether the file opens with an inner `#![cfg(…)]` naming `test`, before its first item
+/// (past blank lines, comments and other inner attributes): then all of it is test code.
+fn inner_cfg_test(lines: &[String]) -> bool {
+    let mut i = 0;
+    let mut in_comment = false;
+    while let Some(line) = lines.get(i) {
+        i += 1;
+        let mut t = line.trim();
+        // Block comments, with the text after one that closes on the line read on.
+        loop {
+            if in_comment {
+                match t.find("*/") {
+                    Some(end) => {
+                        in_comment = false;
+                        t = t[end + 2..].trim_start();
+                    }
+                    None => break,
+                }
+            } else if let Some(rest) = t.strip_prefix("/*") {
+                in_comment = true;
+                t = rest;
+            } else {
+                break;
+            }
         }
+        if in_comment || t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if !t.starts_with("#![") {
+            return false;
+        }
+        let Some((attr, _, last)) = attribute_from(t, lines, i - 1) else {
+            return false;
+        };
+        if attr.starts_with("#![cfg(") && names_test(&attr) {
+            return true;
+        }
+        i = last + 1;
     }
     false
 }
 
-/// The byte just past the item that starts at `from` with its attributes: past its `;`, a
-/// field's or variant's `,`, or the `}` that closes its body, at the outer depth; or where its
-/// enclosing block closes. Strings, characters and comments are skipped. An item that never
-/// ends runs to the end of the file.
+/// Reads an attribute in pieces, past brackets inside strings (`"…"`, with escapes).
+#[derive(Default)]
+struct AttrScan {
+    depth: i32,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl AttrScan {
+    /// The byte just past the `]` in `chunk` that closes the attribute, if it closes there.
+    fn feed(&mut self, chunk: &[u8]) -> Option<usize> {
+        for (at, &c) in chunk.iter().enumerate() {
+            if self.quoted {
+                match c {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.quoted = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match c {
+                b'"' => self.quoted = true,
+                b'[' => self.depth += 1,
+                b']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// The attribute that starts line `i`, read over as many lines as it takes, up to
+/// [`MAX_ATTRIBUTE_LINES`]: its text, the text after it on its last line, and that line.
+fn attribute_at(lines: &[String], i: usize) -> Option<(String, String, usize)> {
+    attribute_from(lines[i].trim_start(), lines, i)
+}
+
+/// [`attribute_at`] with the attribute starting at `first`, the text of line `i` it opens on.
+fn attribute_from(first: &str, lines: &[String], i: usize) -> Option<(String, String, usize)> {
+    let mut scan = AttrScan::default();
+    let mut attr = String::new();
+    let later = lines.iter().map(String::as_str).enumerate().skip(i + 1);
+    for (k, chunk) in std::iter::once((i, first))
+        .chain(later)
+        .take(MAX_ATTRIBUTE_LINES)
+    {
+        if let Some(end) = scan.feed(chunk.as_bytes()) {
+            attr.push_str(&chunk[..end]);
+            return Some((attr, chunk[end..].to_owned(), k));
+        }
+        attr.push_str(chunk);
+    }
+    None
+}
+
+/// Whether line `i` starts a `#[cfg(…)]` whose predicate names `test`.
+fn cfg_names_test_at(lines: &[String], i: usize) -> bool {
+    lines[i].trim_start().starts_with("#[cfg(")
+        && attribute_at(lines, i).is_some_and(|(attr, _, _)| names_test(&attr))
+}
+
+/// Whether the item at `from`, read past its attributes, comments and visibility, is a block
+/// item: one whose head names `fn`, `struct`, `enum`, `union`, `impl`, `mod`, `trait` or
+/// `extern` (`const fn` and `unsafe impl` too), or a macro call or definition. It ends at its
+/// `;` or the `}` that closes its body. Any other item (a field or variant, a `const`,
+/// `static`, `use`, `type` or `let`) ends at its `;` or its `,` outside `<…>`, past any block in
+/// its value.
+fn is_block_item(bytes: &[u8], from: usize) -> bool {
+    const BLOCK: &[&str] = &[
+        "fn", "struct", "enum", "union", "impl", "mod", "trait", "extern",
+    ];
+    let mut i = from;
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let rest = &bytes[i..];
+        if rest.starts_with(b"#[") {
+            // One that never closes leaves no word: not a block item.
+            i += AttrScan::default().feed(rest).unwrap_or(rest.len());
+        } else if rest.starts_with(b"//") {
+            i = line_end(bytes, i);
+        } else if rest.starts_with(b"/*") {
+            i = block_comment_end(bytes, i);
+        } else {
+            break;
+        }
+    }
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let start = i;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.is_empty() {
+            return false;
+        }
+        if BLOCK.iter().any(|k| k.as_bytes() == word) {
+            return true;
+        }
+        match bytes.get(i) {
+            // A macro call (`thread_local! { … }`) or definition (`macro_rules!`).
+            Some(b'!') => return true,
+            Some(b'(') if word == b"pub" => {
+                i = bytes[i..]
+                    .iter()
+                    .position(|b| *b == b')')
+                    .map_or(bytes.len(), |n| i + n + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The byte at the end of the line `i` is on (its `\n`), or the end of `bytes`.
+fn line_end(bytes: &[u8], i: usize) -> usize {
+    bytes[i..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(bytes.len(), |n| i + n)
+}
+
+/// The byte just past the block comment that opens at `i`, with the comments nested in it, or
+/// the end of `bytes`.
+fn block_comment_end(bytes: &[u8], i: usize) -> usize {
+    let mut depth = 0u32;
+    let mut j = i;
+    while j + 1 < bytes.len() {
+        match [bytes[j], bytes[j + 1]] {
+            [b'/', b'*'] => {
+                depth += 1;
+                j += 2;
+            }
+            [b'*', b'/'] => {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The byte just past the item that starts at `from` with its attributes, as
+/// [`is_block_item`] says it ends; or where its enclosing block closes. Strings, characters and comments
+/// are skipped. An item that never ends runs to the end of the file.
 fn item_end(bytes: &[u8], from: usize) -> usize {
-    let field = is_field(bytes, from);
+    let block = is_block_item(bytes, from);
     let mut depth = 0i32;
-    let mut opened = false;
+    let mut angle = 0u32;
     let mut i = from;
     while i < bytes.len() {
         match bytes[i] {
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i = bytes[i..]
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .map_or(bytes.len(), |n| i + n);
+                i = line_end(bytes, i);
                 continue;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = bytes[i + 2..]
-                    .windows(2)
-                    .position(|w| w == b"*/")
-                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+                i = block_comment_end(bytes, i);
                 continue;
             }
             // A raw string (`r"…"`, `r#"…"#`, `br"…"`), not a raw identifier (`r#match`).
@@ -1314,9 +1475,9 @@ fn item_end(bytes: &[u8], from: usize) -> usize {
             }
             // A character literal (`'{'`, `'\''`), not a lifetime (`'a`).
             b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
-                i = bytes[i + 3..]
-                    .iter()
-                    .position(|b| *b == b'\'')
+                i = bytes
+                    .get(i + 3..)
+                    .and_then(|rest| rest.iter().position(|b| *b == b'\''))
                     .map_or(bytes.len(), |n| i + 3 + n + 1);
                 continue;
             }
@@ -1324,23 +1485,24 @@ fn item_end(bytes: &[u8], from: usize) -> usize {
                 i += 3;
                 continue;
             }
-            b'(' | b'[' => depth += 1,
-            b'{' => {
-                depth += 1;
-                opened = true;
+            b'<' if !block => angle += 1,
+            // Not the `>` of `->` or `=>`.
+            b'>' if !block && !matches!(bytes[i - 1], b'-' | b'=') => {
+                angle = angle.saturating_sub(1);
             }
+            b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' => depth -= 1,
             b'}' => {
                 depth -= 1;
                 if depth < 0 {
                     return i;
                 }
-                if depth == 0 && opened {
+                if depth == 0 && block {
                     return i + 1;
                 }
             }
             b';' if depth == 0 => return i + 1,
-            b',' if depth == 0 && field => return i + 1,
+            b',' if depth == 0 && angle == 0 && !block => return i + 1,
             _ => {}
         }
         i += 1;
@@ -1350,43 +1512,28 @@ fn item_end(bytes: &[u8], from: usize) -> usize {
 
 /// Whether line `i` starts a `#[cfg(…)]` naming `test` that applies to a `mod`.
 fn test_module_at(lines: &[String], i: usize) -> bool {
-    let Some(first) = lines[i].trim_start().strip_prefix("#[cfg(") else {
+    if !lines[i].trim_start().starts_with("#[cfg(") {
+        return false;
+    }
+    let Some((attr, after, last)) = attribute_at(lines, i) else {
         return false;
     };
-    // The whole attribute, over as many lines as it takes.
-    let mut text = String::from("#[cfg(");
-    let mut last = i;
-    let mut rest = first.to_owned();
-    let after = loop {
-        if let Some(end) = attribute_end(&format!("{text}{rest}")) {
-            let joined = format!("{text}{rest}");
-            let (attr, after) = joined.split_at(end);
-            if !names_test(attr) {
-                return false;
-            }
-            break after.to_owned();
-        }
-        text.push_str(&rest);
-        last += 1;
-        let Some(next) = lines.get(last) else {
-            return false;
-        };
-        rest = next.clone();
-    };
+    if !names_test(&attr) {
+        return false;
+    }
     // The item the attribute applies to: the next text, on its line or the ones after, that is
     // not blank, another attribute or a comment.
     let mut in_comment = false;
-    let mut open_attr = String::new();
+    // An attribute over several lines (`#[allow(\n  a,\n  b\n)]`, as rustfmt wraps one), read
+    // until it closes.
+    let mut open: Option<AttrScan> = None;
     for l in std::iter::once(&after).chain(&lines[last + 1..]) {
         let mut t = l.trim().to_owned();
-        // An attribute over several lines (`#[allow(\n  a,\n  b\n)]`, as rustfmt wraps
-        // one): joined until it closes.
-        if !open_attr.is_empty() || (t.starts_with("#[") && attribute_end(&t).is_none()) {
-            open_attr.push_str(&t);
-            match attribute_end(&open_attr) {
+        if let Some(scan) = open.as_mut() {
+            match scan.feed(t.as_bytes()) {
                 Some(end) => {
-                    t = open_attr[end..].trim().to_owned();
-                    open_attr.clear();
+                    t = t[end..].trim().to_owned();
+                    open = None;
                 }
                 None => continue,
             }
@@ -1400,53 +1547,31 @@ fn test_module_at(lines: &[String], i: usize) -> bool {
                 None => continue,
             }
         }
-        if t.starts_with("/*") && !t.contains("*/") {
-            in_comment = true;
-            continue;
-        }
         let t = strip_attributes_and_comments(&t);
-        if !t.trim().is_empty() {
+        if t.starts_with("#[") {
+            let mut scan = AttrScan::default();
+            scan.feed(t.as_bytes());
+            open = Some(scan);
+        } else if t.starts_with("/*") {
+            in_comment = true;
+        } else if !t.is_empty() {
             return is_mod(&t);
         }
     }
     // An attribute after the test cfg that never closes: read as a test module, so what
-    // follows stays guarded.
-    !open_attr.is_empty()
+    // follows stays guarded (and the file is read past it once).
+    open.is_some()
 }
 
 /// The byte just past the `]` that closes the attribute `text` starts with, if it closes.
 /// Brackets inside a string (`"…"`, with escapes) do not count.
 fn attribute_end(text: &str) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (at, c) in text.char_indices() {
-        if quoted {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => quoted = true,
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    AttrScan::default().feed(text.as_bytes())
 }
 
-/// Whether a `#[cfg(…)]` predicate names `test` outside a string, other than as `not(test)`:
-/// `all(test, not(windows))` is a test module, `not(test)` is production code.
+/// Whether a `#[cfg(…)]` predicate names `test` outside a string under an even number of
+/// `not(…)`: `all(test, not(windows))` and `any(test, …)` are test code; `not(test)`,
+/// `not(any(test, …))` and `not(all(test, …))` are production code.
 fn names_test(attr: &str) -> bool {
     let mut plain = String::new();
     let mut quoted = false;
@@ -1457,27 +1582,43 @@ fn names_test(attr: &str) -> bool {
             plain.push(c);
         }
     }
-    let words: Vec<&str> = plain
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .collect();
-    let negated = plain.matches("not(test)").count();
-    let named = words.iter().filter(|w| **w == "test").count();
-    named > negated
+    // For each open `(`, whether it is a `not(`.
+    let mut nots: Vec<bool> = Vec::new();
+    let mut word = String::new();
+    for c in plain.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        if word == "test" && nots.iter().filter(|n| **n).count() % 2 == 0 {
+            return true;
+        }
+        match c {
+            '(' => nots.push(word == "not"),
+            ')' => {
+                nots.pop();
+            }
+            _ => {}
+        }
+        word.clear();
+    }
+    false
 }
 
-/// `text` without leading `#[…]` attributes, `/* … */` comments and a `//` comment.
+/// `text` without leading `#[…]` attributes, `/* … */` comments and a `//` comment; from an
+/// attribute or comment that does not close in it, the rest as it is.
 fn strip_attributes_and_comments(text: &str) -> String {
     let mut t = text.trim_start();
     loop {
         if t.starts_with("#[") {
             match attribute_end(t) {
                 Some(end) => t = t[end..].trim_start(),
-                None => return String::new(),
+                None => return t.to_owned(),
             }
         } else if let Some(rest) = t.strip_prefix("/*") {
             match rest.find("*/") {
                 Some(end) => t = rest[end + 2..].trim_start(),
-                None => return String::new(),
+                None => return t.to_owned(),
             }
         } else if t.starts_with("//") {
             return String::new();
@@ -1490,18 +1631,13 @@ fn strip_attributes_and_comments(text: &str) -> String {
 /// Whether an item is a `mod`, with any visibility (`pub`, `pub(crate)`, `pub(super)`,
 /// `pub(in path)`).
 fn is_mod(t: &str) -> bool {
-    without_visibility(t).starts_with("mod ")
-}
-
-/// `t` past its leading visibility (`pub`, `pub(crate)`, `pub(in path)`) and whitespace.
-fn without_visibility(t: &str) -> &str {
     let t = t.trim_start();
     let t = match t.strip_prefix("pub") {
         Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
         Some(rest) => rest,
         None => t,
     };
-    t.trim_start()
+    t.trim_start().starts_with("mod ")
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -1525,17 +1661,15 @@ const SOURCE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Whether the file at `path` in `root` holds tests: [`is_test_path`] names it, or it is a
-/// source file with a test line in it (inline Rust tests), read whatever its size and
-/// encoding.
+/// source file with [`test_code`] in it (a test line, a test module whatever attribute its
+/// tests use, an inner `#![cfg(test)]`), read whatever its size and encoding.
 pub fn holds_tests(root: &Path, path: &str) -> bool {
     let source = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SOURCE_EXTENSIONS.contains(&e));
     is_test_path(path)
-        || (source
-            && std::fs::read(root.join(path))
-                .is_ok_and(|b| test_markers(&String::from_utf8_lossy(&b)) > 0))
+        || (source && std::fs::read(root.join(path)).is_ok_and(|b| test_code(&b).is_some()))
 }
 
 /// The test files git tracks in `root`, sorted: each one [`holds_tests`].
@@ -2767,6 +2901,13 @@ mod tests {
             "#[cfg(test)]\npub fn h<A, B>() -> u8 { X }",
             "#[cfg(test)]\npub(crate) fn h<A, B>() -> u8 { X }",
             "#[cfg(test)] // a helper\nfn h<A, B>() -> u8 { X }",
+            "#[cfg(test)] /* a helper */ fn h<A, B>() -> u8 { X }",
+            "#[cfg(test)]\nmacro_rules! h { () => { X }; }",
+            "#[cfg(test)]\nconst fn h() -> u8 { X }",
+            "#[cfg(test)]\nthread_local! { static H: u8 = X; }",
+            "struct S {\n    #[cfg(test)]\n    h: [u8; 4 >> X],\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: Map<Box<dyn Fn() -> u8>, [u8; X]>,\n    b: [u8; P],\n}",
+            "struct S {\n    #[cfg(test)]\n    h: Foo<{ m!(1 => 2) }, [u8; X]>,\n    b: [u8; P],\n}",
             "#[cfg(test)]\nfn h<A>() -> u8\nwhere\n    A: Clone,\n    A: Copy,\n{\n    X\n}",
             "#[cfg(test)]\nconst H: Vec<(u8, u8)> = vec![(1, X)];",
             "#[cfg(test)]\nconst H: std::collections::HashMap<u8, u8> = make(X);",
@@ -2862,13 +3003,22 @@ mod tests {
     /// a second attribute on the cfg's own line that wraps.
     #[test]
     fn a_wrapped_attribute_on_the_cfg_line_is_a_test_module() {
-        let code = |body: &str| {
-            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)] #[allow(\n    clippy::unwrap_used\n)]\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
-        };
-        assert_ne!(
-            test_part("src/lib.rs", code("1").as_bytes()),
-            test_part("src/lib.rs", code("2").as_bytes())
-        );
+        // A comment that opens on the cfg's line and closes on a later one, too. The tests use
+        // `#[rstest]`, not a test line: only the module makes this file's tests start there.
+        for head in [
+            "#[cfg(test)] #[allow(\n    clippy::unwrap_used\n)]\n",
+            "#[cfg(test)] /* the tests,\n   kept apart */\n",
+        ] {
+            let code = |body: &str| {
+                format!("pub fn a() -> u8 {{ 1 }}\n{head}mod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[rstest]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\npub fn b() -> u8 {{ 2 }}\n")
+            };
+            let part = test_part("src/lib.rs", code("1").as_bytes());
+            assert_eq!(
+                String::from_utf8_lossy(&part),
+                &code("1")["pub fn a() -> u8 { 1 }\n".len()..],
+                "{head}"
+            );
+        }
     }
 
     /// `\"` inside a string in a wrapped attribute is not its end.
@@ -2893,6 +3043,161 @@ mod tests {
             "src/api-tests/fixtures/a.json",
         ] {
             assert!(is_test_path(p), "{p}");
+        }
+    }
+
+    fn code_part(code: &str) -> String {
+        String::from_utf8_lossy(&test_part("src/lib.rs", code.as_bytes())).into_owned()
+    }
+
+    /// block comments nest in Rust: `/* /* */ } */` is one comment, so the `}`
+    /// in it is not the end of the helper.
+    #[test]
+    fn a_nested_block_comment_does_not_end_a_cfg_test_item() {
+        let code = |x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nfn h() -> u8 {{ /* /* */ }} */ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    /// a comma inside `<…>` ends a `#[cfg(test)]` field early: `HashMap<String,`
+    /// is hashed, `u8>,` is not.
+    #[test]
+    fn a_generic_comma_does_not_end_a_cfg_test_field() {
+        let code = |ty: &str| {
+            format!("pub struct S {{\n    pub a: u8,\n    #[cfg(test)]\n    pub calls: std::collections::HashMap<String, {ty}>,\n    pub b: u8,\n}}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("u8")), code_part(&code("u16")));
+    }
+
+    /// a `#[cfg(test)]` const whose value is an `if … else` (or has a block
+    /// before its end) is read to its `;`, not to the first `}`.
+    #[test]
+    fn a_cfg_test_const_with_an_else_block_is_read_to_its_semicolon() {
+        let code = |x: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nconst N: u8 = if cfg!(unix) {{ 1 }} else {{ {x} }};\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+        };
+        assert_ne!(code_part(&code("1")), code_part(&code("2")));
+    }
+
+    /// a file that ends inside a character escape (`'\` with nothing after it,
+    /// as an interrupted edit leaves) must hash, not panic.
+    #[test]
+    fn a_file_ending_in_a_char_escape_hashes_without_panicking() {
+        let _ = code_part("pub fn a() {}\n#[cfg(test)]\nfn h() { '\\");
+    }
+
+    /// `not(any(test, …))` is true only outside tests: production code.
+    #[test]
+    fn a_negated_any_test_cfg_is_production_code() {
+        for attr in [
+            "#[cfg(not(any(test, windows)))]",
+            "#[cfg(not(all(test, unix)))]",
+            "#[cfg(not(all(any(windows), test)))]",
+        ] {
+            let code = |x: &str| {
+                format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nfn prod() -> u8 {{ {x} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{}}\n}}\n")
+            };
+            assert_eq!(code_part(&code("1")), code_part(&code("2")), "{attr}");
+        }
+    }
+
+    /// `#![cfg(test)]` makes the whole file test code, helpers above the first
+    /// test line included.
+    #[test]
+    fn an_inner_cfg_test_file_is_all_test_code() {
+        let code = |x: &str| {
+            format!("#![cfg(test)]\nfn helper() -> u8 {{ {x} }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n")
+        };
+        let part = |x: &str| {
+            String::from_utf8_lossy(&test_part("src/support.rs", code(x).as_bytes())).into_owned()
+        };
+        assert_ne!(part("1"), part("2"));
+    }
+
+    /// a source file whose tests are in a `#[cfg(test)] mod` and use a test
+    /// attribute `test_markers` does not list (`#[rstest]`, `#[test_case]`, `proptest!`, …) is a
+    /// test file: `test_part` guards it, so `holds_tests` and `tracked_test_files` must find it.
+    #[test]
+    fn a_cfg_test_module_with_another_test_attribute_holds_tests() {
+        for body in [
+            "    #[rstest]\n    fn t() {}\n",
+            "    #[test_case(1)]\n    fn t(_: u8) {}\n",
+            "    proptest! {\n        fn t(x in 0..9) {}\n    }\n",
+            "    #[actix_rt::test]\n    async fn t() {}\n",
+            "    #[wasm_bindgen_test]\n    fn t() {}\n",
+        ] {
+            let rs = format!("pub fn a() -> u8 {{ 1 }}\n#[cfg(test)]\nmod tests {{\n{body}}}\n");
+            let (tmp, git) = committed_repo(&[("src/lib.rs", rs.into_bytes())]);
+            assert!(holds_tests(tmp.path(), "src/lib.rs"), "{body}");
+            assert_eq!(
+                tracked_test_files(&git, tmp.path()),
+                vec!["src/lib.rs".to_owned()],
+                "{body}"
+            );
+        }
+    }
+
+    /// an attribute that never closes must not make the hash quadratic in the
+    /// file (each line re-joins and rescans the whole attribute read so far: 256 KB takes
+    /// 14 s in a debug build, 512 KB 65 s). A 256 KB file with one open `#[cfg(` line is
+    /// hashed in well under 3 s.
+    #[test]
+    fn an_unclosed_cfg_attribute_in_a_big_file_hashes_in_linear_time() {
+        let mut rs = String::from("pub fn a() {}\n#[cfg(\n");
+        while rs.len() < 256 * 1024 {
+            rs.push_str("// padding padding padding padding padding\n");
+        }
+        let started = std::time::Instant::now();
+        let _ = test_part("src/lib.rs", rs.as_bytes());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+
+    /// Thousands of `#[cfg(test)]` items, a long stack of them on one item, and many `#[cfg(`
+    /// lines that never close are each read a bounded number of times.
+    #[test]
+    fn many_cfg_test_items_and_open_attributes_hash_in_linear_time() {
+        let mut rs = String::from("pub fn a() {}\n");
+        for n in 0..5000 {
+            rs.push_str(&format!("#[cfg(test)]\nfn h{n}() -> u8 {{ 1 }}\n"));
+        }
+        rs.push_str(&"#[cfg(test)]\n".repeat(5000));
+        rs.push_str("fn last() {}\n");
+        rs.push_str(&"#[cfg(\n".repeat(5000));
+        rs.push_str(&"// padding padding padding padding\n".repeat(50_000));
+        let started = std::time::Instant::now();
+        let part = test_part("src/lib.rs", rs.as_bytes());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+        assert!(String::from_utf8_lossy(&part).contains("fn h4999()"));
+    }
+
+    /// An inner `#![cfg(test)]` counts past blank lines, `//` and `/* … */` comments and other
+    /// inner attributes, the attribute on one line or several; `#![cfg(not(test))]`, one after
+    /// the first item, or one that never closes is not test code.
+    #[test]
+    fn an_inner_cfg_test_opens_the_file_past_comments_and_other_inner_attributes() {
+        let part = |head: &str, x: &str| {
+            let code =
+                format!("{head}fn helper() -> u8 {{ {x} }}\n#[test]\nfn t() {{ assert_eq!(helper(), 1); }}\n");
+            test_part("src/support.rs", code.as_bytes())
+        };
+        for head in [
+            "//! Test support.\n\n/* Licence:\n   MIT.\n   See LICENCE. */\n#![allow(dead_code)]\n#![cfg(\n    test\n)]\n",
+            "/* Licence: MIT. */\n#![cfg(test)]\n",
+            "/* Licence: MIT. */ #![cfg(test)]\n",
+            "/* Licence:\n   MIT. */ #![cfg(test)]\n",
+        ] {
+            assert_ne!(part(head, "1"), part(head, "2"), "{head}");
+        }
+        for head in [
+            "#![cfg(not(test))]\n",
+            "fn first() {}\n#![cfg(test)]\n",
+            "#[allow(unused)]\n#![cfg(test)]\n",
+            "#![cfg(test\n",
+        ] {
+            assert_eq!(part(head, "1"), part(head, "2"), "{head}");
         }
     }
 }
