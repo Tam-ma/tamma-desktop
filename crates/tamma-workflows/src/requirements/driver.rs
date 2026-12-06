@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::policy::{self, APPROVE, ASK, ASSESS, INCORPORATE, WRITE};
-use super::routing::{classify_chat, ChatRoute};
+use super::routing::{route_chat, ChatRoute, ChatTarget};
 use super::stages::{self, Answer, AnswerRound, RequirementsTurn, StageInputs};
 use super::store::{self, phase, status, NewRun, RequirementsRunRow};
 use super::{
@@ -32,6 +32,12 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 pub(crate) const RUN_PREFIX: &str = "req-";
 /// The question shown for a chat message that may be a new request.
 pub const ROUTE_QUESTION: &str = "Answer to the open questions, or a new request?";
+/// Where a held chat message can go (`requirements.route`). Desktop's shell checks the same
+/// list (`tests/shell_contract.rs` keeps the two equal).
+pub const ROUTES: &[&str] = &["answer", "new_request", "dismiss"];
+/// The question for a held message that could reply to Tamma's own chat question.
+pub const ROUTE_QUESTION_TAMMA: &str =
+    "Is this your reply to Tamma, or an answer to the requirements questions?";
 /// Longest answer, note or change kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
 
@@ -276,6 +282,83 @@ fn thread_note(tx: &Connection, row: &RequirementsRunRow, text: &str, now: &str)
     )
     .tag("projectId", &row.project_id)
     .emit(tx)
+}
+
+/// Whether chat message `u` is the person's and reached a Tamma turn: the turn's reply (or its
+/// unavailable notice) names it as its cause. A held message, one taken as an answer by a
+/// requirements run, and a message not from the person (marked so when recorded) did not.
+const PERSON_REACHED_TAMMA: &str = "json_extract(u.body, '$.person') = 1
+     AND EXISTS(SELECT 1 FROM orc_messages r
+     WHERE r.causation_id = u.message_id AND r.kind IN ('orc', 'orc.unavailable'))";
+
+/// Whether a question Tamma asked with `chat.ask` in the project chat is still open: no later
+/// person message reached a Tamma turn. `message_id` (the one being routed) does not count.
+fn tamma_question_open(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages q
+             WHERE q.project_id = ?1 AND q.channel = 'chat' AND q.kind = 'orc'
+               AND json_extract(q.body, '$.asks') = 1
+               AND NOT EXISTS(SELECT 1 FROM orc_messages u
+                   WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
+                     AND u.seq > q.seq AND u.message_id <> ?2 AND {PERSON_REACHED_TAMMA}))"
+        ),
+        params![project, message_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether a person message written after `message_id` reached a Tamma turn (then Tamma's
+/// question that `message_id` might have answered is answered).
+fn tamma_replied_after(conn: &Connection, project: &str, message_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages u
+             WHERE u.project_id = ?1 AND u.channel = 'chat' AND u.kind = 'user'
+               AND u.seq > (SELECT seq FROM orc_messages WHERE message_id = ?2)
+               AND {PERSON_REACHED_TAMMA})"
+        ),
+        params![project, message_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Holds chat message `message_id` on run `run_id` until the person says where it goes.
+fn hold_message(
+    tx: &Connection,
+    run_id: &str,
+    message_id: &str,
+    text: &str,
+    person: bool,
+    tamma_asked: bool,
+) -> Result<()> {
+    let mut data = store::data(tx, run_id)?;
+    let mut held = match data.held_message.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    held.push(
+        json!({"message_id": message_id, "text": text, "person": person,
+        "tamma_asked": tamma_asked}),
+    );
+    data.held_message = Some(Value::Array(held));
+    store::save_data(tx, run_id, &data)
+}
+
+/// What happens to a chat message that stays with the requirements run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// The run takes it (an answer, approval or change), or it is held as "answer or request?".
+    Run(ChatRoute),
+    /// Held: the person says whether it replies to Tamma or answers the run's questions.
+    Which,
+}
+
+/// "No held message with that id": already routed, dismissed, or never held. The code lets
+/// Desktop say "already handled" in the person's language.
+fn held_gone() -> WorkflowError {
+    WorkflowError::not_found("No held message with that id.")
+        .with_data(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))
 }
 
 /// The view of a run the Desktop list and thread show.
@@ -1319,7 +1402,15 @@ impl Workflows {
             v["answers"] = json!(data.answers);
             v["document"] = json!(data.document);
             v["assumption_reason"] = json!(data.assumption_reason);
-            v["held_messages"] = data.held_message.clone().unwrap_or_else(|| json!([]));
+            let mut held = data.held_message.clone().unwrap_or_else(|| json!([]));
+            for m in held.as_array_mut().into_iter().flatten() {
+                // Tamma's question is open until a later message of the person reaches Tamma.
+                if m["tamma_asked"] == true {
+                    let id = m["message_id"].as_str().unwrap_or_default();
+                    m["tamma_asked"] = json!(!tamma_replied_after(c, &row.project_id, id)?);
+                }
+            }
+            v["held_messages"] = held;
             Ok(v)
         })
     }
@@ -1807,12 +1898,13 @@ impl Workflows {
         }
     }
 
-    /// A chat message to a thread with an open requirements run. `Ok(None)`: no run is open
-    /// here and the message goes to Tamma as usual. While the run waits on the person, a
-    /// reply is the answer (or the approval or change); anything that reads as a new request,
-    /// any message while the run is still working, and any answer that can no longer be
-    /// applied is held and the person is asked where it goes: never a second flow, never a
-    /// dropped answer.
+    /// A chat message to a thread with an open requirements run. `Ok(None)`: the message goes
+    /// to Tamma as usual, because no run is open here or because the person replies to what Tamma
+    /// asked in chat last (see [`route_chat`]). While the run waits on the person, a reply is
+    /// the answer (or the approval or change); anything that reads as a new request, any
+    /// message while the run is still working, a message that could answer both Tamma and the
+    /// run, and any answer that can no longer be applied is held and the person is asked
+    /// where it goes: never a second flow, never a dropped answer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn requirements_chat(
         &self,
@@ -1825,8 +1917,31 @@ impl Workflows {
         normalized: &Value,
     ) -> Result<Option<Value>> {
         let thread = project_thread(project);
-        let open = self.read(|c| open_thread_run(c, project, &thread))?;
-        let Some(row) = open else {
+        // The run, Tamma's open question and the decision are read, and a held message is
+        // written, in one transaction: a question Tamma posts meanwhile cannot fall between.
+        let decided = self.tx(|tx| {
+            let Some(row) = open_thread_run(tx, project, &thread)? else {
+                return Ok(None);
+            };
+            let waiting = row.phase == phase::HUMAN;
+            // Only the person replies to Tamma's question: anyone else's message is routed as
+            // if Tamma asked nothing, and so held and refused below.
+            let asked = author.person && tamma_question_open(tx, project, message_id)?;
+            let plan = match route_chat(text, waiting.then_some(row.stage.as_str()), asked) {
+                // A reply to Tamma's open question is a chat turn like any other, as with no run.
+                ChatTarget::Tamma => return Ok(None),
+                ChatTarget::Run(route) => Plan::Run(route),
+                ChatTarget::AskWhich => Plan::Which,
+            };
+            let held = !author.person || matches!(plan, Plan::Run(ChatRoute::Ask) | Plan::Which);
+            if held {
+                // Only an asked question can be ambiguous, and only the person's message is asked about.
+                let for_tamma = plan == Plan::Which;
+                hold_message(tx, &row.run_id, message_id, text, author.person, for_tamma)?;
+            }
+            Ok(Some((row, plan, held)))
+        })?;
+        let Some((row, plan, held)) = decided else {
             return Ok(None);
         };
         let waiting = row.phase == phase::HUMAN;
@@ -1836,11 +1951,6 @@ impl Workflows {
             .filter(|_| waiting)
             .map(|w| w.wait_id.clone())
             .unwrap_or_default();
-        let route = if waiting {
-            classify_chat(text, &row.stage)
-        } else {
-            ChatRoute::Ask
-        };
         let mut answered = false;
         let (reply, route_name) = if !author.person {
             (
@@ -1860,8 +1970,8 @@ impl Workflows {
                 held: None,
                 receipt: None,
             };
-            let outcome = match route {
-                ChatRoute::Answer => self
+            let outcome = match plan {
+                Plan::Run(ChatRoute::Answer) => self
                     .requirements_answer(
                         &row.run_id,
                         &wait_id,
@@ -1876,7 +1986,7 @@ impl Workflows {
                             "answer",
                         )
                     }),
-                ChatRoute::Approve => self
+                Plan::Run(ChatRoute::Approve) => self
                     .requirements_answer(&row.run_id, &wait_id, input(policy::CHOICE_APPROVE))
                     .map(|_| {
                         (
@@ -1884,7 +1994,7 @@ impl Workflows {
                             "approve",
                         )
                     }),
-                ChatRoute::Change => self
+                Plan::Run(ChatRoute::Change) => self
                     .requirements_answer(
                         &row.run_id,
                         &wait_id,
@@ -1894,7 +2004,8 @@ impl Workflows {
                         },
                     )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
-                ChatRoute::Ask => Ok((ROUTE_QUESTION, "ask")),
+                Plan::Which => Ok((ROUTE_QUESTION_TAMMA, "ask")),
+                Plan::Run(ChatRoute::Ask) => Ok((ROUTE_QUESTION, "ask")),
             };
             // An answer that can no longer be applied (the run moved meanwhile) is held too.
             let (reply, name) = outcome.unwrap_or((ROUTE_QUESTION, "ask"));
@@ -1907,15 +2018,9 @@ impl Workflows {
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
                 [message_id],
             )?;
-            if route_name == "ask" || route_name == "refused" {
-                let mut data = store::data(tx, &row.run_id)?;
-                let mut held = match data.held_message.take() {
-                    Some(Value::Array(a)) => a,
-                    _ => Vec::new(),
-                };
-                held.push(json!({"message_id": message_id, "text": text, "person": author.person}));
-                data.held_message = Some(Value::Array(held));
-                store::save_data(tx, &row.run_id, &data)?;
+            // An answer the run could no longer take is held now (as a plain message).
+            if !held && route_name == "ask" {
+                hold_message(tx, &row.run_id, message_id, text, true, false)?;
             }
             if route_name == "ask" {
                 event(
@@ -1988,7 +2093,7 @@ impl Workflows {
                 "Only the person can say where their message goes.",
             ));
         }
-        if !matches!(p.route.as_str(), "answer" | "new_request" | "dismiss") {
+        if !ROUTES.contains(&p.route.as_str()) {
             return Err(WorkflowError::invalid(
                 "`route` must be answer, new_request or dismiss",
             ));
@@ -2004,7 +2109,7 @@ impl Workflows {
                 }
                 _ => None,
             }
-            .ok_or_else(|| WorkflowError::not_found("No held message with that id."))?;
+            .ok_or_else(held_gone)?;
             Ok((row, message["text"].as_str().unwrap_or_default().to_owned()))
         })?;
         match p.route.as_str() {
@@ -2069,7 +2174,7 @@ impl Workflows {
             }
             let mut data = store::data(tx, &row.run_id)?;
             if !take_held(&mut data, message_id) {
-                return Err(WorkflowError::not_found("No held message with that id."));
+                return Err(held_gone());
             }
             data.answers.push(AnswerRound {
                 round: row.round,
@@ -2100,7 +2205,7 @@ impl Workflows {
             let row = store::load(tx, run_id)?;
             let mut data = store::data(tx, run_id)?;
             if !take_held(&mut data, message_id) {
-                return Err(WorkflowError::not_found("No held message with that id."));
+                return Err(held_gone());
             }
             store::save_data(tx, run_id, &data)?;
             event(
