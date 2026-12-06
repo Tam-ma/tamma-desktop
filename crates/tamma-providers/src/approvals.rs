@@ -133,6 +133,10 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
+    /// turn, so one approval does not start `git` for each place that asks it.
+    #[serde(default, skip)]
+    pub checkout_memo: crate::project_checks::CheckoutMemo,
 }
 
 impl ReadPolicy {
@@ -1482,14 +1486,13 @@ impl ReadPolicy {
         let Some(base_oid) = checks.base_oid.as_deref() else {
             return false;
         };
-        if let Some(reviewed) = checks.reviewed_checkout.as_ref() {
-            return reviewed.matches(root);
-        }
-        crate::project_checks::worktree_clean_at_base(
-            root,
-            base_oid,
-            checks.ignored_baseline.as_ref(),
-        )
+        let reviewed = checks.reviewed_checkout.as_deref();
+        let baseline = checks.ignored_baseline.as_ref();
+        self.checkout_memo
+            .clean(root, base_oid, baseline, reviewed, || match reviewed {
+                Some(reviewed) => reviewed.matches(root),
+                None => crate::project_checks::worktree_clean_at_base(root, base_oid, baseline),
+            })
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
