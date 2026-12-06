@@ -842,3 +842,630 @@ fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
     let resumed = t.turns.iter().filter(|x| x.resumed == Some(true)).count();
     assert_eq!(resumed, 24);
 }
+
+/// An event `ms` after 10:00:00 with the given tags.
+fn at(seq: u64, ty: &str, ms: i64, payload: Value, tags: &[(&str, &str)]) -> StoredEvent {
+    let base = OffsetDateTime::parse("2026-12-06T10:00:00Z", &Rfc3339).unwrap();
+    let when = base + time::Duration::milliseconds(ms);
+    let tags: Vec<Value> = tags
+        .iter()
+        .map(|(k, v)| json!({"key": k, "value": v}))
+        .collect();
+    serde_json::from_value(json!({
+        "seq": seq.to_string(),
+        "event_id": format!("00000000-0000-7000-8000-{seq:012}"),
+        "type": ty,
+        "schema_version": 1,
+        "recorded_at": when.format(&Rfc3339).unwrap(),
+        "correlation_id": format!("00000000-0000-7000-8000-{seq:012}"),
+        "payload": payload,
+        "tags": tags,
+    }))
+    .unwrap()
+}
+
+/// 10:00:00 plus `ms`, in Unix milliseconds.
+fn unix_ms(ms: i64) -> i64 {
+    OffsetDateTime::parse("2026-12-06T10:00:00Z", &Rfc3339)
+        .unwrap()
+        .unix_timestamp()
+        * 1000
+        + ms
+}
+
+/// A turn record ending `end_ms` after 10:00 that lasted `dur_ms`.
+fn turn_at(seq: u64, end_ms: i64, dur_ms: i64, agent: &str, tags: &[(&str, &str)]) -> StoredEvent {
+    at(
+        seq,
+        "COST.TURN.RECORDED",
+        end_ms,
+        json!({"agent_id": agent, "turn_id": format!("t{seq}"), "at_ms": unix_ms(end_ms),
+               "duration_ms": dur_ms, "role": "implementer"}),
+        tags,
+    )
+}
+
+fn assert_adds_up(t: &RunTiming) {
+    assert_eq!(t.buckets.total(), t.wall_ms);
+    let b = t.buckets;
+    for v in [
+        b.agent_ms,
+        b.tools_ms,
+        b.person_ms,
+        b.repair_ms,
+        b.tamma_ms,
+        b.unexplained_ms,
+    ] {
+        assert!(v >= 0, "{b:?}");
+    }
+    for p in &t.phases {
+        assert_eq!(p.buckets.total(), p.wall_ms, "{}", p.id);
+        if !p.steps.is_empty() && t.truncated.steps == 0 {
+            let steps: i64 = p.steps.iter().map(|s| s.wall_ms).sum();
+            assert_eq!(steps, p.wall_ms, "{} steps", p.id);
+            for s in &p.steps {
+                assert_eq!(s.buckets.total(), s.wall_ms, "{}/{}", p.id, s.id);
+            }
+        }
+    }
+}
+
+const WFX: &[(&str, &str)] = &[("workflowId", "wf-x"), ("projectId", "p1")];
+
+#[test]
+fn a_resumed_run_ends_at_its_last_end_and_its_pause_is_a_wait() {
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        turn_at(2, 50_000, 40_000, "wf-x", WFX),
+        at(
+            3,
+            "WORKFLOW.RUN.NOT_DONE",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "not_done"}),
+            WFX,
+        ),
+        at(
+            4,
+            "WORKFLOW.RUN.RESUMED",
+            100_000,
+            json!({"workflow_id": "wf-x", "resumed_by": "local-uid:501"}),
+            WFX,
+        ),
+        turn_at(5, 150_000, 50_000, "wf-x", WFX),
+        at(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            200_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+        // A turn after the end is not the run's.
+        turn_at(7, 260_000, 20_000, "wf-x", WFX),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!((t.status.as_str(), t.wall_ms), ("completed", 200_000));
+    assert_adds_up(&t);
+    let pause = t.delays.iter().find(|d| d.kind == "paused").unwrap();
+    assert_eq!((pause.started_at_ms, pause.ms), (unix_ms(60_000), 40_000));
+    assert_eq!(pause.cause, "not_done until resumed");
+    assert_eq!(pause.answered_by.as_deref(), Some("person"));
+    assert_eq!((t.person.pauses, t.person.pause_ms), (1, 40_000));
+    assert_eq!(t.buckets.person_ms, 40_000);
+    // The turns table and the buckets agree: both turns, not the one after the end.
+    assert_eq!(t.turns.len(), 2);
+    assert_eq!(t.buckets.agent_ms, 90_000);
+    // Resumed by the Orchestrator: listed, but not a wait on the person.
+    let mut by_orc = events.clone();
+    by_orc[3] = at(
+        4,
+        "WORKFLOW.RUN.RESUMED",
+        100_000,
+        json!({"workflow_id": "wf-x", "resumed_by": "orc:default"}),
+        WFX,
+    );
+    let t = build("wf-x", &by_orc).unwrap();
+    let pause = t.delays.iter().find(|d| d.kind == "paused").unwrap();
+    assert_eq!(pause.answered_by.as_deref(), Some("orchestrator"));
+    assert_eq!(t.buckets.person_ms, 0);
+    assert_adds_up(&t);
+    // A run ended and resumed with no end since is still running.
+    let running = &events[..5];
+    let t = build("wf-x", running).unwrap();
+    assert_eq!(t.status, "running");
+}
+
+#[test]
+fn only_the_run_s_own_project_s_chat_turns_count() {
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        turn_at(2, 20_000, 10_000, "orc-default", &[("projectId", "p1")]),
+        turn_at(
+            3,
+            30_000,
+            10_000,
+            "orc-otherproject",
+            &[("projectId", "p2")],
+        ),
+        at(
+            4,
+            "PROVIDER_RUN.TURN.STREAMED",
+            25_000,
+            json!({"workflowId": "orc-otherproject", "turnId": "L3",
+                   "event": {"type": "tool_call_started", "call_id": "c1"}}),
+            &[("workflowId", "orc-otherproject")],
+        ),
+        at(
+            5,
+            "PROVIDER_RUN.TURN.STREAMED",
+            28_000,
+            json!({"workflowId": "orc-otherproject", "turnId": "L3",
+                   "event": {"type": "tool_call_completed", "call_id": "c1"}}),
+            &[("workflowId", "orc-otherproject")],
+        ),
+        at(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(t.turns.len(), 1);
+    assert_eq!(t.turns[0].agent.as_deref(), Some("orchestrator"));
+    assert_eq!(t.buckets.tools_ms, 0);
+    assert_eq!(t.buckets.agent_ms, 10_000);
+    let note = t
+        .notes
+        .iter()
+        .find(|n| n.code == "chat_turns_in_window")
+        .unwrap();
+    assert!(note.detail.starts_with("1 Orchestrator chat turn(s)"));
+    assert_adds_up(&t);
+}
+
+#[test]
+fn a_very_long_run_s_reply_stays_under_the_frame_limit() {
+    let mut events = vec![at(
+        1,
+        "WORKFLOW.RUN.STARTED",
+        0,
+        json!({"workflow_id": "wf-x"}),
+        WFX,
+    )];
+    let mut seq = 2;
+    for i in 0..5_000i64 {
+        let end = (i + 1) * 60_000;
+        events.push(turn_at(seq, end - 20_000, 30_000, "wf-x", WFX));
+        seq += 1;
+        // An approval each turn, and a coding step each turn.
+        for (j, (escalate, decider)) in [(true, "rules"), (false, "local-uid:501")]
+            .into_iter()
+            .enumerate()
+        {
+            events.push(at(
+                seq,
+                "DECISION.AUDIT.MADE",
+                end - 15_000 + j as i64 * 5_000,
+                json!({"runId": "wf-x", "decisionKind": "tool_approval",
+                       "actionId": format!("shell.run.{i}"), "escalate": escalate,
+                       "decider": decider, "reason": "level 85 exceeds dial 75"}),
+                WFX,
+            ));
+            seq += 1;
+        }
+    }
+    let end = 5_000 * 60_000 + 1_000;
+    events.push(at(
+        seq,
+        "WORKFLOW.RUN.COMPLETED",
+        end,
+        json!({"workflow_id": "wf-x", "status": "completed"}),
+        WFX,
+    ));
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.person.tool_approvals, 5_000);
+    assert_eq!(t.turns.len(), MAX_ROWS);
+    assert_eq!(t.truncated.turns, 5_000 - MAX_ROWS as u32);
+    assert!(t.truncated.delays > 0 && t.truncated.answers > 0);
+    assert!(t.notes.iter().any(|n| n.code == "truncated"));
+    let bytes = serde_json::to_vec(&t).unwrap().len();
+    assert!(bytes < tamma_core::MAX_FRAME_BYTES / 2, "{bytes} bytes");
+}
+
+#[test]
+fn the_actual_model_comes_only_from_a_reported_source() {
+    let base = |seq: u64, source: Option<&str>| {
+        let mut payload = json!({"agent_id": "wf-x", "turn_id": format!("t{seq}"),
+            "at_ms": unix_ms(10_000 * seq as i64), "duration_ms": 5_000, "role": "implementer",
+            "model": "model-m"});
+        if let Some(s) = source {
+            payload["model_source"] = json!(s);
+        }
+        at(seq, "COST.TURN.RECORDED", 10_000 * seq as i64, payload, WFX)
+    };
+    // (source, requested, actual)
+    let cases: [(Option<&str>, Option<&str>, Option<&str>); 6] = [
+        (Some("reported"), None, Some("model-m")),
+        (Some("selected"), Some("model-m"), None),
+        (Some("account_default"), None, None),
+        (Some("catalog"), None, None),
+        (Some("unresolved"), None, None),
+        (None, None, None),
+    ];
+    for (source, requested, actual) in cases {
+        let events = vec![
+            at(
+                1,
+                "WORKFLOW.RUN.STARTED",
+                0,
+                json!({"workflow_id": "wf-x"}),
+                WFX,
+            ),
+            base(2, source),
+            at(
+                3,
+                "WORKFLOW.RUN.COMPLETED",
+                60_000,
+                json!({"workflow_id": "wf-x", "status": "completed"}),
+                WFX,
+            ),
+        ];
+        let t = build("wf-x", &events).unwrap();
+        let x = &t.turns[0];
+        assert_eq!(x.model_source.as_deref(), source);
+        assert_eq!(x.requested_model.as_deref(), requested, "{source:?}");
+        assert_eq!(x.actual_model.as_deref(), actual, "{source:?}");
+    }
+    // The provider run's own report wins, and the request is never copied from it.
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        at(
+            2,
+            "PROVIDER_RUN.FINISH.SUCCEEDED",
+            19_000,
+            json!({"attemptId": "t3", "workflowId": "wf-x", "actualModel": "model-real"}),
+            WFX,
+        ),
+        base(3, Some("unresolved")),
+        at(
+            4,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(t.turns[0].actual_model.as_deref(), Some("model-real"));
+    assert_eq!(t.turns[0].requested_model, None);
+}
+
+#[test]
+fn a_failed_start_names_its_code_never_its_free_text() {
+    let mut events = vec![
+        at(
+            1,
+            "ORC.MESSAGE.SUBMITTED",
+            0,
+            json!({"messageId": "m1"}),
+            &[("projectId", "p1")],
+        ),
+        at(
+            2,
+            "ORC.TOOL.FAILED",
+            5_000,
+            json!({"messageId": "m1", "tool": "workflow.start", "code": "invalid_params <b>",
+                   "reason": "secret text from the model"}),
+            &[("projectId", "p1")],
+        ),
+        turn_at(3, 15_000, 8_000, "orc-default", &[("projectId", "p1")]),
+        at(
+            4,
+            "ORC.TOOL.COMPLETED",
+            16_000,
+            json!({"messageId": "m1", "tool": "workflow.start", "workflowId": "wf-x"}),
+            &[("projectId", "p1")],
+        ),
+        at(
+            5,
+            "WORKFLOW.RUN.STARTED",
+            17_000,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        at(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            30_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let json = serde_json::to_string(&t).unwrap();
+    assert!(!json.contains("secret text"));
+    let retry = t.delays.iter().find(|d| d.kind == "retry").unwrap();
+    assert_eq!(retry.cause, "workflow.start failed: invalid_paramsb");
+    // No code: the failure alone.
+    events[1].payload.as_object_mut().unwrap().remove("code");
+    let t = build("wf-x", &events).unwrap();
+    let retry = t.delays.iter().find(|d| d.kind == "retry").unwrap();
+    assert_eq!(retry.cause, "workflow.start failed");
+}
+
+#[test]
+fn a_stage_with_two_coding_runs_still_adds_up() {
+    let dev = |seq, ty: &str, ms, run: &str, stage: Option<&str>| {
+        let mut p = json!({"runId": run, "workId": "wf-x"});
+        if let Some(s) = stage {
+            p["stage"] = json!(s);
+        }
+        at(seq, ty, ms, p, WFX)
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        dev(2, "DEVRUN.RUN.STARTED", 5_000, "d1", None),
+        dev(3, "DEVRUN.RUN.STEPPED", 10_000, "d1", Some("red")),
+        dev(4, "DEVRUN.RUN.COMPLETED", 20_000, "d1", None),
+        dev(5, "DEVRUN.RUN.STARTED", 25_000, "d2", None),
+        dev(6, "DEVRUN.RUN.STEPPED", 30_000, "d2", Some("green")),
+        dev(7, "DEVRUN.RUN.COMPLETED", 50_000, "d2", None),
+        at(
+            8,
+            "WORKFLOW.STAGE.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "stage_id": "implement"}),
+            WFX,
+        ),
+        at(
+            9,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    let steps: Vec<(&str, i64)> = t.phases[0]
+        .steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.wall_ms))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("before_steps", 10_000),
+            ("red", 10_000),
+            ("between_runs", 10_000),
+            ("green", 20_000),
+            ("after_steps", 10_000),
+        ]
+    );
+}
+
+#[test]
+fn each_turn_s_tools_come_from_its_act_events_or_else_its_stream_and_an_open_call_is_noted() {
+    let streamed = |seq, ms, turn: &str, kind: &str, call: &str| {
+        at(
+            seq,
+            "PROVIDER_RUN.TURN.STREAMED",
+            ms,
+            json!({"workflowId": "wf-x", "turnId": turn,
+                   "event": {"type": kind, "call_id": call}}),
+            WFX,
+        )
+    };
+    let act = |seq, ms, ty: &str, turn: &str, call: &str| {
+        at(
+            seq,
+            ty,
+            ms,
+            json!({"workflowId": "wf-x", "turnId": turn, "toolCallId": call}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // Turn A: act events and its stream (the same call): counted once, 5 s.
+        act(2, 5_000, "ACT.TOOL.STARTED", "A", "c1"),
+        streamed(3, 5_000, "A", "tool_call_started", "c1"),
+        act(4, 10_000, "ACT.TOOL.COMPLETED", "A", "c1"),
+        streamed(5, 10_000, "A", "tool_call_completed", "c1"),
+        // Turn B: its stream only, 4 s, and a call that never completed.
+        streamed(6, 30_000, "B", "tool_call_started", "c1"),
+        streamed(7, 34_000, "B", "tool_call_completed", "c1"),
+        streamed(8, 36_000, "B", "tool_call_started", "c2"),
+        turn_at(9, 20_000, 20_000, "wf-x", WFX),
+        turn_at(10, 40_000, 15_000, "wf-x", WFX),
+        at(
+            11,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.buckets.tools_ms, 9_000);
+    let note = t
+        .notes
+        .iter()
+        .find(|n| n.code == "unpaired_tool_call")
+        .unwrap();
+    assert!(note.detail.starts_with("1 tool call(s)"));
+}
+
+#[test]
+fn a_rules_audit_does_not_answer_the_person_s_pending_ask() {
+    let audit = |seq, ms, escalate: bool, decider: &str| {
+        at(
+            seq,
+            "DECISION.AUDIT.MADE",
+            ms,
+            json!({"runId": "wf-x", "decisionKind": "tool_approval", "actionId": "shell.run",
+                   "escalate": escalate, "decider": decider, "choice": "allow_once",
+                   "reason": "level 85 exceeds dial 75"}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        audit(2, 10_000, true, "rules"),
+        // Another call of the same action, allowed by the rules while the person thinks.
+        audit(3, 15_000, false, "rules"),
+        audit(4, 40_000, false, "local-uid:501"),
+        at(
+            5,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(t.person.tool_approvals, 1);
+    assert_eq!(t.person.tool_approval_ms, 30_000);
+    assert_eq!(t.phases[0].auto_allowed_tool_calls, 1);
+}
+
+/// Every random mix of the model's events still adds up: the buckets to the wall time, and each
+/// phase's buckets and steps to the phase.
+#[test]
+fn random_event_soups_always_add_up() {
+    // A small fixed-seed generator: the same soups every run.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    const KINDS: &[&str] = &[
+        "turn",
+        "WORKFLOW.STAGE.STARTED",
+        "WORKFLOW.STAGE.COMPLETED",
+        "DEVRUN.RUN.STEPPED",
+        "DEVRUN.RUN.COMPLETED",
+        "audit_ask",
+        "audit_answer",
+        "WORKFLOW.BOOKMARK.OPENED",
+        "WORKFLOW.BOOKMARK.CONSUMED",
+        "WORKFLOW.LIFECYCLE.REPAIR_REQUESTED",
+        "WORKFLOW.LIFECYCLE.REPAIR_ENDED",
+        "tool_start",
+        "tool_end",
+        "WORKFLOW.RUN.NOT_DONE",
+        "WORKFLOW.RUN.RESUMED",
+        "DOCUMENT.PRODUCE.RECORDED",
+    ];
+    for _ in 0..400 {
+        let mut events = vec![
+            at(
+                1,
+                "WORKFLOW.RUN.STARTED",
+                0,
+                json!({"workflow_id": "wf-x"}),
+                WFX,
+            ),
+            at(
+                2,
+                "DEVRUN.RUN.STARTED",
+                0,
+                json!({"runId": "d1", "workId": "wf-x"}),
+                WFX,
+            ),
+        ];
+        let mut ms = 0i64;
+        let n = 5 + next(40);
+        for seq in 3..3 + n {
+            ms += next(20_000) as i64;
+            let stage = ["plan", "implement", "review"][next(3) as usize];
+            let id = format!("k{}", next(4));
+            let kind = KINDS[next(KINDS.len() as u64) as usize];
+            let e = match kind {
+                "turn" => turn_at(seq, ms, next(30_000) as i64, "wf-x", WFX),
+                "audit_ask" | "audit_answer" => at(
+                    seq,
+                    "DECISION.AUDIT.MADE",
+                    ms,
+                    json!({"runId": "wf-x", "decisionKind": "tool_approval", "actionId": id,
+                           "escalate": kind == "audit_ask", "decider": "local-uid:501"}),
+                    WFX,
+                ),
+                "tool_start" | "tool_end" => at(
+                    seq,
+                    if kind == "tool_start" {
+                        "ACT.TOOL.STARTED"
+                    } else {
+                        "ACT.TOOL.COMPLETED"
+                    },
+                    ms,
+                    json!({"workflowId": "wf-x", "turnId": "T", "toolCallId": id}),
+                    WFX,
+                ),
+                ty => at(
+                    seq,
+                    ty,
+                    ms,
+                    json!({"workflow_id": "wf-x", "stage_id": stage, "runId": "d1",
+                           "stage": stage, "bookmark_id": id, "round": 1,
+                           "violation_codes": ["X"], "resumed_by": "local-uid:501"}),
+                    WFX,
+                ),
+            };
+            events.push(e);
+        }
+        if next(2) == 0 {
+            events.push(at(
+                3 + n,
+                "WORKFLOW.RUN.COMPLETED",
+                ms + next(10_000) as i64,
+                json!({"workflow_id": "wf-x", "status": "completed"}),
+                WFX,
+            ));
+        }
+        let t = build("wf-x", &events).unwrap();
+        assert_adds_up(&t);
+        assert!(t.buckets.unexplained_ms >= 0);
+    }
+}

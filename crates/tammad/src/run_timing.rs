@@ -103,6 +103,10 @@ const DELAY_LINE_MIN_MS: i64 = 1000;
 /// How far before a turn's start its `WORKFLOW.INPUTS.RECORDED` may be... after it: the inputs
 /// are recorded just before the turn starts, so a little clock skew is allowed.
 const INPUTS_AFTER_START_MS: i64 = 2000;
+/// Most turns, delays and answers in one reply (each list keeps its longest).
+const MAX_ROWS: usize = 300;
+/// Most steps per phase in one reply.
+const MAX_STEPS: usize = 40;
 /// How far apart a streamed approval ask and its escalated audit may be recorded.
 const ASK_AUDIT_MS: i64 = 2_000;
 
@@ -128,8 +132,21 @@ pub struct RunTiming {
     pub delays: Vec<Delay>,
     pub turns: Vec<Turn>,
     pub answers: Vec<Answer>,
+    /// Rows left out of each list to keep the reply bounded.
+    pub truncated: Truncated,
     /// What the events could not tell, and why.
     pub notes: Vec<Note>,
+}
+
+/// How many rows each list left out (the shortest ones), so the reply stays under the IPC
+/// frame limit however long the run.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct Truncated {
+    pub turns: u32,
+    pub delays: u32,
+    pub answers: u32,
+    /// Steps, over all phases.
+    pub steps: u32,
 }
 
 /// Milliseconds per bucket. They add up to the wall time of what they describe.
@@ -183,6 +200,9 @@ pub struct PersonSplit {
     /// Questions, cards and gates.
     pub cards: u32,
     pub card_ms: i64,
+    /// A run that stopped (not done, failed) until the person resumed it.
+    pub pauses: u32,
+    pub pause_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -255,8 +275,16 @@ pub struct Turn {
     pub role_flag: Option<&'static str>,
     pub account: Option<String>,
     pub provider: Option<String>,
+    /// The model routing asked for: the record's `requested_model`, the provider run's `model`,
+    /// or the record's `model` when its source says it is the one asked for (`selected`).
+    /// Never filled from the actual model.
     pub requested_model: Option<String>,
+    /// The model the tool reported running: the provider run's `actualModel`, or the record's
+    /// `model` when its source is `reported`. `None` (unknown) otherwise; never a guess.
     pub actual_model: Option<String>,
+    /// The turn record's `model_source` (`reported`, `selected`, `account_default`, `catalog`,
+    /// `unresolved`), when it has one.
+    pub model_source: Option<String>,
     pub resumed: Option<bool>,
     pub fell_back: Option<bool>,
     pub fallback_reason: Option<String>,
@@ -291,7 +319,8 @@ pub struct Answer {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Note {
     /// `no_tool_events`, `stage_start_inferred`, `unpaired_wait`, `chat_turns_in_window`,
-    /// `turn_without_duration`, `bad_timestamp`, `still_running`.
+    /// `turn_without_duration`, `bad_timestamp`, `still_running`, `unpaired_tool_call`,
+    /// `truncated`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -333,6 +362,17 @@ fn parse_ms(rfc3339: &str) -> Option<i64> {
     i64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok()
 }
 
+/// Longest closed code shown.
+const MAX_CODE_CHARS: usize = 80;
+
+/// A code cut to [`MAX_CODE_CHARS`], with anything but letters, digits and `._:-` dropped.
+fn clip(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        .take(MAX_CODE_CHARS)
+        .collect()
+}
+
 fn u64_at(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
 }
@@ -351,6 +391,14 @@ fn answerer(raw: &str) -> String {
         raw.to_owned()
     }
 }
+
+/// A run's end events and the status each stands for.
+pub(crate) const END_TYPES: &[(&str, &str)] = &[
+    ("WORKFLOW.RUN.COMPLETED", "completed"),
+    ("WORKFLOW.RUN.FAILED", "failed"),
+    ("WORKFLOW.RUN.CANCELLED", "cancelled"),
+    ("WORKFLOW.RUN.NOT_DONE", "not_done"),
+];
 
 /// The run's timing, or `None` when the events hold no `WORKFLOW.RUN.STARTED` for it.
 pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
@@ -434,19 +482,23 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     };
 
     // The end.
-    const END_TYPES: &[(&str, &str)] = &[
-        ("WORKFLOW.RUN.COMPLETED", "completed"),
-        ("WORKFLOW.RUN.FAILED", "failed"),
-        ("WORKFLOW.RUN.CANCELLED", "cancelled"),
-        ("WORKFLOW.RUN.NOT_DONE", "not_done"),
-    ];
-    let end_event = evs.iter().find_map(|e| {
-        END_TYPES
-            .iter()
-            .find(|(ty, _)| *ty == e.ty)
-            .filter(|_| e.s("workflow_id") == Some(wf))
-            .map(|(_, status)| (e, *status))
-    });
+    // A run that ended and was resumed goes on: it ends at its last end with no resume after
+    // it. Each end that was resumed is a pause, from the end to the resume.
+    let mut ends: Vec<(&Ev, &'static str)> = Vec::new();
+    let mut pauses: Vec<(i64, i64, String, String)> = Vec::new();
+    for e in evs.iter().filter(|e| e.s("workflow_id") == Some(wf)) {
+        if let Some((_, status)) = END_TYPES.iter().find(|(ty, _)| *ty == e.ty) {
+            ends.push((e, status));
+        } else if e.ty == "WORKFLOW.RUN.RESUMED" {
+            if let Some((end, status)) = ends.pop() {
+                let status = end.s("status").unwrap_or(status).to_owned();
+                let by = answerer(e.s("resumed_by").unwrap_or("unknown"));
+                pauses.push((end.ms, e.ms, status, by));
+            }
+            ends.clear();
+        }
+    }
+    let end_event = ends.first().copied();
     let (end, end_source, status) = match end_event {
         Some((e, status)) => (
             e.ms,
@@ -681,12 +733,6 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             }
             continue;
         };
-        let run_end = step_ends
-            .iter()
-            .copied()
-            .filter(|ms| *ms > first && *ms <= to)
-            .min()
-            .unwrap_or(to);
         let mut spans: Vec<(String, i64, i64)> = match began.filter(|b| *b > from && *b <= first) {
             Some(b) => vec![
                 ("before_start".into(), from, b),
@@ -694,11 +740,27 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             ],
             None => vec![("before_steps".into(), from, first)],
         };
+        // Each step runs to the next step or to its run's end, whichever comes first; the
+        // time between one run's end and the next run's first step is its own span, so a stage
+        // with several coding runs still adds up.
         for (i, (ms, id)) in inside.iter().enumerate() {
-            let next = inside.get(i + 1).map_or(run_end, |n| n.0).max(*ms);
-            spans.push((id.clone(), *ms, next));
+            let next = inside.get(i + 1).map_or(to, |n| n.0);
+            let run_end = step_ends
+                .iter()
+                .copied()
+                .filter(|e| *e > *ms && *e < next)
+                .min();
+            let stop = run_end.unwrap_or(next);
+            spans.push((id.clone(), *ms, stop));
+            if stop < next {
+                let gap = if i + 1 == inside.len() {
+                    "after_steps"
+                } else {
+                    "between_runs"
+                };
+                spans.push((gap.into(), stop, next));
+            }
         }
-        spans.push(("after_steps".into(), run_end, to));
         p.steps = spans
             .into_iter()
             .filter(|(_, a, b)| b > a)
@@ -733,22 +795,36 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut no_duration = 0u32;
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_intervals: Vec<(i64, i64, Option<String>)> = Vec::new();
-    let mut cost_turns: Vec<&Ev> = evs
-        .iter()
-        .filter(|e| e.ty == "COST.TURN.RECORDED")
-        .filter(|e| {
-            let agent = e.s("agent_id").unwrap_or_default();
-            let ours = is_ours(Some(agent)) || is_ours(e.s("run_id"));
-            let chat = agent.starts_with("orc-") && e.s("run_id").is_none();
-            let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
-            ours || (chat && at > start && at <= end)
-        })
-        .collect();
     let turn_ms = |e: &Ev| {
         u64_at(e.p, "duration_ms")
             .map(|d| d as i64)
             .or_else(|| e.s("turn_id").and_then(|id| session_ms.get(id).copied()))
     };
+    // The run's own turns that started before its end, and the Orchestrator's chat turns in
+    // the run's project that ended inside its time (chat turns carry no run id).
+    let run_project = started.e.tag("projectId");
+    let mut cost_turns: Vec<&Ev> = evs
+        .iter()
+        .filter(|e| e.ty == "COST.TURN.RECORDED")
+        .filter(|e| {
+            let agent = e.s("agent_id").unwrap_or_default();
+            let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
+            let ours = is_ours(Some(agent)) || is_ours(e.s("run_id"));
+            let chat = agent.starts_with("orc-")
+                && e.s("run_id").is_none()
+                && e.e.tag("projectId") == run_project;
+            if ours {
+                at - turn_ms(e).unwrap_or(0) < end
+            } else {
+                chat && at > start && at <= end
+            }
+        })
+        .collect();
+    let chat_agents: HashSet<&str> = cost_turns
+        .iter()
+        .filter_map(|e| e.s("agent_id"))
+        .filter(|a| a.starts_with("orc-"))
+        .collect();
     cost_turns.sort_by_key(|e| {
         let at = u64_at(e.p, "at_ms").map_or(e.ms, |v| v as i64);
         at - turn_ms(e).unwrap_or(0)
@@ -846,6 +922,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             None if fell_back == Some(true) => fallback_reason(&evs, finish, role_ev, t_start),
             None => None,
         };
+        let model_source = str_at(e.p, "model_source");
         let tokens = e.p.get("tokens").map_or(Tokens::default(), |t| Tokens {
             input: u64_at(t, "input"),
             cache_read: u64_at(t, "cache_read"),
@@ -883,10 +960,18 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 .and_then(|r| str_at(r.p, "provider"))
                 .or_else(|| str_at(e.p, "provider")),
             requested_model: str_at(e.p, "requested_model")
-                .or_else(|| finish.and_then(|f| str_at(f.p, "model"))),
-            actual_model: finish
-                .and_then(|f| str_at(f.p, "actualModel"))
-                .or_else(|| str_at(e.p, "model")),
+                .or_else(|| finish.and_then(|f| str_at(f.p, "model")))
+                .or_else(|| {
+                    (model_source.as_deref() == Some("selected"))
+                        .then(|| str_at(e.p, "model"))
+                        .flatten()
+                }),
+            actual_model: finish.and_then(|f| str_at(f.p, "actualModel")).or_else(|| {
+                (model_source.as_deref() == Some("reported"))
+                    .then(|| str_at(e.p, "model"))
+                    .flatten()
+            }),
+            model_source,
             resumed: if traced {
                 Some(e.p.get("resumed").and_then(Value::as_bool) == Some(true))
             } else {
@@ -984,10 +1069,11 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                     && turns[i].agent.as_deref() == Some("orchestrator")
                     && turns[i].started_at_ms + INPUTS_AFTER_START_MS >= e.ms
             }) {
-                turns[i].repair = Some(format!(
-                    "workflow.start failed: {}",
-                    e.s("reason").unwrap_or("no reason recorded")
-                ));
+                // The event's closed code only: its `reason` is free text.
+                turns[i].repair = Some(match e.s("code") {
+                    Some(code) => format!("workflow.start failed: {}", clip(code)),
+                    None => "workflow.start failed".to_owned(),
+                });
             }
         }
     }
@@ -1032,14 +1118,16 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let turn_ids: HashSet<&str> = turns.iter().map(|t| t.turn_id.as_str()).collect();
     let mut tool_starts: HashMap<(&str, &str), i64> = HashMap::new();
     let mut tool_events = 0u32;
-    let mut streamed: Vec<Interval> = Vec::new();
+    let mut streamed: Vec<(&str, Interval)> = Vec::new();
+    let mut act_turns: HashSet<&str> = HashSet::new();
     let mut streamed_starts: HashMap<(&str, &str), i64> = HashMap::new();
     let mut streamed_events = 0u32;
     for e in &evs {
         if e.ty == "PROVIDER_RUN.TURN.STREAMED" {
             // A chat turn's stream carries the chat's id; it counts while it falls in the run.
             let wf_id = e.s("workflowId");
-            let chat = wf_id.is_some_and(|w| w.starts_with("orc-")) && e.ms >= start && e.ms <= end;
+            let chat =
+                wf_id.is_some_and(|w| chat_agents.contains(w)) && e.ms >= start && e.ms <= end;
             if !(is_ours(wf_id) || chat) {
                 continue;
             }
@@ -1057,11 +1145,14 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 Some("tool_call_completed") => {
                     streamed_events += 1;
                     if let Some(from) = streamed_starts.remove(&(turn, call)) {
-                        streamed.push(Interval {
-                            start: from,
-                            end: e.ms,
-                            cat: Cat::Tool,
-                        });
+                        streamed.push((
+                            turn,
+                            Interval {
+                                start: from,
+                                end: e.ms,
+                                cat: Cat::Tool,
+                            },
+                        ));
                     }
                 }
                 _ => {}
@@ -1072,6 +1163,11 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             is_ours(e.s("workflowId")) || e.s("turnId").is_some_and(|t| turn_ids.contains(t));
         if !ours {
             continue;
+        }
+        if e.ty.starts_with("ACT.TOOL.") {
+            if let Some(turn) = e.s("turnId") {
+                act_turns.insert(turn);
+            }
         }
         match e.ty {
             "ACT.TOOL.STARTED" => {
@@ -1097,10 +1193,27 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             _ => {}
         }
     }
-    // The act events and the streamed turn events record the same calls: the act events win
-    // when the run has them, so no call is counted twice.
-    if tool_events == 0 {
-        intervals.append(&mut streamed);
+    // The act events and the streamed turn events record the same calls: a turn with act
+    // events is timed by them, any other turn by its stream, so no call is counted twice.
+    intervals.extend(
+        streamed
+            .into_iter()
+            .filter(|(turn, _)| !act_turns.contains(turn))
+            .map(|(_, iv)| iv),
+    );
+    let open_calls = tool_starts.len()
+        + streamed_starts
+            .keys()
+            .filter(|(turn, _)| !act_turns.contains(turn))
+            .count();
+    if open_calls > 0 {
+        notes.push(Note {
+            code: "unpaired_tool_call",
+            detail: format!(
+                "{open_calls} tool call(s) have no recorded completion: their time stays in the \
+                 turn's agent time"
+            ),
+        });
     }
     let tools_separable = tool_events > 0 || streamed_events > 0;
     if !tools_separable {
@@ -1128,6 +1241,9 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             if kind == "tool_approval" {
                 person.tool_approvals += 1;
                 person.tool_approval_ms += ms;
+            } else if kind == "paused" {
+                person.pauses += 1;
+                person.pause_ms += ms;
             } else {
                 person.cards += 1;
                 person.card_ms += ms;
@@ -1159,7 +1275,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     // Tool approvals. The streamed turn events pair each ask with its answer by request id
     // (`approval_requested` / `approval_resolved`); the audits name the action and why it was
     // asked. Without streamed asks, an escalated audit is answered by the next audit for the
-    // same action (and request id, when recorded).
+    // same request id or, without one, the same action.
     let mut audit_waits: Vec<(String, i64, i64, String)> = Vec::new();
     let mut escalations: Vec<(i64, String)> = Vec::new();
     let mut asked: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
@@ -1181,10 +1297,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("runId")))
     {
         let action = e.s("actionId").unwrap_or("unknown").to_owned();
-        let key = (
-            action.clone(),
-            e.s("requestId").unwrap_or_default().to_owned(),
-        );
+        // The request id names the ask when recorded (an ask can be answered under another
+        // action id); without one, the action does.
+        let key = match e.s("requestId") {
+            Some(r) => (String::new(), r.to_owned()),
+            None => (action.clone(), String::new()),
+        };
         let escalated = e.p.get("escalate").and_then(Value::as_bool) == Some(true);
         if escalated {
             let why = e.s("reason").or(e.s("reasonCode")).unwrap_or("asked");
@@ -1197,7 +1315,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         }
         let decider = e.s("decider").unwrap_or("unknown");
         let ask = e.s("requestId").and_then(|r| requested.remove(r));
-        match asked.get_mut(&key).filter(|q| !q.is_empty()) {
+        // Without a request id, Tamma's rules allowing another call of the same action do not
+        // answer the person's pending ask.
+        let can_answer = e.s("requestId").is_some() || decider != "rules";
+        match asked.get_mut(&key).filter(|q| can_answer && !q.is_empty()) {
             Some(queue) => {
                 let (from, subject) = queue.remove(0);
                 let from = ask.map_or(from, |(at, _)| at.min(from));
@@ -1220,7 +1341,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut used = vec![false; escalations.len()];
     for e in evs.iter().filter(|e| e.ty == "PROVIDER_RUN.TURN.STREAMED") {
         let wf_id = e.s("workflowId");
-        let chat = wf_id.is_some_and(|w| w.starts_with("orc-")) && e.ms >= start && e.ms <= end;
+        let chat = wf_id.is_some_and(|w| chat_agents.contains(w)) && e.ms >= start && e.ms <= end;
         if !(is_ours(wf_id) || chat) {
             continue;
         }
@@ -1384,6 +1505,32 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         }
     }
     unpaired += open_marks.len() as u32;
+    // Pauses: the run ended, then was resumed. Waiting on the person when the person resumed
+    // it; otherwise the pause is listed and its time stays with the gap it falls in.
+    for (from, to, status, by) in pauses {
+        let cause = format!("{status} until resumed");
+        if by != "person" {
+            delays.push(Delay {
+                kind: "paused",
+                phase: phases[phase_at(&phases, from.max(start))].id.clone(),
+                step: None,
+                started_at_ms: from,
+                ms: (to - from).max(0),
+                cause: cause.clone(),
+                answered_by: Some(by.clone()),
+            });
+        }
+        wait(
+            &mut intervals,
+            &mut delays,
+            &mut answers,
+            "paused",
+            cause,
+            from,
+            to,
+            by,
+        );
+    }
     if unpaired > 0 {
         notes.push(Note {
             code: "unpaired_wait",
@@ -1515,8 +1662,28 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 .map(|s| s.id.clone());
         }
     }
-    delays.sort_by_key(|d| d.started_at_ms);
-    answers.sort_by_key(|a| a.asked_at_ms);
+    // The reply stays bounded: the longest rows of each list, in time order, with a count of
+    // those left out. The buckets above still count everything.
+    let mut truncated = Truncated {
+        turns: keep_longest(&mut turns, MAX_ROWS, |t| t.ms, |t| t.started_at_ms),
+        delays: keep_longest(&mut delays, MAX_ROWS, |d| d.ms, |d| d.started_at_ms),
+        answers: keep_longest(&mut answers, MAX_ROWS, |a| a.wait_ms, |a| a.asked_at_ms),
+        steps: 0,
+    };
+    for p in &mut phases {
+        truncated.steps +=
+            keep_longest(&mut p.steps, MAX_STEPS, |s| s.wall_ms, |s| s.started_at_ms);
+    }
+    let left_out = truncated.turns + truncated.delays + truncated.answers + truncated.steps;
+    if left_out > 0 {
+        notes.push(Note {
+            code: "truncated",
+            detail: format!(
+                "{left_out} row(s) left out to keep the reply small (the shortest ones); the \
+                 totals count them"
+            ),
+        });
+    }
 
     Some(RunTiming {
         workflow_id: wf.to_owned(),
@@ -1534,8 +1701,25 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         delays,
         turns,
         answers,
+        truncated,
         notes,
     })
+}
+
+/// Keeps the `max` longest items of `v` (by `len`), in `order`; returns how many it dropped.
+fn keep_longest<T>(
+    v: &mut Vec<T>,
+    max: usize,
+    len: impl Fn(&T) -> i64,
+    order: impl Fn(&T) -> i64,
+) -> u32 {
+    let dropped = v.len().saturating_sub(max);
+    if dropped > 0 {
+        v.sort_by_key(|x| std::cmp::Reverse(len(x)));
+        v.truncate(max);
+    }
+    v.sort_by_key(|x| order(x));
+    dropped as u32
 }
 
 /// The phase holding `ms`: the first that ends after it, else the last.

@@ -25,7 +25,6 @@ export interface TimingStep {
 }
 
 export interface TimingPhase {
-  kind: string;
   id: string;
   title: string | null;
   agent: string | null;
@@ -61,8 +60,11 @@ export interface TimingTurn {
   roleFlag: string | null;
   account: string | null;
   provider: string | null;
+  /** The model routing asked for; never filled from the actual model. */
   requestedModel: string | null;
+  /** The model the tool reported running, or `null` (unknown); never a guess. */
   actualModel: string | null;
+  modelSource: string | null;
   resumed: boolean | null;
   fellBack: boolean | null;
   fallbackReason: string | null;
@@ -72,23 +74,31 @@ export interface TimingTurn {
   repair: string | null;
 }
 
+export interface TimingAnswer {
+  kind: string;
+  subject: string;
+  phase: string;
+  answeredBy: string;
+  askedAtMs: number;
+  waitMs: number;
+}
+
 export interface TimingNote {
   code: string;
   detail: string;
 }
 
 export interface RunTiming {
-  workflowId: string;
-  status: string;
   startedAtMs: number;
   endedAtMs: number;
   wallMs: number;
   buckets: TimingBuckets;
-  person: { toolApprovals: number; toolApprovalMs: number; cards: number; cardMs: number };
+  person: { toolApprovals: number; toolApprovalMs: number; cards: number; cardMs: number; pauses: number; pauseMs: number };
   toolsSeparable: boolean;
   phases: TimingPhase[];
   delays: TimingDelay[];
   turns: TimingTurn[];
+  answers: TimingAnswer[];
   notes: TimingNote[];
 }
 
@@ -111,8 +121,6 @@ export function parseRunTiming(raw: unknown): RunTiming {
   const o = obj(raw);
   const p = obj(o["person"]);
   return {
-    workflowId: s(o["workflow_id"]),
-    status: s(o["status"]),
     startedAtMs: n(o["started_at_ms"]),
     endedAtMs: n(o["ended_at_ms"]),
     wallMs: n(o["wall_ms"]),
@@ -122,12 +130,13 @@ export function parseRunTiming(raw: unknown): RunTiming {
       toolApprovalMs: n(p["tool_approval_ms"]),
       cards: n(p["cards"]),
       cardMs: n(p["card_ms"]),
+      pauses: n(p["pauses"]),
+      pauseMs: n(p["pause_ms"]),
     },
     toolsSeparable: b(o["tools_separable"]),
     phases: arr(o["phases"]).map((raw) => {
       const ph = obj(raw);
       return {
-        kind: s(ph["kind"]),
         id: s(ph["id"]),
         title: sOrNull(ph["title"]),
         agent: sOrNull(ph["agent"]),
@@ -173,6 +182,7 @@ export function parseRunTiming(raw: unknown): RunTiming {
         provider: sOrNull(t["provider"]),
         requestedModel: sOrNull(t["requested_model"]),
         actualModel: sOrNull(t["actual_model"]),
+        modelSource: sOrNull(t["model_source"]),
         resumed: boolOrNull(t["resumed"]),
         fellBack: boolOrNull(t["fell_back"]),
         fallbackReason: sOrNull(t["fallback_reason"]),
@@ -187,6 +197,17 @@ export function parseRunTiming(raw: unknown): RunTiming {
         repair: sOrNull(t["repair"]),
       };
     }),
+    answers: arr(o["answers"]).map((raw) => {
+      const a = obj(raw);
+      return {
+        kind: s(a["kind"]),
+        subject: s(a["subject"]),
+        phase: s(a["phase"]),
+        answeredBy: s(a["answered_by"]),
+        askedAtMs: n(a["asked_at_ms"]),
+        waitMs: n(a["wait_ms"]),
+      };
+    }),
     notes: arr(o["notes"]).map((raw) => {
       const x = obj(raw);
       return { code: s(x["code"]), detail: s(x["detail"]) };
@@ -194,7 +215,7 @@ export function parseRunTiming(raw: unknown): RunTiming {
   };
 }
 
-/** `21m 05s`, `1h 04m`, `7s`, `<1s`, or `–` for nothing. Always Latin digits. */
+/** `1h 04m 09s`, `21m 05s`, `7s`, `<1s`, or `–` for nothing. Always Latin digits. */
 export function fmtDuration(ms: number): string {
   if (ms <= 0) return "–";
   if (ms < 1000) return "<1s";
@@ -202,7 +223,7 @@ export function fmtDuration(ms: number): string {
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const sec = total % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(sec).padStart(2, "0")}s`;
   if (m > 0) return `${m}m ${String(sec).padStart(2, "0")}s`;
   return `${sec}s`;
 }
@@ -214,12 +235,45 @@ export function fmtClock(ms: number): string {
   return `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())}`;
 }
 
-/** Whole percent of `whole`, or `–`. */
-export function fmtShare(part: number, whole: number): string {
-  return whole > 0 ? `${Math.round((part * 100) / whole)}%` : "–";
+export type BucketKey = keyof TimingBuckets;
+
+/**
+ * Splits `units` whole units over `parts` (which add up to `whole`) in proportion, by largest
+ * remainder, so the cells shown add up to the total shown.
+ */
+export function apportion(parts: readonly number[], whole: number, units: number): number[] {
+  if (whole <= 0) return parts.map(() => 0);
+  const exact = parts.map((p) => (Math.max(p, 0) * units) / whole);
+  const out = exact.map(Math.floor);
+  let short = units - out.reduce((a, b) => a + b, 0);
+  const order = parts
+    .map((p, i) => ({ i, rest: exact[i]! - out[i]!, p }))
+    .filter((x) => x.p > 0)
+    .sort((a, b) => b.rest - a.rest);
+  for (const { i } of order) {
+    if (short <= 0) break;
+    out[i]! += 1;
+    short -= 1;
+  }
+  return out;
 }
 
-export type BucketKey = keyof TimingBuckets;
+/**
+ * Each bucket's length and share of `wall`, rounded so they add up to the shown total and
+ * 100%. A bucket under half a second that rounds away shows `<1s`.
+ */
+export function bucketCells(buckets: TimingBuckets, wall: number): Record<BucketKey, { time: string; share: string }> {
+  const keys = BUCKETS.map((b) => b.key);
+  const parts = keys.map((k) => buckets[k]);
+  const secs = apportion(parts, wall, Math.floor(wall / 1000));
+  const shares = apportion(parts, wall, 100);
+  const out = {} as Record<BucketKey, { time: string; share: string }>;
+  keys.forEach((k, i) => {
+    const time = secs[i] === 0 && parts[i]! > 0 ? "<1s" : fmtDuration(secs[i]! * 1000);
+    out[k] = { time, share: wall > 0 ? `${shares[i]}%` : "–" };
+  });
+  return out;
+}
 
 export const BUCKETS: readonly { key: BucketKey; label: MessageKey }[] = [
   { key: "agentMs", label: "runTiming.bucket.agent" },
@@ -237,6 +291,8 @@ const DELAY_KEYS: Record<string, MessageKey> = {
   gate: "runTiming.delay.gate",
   repair: "runTiming.delay.repair",
   retry: "runTiming.delay.retry",
+  paused: "runTiming.delay.paused",
+  acceptance: "runTiming.delay.acceptance",
   tamma: "runTiming.delay.tamma",
   unexplained: "runTiming.delay.unexplained",
 };
@@ -267,19 +323,14 @@ const NOTE_KEYS: Record<string, MessageKey> = {
   turn_without_duration: "runTiming.note.turnWithoutDuration",
   bad_timestamp: "runTiming.note.badTimestamp",
   still_running: "runTiming.note.stillRunning",
+  unpaired_tool_call: "runTiming.note.unpairedToolCall",
+  truncated: "runTiming.note.truncated",
 };
 
 /** A note in words, or the daemon's own detail for a code this build does not know. */
 export function noteLabel(note: TimingNote, t: (key: MessageKey) => string): string {
   const key = NOTE_KEYS[note.code];
   return key ? t(key) : note.detail;
-}
-
-/** "requested → actual" when they differ, else the one model known. */
-export function modelLabel(turn: TimingTurn): string {
-  const { requestedModel: r, actualModel: a } = turn;
-  if (r && a && r !== a) return `${r} → ${a}`;
-  return a ?? r ?? "–";
 }
 
 /** Tokens as `3.9M`, `2.7K`, or `?` when the tool did not report them. */

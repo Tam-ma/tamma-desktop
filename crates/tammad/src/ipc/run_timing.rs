@@ -2,11 +2,13 @@
 //! own steps, unexplained), per phase and step, with its delays, turns and answers. Read from
 //! the event store only (see [`crate::run_timing`]); nothing is written.
 //!
-//! The read stays bounded: the run's own tagged events, then every event of the model's types
-//! between its first event and its end (turn records and audits carry the run id in their
-//! payload, not as a tag), and, when a chat message started the run, the events from that
-//! message on.
+//! The read stays bounded: the run's own tagged events, then its project's events of the
+//! model's types between its first event and its end (turn records and audits carry the run id
+//! in their payload, not as a tag), the chats and side records those name, and, when a chat
+//! message started the run, the same from that message on. The reply is bounded too (see
+//! [`crate::run_timing::Truncated`]).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -16,7 +18,7 @@ use tamma_store::{EventQuery, Store};
 
 use super::router::{params, ServerState};
 use super::rpc::RpcError;
-use crate::run_timing::{build, TYPES};
+use crate::run_timing::{build, END_TYPES, TYPES};
 
 pub(crate) const METHOD: &str = "workflow.timing";
 
@@ -82,36 +84,63 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
         ));
     }
     let all = types(TYPES);
-    let tag = Tag::new("workflowId", wf)
-        .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
-    let tagged = read_all(
-        store,
-        &EventFilter {
+    let tagged_by = |key: &str, value: &str| -> Result<EventFilter, RpcError> {
+        Ok(EventFilter {
             types: all.clone(),
-            tags: vec![tag],
-        },
-        Seq::ZERO,
-        None,
-    )?;
-    let not_found = || RpcError::new(ErrorCode::NotFound, format!("no run `{wf}` in the events"));
-    let first = tagged.first().ok_or_else(not_found)?.seq;
-    const ENDS: &[&str] = &[
-        "WORKFLOW.RUN.COMPLETED",
-        "WORKFLOW.RUN.FAILED",
-        "WORKFLOW.RUN.CANCELLED",
-        "WORKFLOW.RUN.NOT_DONE",
-    ];
-    // A finished run ends at its end event; a running one reads up to the head.
-    let through = tagged
-        .iter()
-        .find(|e| ENDS.contains(&e.event_type.as_str()))
-        .map(|e| e.seq);
-    let before = |s: Seq| Seq::new(s.get().saturating_sub(1)).unwrap_or(Seq::ZERO);
-    let every = EventFilter {
-        types: all,
-        tags: Vec::new(),
+            tags: vec![Tag::new(key, value)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?],
+        })
     };
-    let mut events = read_all(store, &every, before(first), through)?;
+    let mut events = read_all(store, &tagged_by("workflowId", wf)?, Seq::ZERO, None)?;
+    let not_found = || RpcError::new(ErrorCode::NotFound, format!("no run `{wf}` in the events"));
+    let first = events.first().ok_or_else(not_found)?.seq;
+    let started = events
+        .iter()
+        .find(|e| e.event_type.as_str() == "WORKFLOW.RUN.STARTED")
+        .ok_or_else(not_found)?;
+    let project = started.tag("projectId").map(str::to_owned);
+    let through = last_end(wf, &events);
+    let before = |s: Seq| Seq::new(s.get().saturating_sub(1)).unwrap_or(Seq::ZERO);
+
+    // Turn records, audits and the chat's events carry the run in their payload, not as a
+    // tag: read the run's project over the run's time, and the chats and side records
+    // (`{wf}:completion`, a project's test command card) it names.
+    let window = |after: Seq, upto: Option<Seq>| -> Result<Vec<StoredEvent>, RpcError> {
+        let mut out = match &project {
+            Some(p) => read_all(store, &tagged_by("projectId", p)?, after, upto)?,
+            None => read_all(
+                store,
+                &EventFilter {
+                    types: all.clone(),
+                    tags: Vec::new(),
+                },
+                after,
+                upto,
+            )?,
+        };
+        let mut side: BTreeSet<String> = BTreeSet::new();
+        for e in &out {
+            let ids = [
+                e.tag("workflowId"),
+                e.payload.get("agent_id").and_then(Value::as_str),
+            ];
+            for id in ids.into_iter().flatten() {
+                if id != wf && (id.starts_with(&format!("{wf}:")) || !id.starts_with("wf-")) {
+                    side.insert(id.to_owned());
+                }
+            }
+        }
+        for id in side {
+            out.extend(read_all(
+                store,
+                &tagged_by("workflowId", &id)?,
+                after,
+                upto,
+            )?);
+        }
+        Ok(out)
+    };
+    events.extend(window(before(first), through)?);
     // The chat message that started the run comes before its first event.
     let message_id = events
         .iter()
@@ -126,7 +155,13 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
             store,
             &EventFilter {
                 types: types(&["ORC.MESSAGE.SUBMITTED"]),
-                tags: Vec::new(),
+                tags: project
+                    .as_deref()
+                    .map(|p| Tag::new("projectId", p))
+                    .transpose()
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?
+                    .into_iter()
+                    .collect(),
             },
             Seq::ZERO,
             Some(first),
@@ -136,13 +171,30 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
             .rev()
             .find(|e| e.payload.get("messageId").and_then(Value::as_str) == Some(id.as_str()));
         if let Some(m) = message.filter(|m| m.seq < first) {
-            let mut lead = read_all(store, &every, before(m.seq), Some(before(first)))?;
-            lead.append(&mut events);
-            events = lead;
+            events.extend(window(before(m.seq), Some(before(first)))?);
         }
     }
+    events.sort_by_key(|e| e.seq);
+    events.dedup_by_key(|e| e.seq);
     let timing = build(wf, &events).ok_or_else(not_found)?;
     serde_json::to_value(timing).map_err(internal)
+}
+
+/// The run's last end event with no resume after it, or `None` while it runs.
+fn last_end(wf: &str, events: &[StoredEvent]) -> Option<Seq> {
+    let mut end = None;
+    for e in events
+        .iter()
+        .filter(|e| e.payload.get("workflow_id").and_then(Value::as_str) == Some(wf))
+    {
+        let ty = e.event_type.as_str();
+        if END_TYPES.iter().any(|(t, _)| *t == ty) {
+            end = end.or(Some(e.seq));
+        } else if ty == "WORKFLOW.RUN.RESUMED" {
+            end = None;
+        }
+    }
+    end
 }
 
 #[cfg(test)]

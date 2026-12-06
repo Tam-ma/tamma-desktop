@@ -2,7 +2,9 @@
   "How the time went" on the run's completion card: where the run's wall time
   went, per phase and step (agent working, tools, waiting on the person,
   repairs and retries, Tamma's own steps, and any unexplained time), the
-  delays with their causes, and each turn's agent, account and model. Read
+  delays with their causes, each turn's agent, account and models, and who
+  answered each question, card and gate. Shown lengths are rounded so each
+  row adds up to its total. Read
   from `workflow.timing` the first time it is opened. Numbers, ids, models
   and causes stay left-to-right inside the Arabic view.
 -->
@@ -12,12 +14,11 @@
   import {
     BUCKETS,
     answeredByLabel,
+    bucketCells,
     delayLabel,
     fmtClock,
     fmtDuration,
-    fmtShare,
     fmtTokenCount,
-    modelLabel,
     noteLabel,
     parseRunTiming,
     type RunTiming,
@@ -65,6 +66,7 @@
     <p class="mt-1 text-2xs text-faint" data-testid="run-timing-failed">{t("runTiming.failed")}</p>
   {:else if timing}
     {@const run = timing}
+    {@const cells = bucketCells(run.buckets, run.wallMs)}
     <div class="mt-2 flex flex-col gap-3">
       <table class="w-full max-w-md" data-testid="run-timing-buckets">
         <caption class="text-start font-medium">
@@ -78,8 +80,8 @@
               {#if bucket.key === "toolsMs" && !run.toolsSeparable}
                 <td colspan="2" class="text-faint">{t("runTiming.toolsInAgent")}</td>
               {:else}
-                <td dir="ltr" class="text-end tabular-nums">{fmtDuration(run.buckets[bucket.key])}</td>
-                <td dir="ltr" class="text-end tabular-nums text-faint">{fmtShare(run.buckets[bucket.key], run.wallMs)}</td>
+                <td dir="ltr" class="text-end tabular-nums">{cells[bucket.key].time}</td>
+                <td dir="ltr" class="text-end tabular-nums text-faint">{cells[bucket.key].share}</td>
               {/if}
             </tr>
             {#if bucket.key === "personMs"}
@@ -93,6 +95,13 @@
                 <td dir="ltr" class="text-end tabular-nums">{fmtDuration(run.person.cardMs)}</td>
                 <td></td>
               </tr>
+              {#if run.person.pauses > 0}
+                <tr class="text-faint">
+                  <th scope="row" class="ps-3 text-start font-normal">{t("runTiming.pauses", { count: run.person.pauses })}</th>
+                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(run.person.pauseMs)}</td>
+                  <td></td>
+                </tr>
+              {/if}
             {/if}
           {/each}
         </tbody>
@@ -115,12 +124,13 @@
           </thead>
           <tbody>
             {#each run.phases as phase (phase.id + phase.startedAtMs)}
+              {@const phaseCells = bucketCells(phase.buckets, phase.wallMs)}
               <tr data-phase={phase.id}>
                 <th scope="row" class="text-start font-normal"><bdi dir="ltr" class="font-mono">{phase.id}</bdi></th>
                 <td dir="ltr" class="text-end tabular-nums">{fmtClock(phase.startedAtMs)}</td>
                 <td dir="ltr" class="text-end tabular-nums">{fmtDuration(phase.wallMs)}</td>
                 {#each BUCKETS as bucket (bucket.key)}
-                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(phase.buckets[bucket.key])}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{phaseCells[bucket.key].time}</td>
                 {/each}
                 <td class="text-end">
                   {#if phase.turns === 0}
@@ -131,15 +141,19 @@
                 </td>
                 <td class="text-start">
                   {#if phase.agent}<bdi dir="ltr" class="font-mono">{phase.agent}</bdi>{#if phase.title} · {phase.title}{/if}{:else if phase.actor}<bdi dir="ltr" class="font-mono">{phase.actor}</bdi>{/if}
+                  {#if phase.autoAllowed > 0}
+                    <span class="text-faint" data-testid="run-timing-auto-allowed">· {t("runTiming.autoAllowed", { count: phase.autoAllowed })}</span>
+                  {/if}
                 </td>
               </tr>
               {#each phase.steps as step, i (step.id + i)}
+                {@const stepCells = bucketCells(step.buckets, step.wallMs)}
                 <tr class="text-muted" data-step={step.id}>
                   <th scope="row" class="ps-3 text-start font-normal"><bdi dir="ltr" class="font-mono">{step.id}</bdi></th>
                   <td dir="ltr" class="text-end tabular-nums">{fmtClock(step.startedAtMs)}</td>
                   <td dir="ltr" class="text-end tabular-nums">{fmtDuration(step.wallMs)}</td>
                   {#each BUCKETS as bucket (bucket.key)}
-                    <td dir="ltr" class="text-end tabular-nums">{fmtDuration(step.buckets[bucket.key])}</td>
+                    <td dir="ltr" class="text-end tabular-nums">{stepCells[bucket.key].time}</td>
                   {/each}
                   <td></td>
                   <td></td>
@@ -191,7 +205,8 @@
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.agent")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.role")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.account")}</th>
-                <th scope="col" class="text-start font-normal">{t("runTiming.col.model")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.requested")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.actual")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.session")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.fallback")}</th>
                 <th scope="col" class="text-end font-normal">{t("runTiming.col.tokens")}</th>
@@ -216,7 +231,10 @@
                     {/if}
                   </td>
                   <td><bdi dir="ltr" class="font-mono">{turn.account ?? "–"} · {turn.provider ?? "–"}</bdi></td>
-                  <td><bdi dir="ltr" class="font-mono">{modelLabel(turn)}</bdi></td>
+                  <td data-testid="run-timing-requested">{#if turn.requestedModel}<bdi dir="ltr" class="font-mono">{turn.requestedModel}</bdi>{:else}–{/if}</td>
+                  <td data-testid="run-timing-actual" title={turn.modelSource ?? undefined}>
+                    {#if turn.actualModel}<bdi dir="ltr" class="font-mono">{turn.actualModel}</bdi>{:else}<span class="text-warn">{t("runTiming.modelUnknown")}</span>{/if}
+                  </td>
                   <td>{turn.resumed === null ? "?" : t(turn.resumed ? "runTiming.resumed" : "runTiming.newSession")}</td>
                   <td>
                     {#if turn.fellBack}
@@ -236,9 +254,39 @@
                 {#if turn.repair}
                   <tr class="text-faint">
                     <td></td>
-                    <td colspan="10">{t("runTiming.repairOf")} <bdi dir="ltr" class="font-mono">{turn.repair}</bdi></td>
+                    <td colspan="11">{t("runTiming.repairOf")} <bdi dir="ltr" class="font-mono">{turn.repair}</bdi></td>
                   </tr>
                 {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+
+      {#if run.answers.length > 0}
+        <div class="overflow-x-auto">
+          <table class="min-w-full" data-testid="run-timing-answers">
+            <caption class="text-start font-medium">{t("runTiming.answers")}</caption>
+            <thead class="text-faint">
+              <tr>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.asked")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.phase")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.kind")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.by")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.wait")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.subject")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each run.answers as answer, i (i)}
+                <tr data-answer={answer.answeredBy}>
+                  <td dir="ltr" class="tabular-nums">{fmtClock(answer.askedAtMs)}</td>
+                  <td><bdi dir="ltr" class="font-mono">{answer.phase}</bdi></td>
+                  <td>{delayLabel(answer.kind, t)}</td>
+                  <td>{answeredByLabel(answer.answeredBy, t)}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(answer.waitMs)}</td>
+                  <td><bdi dir="ltr" class="font-mono">{answer.subject}</bdi></td>
+                </tr>
               {/each}
             </tbody>
           </table>

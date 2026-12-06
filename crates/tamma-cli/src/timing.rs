@@ -32,15 +32,60 @@ fn ms(v: &Value, key: &str) -> i64 {
     v[key].as_i64().unwrap_or(0)
 }
 
-/// `21m 05s`, `7s`, or `-` for nothing.
+/// `1h 04m 09s`, `21m 05s`, `7s`, or `-` for nothing.
 fn dur(ms: i64) -> String {
     if ms <= 0 {
-        "-".into()
-    } else if ms < 1000 {
-        "<1s".into()
-    } else {
-        format::uptime(ms as u64)
+        return "-".into();
     }
+    if ms < 1000 {
+        return "<1s".into();
+    }
+    let s = ms / 1000;
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {sec:02}s")
+    } else if m > 0 {
+        format!("{m}m {sec:02}s")
+    } else {
+        format!("{sec}s")
+    }
+}
+
+/// Splits `n` whole units over `parts` (which add up to `whole`) in proportion, by largest
+/// remainder, so the shown cells add up to the shown total.
+fn apportion(parts: &[i64], whole: i64, n: i64) -> Vec<i64> {
+    if whole <= 0 {
+        return vec![0; parts.len()];
+    }
+    let exact: Vec<(i128, i128)> = parts
+        .iter()
+        .map(|p| {
+            let x = i128::from((*p).max(0)) * i128::from(n);
+            (x / i128::from(whole), x % i128::from(whole))
+        })
+        .collect();
+    let mut out: Vec<i64> = exact.iter().map(|(q, _)| *q as i64).collect();
+    let short = n - out.iter().sum::<i64>();
+    let mut order: Vec<usize> = (0..parts.len()).filter(|&i| parts[i] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(exact[i].1));
+    for &i in order.iter().take(short.max(0) as usize) {
+        out[i] += 1;
+    }
+    out
+}
+
+/// Each bucket's time, rounded so the cells add up to `wall` as shown (whole seconds); a
+/// bucket under half a second that rounds away shows `<1s`.
+fn bucket_times(parts: &[i64], wall: i64) -> Vec<String> {
+    let secs = apportion(parts, wall, wall / 1000);
+    parts
+        .iter()
+        .zip(secs)
+        .map(|(raw, s)| match (s, *raw > 0) {
+            (0, true) => "<1s".into(),
+            (s, _) => dur(s * 1000),
+        })
+        .collect()
 }
 
 /// `HH:MM:SS` (UTC) of a Unix millisecond time.
@@ -51,14 +96,6 @@ fn clock(ms: i64) -> String {
 
 fn text(v: &Value, key: &str) -> String {
     format::clean(v[key].as_str().unwrap_or("-"))
-}
-
-fn share(part: i64, whole: i64) -> String {
-    if whole <= 0 {
-        "-".into()
-    } else {
-        format!("{}%", (part * 100 + whole / 2) / whole)
-    }
 }
 
 fn tokens(v: &Value) -> String {
@@ -79,8 +116,9 @@ const BUCKET_KEYS: &[&str] = &[
     "unexplained_ms",
 ];
 
-fn bucket_cells(b: &Value) -> Vec<String> {
-    BUCKET_KEYS.iter().map(|k| dur(ms(b, k))).collect()
+fn bucket_cells(b: &Value, wall: i64) -> Vec<String> {
+    let parts: Vec<i64> = BUCKET_KEYS.iter().map(|k| ms(b, k)).collect();
+    bucket_times(&parts, wall)
 }
 
 /// The plain rendering.
@@ -99,10 +137,15 @@ pub fn human(v: &Value) -> String {
         text(v, "start_source"),
         text(v, "end_source"),
     );
-    let row = |name: &str, t: i64| vec![name.to_owned(), dur(t), share(t, wall)];
-    let mut rows = vec![row("agent working", ms(b, "agent_ms"))];
+    // Times and shares rounded so each column adds up to its total line.
+    let parts: Vec<i64> = BUCKET_KEYS.iter().map(|k| ms(b, k)).collect();
+    let times = bucket_times(&parts, wall);
+    let shares = apportion(&parts, wall, 100);
+    let row =
+        |name: &str, i: usize| vec![name.to_owned(), times[i].clone(), format!("{}%", shares[i])];
+    let mut rows = vec![row("agent working", 0)];
     if separable {
-        rows.push(row("tools running", ms(b, "tools_ms")));
+        rows.push(row("tools running", 1));
     } else {
         rows.push(vec![
             "tools running".into(),
@@ -110,7 +153,7 @@ pub fn human(v: &Value) -> String {
             "no tool events".into(),
         ]);
     }
-    rows.push(row("waiting on the person", ms(b, "person_ms")));
+    rows.push(row("waiting on the person", 2));
     rows.push(vec![
         format!("  {} tool approval(s)", p["tool_approvals"]),
         dur(ms(p, "tool_approval_ms")),
@@ -121,10 +164,21 @@ pub fn human(v: &Value) -> String {
         dur(ms(p, "card_ms")),
         String::new(),
     ]);
-    rows.push(row("repair rounds and retries", ms(b, "repair_ms")));
-    rows.push(row("Tamma's own steps", ms(b, "tamma_ms")));
-    rows.push(row("unexplained", ms(b, "unexplained_ms")));
-    rows.push(row("total", wall));
+    if p["pauses"].as_u64().unwrap_or(0) > 0 {
+        rows.push(vec![
+            format!("  {} pause(s) until resumed", p["pauses"]),
+            dur(ms(p, "pause_ms")),
+            String::new(),
+        ]);
+    }
+    rows.push(row("repair rounds and retries", 3));
+    rows.push(row("Tamma's own steps", 4));
+    rows.push(row("unexplained", 5));
+    rows.push(vec![
+        "total".into(),
+        dur(wall),
+        if wall > 0 { "100%".into() } else { "-".into() },
+    ]);
     out.push_str(&format::table(
         &["WHERE THE TIME WENT", "TIME", "SHARE"],
         &rows,
@@ -160,7 +214,7 @@ pub fn human(v: &Value) -> String {
             clock(ms(ph, "started_at_ms")),
             dur(ms(ph, "wall_ms")),
         ];
-        r.extend(bucket_cells(&ph["buckets"]));
+        r.extend(bucket_cells(&ph["buckets"], ms(ph, "wall_ms")));
         let turns = ph["turns"].as_u64().unwrap_or(0);
         r.push(if turns == 0 {
             "none".into()
@@ -176,7 +230,7 @@ pub fn human(v: &Value) -> String {
                 clock(ms(st, "started_at_ms")),
                 dur(ms(st, "wall_ms")),
             ];
-            r.extend(bucket_cells(&st["buckets"]));
+            r.extend(bucket_cells(&st["buckets"], ms(st, "wall_ms")));
             r.extend([String::new(), String::new(), String::new()]);
             rows.push(r);
         }
@@ -233,13 +287,14 @@ pub fn human(v: &Value) -> String {
             if let Some(flag) = t["role_flag"].as_str() {
                 let _ = write!(role, " !{flag}:{}", text(t, "inputs_role"));
             }
-            let model = match (t["requested_model"].as_str(), t["actual_model"].as_str()) {
-                (Some(r), Some(a)) if r != a => {
-                    format!("{} → {}", format::clean(r), format::clean(a))
-                }
-                (_, Some(a)) => format::clean(a),
-                (Some(r), None) => format::clean(r),
-                (None, None) => "-".into(),
+            // Requested and actual stay apart: the actual model only as reported.
+            let requested = t["requested_model"]
+                .as_str()
+                .map_or("-".into(), format::clean);
+            let actual = match (t["actual_model"].as_str(), t["model_source"].as_str()) {
+                (Some(a), _) => format::clean(a),
+                (None, Some(source)) => format!("unknown ({})", format::clean(source)),
+                (None, None) => "unknown".into(),
             };
             let session = match t["resumed"].as_bool() {
                 Some(true) => "resumed",
@@ -259,7 +314,8 @@ pub fn human(v: &Value) -> String {
                 role,
                 text(t, "account"),
                 text(t, "provider"),
-                model,
+                requested,
+                actual,
                 session.into(),
                 fallback,
                 tokens(&tk["input"]),
@@ -288,7 +344,8 @@ pub fn human(v: &Value) -> String {
                     "ROLE/WORK ROLE",
                     "ACCOUNT",
                     "PROVIDER",
-                    "MODEL",
+                    "REQUESTED",
+                    "ACTUAL",
                     "SESSION",
                     "FALLBACK",
                     "IN",
@@ -381,10 +438,69 @@ mod tests {
         assert!(out.contains("  · red_review"));
         assert!(out.contains("tool_approval"));
         assert!(out.contains("workflow.start failed"));
-        assert!(out.contains("sonnet → claude-sonnet-5-5"));
+        let review = out
+            .lines()
+            .find(|l| l.contains("claude-sonnet-5-5"))
+            .unwrap();
+        assert!(review.contains(" sonnet "), "{review}");
+        // The shown bucket times add up to the shown total: 53m 52s.
+        let secs: i64 = out
+            .lines()
+            .take_while(|l| !l.starts_with("total "))
+            .filter(|l| !l.starts_with("  ") && !l.starts_with("WHERE"))
+            .filter_map(|l| {
+                let cells: Vec<&str> = l.split("  ").filter(|c| !c.trim().is_empty()).collect();
+                cells.get(1).map(|c| c.trim().to_owned())
+            })
+            .map(|c| parse_dur(&c))
+            .sum();
+        assert_eq!(secs, 53 * 60 + 52);
         assert!(out.contains("!contradicts_inputs:product_owner"));
         assert!(out.contains("!routing_role:planner"));
         assert!(out.contains("note: stage_start_inferred"));
+    }
+
+    /// Seconds in a shown duration (`<1s` and `-` are none).
+    fn parse_dur(s: &str) -> i64 {
+        s.split(' ')
+            .filter_map(|p| {
+                let (n, unit) = p.split_at(p.len().checked_sub(1)?);
+                let n: i64 = n.parse().ok()?;
+                Some(match unit {
+                    "h" => n * 3600,
+                    "m" => n * 60,
+                    "s" => n,
+                    _ => 0,
+                })
+            })
+            .sum()
+    }
+
+    #[test]
+    fn shown_cells_add_up_to_the_shown_total() {
+        // 3 × 1.5 s = 4.5 s, shown as 4 s: largest remainders take the whole seconds.
+        assert_eq!(apportion(&[1500, 1500, 1500], 4500, 4), vec![2, 1, 1]);
+        assert_eq!(apportion(&[1, 2, 997], 1000, 100), vec![0, 0, 100]);
+        assert_eq!(apportion(&[0, 0], 0, 0), vec![0, 0]);
+        let cells = bucket_times(&[200, 59_900, 0], 60_100);
+        assert_eq!(cells, ["<1s", "1m 00s", "-"]);
+    }
+
+    #[test]
+    fn an_unreported_model_shows_as_unknown_never_as_the_request() {
+        let v = json!({"turns": [
+            {"index": 1, "requested_model": "opus", "actual_model": null,
+             "model_source": "account_default"},
+            {"index": 2, "requested_model": null, "actual_model": null},
+            {"index": 3, "requested_model": null, "actual_model": "model-real",
+             "model_source": "reported"},
+        ]});
+        let out = human(&v);
+        let row = |i: &str| out.lines().find(|l| l.starts_with(i)).unwrap().to_owned();
+        assert!(row("1 ").contains("opus") && row("1 ").contains("unknown (account_default)"));
+        assert!(row("2 ").contains("unknown"));
+        assert!(row("3 ").contains("model-real"));
+        assert!(!row("3 ").contains("unknown"));
     }
 
     #[test]
@@ -393,8 +509,7 @@ mod tests {
         assert_eq!(dur(400), "<1s");
         assert_eq!(dur(65_000), "1m 05s");
         assert_eq!(clock(1_796_540_021_375), "06:53:41");
-        assert_eq!(share(1, 3), "33%");
-        assert_eq!(share(1, 0), "-");
+        assert_eq!(dur(3_849_000), "1h 04m 09s");
         assert_eq!(tokens(&json!(3_945_142)), "3.9M");
         assert_eq!(tokens(&json!(2713)), "2.7k");
         assert_eq!(tokens(&json!(8)), "8");

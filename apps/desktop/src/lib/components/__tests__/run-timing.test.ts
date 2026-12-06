@@ -9,7 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
-import { fmtClock, fmtDuration, fmtShare, fmtTokenCount, modelLabel, parseRunTiming } from "../../usage/run-timing";
+import { apportion, bucketCells, fmtClock, fmtDuration, fmtTokenCount, parseRunTiming } from "../../usage/run-timing";
 import RunTimingPanel from "../canvas/RunTimingPanel.svelte";
 
 const zero = { agent_ms: 0, tools_ms: 0, person_ms: 0, repair_ms: 0, tamma_ms: 0, unexplained_ms: 0 };
@@ -21,7 +21,7 @@ const timing = {
   ended_at_ms: Date.UTC(2026, 11, 6, 7, 46, 59),
   wall_ms: 3_233_000,
   buckets: { agent_ms: 1_264_000, tools_ms: 0, person_ms: 1_817_000, repair_ms: 131_000, tamma_ms: 17_000, unexplained_ms: 4_000 },
-  person: { tool_approvals: 13, tool_approval_ms: 1_470_000, cards: 5, card_ms: 347_000 },
+  person: { tool_approvals: 13, tool_approval_ms: 1_470_000, cards: 5, card_ms: 347_000, pauses: 1, pause_ms: 40_000 },
   tools_separable: false,
   phases: [
     {
@@ -48,15 +48,20 @@ const timing = {
     {
       index: 13, turn_id: "t13", phase: "plan", step: null, sub_thread: "Review", agent: "reviewer", role: "reviewer", work_role: "reviewer", routing_role: "reviewer_cross",
       inputs_role: "reviewer", role_flag: null, account: "claude", provider: "claude", requested_model: "sonnet", actual_model: "claude-sonnet-5-5",
-      resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
+      model_source: "reported", resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
       cost_usd: "0.141507", started_at_ms: 0, ms: 51_000, repair: null,
     },
     {
       index: 4, turn_id: "t4", phase: "requirements", step: "assess", sub_thread: null, agent: null, role: "planner", work_role: "architect",
       inputs_role: "product_owner", role_flag: "contradicts_inputs", account: "claude-a", provider: "claude", requested_model: "claude-opus-5-5",
-      actual_model: "claude-opus-5-5", resumed: true, fell_back: true, fallback_reason: "claude-b: quota_exhausted", tokens: { input: 4, cache_read: null, cache_write: 14_300, output: 2_100 },
+      actual_model: null, model_source: "account_default", resumed: true, fell_back: true, fallback_reason: "claude-b: quota_exhausted", tokens: { input: 4, cache_read: null, cache_write: 14_300, output: 2_100 },
       cost_usd: "0.122311", started_at_ms: 0, ms: 27_000, repair: "FINDINGS.RANKING_UNSTABLE",
     },
+  ],
+  answers: [
+    { kind: "acceptance", subject: "accept", phase: "research", answered_by: "rules", asked_at_ms: 0, wait_ms: 0 },
+    { kind: "gate", subject: "merge", phase: "merge", answered_by: "orchestrator", asked_at_ms: 0, wait_ms: 4_000 },
+    { kind: "card", subject: "test_command", phase: "implement", answered_by: "person", asked_at_ms: 0, wait_ms: 80_000 },
   ],
   notes: [
     { code: "no_tool_events", detail: "no ACT.TOOL events" },
@@ -82,24 +87,39 @@ describe("run timing model", () => {
     expect(empty.phases).toEqual([]);
     expect(empty.buckets.agentMs).toBe(0);
     expect(empty.toolsSeparable).toBe(false);
+    expect(empty.answers).toEqual([]);
+    expect(t.turns[1]!.actualModel).toBeNull();
+    expect(t.turns[1]!.modelSource).toBe("account_default");
+    expect(t.person.pauses).toBe(1);
   });
 
   it("formats lengths, clock times, shares, tokens and models plainly", () => {
     expect(fmtDuration(0)).toBe("–");
     expect(fmtDuration(400)).toBe("<1s");
     expect(fmtDuration(65_000)).toBe("1m 05s");
-    expect(fmtDuration(3_840_000)).toBe("1h 04m");
+    expect(fmtDuration(3_849_000)).toBe("1h 04m 09s");
     expect(fmtClock(Date.UTC(2026, 11, 6, 6, 53, 6))).toBe("06:53:06");
-    expect(fmtShare(1, 3)).toBe("33%");
-    expect(fmtShare(1, 0)).toBe("–");
     expect(fmtTokenCount(3_945_142)).toBe("3.9M");
     expect(fmtTokenCount(2_713)).toBe("2.7K");
     expect(fmtTokenCount(8)).toBe("8");
     expect(fmtTokenCount(null)).toBe("?");
-    const [review, req] = parseRunTiming(timing).turns;
-    expect(modelLabel(review!)).toBe("sonnet → claude-sonnet-5-5");
-    expect(modelLabel(req!)).toBe("claude-opus-5-5");
-    expect(modelLabel({ ...req!, requestedModel: null, actualModel: null })).toBe("–");
+  });
+
+  it("rounds shown lengths and shares so they add up to the shown total", () => {
+    expect(apportion([1500, 1500, 1500], 4500, 4)).toEqual([2, 1, 1]);
+    expect(apportion([1, 2, 997], 1000, 100)).toEqual([0, 0, 100]);
+    expect(apportion([0, 0], 0, 0)).toEqual([0, 0]);
+    // 53m 49s of cells under a 53m 52s total before; now they add up.
+    const b = { agentMs: 1_211_700, toolsMs: 53_700, personMs: 1_816_700, repairMs: 131_700, tammaMs: 17_700, unexplainedMs: 1_300 };
+    const wall = Object.values(b).reduce((x, y) => x + y, 0);
+    const cells = bucketCells(b, wall);
+    const secs = Object.values(cells).reduce((sum, c) => {
+      const m = /(?:(\d+)m )?(\d+)s/.exec(c.time);
+      return sum + (m ? Number(m[1] ?? 0) * 60 + Number(m[2]) : 0);
+    }, 0);
+    expect(secs).toBe(Math.floor(wall / 1000));
+    expect(Object.values(cells).reduce((sum, c) => sum + parseInt(c.share, 10), 0)).toBe(100);
+    expect(bucketCells({ ...b, agentMs: 200, toolsMs: 0 }, 200).agentMs.time).toBe("<1s");
   });
 });
 
@@ -117,11 +137,13 @@ describe("how the time went", () => {
     expect(buckets.textContent).toContain("30m 17s");
     expect(buckets.textContent).toContain("13 tool approvals");
     expect(buckets.textContent).toContain("5 questions, cards and gates");
+    expect(buckets.textContent).toContain("1 pauses until resumed");
     expect(buckets.textContent).toContain("Counted in agent time");
     expect(buckets.querySelector('[data-bucket="unexplainedMs"]')!.textContent).toContain("4s");
 
     const phases = screen.getByTestId("run-timing-phases");
     expect(phases.querySelector('[data-phase="implement"]')!.textContent).toContain("implementer");
+    expect(within(phases.querySelector('[data-phase="implement"]') as HTMLElement).getByTestId("run-timing-auto-allowed").textContent).toContain("45 tool calls allowed by rules");
     expect(phases.querySelector('[data-step="red_review"]')!.textContent).toContain("18s");
     expect(phases.querySelector('[data-phase="push"]')!.textContent).toContain("Tamma");
     expect(phases.querySelector('[data-phase="merge"]')!.textContent).toContain("tamma");
@@ -137,17 +159,29 @@ describe("how the time went", () => {
 
     const turns = screen.getByTestId("run-timing-turns");
     const review = turns.querySelector('[data-turn="13"]')!;
-    expect(review.textContent).toContain("sonnet → claude-sonnet-5-5");
+    expect(within(review as HTMLElement).getByTestId("run-timing-requested").textContent).toContain("sonnet");
+    expect(within(review as HTMLElement).getByTestId("run-timing-actual").textContent).toContain("claude-sonnet-5-5");
     expect(review.textContent).toContain("claude · claude");
     expect(review.textContent).toContain("reviewer/reviewer via reviewer_cross");
     expect(review.textContent).toContain("New");
     expect(review.textContent).toContain("$0.141507");
     const req4 = turns.querySelector('[data-turn="4"]')!;
     expect(req4.textContent).toContain("Resumed");
+    // Not reported: unknown, never the requested model.
+    const actual = within(req4 as HTMLElement).getByTestId("run-timing-actual");
+    expect(actual.textContent!.trim()).toBe("unknown");
+    expect(actual.getAttribute("title")).toBe("account_default");
+    expect(within(req4 as HTMLElement).getByTestId("run-timing-requested").textContent).toContain("claude-opus-5-5");
     expect(req4.textContent).toContain("claude-b: quota_exhausted");
     expect(req4.textContent).toContain("4 / ? / 14.3K / 2.1K");
     expect(within(req4 as HTMLElement).getByTestId("run-timing-role-flag").textContent).toContain("product_owner");
     expect(turns.textContent).toContain("FINDINGS.RANKING_UNSTABLE");
+
+    const answers = screen.getByTestId("run-timing-answers");
+    expect(answers.querySelector('[data-answer="rules"]')!.textContent).toContain("Rules");
+    expect(answers.querySelector('[data-answer="rules"]')!.textContent).toContain("Acceptance check");
+    expect(answers.querySelector('[data-answer="orchestrator"]')!.textContent).toContain("Tamma");
+    expect(answers.querySelector('[data-answer="person"]')!.textContent).toContain("You");
 
     const notes = screen.getByTestId("run-timing-notes");
     expect(notes.textContent).toContain("tool time is counted in agent time");
@@ -169,6 +203,8 @@ describe("how the time went", () => {
     expect(cause?.getAttribute("dir")).toBe("ltr");
     const model = [...screen.getByTestId("run-timing-turns").querySelectorAll("bdi")].find((el) => el.textContent?.includes("claude-sonnet-5-5"));
     expect(model?.getAttribute("dir")).toBe("ltr");
+    const unknown = screen.getByTestId("run-timing-turns").querySelector('[data-turn="4"] [data-testid="run-timing-actual"]')!;
+    expect(unknown.textContent!.trim()).toBe("غير معروف");
   });
 
   it("says so when the timing can't be read", async () => {

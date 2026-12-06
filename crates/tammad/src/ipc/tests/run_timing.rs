@@ -5,20 +5,26 @@ use tamma_store::{AppendRequest, StoreConfig};
 use super::*;
 
 const WF: &str = "wf-01a24a21-66d7-713c-b818-c0ff037b3d4d";
+const GRIDCALC: &str = include_str!("../../run_timing/fixtures/gridcalc-sort.events.json");
+const ROOMBOOK: &str = include_str!("../../run_timing/fixtures/roombook-move.events.json");
 
 /// A store holding the gridcalc-sort fixture's events (the store stamps its own times), with
 /// another run's start after it.
 fn store_with_fixture(dir: &std::path::Path) -> Store {
+    store_with(dir, GRIDCALC, Vec::new())
+}
+
+/// A store holding a fixture's events, `noise` events interleaved after every tenth, and
+/// another run's start after them.
+fn store_with(dir: &std::path::Path, fixture: &str, noise: Vec<NewEvent>) -> Store {
     let store = Store::open_at(
         &dir.join("t.db"),
         &dir.join("blobs"),
         StoreConfig::default(),
     )
     .unwrap();
-    let fixture: Vec<StoredEvent> = serde_json::from_str(include_str!(
-        "../../run_timing/fixtures/gridcalc-sort.events.json"
-    ))
-    .unwrap();
+    let fixture: Vec<StoredEvent> = serde_json::from_str(fixture).unwrap();
+    let mut noise = noise.into_iter();
     let mut events: Vec<NewEvent> = fixture
         .into_iter()
         // The store checks document events' full payloads, which the trimmed fixture leaves
@@ -28,6 +34,13 @@ fn store_with_fixture(dir: &std::path::Path) -> Store {
             let mut n = NewEvent::new(e.event_type, e.payload);
             n.tags = e.tags;
             n
+        })
+        .collect::<Vec<_>>()
+        .chunks(10)
+        .flat_map(|c| {
+            let mut c = c.to_vec();
+            c.extend(noise.next());
+            c
         })
         .collect();
     events.push(
@@ -88,4 +101,70 @@ fn an_unknown_run_is_not_found_and_a_bad_id_is_refused() {
     assert_eq!(empty.kind(), Some(ErrorCode::InvalidParams));
     let long = call(&store, &"w".repeat(MAX_ID_CHARS + 1)).unwrap_err();
     assert_eq!(long.kind(), Some(ErrorCode::InvalidParams));
+}
+
+/// Another project's chat turn, tool call and approval, inside the run's time.
+fn other_project() -> Vec<NewEvent> {
+    let ev = |ty: &str, payload: Value, tags: &[(&str, &str)]| {
+        let mut n = NewEvent::new(EventType::parse(ty).unwrap(), payload);
+        for (k, v) in tags {
+            n = n.with_tag(k, v).unwrap();
+        }
+        n
+    };
+    // Ending now: inside the run's time as the store stamps it.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let mut out = Vec::new();
+    for i in 0..20 {
+        out.push(ev(
+            "COST.TURN.RECORDED",
+            json!({"agent_id": "orc-otherproject", "turn_id": format!("x{i}"),
+                   "at_ms": now + i * 10, "duration_ms": 500}),
+            &[("projectId", "otherproject")],
+        ));
+        out.push(ev(
+            "DECISION.AUDIT.MADE",
+            json!({"runId": "wf-another", "decisionKind": "tool_approval", "actionId": "shell.run",
+                   "escalate": true}),
+            &[("projectId", "otherproject"), ("workflowId", "wf-another")],
+        ));
+    }
+    out
+}
+
+#[test]
+fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
+    for (fixture, wf) in [
+        (GRIDCALC, WF),
+        (ROOMBOOK, "wf-01a24a5a-0632-710e-8f41-5c2ed388f210"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), fixture, other_project());
+        let v = call(&store, wf).unwrap();
+        // The model over every stored event gives the same turns, waits and buckets.
+        let mut every = Vec::new();
+        let mut after = Seq::ZERO;
+        loop {
+            let page = store.read_page(&EventQuery::after(after)).unwrap();
+            every.extend(page.events);
+            if !page.has_more {
+                break;
+            }
+            after = page.next_after_seq;
+        }
+        let full = serde_json::to_value(build(wf, &every).unwrap()).unwrap();
+        for key in ["buckets", "person", "turns", "delays", "answers", "phases"] {
+            assert_eq!(v[key], full[key], "{wf} {key}");
+        }
+        let turns = v["turns"].as_array().unwrap();
+        assert!(!turns
+            .iter()
+            .any(|t| t["turn_id"].as_str().unwrap().starts_with('x')));
+    }
+}
+
+#[test]
+fn remote_devices_cannot_ask_for_a_run_s_timing() {
+    assert!(tamma_saqr::allowlist::check_live(METHOD).is_err());
+    assert!(tamma_saqr::allowlist::check_offline(METHOD).is_err());
 }
