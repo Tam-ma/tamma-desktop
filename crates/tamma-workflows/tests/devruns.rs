@@ -312,8 +312,8 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     assert_eq!(run["summary"]["tests_written"], 2);
     assert_eq!(run["summary"]["tests_failed"], 2);
     assert_eq!(run["summary"]["tests_passed"], true);
-    // The red tests' hash is the files' own: path then content, sorted by path.
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    // The red tests' hash is the files' own: path, then `1` and the content, sorted by path.
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(run["summary"]["red_tests_sha256"], sha256_hex(&buf));
@@ -3458,7 +3458,7 @@ fn tamma_hashes_the_red_tests_and_ignores_a_hash_the_agent_reports() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(r["status"], "completed", "{r}");
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
@@ -3624,7 +3624,7 @@ fn a_verify_that_weakens_a_red_test_goes_back_to_green() {
         "{}",
         greens[1]
     );
-    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    let mut buf = b"tests/greet_test.rs\x001".to_vec();
     buf.extend_from_slice(RED_TEST.as_bytes());
     buf.push(0);
     assert_eq!(r["summary"]["red_tests_sha256"], sha256_hex(&buf), "{r}");
@@ -4683,6 +4683,134 @@ fn a_revision_guards_inline_rust_tests_but_not_the_code_above_them() {
         ("src/lib.rs", &recoded, &weakened),
     );
     assert_sent_back_to_green(&greens, &r);
+}
+
+/// red writes a test file (`tests/greet_test.rs`) and a new module with inline unit
+/// tests (`src/extra.rs`, not tracked yet). A verify that weakens the inline tests goes back to
+/// green: both are red's tests.
+#[test]
+fn a_new_inline_test_file_beside_a_red_test_file_is_guarded() {
+    const EXTRA: &str = "pub fn extra() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_is_two() {\n        assert_eq!(super::extra(), 2);\n    }\n}\n";
+    let weakened = EXTRA.replace("assert_eq!(super::extra(), 2);", "");
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "Two tests for greet, one for extra.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST), ("src/extra.rs", EXTRA)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::VERIFY,
+        verify_reply(),
+        &[("src/extra.rs", &weakened)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/extra.rs", EXTRA)],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    assert_sent_back_to_green(&greens, &get(&wf, &id));
+}
+
+/// red writes inline tests (`src/invoice.rs`) and a stub for the code they call
+/// (`src/stub.rs`, no test line). Green implements the stub: that is not an edit of red's tests.
+#[test]
+fn green_may_implement_a_file_red_only_stubbed() {
+    run_red_stub(true);
+}
+
+#[test]
+fn green_may_change_code_red_tests_when_red_wrote_no_stub() {
+    run_red_stub(false);
+}
+
+fn run_red_stub(with_stub: bool) {
+    const INLINE: &str = "pub fn a() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn greets() {\n        assert_eq!(super::a(), 2);\n    }\n}\n";
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion", "document": "One test.", "checks": ok_checks_coding(coding::RED)}),
+        &if with_stub {
+            vec![
+                ("src/invoice.rs", INLINE),
+                ("src/stub.rs", "pub fn cents() -> u32 { 0 }\n"),
+            ]
+        } else {
+            vec![("src/invoice.rs", INLINE)]
+        },
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[("src/stub.rs", "pub fn cents() -> u32 { 100 }\n")],
+    );
+    script_coding_rest(&f.agent, 0);
+    f.runner.push(0, PASS4);
+    f.runner.push(
+        101,
+        "failures:\n    invoice::tests::greets\n\ntest result: FAILED. 4 passed; 1 failed; 0 ignored",
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let greens = f
+        .agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::GREEN)
+        .map(|c| c.prompt.clone())
+        .collect::<Vec<_>>();
+    let edited = greens
+        .iter()
+        .any(|g| g.contains("The red tests were edited without a stated reason"));
+    assert!(
+        !edited,
+        "green was told it edited the red tests for implementing the stub"
+    );
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
 }
 
 /// Ruby `spec/*_spec.rb`: a self-review in a revision run that edits a spec goes back to green.

@@ -1975,13 +1975,21 @@ impl Workflows {
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
                 let changed = trusted::changed_between(&facts.dirty_before, &dirty);
-                let tests: Vec<String> = changed
+                let only_tests_changed =
+                    !changed.is_empty() && changed.iter().all(|p| trusted::is_test_path(p));
+                // Red's tests: its test files and the files it gave test lines (a new module
+                // with inline tests), not a stub it wrote for the tests to call. Only when none
+                // of its files looks like a test is every one of them guarded.
+                let with_tests: Vec<String> = changed
                     .iter()
-                    .filter(|p| trusted::is_test_path(p))
+                    .filter(|p| trusted::holds_tests(root, p))
                     .cloned()
                     .collect();
-                let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
-                facts.red_files = if tests.is_empty() { changed } else { tests };
+                facts.red_files = if with_tests.is_empty() {
+                    changed
+                } else {
+                    with_tests
+                };
                 // Guard every test file git tracks too: helpers and fixtures an earlier commit
                 // added, and in a revision that adds no tests, the existing ones.
                 let mut guarded = facts.red_files.clone();
