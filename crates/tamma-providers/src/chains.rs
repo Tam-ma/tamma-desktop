@@ -527,6 +527,10 @@ pub enum Exclusion {
         needed_tokens: u64,
         window_tokens: u64,
     },
+    /// The account said it cannot serve this model; it is set aside until `until_ms`.
+    ModelUnavailable {
+        until_ms: i64,
+    },
 }
 
 impl Exclusion {
@@ -723,6 +727,10 @@ pub fn evaluate(
                                 resets_at_ms: w.resets_at_ms,
                             });
                             next = w.resets_at_ms.filter(|r| *r > now);
+                        }
+                        if let Some(until) = u.model_unavailable(&e.model, now) {
+                            ex.push(Exclusion::ModelUnavailable { until_ms: until });
+                            next = Some(next.map_or(until, |n: i64| n.max(until)));
                         }
                         if let Some(until) = u.circuit_open_until(now) {
                             ex.push(Exclusion::CircuitOpen { until_ms: until });

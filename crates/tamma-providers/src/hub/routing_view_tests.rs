@@ -76,6 +76,7 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
             needed_tokens: 50_000,
             window_tokens: 8_192,
         },
+        ModelUnavailable { until_ms: 9000 },
     ];
     let mut watched = Vec::new();
     let decisions = exclusions
@@ -125,6 +126,7 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
             RestrictionsUnenforced => "cannot enforce",
             CannotRun { .. } => "cannot_run",
             ContextTooSmall { .. } => "the prompt needs about 50000 tokens; its context holds 8192",
+            ModelUnavailable { .. } => "model unavailable until",
         };
         assert!(
             suspended

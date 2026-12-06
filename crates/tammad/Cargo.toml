@@ -89,6 +89,12 @@ ed25519-dalek.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 
+# Live failover against real accounts: runs only with TAMMA_E2E_FAILOVER=1 (see the file).
+[[test]]
+name = "live_failover_handoff"
+path = "tests/live_failover_handoff.rs"
+harness = false
+
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
 # (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), as does the storage walk's file
 # identity (`storage::walk::win`, `GetFileInformationByHandle`), and the `cfg(unix)` parent-death
