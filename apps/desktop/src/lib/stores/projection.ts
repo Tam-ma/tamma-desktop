@@ -6,6 +6,7 @@
  * unknown types are kept only in the raw DCB log (never misinterpreted).
  * Payloads are untrusted JSON: every field is type-checked before use.
  */
+import { commandText } from "../lawh/test-command";
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
@@ -311,12 +312,20 @@ export function formatStartProposalDetails(raw: unknown): string[] {
   if (typeof raw !== "object" || raw === null) return [];
   const p = raw as Payload;
   const flowLabel = plainFlowKind(str(p, "flow_kind")) ?? plainFlowTitle(str(p, "flow_title"));
-  const details = [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
-  const testCmd = formatCommandArgv(p["test_command"]);
-  if (testCmd) details.push(`Test: ${testCmd}`);
-  const lintCmd = formatCommandArgv(p["lint_command"]);
-  if (lintCmd) details.push(`Lint: ${lintCmd}`);
-  return details;
+  return [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
+}
+
+/** A command's arguments as typed text (see `commandText`), or null when it isn't one. */
+function argvText(v: unknown): string | null {
+  if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string")) return null;
+  return commandText(v as string[]);
+}
+
+/** The test and lint commands a start proposal shows, as the person would type them. */
+export function startProposalCommands(raw: unknown): { test: string | null; lint: string | null } {
+  if (typeof raw !== "object" || raw === null) return { test: null, lint: null };
+  const p = raw as Payload;
+  return { test: argvText(p["test_command"]), lint: argvText(p["lint_command"]) };
 }
 
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
@@ -1854,12 +1863,13 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      // The model a usage row is priced and grouped by: the turn's resolved model (reported by
-      // the tool, or else the selection, account default, catalog entry or a placeholder; see
-      // `modelSource`). Older events carried it as `actualModel`.
-      const model = str(p, "resolvedModel") ?? str(p, "actualModel") ?? str(p, "model") ?? "Default model";
-      // Only what the tool reported; never filled from the requested or resolved model. Events
-      // without `modelSource` predate it and set `actualModel` from any source: unknown.
+      // The model a usage row is priced and grouped by: the model the tool reported, else the
+      // one Tamma asked it for (`resolvedModel`), else the requested one. Events from before
+      // `modelSource` carried the priced model as `actualModel` whatever its kind.
+      const model = str(p, "actualModel") ?? str(p, "resolvedModel") ?? str(p, "model") ?? "Default model";
+      // The model that ran: only what the tool reported, never the requested or resolved
+      // model. An event without `modelSource` predates that rule, so the model that ran is
+      // unknown however its `actualModel` reads.
       const actualModel = str(p, "modelSource") === "reported" ? str(p, "actualModel") : undefined;
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;

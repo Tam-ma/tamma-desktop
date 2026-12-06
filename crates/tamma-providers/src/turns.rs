@@ -159,6 +159,7 @@ impl TurnStartSpec {
         TurnSpec {
             stage_id: None,
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             start_at: None,
             required_session: None,
             approval_policy: Default::default(),
@@ -177,6 +178,7 @@ impl TurnStartSpec {
             checkpoint_id: self.checkpoint_id.clone(),
             review_authors: Vec::new(),
             ephemeral: false,
+            fresh_session: false,
             mcp_servers: Vec::new(),
             allowed_tools: self.allowed_tools.clone(),
             max_turns: self.max_turns,
