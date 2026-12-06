@@ -67,7 +67,7 @@ OWN = [
 
 # What the act-event contract adds for an action reached through a tool call.
 AFTER = [
-    ("git.read", "act.kind=git_read"),
+    ("git.read", "act.kind=shell, program git"),
     ("git.fetch", "ACT.GIT.FETCHED"),
     ("git.pull", "ACT.GIT.PULLED (+ COMMITTED/MERGED)"),
     ("git.push", "ACT.GIT.PUSHED"),
@@ -95,9 +95,9 @@ AFTER = [
     ("fs.delete", "act.kind=file_write + ACT.FILES.CHANGED (deleted)"),
     ("repo.ignore", "ACT.FILES.CHANGED"),
     ("repo.untrack", "ACT.FILES.CHANGED"),
-    ("net.", "act.kind=web or shell, host/path"),
-    ("web.", "act.kind=web, host/path"),
-    ("mcp.", "act.kind=mcp, server/tool, sizes"),
+    ("net.", "act.kind=web_fetch (host, path) or shell"),
+    ("web.", "act.kind=web_fetch (host, path) or web_search"),
+    ("mcp.", "act.kind=mcp: server, tool, sizes, status"),
     ("shell.", "act.kind=shell: program, redacted line, cwd, exit, duration, sandboxed"),
     ("process.", "act.kind=shell"),
     ("agent.delegate", "act.kind=agent (sub-agent type)"),
