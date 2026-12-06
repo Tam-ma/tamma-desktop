@@ -472,6 +472,55 @@ fn mcp_call(
     }
 }
 
+/// The keys [`search`] reads: its folders, patterns, filters and working folder.
+const SEARCH_KEYS: &[&str] = &[
+    "path",
+    "dir_path",
+    "targetDirectory",
+    "directory",
+    "targetDirectories",
+    "locations",
+    "metadata",
+    "pattern",
+    "globPattern",
+    "query",
+    "regex",
+    "patterns",
+    "include",
+    "glob",
+    "cwd",
+    "workingDirectory",
+    "workdir",
+];
+
+/// Search keys that only shape the results (how many, which case, how much context) or label
+/// the call (an ACP tool call's own fields), and never say where to look.
+const SEARCH_OPTIONS: &[&str] = &[
+    "limit",
+    "max_results",
+    "maxResults",
+    "head_limit",
+    "offset",
+    "ignoreCase",
+    "ignore_case",
+    "caseSensitive",
+    "case_sensitive",
+    "literal",
+    "fixed_strings",
+    "multiline",
+    "context",
+    "-i",
+    "-n",
+    "-A",
+    "-B",
+    "-C",
+    "output_mode",
+    "toolCallId",
+    "title",
+    "kind",
+    "status",
+];
+
 /// A search: Claude's `Grep` (`path` + `glob`) or `Glob` (`path` + `pattern`). A search that
 /// names neither a pattern nor a folder shows nothing to judge; one with a pattern and no
 /// folder searches the working folder, as every harness's search does. Every spelling of the
@@ -479,6 +528,17 @@ fn mcp_call(
 /// no single target, so a person decides.
 fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     let input = &req.input;
+    // A key the rule does not read might name what to search (`q`, `dir`, `filePattern`), so
+    // the search shows no single target.
+    let unread = |v: &Value, known: &[&str]| {
+        v.as_object().is_some_and(|m| {
+            m.keys()
+                .any(|k| !known.contains(&k.as_str()) && !SEARCH_OPTIONS.contains(&k.as_str()))
+        })
+    };
+    if unread(input, SEARCH_KEYS) || unread(&input["metadata"], &["path", "pattern", "include"]) {
+        return unseen("fs.read.outside");
+    }
     let dirs = distinct(
         [
             "path",
@@ -552,17 +612,50 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 /// gate's [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a
 /// leading extglob group or class around a root. Leading whitespace is skipped. This is
 /// narrower than the gate's glob test on purpose: ordinary searches (`TODO:`, `std::fs`,
-/// `// TODO`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a real glob field is
-/// judged by the gate, which refuses anything it cannot prove relative.
+/// `// TODO`, `[^/]+`, `{}`, `${x}`, `%d`, `\bfoo\.bar\(`) are text and must not ask; a real
+/// glob field is judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
     // As written, and each form (or, when its braces cannot be followed, each piece between
-    // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`).
+    // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`). A brace
+    // or comma a backslash escapes is literal, as a shell and a regex read it: `\{\w+\}`.
+    let forms = crate::approvals::glob_forms(&hide_escaped_braces(pattern));
     std::iter::once(pattern.to_owned())
-        .chain(crate::approvals::glob_forms(pattern))
+        .chain(forms.iter().map(|f| show_escaped_braces(f)))
         .any(|form| {
             let form = form.trim_start();
             spelled_like_a_place(form) || spelled_like_a_place(after_comment_markers(form))
         })
+}
+
+/// Stand-ins for an escaped `{`, `,` and `}` while braces are expanded: characters from the
+/// private use area, which no brace rule reads.
+const HIDDEN_BRACES: [(char, char); 3] = [('{', '\u{E000}'), (',', '\u{E001}'), ('}', '\u{E002}')];
+
+/// `pattern` with each brace or comma that follows an unescaped backslash hidden.
+fn hide_escaped_braces(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                let hidden = HIDDEN_BRACES.iter().find(|(b, _)| *b == next);
+                out.push(hidden.map_or(next, |(_, h)| *h));
+            }
+        }
+    }
+    out
+}
+
+fn show_escaped_braces(form: &str) -> String {
+    form.chars()
+        .map(|c| {
+            HIDDEN_BRACES
+                .iter()
+                .find(|(_, h)| *h == c)
+                .map_or(c, |(b, _)| *b)
+        })
+        .collect()
 }
 
 /// The extglob group openers a leading group may start with.
@@ -576,15 +669,58 @@ fn spelled_like_a_place(p: &str) -> bool {
     }
     opens_at_a_root(p)
         || opens_at_a_root(inner)
-        || crate::approvals::climbs_out(p)
-        // A leading class that can match a root, a home, a dot or a drive (`[/]etc`,
-        // `[.][.]/x`); a negated class such as `[^/]+` is a regex and cannot.
-        || p.strip_prefix('[').is_some_and(|rest| {
-            // A `]` right after `[` is a member, as glob engines read it: `[]/]etc`.
-            let body = rest.strip_prefix(']').unwrap_or(rest);
-            let class = body.find(']').map_or(body, |end| &body[..end]);
-            !class.starts_with(['^', '!']) && class.contains(['/', '\\', '~', '.', ':'])
+        || crate::approvals::climbs_out(&read_escapes(p))
+        || opens_with_a_class_before_a_place(p)
+}
+
+/// A leading class that can match a root, a home, a dot or a drive (a negated class can),
+/// then a separator, another class or a name (`[/]etc`, `[.][.]/x`, `[]/]etc`, `[^a]etc`), or
+/// an unclosed one (`[/etc`). A class that a quantifier or nothing follows (`[^/]+`, `[\w.]+`,
+/// `[\s\S]*`, `[/\\]`) spells no more than one character.
+fn opens_with_a_class_before_a_place(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix('[') else {
+        return false;
+    };
+    // A `]` right after `[` is a member, as glob engines read it: `[]/]etc`.
+    let body_start = usize::from(rest.starts_with(']'));
+    let (class, after) = match rest[body_start..].find(']') {
+        Some(end) => (
+            &rest[..body_start + end],
+            Some(&rest[body_start + end + 1..]),
+        ),
+        None => (rest, None),
+    };
+    // A negated class matches almost anything, a separator, `~` and `.` among them.
+    let wide = class.starts_with(['^', '!']) || class.contains(['/', '\\', '~', '.', ':']);
+    let place_follows = after.is_none_or(|a| {
+        a.starts_with(|c: char| {
+            matches!(c, '/' | '\\' | '[' | '~' | '.' | '_' | '-') || c.is_alphanumeric()
         })
+    });
+    wide && place_follows
+}
+
+/// `p` with each backslash that reads as a regex escape dropped, so only the backslashes that
+/// can be separators are left for the climb test: `.*\.rs` is `.*.rs`, while `.?\x`,
+/// `..\.env` (after a `..` part) and `.*\.ssh` (a secret dot-name) keep theirs.
+fn read_escapes(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut part_start = 0;
+    for (i, c) in p.char_indices() {
+        if c == '\\' {
+            let next = p[i + 1..].split(['\\', '/']).next().unwrap_or_default();
+            let escape =
+                next.starts_with(|n: char| ESCAPE_LETTERS.contains(n)) || escaped_punctuation(next);
+            if escape && &out[part_start..] != ".." {
+                continue;
+            }
+        }
+        out.push(c);
+        if matches!(c, '/' | '\\') {
+            part_start = out.len();
+        }
+    }
+    out
 }
 
 /// A root (`/` but not a comment marker, a `\\server` share, a `\name\` root, a drive), a
@@ -592,7 +728,6 @@ fn spelled_like_a_place(p: &str) -> bool {
 fn opens_at_a_root(p: &str) -> bool {
     (p.starts_with('/') && !opens_with_a_comment_marker(p))
         || p.starts_with('~')
-        || p.starts_with(r"\\")
         || opens_with_a_backslash_root(p)
         || names_a_drive(p)
         || opens_with_variable(p)
@@ -608,9 +743,6 @@ fn opens_with_a_comment_marker(p: &str) -> bool {
 /// may hold a balanced pair (`Program Files (x86)`).
 const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
 
-/// The characters a regex escapes one at a time: `\(`, `\)`, `\[`, `\+`.
-const ESCAPED_PUNCTUATION: &str = "()[]{}+*?|^$";
-
 /// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
 /// (`(foo` in `\(foo\)bar`).
 fn regex_like(name: &str) -> bool {
@@ -620,51 +752,103 @@ fn regex_like(name: &str) -> bool {
 /// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
 const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
 
+/// Dot-names that hold credentials. After a backslash, any other `.name` is a regex's escaped
+/// dot (`\.test\.ts`, `\.env\.local`, `\bconsole\.log`); one of these is a name, so
+/// `\.ssh\id_rsa` and `\Users\.aws` are places. Matched without regard to case, as Windows
+/// names are.
+const SECRET_DOT_NAMES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gcloud",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".password-store",
+    ".vault-token",
+];
+
+/// The run of name characters a segment starts with.
+fn name_run(segment: &str) -> &str {
+    let end = segment
+        .find(|c: char| !(c.is_alphanumeric() || "_-. ".contains(c)))
+        .unwrap_or(segment.len());
+    &segment[..end]
+}
+
 /// Whether a segment starts with a lone regex escape letter (`b` in `\bfoo\b`, `w+`), not a
 /// name: a single name character, and an escape letter.
 fn lone_escape(segment: &str) -> bool {
-    let name = segment
-        .find(|c: char| !(c.is_ascii_alphanumeric() || "_-. ".contains(c)))
-        .unwrap_or(segment.len());
-    name == 1 && ESCAPE_LETTERS.contains(&segment[..1])
+    let run = name_run(segment);
+    run.chars().count() == 1 && ESCAPE_LETTERS.contains(run)
 }
 
-/// A single `\` root: `\.\` or `\??\` (the current drive's root, the NT prefix), or a first
-/// name with no regex character (dots and any letters are fine) then another separator, as
-/// in `\Windows\System32`, `\.ssh\id_rsa`, `\Usuários\x`, `\etc\(x)`, `\Windows\*`. A regex
-/// escape is not one:
-/// - a first part with a regex character or an unpaired parenthesis: `\d+\s`, `\(foo\)bar`;
-/// - a lone escape letter after the separator: `\bfoo\b`, `\foo\w+`;
-/// - nothing after the separator but single escaped characters: `\.unwrap\(\)`;
-/// - a first part that is itself an escape letter or digit (`\w`, `\1`) is a root only when a
-///   glob or two names follow (`\w\Windows\x`, `\1\etc\passwd`), not `\n\nfn main`, `\d\d\d`.
-fn opens_with_a_backslash_root(p: &str) -> bool {
-    let Some(rest) = p.strip_prefix('\\') else {
+/// Whether a segment is one escaped punctuation character and what follows it (`(`, `)`,
+/// `[^)]*`, `.log`, `-`), not a name that opens with punctuation (`(x)`, `-foo`, `..`, a
+/// secret dot-name).
+fn escaped_punctuation(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
         return false;
     };
+    let secret = SECRET_DOT_NAMES
+        .iter()
+        .any(|n| name_run(segment).trim_end().eq_ignore_ascii_case(n));
+    first.is_ascii_punctuation()
+        && segment != ".."
+        && !secret
+        && (chars.as_str().is_empty() || first == '.' || regex_like(segment))
+}
+
+/// Whether a segment after a separator names a folder or file: not empty, not an escape.
+fn names_a_folder(segment: &str) -> bool {
+    !segment.is_empty() && !lone_escape(segment) && !escaped_punctuation(segment)
+}
+
+/// A backslash root, judged by its first part and the names after it:
+/// - `\\.\`, `\\?\` and `\??\` (a device, a long path, the NT prefix);
+/// - `\\server\` then a name, a glob or nothing (a share), and `\name\` the same way (a
+///   root folder): a first name holds no regex character (dots, spaces, letters beyond ASCII
+///   and paired parentheses are fine), as in `\Windows\System32`, `\Users\b\x`, `\etc\*`,
+///   `\etc\(x)`, `\.ssh\id_rsa`;
+/// - `\.\` then a name: the current drive's root (`\.\x`, not `\.\w+`); `\..\` is a name;
+/// - a first part that is an escape letter (`\w`, `\1`, `\\n`) then a glob or two names;
+/// - a first part that is escaped punctuation (`\.unwrap`, `\-`, `\/`) then two names.
+///
+/// A later part names something only when it is not an escape: `\bfoo\b`, `\foo\w+` and
+/// `\bconsole\.log\(` are regexes. Three or more leading backslashes are read as one.
+fn opens_with_a_backslash_root(p: &str) -> bool {
+    let rest = p.trim_start_matches('\\');
+    let slashes = p.len() - rest.len();
+    if slashes == 0 {
+        return false;
+    }
     let Some((first, after)) = rest.split_once(['\\', '/']) else {
         return false;
     };
-    if first == "." || first == "??" {
+    if matches!((slashes, first), (2, "." | "?") | (1, "??")) {
         return true;
     }
-    // An empty first part starts a `\\server` share, a root already.
-    if regex_like(first) {
-        return false;
-    }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
-    if lone_escape(first) {
-        let names = later
-            .iter()
-            .filter(|s| !s.is_empty() && !lone_escape(s))
-            .count();
-        after.starts_with(['*', '?', '[']) || names >= 2
+    let names = later.iter().filter(|s| names_a_folder(s)).count();
+    let glob_next = after.starts_with(['*', '?', '[']);
+    if first == "." {
+        names >= 1
+    } else if regex_like(first) {
+        false
+    } else if lone_escape(first) {
+        glob_next || names >= 2
+    } else if first.is_empty() || escaped_punctuation(first) {
+        names >= 2
     } else {
-        // Each part after the separator one escaped character: `\.unwrap\(\)`.
-        let escaped_punctuation = later
-            .iter()
-            .all(|s| s.chars().count() == 1 && ESCAPED_PUNCTUATION.contains(*s));
-        after.starts_with(['*', '?', '[']) || !(lone_escape(later[0]) || escaped_punctuation)
+        // A trailing separator names the folder itself: `\etc\`, `\\server\`.
+        glob_next || names >= 1 || later.iter().all(|s| s.is_empty())
     }
 }
 

@@ -1084,6 +1084,7 @@ fn glob_alternatives_expands_braces_and_refuses_what_it_cannot_follow() {
 #[test]
 fn an_ordinary_acp_text_query_runs() {
     let run = Run::new();
+    let mut wrong = Vec::new();
     for query in [
         "fn main",
         "foo:bar",
@@ -1116,6 +1117,56 @@ fn an_ordinary_acp_text_query_runs() {
         r"\(foo\)bar",
         r"\bfoo|\bbar",
         r"\w\\",
+        // An escaped backslash then an escape, not a `\\server` share.
+        r"\\n",
+        r"\\d",
+        r"\\w+",
+        r"\\.",
+        r"\\(",
+        r"\\[nrt]",
+        r"\\u[0-9a-f]{4}",
+        r"\\\\",
+        r"\\n\\t",
+        // An escaped dot then no name: not the current drive's root.
+        r"\.\*",
+        r"\.\w+",
+        r"\.\d",
+        r"\.\(",
+        r"\.\/",
+        // An escaped brace is literal, never a brace group.
+        r"\{\w+\}",
+        r"\bfoo\{",
+        // A word, then escaped punctuation and escapes: no second name.
+        r"\bconsole\.log\(",
+        r"\bself\.\w+",
+        r"\bos\.path\b",
+        r"\bTODO\([^)]*\)",
+        r"\.clone\(\)\.",
+        r"\.map\(|\.filter\(",
+        r"\-\>",
+        r"\:\:",
+        r"\#\[test\]",
+        r"\/\/ TODO",
+        // An escaped dot before a name that holds no secret.
+        r"\.test\.ts",
+        r"\.env\.local",
+        r"\.github\/workflows",
+        // A name and an escaped dot: the folder itself, a known gap like `\Windows`.
+        r"\Windows\.",
+        // A leading `.` and a quantifier or class, then an escape.
+        r".*\.rs",
+        r".*\bTODO\b",
+        r".+\s+",
+        r".?\d",
+        r".[\w.-]+",
+        // A leading class that no separator, class or name follows.
+        r"[\w.]+",
+        r"[\w.-]+@[\w.-]+",
+        r"[\s\S]*",
+        r"[/\\]",
+        // Plain relative paths.
+        "src/main.rs",
+        r"a\b\c",
         // Code comment markers, not a root.
         "// TODO",
         "///",
@@ -1125,18 +1176,22 @@ fn an_ordinary_acp_text_query_runs() {
         "C:\tx",
         "C:\nx",
     ] {
+        // Text, never a target: the rule itself, not only the decision the gate makes.
+        if names_a_place(query) {
+            wrong.push(format!("names a place: {query}"));
+        }
         for key in ["query", "pattern", "regex"] {
-            assert_eq!(
-                run.decide(&tool(
-                    "acp",
-                    "search: Find",
-                    json!({key: query, "path": "src"})
-                )),
-                (true, "fs.read".to_owned()),
-                "{key}: {query}"
-            );
+            let got = run.decide(&tool(
+                "acp",
+                "search: Find",
+                json!({key: query, "path": "src"}),
+            ));
+            if got != (true, "fs.read".to_owned()) {
+                wrong.push(format!("{key}: {query} -> {got:?}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A text query spelled like a place outside the folder, in any form its braces expand to,
@@ -1144,6 +1199,7 @@ fn an_ordinary_acp_text_query_runs() {
 #[test]
 fn an_acp_text_query_spelled_like_a_place_asks() {
     let run = Run::new();
+    let mut wrong = Vec::new();
     for input in [
         json!({"query": "{/etc,src}/*", "path": "src"}),
         json!({"query": "$HOME/.ssh/*", "path": "src"}),
@@ -1217,7 +1273,37 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\.aws\credentials", "path": "src"}),
         json!({"query": r"\my.dir\x", "path": "src"}),
         json!({"query": r"\Usuários\x", "path": "src"}),
-        json!({"query": r"\Windows\.", "path": "src"}),
+        // A one-letter folder that is also an escape letter, then a name.
+        json!({"query": r"\Users\b\x", "path": "src"}),
+        json!({"query": r"\Users\d\Desktop", "path": "src"}),
+        json!({"query": r"\Users\s\AppData", "path": "src"}),
+        json!({"query": r"\etc\w\passwd", "path": "src"}),
+        json!({"query": r"\Windows\n\x", "path": "src"}),
+        json!({"query": r"\home\t\.ssh\id_rsa", "path": "src"}),
+        // An escape letter, then name characters: a name, not an escape.
+        json!({"query": r"\Users\b_x", "path": "src"}),
+        json!({"query": r"\Users\b-x", "path": "src"}),
+        json!({"query": r"\Users\b.x", "path": "src"}),
+        json!({"query": r"\Users\b x", "path": "src"}),
+        // A share, a device or a long path, and extra leading backslashes.
+        json!({"query": r"\\server\share", "path": "src"}),
+        json!({"query": r"\\server\*", "path": "src"}),
+        json!({"query": r"\\?\C:\x", "path": "src"}),
+        json!({"query": r"\\.\PhysicalDrive0", "path": "src"}),
+        json!({"query": r"\\\Windows\x", "path": "src"}),
+        json!({"query": r"\..\x", "path": "src"}),
+        json!({"query": r"\Windows\..", "path": "src"}),
+        // A `..` part, then an escaped dot: still the parent folder.
+        json!({"query": r"..\.env", "path": "src"}),
+        json!({"query": r"x/..\.env", "path": "src"}),
+        // A leading class before a separator, and a negated class before a name.
+        json!({"query": "[~]/.ssh", "path": "src"}),
+        json!({"query": r"[~]\.ssh", "path": "src"}),
+        json!({"query": "[^a]etc/passwd", "path": "src"}),
+        // Two escaped dots are `..`, the parent folder, as a shell reads the escapes.
+        json!({"query": r"\.\.", "path": "src"}),
+        // `${NAME}\`, seen only as written when the braces cannot be followed.
+        json!({"query": r"${HOME}\x{", "path": "src"}),
         // Parentheses in a name, or a name made of them.
         json!({"query": r"\Program Files (x86)\x", "path": "src"}),
         json!({"query": r"\Windows\()", "path": "src"}),
@@ -1241,7 +1327,9 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"globPattern": ".?/x", "path": "src"}),
     ] {
         let (runs, _) = run.decide(&tool("acp", "search: Find", input.clone()));
-        assert!(!runs, "{input}");
+        if runs {
+            wrong.push(input.to_string());
+        }
         // A text query asks under every text key, the list form included.
         if let Some(text) = input.get("query") {
             for other in [
@@ -1250,10 +1338,109 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
                 json!({"patterns": [text], "path": "src"}),
             ] {
                 let (runs, _) = run.decide(&tool("acp", "search: Find", other.clone()));
-                assert!(!runs, "{other}");
+                if runs {
+                    wrong.push(other.to_string());
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A dot-name that holds secrets is a name, not an escaped dot, before a name or after one;
+/// any other dot-name after `\` is an escaped dot (`\.test\.ts`, in the run table).
+#[test]
+fn a_secret_dot_name_after_a_backslash_is_a_place() {
+    let run = Run::new();
+    for name in super::SECRET_DOT_NAMES {
+        let upper = name.to_ascii_uppercase();
+        for query in [
+            format!(r"\Users\{name}"),
+            format!(r"\{name}\x"),
+            format!(r"\Users\{upper}"),
+            format!(r".*\{name}"),
+        ] {
+            let (runs, _) = run.decide(&tool(
+                "acp",
+                "search: Find",
+                json!({"query": query, "path": "src"}),
+            ));
+            assert!(!runs, "{query}");
+        }
+    }
+}
+
+/// A search key the rule does not read might name what to search, so the search shows no
+/// single target; a key that only shapes the results (a limit, a flag) changes nothing.
+#[test]
+fn a_search_with_a_key_the_rule_does_not_read_asks() {
+    let run = Run::new();
+    for key in [
+        "search",
+        "text",
+        "term",
+        "q",
+        "searchQuery",
+        "search_query",
+        "queries",
+        "filePattern",
+        "file_pattern",
+        "include_pattern",
+        "file_glob",
+        "glob_pattern",
+        "files",
+        "paths",
+        "dir",
+        "root",
+        "folder",
+        "searchPath",
+        "search_path",
+        "uri",
+        "base",
+        "directories",
+    ] {
+        for (driver, name) in [("acp", "search: Find"), ("pi", "grep"), ("pi", "find")] {
+            let q = tool(
+                driver,
+                name,
+                json!({"pattern": "x", "path": "src", key: "/"}),
+            );
+            assert_eq!(
+                resolve(&q),
+                ToolAction::Own(Own::Unseen("fs.read.outside")),
+                "{driver} {name} {key}"
+            );
+        }
+        // A key nested under `metadata` is no different.
+        let q = tool(
+            "acp",
+            "search: Find",
+            json!({"pattern": "x", "path": "src", "metadata": {key: "/"}}),
+        );
+        assert_eq!(
+            resolve(&q),
+            ToolAction::Own(Own::Unseen("fs.read.outside")),
+            "metadata {key}"
+        );
+    }
+    let shaped = json!({
+        "query": "x",
+        "path": "src",
+        "limit": 10,
+        "maxResults": 10,
+        "caseSensitive": true,
+        "ignoreCase": true,
+        "literal": false,
+        "context": 2,
+        "output_mode": "content",
+        "toolCallId": "t1",
+        "title": "Find x",
+        "kind": "search",
+    });
+    assert_eq!(
+        run.decide(&tool("acp", "search: Find", shaped)),
+        (true, "fs.read".to_owned())
+    );
 }
 
 /// A query of thousands of nested extglob openers is judged without recursing on each one.
