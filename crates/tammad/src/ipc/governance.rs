@@ -190,6 +190,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.grant" => Some("approve a site for secrets"),
         "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
+        // The Juice budget lets the designer spend credits without asking: only the person
+        // sets it, never an agent. Reading it (used and remaining) is open.
+        "governance.design_budget.set" => Some("set the Juice budget"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "orc.dismiss_start" => Some("dismiss workflow starts"),
@@ -403,6 +406,8 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
+            // Only the daemon records a Juice budget, its answers and the credits spent.
+            || ty.starts_with("DESIGN.BUDGET.")
             // Only the daemon records what a storage clear removed.
             || ty.starts_with("STORAGE.")
     })
@@ -1798,6 +1803,60 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_person_sets_the_juice_budget() {
+        let dir = tempfile::Builder::new().prefix("jb").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let set = json!({"project_id": "p", "credits": 20});
+        let cli = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        // Reading used and remaining needs no session.
+        assert!(required_action("governance.design_budget.get", None).is_none());
+        assert_eq!(
+            required_action("governance.design_budget.set", Some(&set)),
+            Some("set the Juice budget")
+        );
+        enforce_if_required(&state, &cli, "governance.design_budget.set", Some(&set))
+            .await
+            .expect_err("only Tamma Desktop");
+        let _guard = state.agent_pids.register(me);
+        let agent = Peer {
+            user_session: UserSessionKind::DesktopCapability,
+            ..cli
+        };
+        let err = enforce_if_required(&state, &agent, "governance.design_budget.set", Some(&set))
+            .await
+            .expect_err("an agent must not set its own budget");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(CODE_AGENT_FORBIDDEN)
+        );
+        for ty in [
+            "DESIGN.BUDGET.SET",
+            "DESIGN.BUDGET.APPROVED",
+            "DESIGN.BUDGET.SPENT",
+        ] {
+            assert!(submit_contains_governance_event(Some(
+                &json!({"events": [{"type": ty}]})
+            )));
+        }
+        assert!(!tamma_saqr::allowlist::REMOTE_METHODS
+            .iter()
+            .any(|(m, _)| *m == "governance.design_budget.set"));
     }
 
     #[tokio::test]

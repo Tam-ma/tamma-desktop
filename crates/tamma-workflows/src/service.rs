@@ -325,7 +325,10 @@ pub struct Workflows {
     pub(crate) design: Mutex<Option<Arc<tamma_connectors::juice::Juice>>>,
     /// Workflow id → the question its design step must ask before it goes on: one of its
     /// Juice calls ended in something only the person can clear.
-    pub(crate) design_stops: Mutex<HashMap<String, String>>,
+    pub(crate) design_stops: Mutex<HashMap<String, crate::design_tools::DesignStop>>,
+    /// Held across a design's budget check, the Juice call and its spend record, so two
+    /// designs at once cannot both fit in the last of a budget.
+    pub(crate) design_spend: Mutex<()>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
@@ -398,6 +401,7 @@ impl Workflows {
             thread_switch: Mutex::new(None),
             design: Mutex::new(None),
             design_stops: Mutex::new(HashMap::new()),
+            design_spend: Mutex::new(()),
             models: Mutex::new(None),
             thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(

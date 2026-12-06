@@ -1291,6 +1291,21 @@ impl Workflows {
         req: &DecisionRequest,
         dial: u8,
     ) -> Result<Governed> {
+        self.govern_tool_call_with(caller, tool, req, dial, &mut |_, _| Ok(false))
+    }
+
+    /// [`Self::govern_tool_call`] where `answer` may answer an ask a person would otherwise
+    /// get. It runs only for an ask (never for a refusal or a call that may run anyway), inside
+    /// the transaction that records the ask, with that ask's decision id; it records its own
+    /// answer there and returns whether it gave one.
+    pub(crate) fn govern_tool_call_with(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        req: &DecisionRequest,
+        dial: u8,
+        answer: &mut dyn FnMut(&rusqlite::Connection, &str) -> Result<bool>,
+    ) -> Result<Governed> {
         let project_id = caller.project_id();
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(req);
         let confirmed = matches!(
@@ -1301,8 +1316,11 @@ impl Workflows {
             }
         );
         let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
-        self.tx(|tx| {
+        let answered = self.tx(|tx| {
             emit_decision_audit(tx, &audit)?;
+            let answered = decision.outcome == DecisionOutcome::Escalate
+                && !human
+                && answer(tx, &decision.audit_id)?;
             if human {
                 let resolution = AuditEvent::human_resolution(
                     project_id,
@@ -1317,7 +1335,7 @@ impl Workflows {
                 );
                 emit_decision_audit(tx, &resolution)?;
             }
-            Ok(())
+            Ok(answered)
         })?;
         let base = json!({
             "tool": tool.name,
@@ -1335,7 +1353,7 @@ impl Workflows {
                 base,
                 json!({"status": "denied", "reason": decision.reason.message()}),
             ))),
-            DecisionOutcome::Escalate if !human => Ok(Governed::Stop(with(
+            DecisionOutcome::Escalate if !human && !answered => Ok(Governed::Stop(with(
                 base,
                 json!({
                     "status": "needs_you",

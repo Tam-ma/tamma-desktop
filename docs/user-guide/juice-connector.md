@@ -32,7 +32,19 @@ Every Juice operation is one Tamma action with a level on the [autonomy dial](au
 | Make a design (spends Juice credits) | `design.generation.create` | always asks |
 | Delete a design from Juice for good | `design.generation.delete` | always asks |
 
-Making a design spends Juice credits, so Tamma always asks you first, at any dial. At the default dial of 75, the designer can read and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher. Deleting always asks.
+Making a design spends Juice credits, so Tamma asks you first, at any dial, unless you set a Juice budget (below). At the default dial of 75, the designer can read and download designs without asking. Sharing publicly asks unless the dial is at 95 or higher, budget or not. Deleting always asks.
+
+### An optional Juice budget
+
+**Settings → Agents → Juice budget** sets how many Juice credits a project's designer may spend each month without asking you.
+
+- **No budget (the default).** Every design asks you first. The card that asks has a link to the Juice budget setting, in case you want designs to run without asking.
+- **Budget set.** While a design fits in what is left this month, it runs without asking. The design that would go over asks you again and says the budget is used up, with the same link.
+- **What counts.** Each design counts as one credit (a request for four directions counts four). The budget is per project and per calendar month in UTC; it starts again at midnight UTC on the first of the month. Designs you approve yourself count too. So does a request whose reply was lost, because Juice may have charged for it.
+- **What it does not cover.** Sharing a design publicly, deleting one, and every other action ask as before. If you turned making designs off, or added your own rule to always ask before a design, that rule wins over the budget. Until you finish the automation tutorial, every design asks.
+- **On record.** When the budget answers instead of you, Tamma records the ask, that the budget answered it, who set the budget, what the design cost and what is left. The setting shows what is used and left this month.
+
+Only you can set the budget, from Tamma Desktop. Agents cannot change it. **Turn off** goes back to asking every time.
 
 To make a design, the designer sends Juice the brief's prompt text and any image links it chose, so that text and those links leave this computer.
 

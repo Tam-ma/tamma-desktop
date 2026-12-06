@@ -8,6 +8,8 @@
 //!    designer). Anyone else gets `role_not_allowed`. A person at Tamma Desktop may call.
 //! 2. **Governance.** Each tool has one action id in the shipped registry
 //!    ([`action_id`]); the project's automation level decides it like any other tool call.
+//!    Making a design always asks, unless the project's Juice budget answers that ask
+//!    ([`crate::design_budget`]); a held design stops its design step with the budget facts.
 //! 3. **Juice.** The daemon runs the call with the stored sign-in. The agent never holds it.
 //!
 //! Every answer carries a `status` and a typed `outcome` ([`DesignOutcome`]). There is no
@@ -471,19 +473,72 @@ impl Workflows {
             ));
         }
         let (juice_args, subject) = plan(op, args)?;
-        // 2. Governance.
+        // 2. Governance. Making a design may be answered by the project's Juice budget
+        // (`crate::design_budget`); no other action is.
         let (request, dial) = self.tool_request(&project_id, tool, subject)?;
-        let base = match self.govern_tool_call(caller, tool, &request, dial)? {
+        let creates = op == JuiceOp::CreateGeneration;
+        let _spending = creates.then(|| crate::service::lock(&self.design_spend));
+        let credits = crate::design_budget::credits_for(&juice_args);
+        let now_ms = self.now_ms();
+        let mut verdict = None;
+        let governed = if creates {
+            self.govern_tool_call_with(caller, tool, &request, dial, &mut |tx, decision_id| {
+                let v = crate::design_budget::answer(
+                    tx,
+                    &crate::design_budget::Ask {
+                        project_id: &project_id,
+                        decision_id,
+                        credits,
+                        now_ms,
+                    },
+                )?;
+                let answered = v.answered();
+                verdict = Some(v);
+                Ok(answered)
+            })?
+        } else {
+            self.govern_tool_call(caller, tool, &request, dial)?
+        };
+        let base = match governed {
             Governed::Proceed(base) => base,
             Governed::Stop(held) => {
-                let outcome = if held["status"] == "needs_you" {
-                    DesignOutcome::ApprovalNeeded
-                } else {
-                    DesignOutcome::Refused
+                // The budget was asked only for an ask; a refusal never reaches it.
+                let Some(v) = verdict else {
+                    let outcome = if held["status"] == "needs_you" {
+                        DesignOutcome::ApprovalNeeded
+                    } else {
+                        DesignOutcome::Refused
+                    };
+                    return Ok(answer(held, outcome, json!({})));
                 };
-                return Ok(answer(held, outcome, json!({})));
+                // A held design says why, and where to stop being asked.
+                let budget = v.to_json();
+                if let Some(workflow_id) = access.workflow_id.as_deref() {
+                    crate::service::lock(&self.design_stops).insert(
+                        workflow_id.to_owned(),
+                        DesignStop {
+                            question: format!(
+                                "{} The design step stopped so it does not design without Juice. Answer here to run the design step again.",
+                                v.message()
+                            ),
+                            budget: Some(budget.clone()),
+                        },
+                    );
+                }
+                return Ok(answer(
+                    held,
+                    DesignOutcome::ApprovalNeeded,
+                    json!({"message": v.message(), "budget": budget}),
+                ));
             }
         };
+        // Proceeding with a verdict means the budget answered the ask.
+        let approved_by_budget = verdict.is_some();
+        let mut base = base;
+        if let (Some(v), Some(map)) = (&verdict, base.as_object_mut()) {
+            map.insert("approved_by".into(), json!("budget"));
+            map.insert("budget".into(), v.to_json());
+        }
         // 3. Juice.
         let ran =
             match self.design_service() {
@@ -495,10 +550,35 @@ impl Workflows {
             Ok(_) => DesignOutcome::Ok,
             Err(error) => DesignOutcome::Failed(error.failure),
         };
+        // Every create Juice may have charged for counts against the month, however it was
+        // approved: a finished one, and one whose reply was lost.
+        let spent = match outcome {
+            DesignOutcome::Ok | DesignOutcome::Failed(JuiceFailure::OutcomeUnknown) => credits,
+            _ => 0,
+        };
+        if creates && spent > 0 {
+            self.record_design_spend(&crate::design_budget::Spend {
+                project_id: &project_id,
+                decision_id: base["decision_id"].as_str().unwrap_or_default(),
+                credits: spent,
+                answered_by: if approved_by_budget {
+                    "budget"
+                } else {
+                    "person"
+                },
+                outcome: outcome.as_str(),
+            })?;
+        }
         if let Some(workflow_id) = access.workflow_id.as_deref() {
             let mut stops = crate::service::lock(&self.design_stops);
             if outcome.stops_design_step() {
-                stops.insert(workflow_id.to_owned(), stop_question(outcome));
+                stops.insert(
+                    workflow_id.to_owned(),
+                    DesignStop {
+                        question: stop_question(outcome),
+                        budget: None,
+                    },
+                );
             } else if outcome == DesignOutcome::Ok && op == JuiceOp::CreateGeneration {
                 // Juice works again: an earlier stop no longer holds.
                 stops.remove(workflow_id);
@@ -574,7 +654,7 @@ impl Workflows {
 
     /// The question a design step must put to the person, once: set when one of its Juice
     /// calls ended in an outcome only the person can clear.
-    pub(crate) fn take_design_stop(&self, workflow_id: &str) -> Option<String> {
+    pub(crate) fn take_design_stop(&self, workflow_id: &str) -> Option<DesignStop> {
         crate::service::lock(&self.design_stops).remove(workflow_id)
     }
 
@@ -653,6 +733,25 @@ fn untrusted_design(id: &str, path: &std::path::Path, page: &str, truncated: boo
         "<{DESIGN_TAG} id=\"{id}\" path=\"{}\"{cut}>\n{body}\n</{DESIGN_TAG}>",
         path.display()
     )
+}
+
+/// What a stopped design step asks the person, and the Juice budget facts when the stop is a
+/// design that needs the person's OK (the card links to the budget setting from them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignStop {
+    pub question: String,
+    pub budget: Option<Value>,
+}
+
+impl DesignStop {
+    /// The escalation evidence the person's card is built from.
+    pub(crate) fn evidence(&self) -> Value {
+        let mut out = json!({"question": self.question});
+        if let Some(budget) = &self.budget {
+            out["designBudget"] = budget.clone();
+        }
+        out
+    }
 }
 
 /// What the stopped design step asks the person.
