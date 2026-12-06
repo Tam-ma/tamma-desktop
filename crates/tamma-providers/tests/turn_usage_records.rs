@@ -1,6 +1,7 @@
 //! Every completed turn appends one `COST.TURN.RECORDED` record: Tamma's own turns included,
 //! with the model that actually ran, unknown counts kept as "not reported", and the price-table
 //! version and unit prices stored with the cost.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};

@@ -7,7 +7,8 @@
 //! is replayed twice and nothing between the two surfaces is lost. If Desktop is not
 //! installed the exact route is printed so the user can open it manually.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use tamma_core::process::Cmd;
 
 use crate::exit::CliError;
 
@@ -122,23 +123,23 @@ fn launch_error(url: &str, why: &str) -> CliError {
 }
 
 #[cfg(target_os = "macos")]
-fn opener(url: &str) -> Command {
-    let mut c = Command::new("open");
+fn opener(url: &str) -> Cmd {
+    let mut c = Cmd::new("open");
     c.arg(url);
     c
 }
 
 #[cfg(windows)]
-fn opener(url: &str) -> Command {
+fn opener(url: &str) -> Cmd {
     // `explorer.exe <url>` dispatches to the registered protocol handler without `cmd /c`.
-    let mut c = Command::new("explorer.exe");
+    let mut c = Cmd::new("explorer.exe");
     c.arg(url);
     c
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn opener(url: &str) -> Command {
-    let mut c = Command::new("xdg-open");
+fn opener(url: &str) -> Cmd {
+    let mut c = Cmd::new("xdg-open");
     c.arg(url);
     c
 }

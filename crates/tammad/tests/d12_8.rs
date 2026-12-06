@@ -7,6 +7,7 @@
 //! 3. Keychain RPC lifecycle (`decision.key.set` / `check` / `clear`) with zero secret
 //!    echoing in responses, resolved config, or the event store, and zero outbound HTTP
 //!    requests when gates are closed or no evaluation is dispatched.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -1,7 +1,7 @@
 //! End-to-end tests for PR A: pure local/private/metadata/rebind host classifiers,
 //! curl/wget method & unclassifiable-option rules, `curl.local` read restriction,
 //! `net.request.local.write` (55), and the new matrix actions/facts.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

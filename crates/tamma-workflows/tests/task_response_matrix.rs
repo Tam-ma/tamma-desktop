@@ -1,4 +1,5 @@
 //! Check the persisted answer that lifecycle reads after task.respond commits.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

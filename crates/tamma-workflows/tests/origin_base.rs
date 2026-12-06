@@ -1,4 +1,5 @@
 //! Which workflow checkouts start from the fetched remote default and which keep the local base.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

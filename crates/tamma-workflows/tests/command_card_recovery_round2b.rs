@@ -1,4 +1,5 @@
 //! A saved project command card can be answered after the host restores its backing store.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

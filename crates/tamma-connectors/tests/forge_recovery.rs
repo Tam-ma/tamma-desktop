@@ -1,4 +1,5 @@
 //! The workflow engine can lose its connection after the forge has already applied a change.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use common::{Fx, GH_TOKEN_A};

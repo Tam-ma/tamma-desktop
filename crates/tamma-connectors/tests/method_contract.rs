@@ -1,4 +1,5 @@
 //! All published connector methods validate the incoming envelope at the RPC boundary.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use serde_json::json;

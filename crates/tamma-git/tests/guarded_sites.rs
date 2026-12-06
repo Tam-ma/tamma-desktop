@@ -1,6 +1,7 @@
 //! Tamma's own commits, merges and pushes go through the staged-secret guard (PR 4): a secret
 //! file stops the site with `blocked-secret`, nothing is committed or merged, and what the
 //! site reports carries counts and closed codes only.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

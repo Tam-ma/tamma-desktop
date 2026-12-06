@@ -7,6 +7,7 @@
 //! - the signed-in identity is stored only as a salted hash.
 //!
 //! Who reviews whom is covered in `roles_routing.rs` (a review never blocks).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

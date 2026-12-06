@@ -1,5 +1,6 @@
 //! End-to-end: the bridge's pairing and Noise sessions against the host-side Noise responder
 //! from `tamma-saqr` (the same primitives the daemon gateway runs).
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

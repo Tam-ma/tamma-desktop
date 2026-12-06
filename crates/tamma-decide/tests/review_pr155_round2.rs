@@ -12,6 +12,7 @@
 //! 8. Additional write spellings (`sort -o`, `uniq IN OUT`, `touch`, `truncate`, `ln`, `install`,
 //!    `perl -pi`, `sed w`, `awk > "..."`).
 //! 9. `/proc/*/environ` as `fs.read.secrets` (101) and bounded classification time on huge/deep inputs.
+#![allow(clippy::disallowed_types)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
