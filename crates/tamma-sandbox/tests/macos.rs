@@ -699,4 +699,20 @@ fn local_servers_keep_the_file_limits() {
     let (code, _, err) = sh(&sb, &p, &connect);
     assert_ne!(code, 0);
     assert!(err.contains("Operation not permitted"), "{err}");
+    // Nor through a link the command makes in the run folder. A symbolic link is made, and
+    // connecting through it is refused: Seatbelt checks the socket it reaches, not the path
+    // the command names. A hard link to it can't be made at all.
+    let target = outside_sock.display();
+    assert_eq!(sh(&sb, &p, &format!("ln -s '{target}' soft.sock")).0, 0);
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"soft.sock\")'",
+        python()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    let (code, _, err) = sh(&sb, &p, &format!("ln '{target}' hard.sock"));
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    assert!(!f.run.join("hard.sock").exists());
 }
