@@ -40,6 +40,7 @@ import {
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
+import { readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -1285,6 +1286,7 @@ export class DaemonStore {
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
     const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const notDoneOpen = subject["kind"] === "not_done" ? readNotDoneOpenWork(subject) : existing?.notDoneOpen;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
@@ -1378,6 +1380,7 @@ export class DaemonStore {
       ...(taskKind ? { taskKind } : {}),
       ...(subjectKind ? { subjectKind } : {}),
       ...(notDone ? { notDone } : {}),
+      ...(notDoneOpen ? { notDoneOpen } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
       ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),

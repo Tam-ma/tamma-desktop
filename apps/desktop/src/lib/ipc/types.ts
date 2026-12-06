@@ -299,6 +299,8 @@ export interface CompletionCheck {
   id: string;
   ok: boolean;
   reason: string;
+  /** The work a failing check found still open, by name (plan tasks, requested items) or criterion id. */
+  open?: string[];
 }
 
 export interface CompletionAskedItem {
@@ -548,6 +550,8 @@ export interface LawhDecision {
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
+  /** A not-done run's failing checks and the work each found open, by name (task inbox only). */
+  notDoneOpen?: import("../workflows/not-done").NotDoneOpenWork[];
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;
   /** Workflow id associated with a task item. */

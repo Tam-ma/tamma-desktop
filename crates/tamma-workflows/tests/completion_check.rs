@@ -2504,6 +2504,23 @@ fn a_failing_completion_check_names_each_unverified_task_and_request() {
             .contains("tasks: Plan tasks not finished: P2 Backoff."),
         "{card}"
     );
+    // The card lists the open task by name, from the task inbox; the event leaves it out.
+    assert_eq!(
+        card["subject"]["open"],
+        json!({"tasks": ["P2 Backoff"]}),
+        "{card}"
+    );
+    let published = h.events_of("LAWH.DECISION.PUBLISHED");
+    let event = published
+        .iter()
+        .find(|e| e["decisionId"] == card["task_id"])
+        .unwrap();
+    assert_eq!(
+        event["subject"]["failed_checks"],
+        json!(["tasks"]),
+        "{event}"
+    );
+    assert!(event["subject"].get("open").is_none(), "{event}");
 
     // A reply Tamma could not read, or no reply, names every task and request it left
     // unverified, and why.
