@@ -838,8 +838,10 @@ pub trait ProviderDriver: Send + Sync + Debug {
         false
     }
 
-    /// Account model catalog discovery. Quiet: never creates a model session,
-    /// runs hooks, opens a browser or spends. Never called by background health checks.
+    /// Account model catalog discovery. Quiet: never sends a prompt, opens a browser or
+    /// spends (an ACP agent may need a fresh session to list its models; it is deleted
+    /// afterwards when the agent can). Never called by background health checks.
+    /// `Unsupported` means the tool has no model list, never that the list call failed.
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         Err(ProviderError::unsupported(
             "model discovery is not supported by this driver",
