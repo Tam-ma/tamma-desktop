@@ -467,7 +467,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         Kind::Coding => json!({
             "tests_written": facts.tests_written,
             "tests_failed": facts.tests_failed,
-            "red_refused": facts.red_refused,
+            "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
             "red_tests_sha256": facts.red_tests_sha256,
             "tests_passed": facts.tests_passed,
             "tests_ran": facts.tests_ran.unwrap_or(false),
@@ -1397,6 +1397,9 @@ impl Workflows {
             facts.baseline_failing = before
                 .as_ref()
                 .map(|o| trusted::failing_tests(o).into_iter().collect());
+            facts.baseline_ran = before
+                .as_ref()
+                .map(|o| trusted::ran_tests(o).into_iter().collect());
             facts.dirty_before = git
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
@@ -1999,11 +2002,14 @@ impl Workflows {
                     .baseline_failing
                     .clone()
                     .map(|v| v.into_iter().collect());
+                let baseline_ran: Option<std::collections::BTreeSet<String>> =
+                    facts.baseline_ran.clone().map(|v| v.into_iter().collect());
                 let baseline = facts.baseline.clone().unwrap_or_default();
                 let rc = trusted::red_counts(&trusted::RedInput {
                     baseline: &baseline,
                     after: &counts,
                     baseline_failing: baseline_failing.as_ref(),
+                    baseline_ran: baseline_ran.as_ref(),
                     after_failing: &after_failing,
                     added_markers: added,
                     added_text: &added_text,
@@ -2026,8 +2032,7 @@ impl Workflows {
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written;
                 facts.tests_failed = rc.tests_failed;
-                facts.red_refused = trusted::red_refusal(&rc).map(str::to_owned);
-                facts.red_refused_text = trusted::red_refusal_text(&rc);
+                facts.red_refused = trusted::red_refusal(&rc);
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
@@ -2263,7 +2268,7 @@ impl Workflows {
                     let red_refused = (kind == Kind::Coding
                         && row.stage == coding::RED
                         && stage_id == coding::RED)
-                        .then(|| data.facts.red_refused.clone())
+                        .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
                         .flatten();
                     if row.engine == "local" {
                         data.facts.brief = brief;
@@ -2309,7 +2314,7 @@ impl Workflows {
                         w.question = format!("{} {}", test_results_sentence(&data.facts), w.question);
                     }
                     // Red stopped repeating a refused result: the person reads why it was refused.
-                    if let Some(why) = data.facts.red_refused_text.as_deref().filter(|_| {
+                    if let Some(why) = data.facts.red_refused.as_ref().map(trusted::RedRefusal::text).filter(|_| {
                         fresh
                             && kind == Kind::Coding
                             && w.stage_id == coding::RED

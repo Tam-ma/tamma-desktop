@@ -3491,6 +3491,45 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
     assert!(done["summary"]["red_refused"].is_null(), "{done}");
 }
 
+/// The roombook red run itself, through the driver: `node --test` output, and a test file whose
+/// one loop title gives two names. Red is accepted on the first attempt with every new test
+/// counted (v0.1.42 refused it 33 times and counted 0).
+#[test]
+fn a_node_red_run_with_a_loop_title_is_accepted_through_the_driver() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Tests for moving a booking.", "checks": ok_checks_coding(coding::RED)}),
+        &[(
+            "test/move-api.test.js",
+            include_str!("fixtures/node-red-roombook/added.js"),
+        )],
+    );
+    f.runner
+        .push(0, include_str!("fixtures/node-red-roombook/before.txt"));
+    f.runner
+        .push(1, include_str!("fixtures/node-red-roombook/after.txt"));
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["node".into(), "--test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["summary"]["tests_written"], 5, "{run}");
+    assert_eq!(run["summary"]["tests_failed"], 5, "{run}");
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+}
+
 fn design_turns(agent: &ScriptedDevAgent) -> usize {
     agent
         .calls()
