@@ -77,7 +77,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 w.quoted = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
+                    // The backslash stays in the word (see below); the next character is
+                    // literal.
                     if chars[i] == '\\' && i + 1 < chars.len() {
+                        w.word.push('\\');
                         i += 1;
                     }
                     w.word.push(chars[i]);
@@ -87,12 +90,20 @@ fn tokens(command: &str) -> Vec<Token> {
             '\\' => match chars.get(i + 1) {
                 // A line continuation joins the lines.
                 Some('\n') => i += 1,
+                // The next character is literal, as the shell reads it, but the backslash
+                // stays in the word: in a Windows path it is a separator, and dropping it would
+                // join `C:\Users\<name>` into a word no home scrub knows. A word holding one is
+                // never plain, so it is `<arg>`.
                 Some(n) => {
                     w.in_word = true;
+                    w.word.push('\\');
                     w.word.push(*n);
                     i += 1;
                 }
-                None => {}
+                None => {
+                    w.in_word = true;
+                    w.word.push('\\');
+                }
             },
             '#' if !w.in_word => {
                 while i + 1 < chars.len() && chars[i + 1] != '\n' {
@@ -937,6 +948,20 @@ mod tests {
             MAX
         );
         assert_eq!(shown_command("a\nb", MAX), "a ; b");
+        // A Windows path keeps its separators, so it is never joined into a readable word.
+        let user = ["al", "ice"].concat();
+        for command in [
+            format!("C:\\Users\\{user}\\x.exe --help"),
+            format!("ls \"C:\\Users\\{user}\\notes\""),
+            format!("cat C:\\Users\\{user}\\a.txt > C:\\Users\\{user}\\b.txt"),
+        ] {
+            assert!(
+                !shown_command(&command, MAX).contains(&user),
+                "a Windows home's user name is still there"
+            );
+        }
+        // A backslash at the very end stays too.
+        assert_eq!(shown_command("ls src a\\", MAX), "ls src <arg>");
         // An assignment is a whole word whose name is an identifier.
         assert_eq!(
             shown_command("FOO=1 BAR_2=x env", MAX),
