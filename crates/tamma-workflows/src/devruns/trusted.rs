@@ -837,6 +837,7 @@ impl RedCounts {
     }
 
     /// The newly failing tests red did not declare (for an old test it broke).
+    #[cfg(test)]
     pub fn undeclared(&self) -> &[String] {
         match self {
             RedCounts::Refused {
