@@ -207,15 +207,19 @@ fn a_start_over_the_action_limit_was_not_allowed_and_is_not_retried() {
     assert!(!prompt.contains("Fix what the refusal names"), "{prompt}");
 }
 
-/// Stands in for Jev reading every person's message as a request for work (P1, acting).
+/// Stands in for Jev reading every person's message as `choice` (P1) in `mode`.
 #[derive(Debug)]
-struct ReadsWork;
+struct Reads {
+    mode: DecisionMode,
+    choice: &'static str,
+}
 
-impl DecisionEngine for ReadsWork {
+impl DecisionEngine for Reads {
     fn configure(&self, point: &mut DecisionPoint) {
         if point.id == "P1" {
-            point.mode = DecisionMode::Act;
+            point.mode = self.mode;
             point.thresholds.insert("propose_work".into(), 0.8);
+            point.thresholds.insert("answer".into(), 0.8);
         }
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
@@ -223,29 +227,40 @@ impl DecisionEngine for ReadsWork {
         if point.id == "P1" {
             let probabilities = point_text::P1_OPTIONS
                 .map(|(id, _)| {
-                    let p = if id == "propose_work" { 0.95 } else { 0.025 };
+                    let p = if id == self.choice { 0.95 } else { 0.025 };
                     (id.to_owned(), p)
                 })
                 .into();
             e.answers.insert(
                 "intent".into(),
                 Answer::Choice {
-                    choice: "propose_work".into(),
+                    choice: self.choice.into(),
                     confidence: 0.95,
                     probabilities,
                 },
             );
             e.engine = "jev".into();
             e.fallback_reason = None;
-            e.chosen_action = "propose_work".into();
+            if self.mode == DecisionMode::Act {
+                e.chosen_action = self.choice.into();
+            }
         }
         e
     }
 }
 
+/// Jev acting on a confident reading of every message as a request for work.
 fn open_reading_work(h: &Harness) -> tamma_workflows::Workflows {
+    open_reading(h, DecisionMode::Act, "propose_work")
+}
+
+fn open_reading(
+    h: &Harness,
+    mode: DecisionMode,
+    choice: &'static str,
+) -> tamma_workflows::Workflows {
     let mut cfg = h.config();
-    cfg.ports.decisions = std::sync::Arc::new(ReadsWork);
+    cfg.ports.decisions = std::sync::Arc::new(Reads { mode, choice });
     let events = h.events.clone();
     common::open_after_tutorial(
         cfg,
@@ -498,4 +513,129 @@ fn run_events_name_what_started_the_run() {
         !seen.is_empty() && seen.iter().all(|(_, o)| o == "schedule"),
         "{seen:?}"
     );
+}
+
+#[test]
+fn a_start_that_did_not_run_is_said_even_when_the_reply_asks_something() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("Here's the request.", vec![refused_start()]));
+    h.chat.push(reply("Started it! Anything else?", vec![]));
+    chat(&wf, &repo, "Build the move feature");
+    let missed = h.events_of("ORC.WORK.NOT_STARTED");
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0]["code"], "refused");
+}
+
+#[test]
+fn a_start_that_fails_is_said_even_while_an_older_card_waits() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_reading_work(&h);
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    chat(&wf, &repo, "Build the move feature");
+    // A new request, whose start fails: the older card does not cover it.
+    h.chat.push(reply(
+        "Starting the triage.",
+        vec![start(
+            json!({"definition_id": "adl.triage", "project_id": "elsewhere"}),
+        )],
+    ));
+    chat(&wf, &repo, "Also triage the bug list");
+    let missed = h.events_of("ORC.WORK.NOT_STARTED");
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0]["code"], "failed");
+    // A request answered with no start while the card waits: the card is what the person
+    // acts on, and Tamma is not told to send another start over it.
+    h.chat
+        .push(reply("Press Approve and start on the card.", vec![]));
+    chat(&wf, &repo, "Go ahead");
+    assert_eq!(h.events_of("ORC.WORK.NOT_STARTED").len(), 1);
+}
+
+#[test]
+fn a_plain_question_is_never_read_as_a_request_for_work() {
+    // Jev only recommending "a request for work" (no threshold), or acting on "a question".
+    for (mode, choice) in [
+        (DecisionMode::Recommend, "propose_work"),
+        (DecisionMode::Act, "answer"),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_reading(&h, mode, choice);
+        h.chat
+            .push(reply("It returns the number of pages, rounded up.", vec![]));
+        chat(&wf, &repo, "What does pageCount return");
+        assert!(
+            h.events_of("ORC.WORK.NOT_STARTED").is_empty(),
+            "{mode:?} {choice}"
+        );
+    }
+}
+
+#[test]
+fn a_start_proposal_that_no_longer_waits_cannot_be_dismissed() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let propose = |text: &str| -> String {
+        h.chat
+            .push(reply("It waits for your approval.", vec![proposed_start()]));
+        chat(&wf, &repo, text)["tool_results"][0]["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let key = |id: &str| json!({"project_id": "proj", "proposal_id": id});
+    let message = |e: tamma_workflows::WorkflowError| e.message;
+
+    // Replaced by a newer proposal.
+    let older = propose("Build");
+    let newer = propose("Build it this way");
+    let e = message(wf.orc_dismiss_start(key(&older)).unwrap_err());
+    assert!(e.contains("no longer waiting (state: superseded)"), "{e}");
+    // Being approved right now.
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE orc_messages SET state = 'approving' WHERE message_id = ?1",
+            [&newer],
+        )
+        .unwrap();
+    let e = message(wf.orc_dismiss_start(key(&newer)).unwrap_err());
+    assert!(e.contains("already being approved"), "{e}");
+    assert!(h.events_of("ORC.START.DISMISSED").is_empty());
+}
+
+#[test]
+fn an_approved_start_cannot_be_dismissed() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let key = json!({"project_id": "proj", "proposal_id": out["tool_results"][0]["proposal_id"]});
+    wf.orc_approve_start(key.clone(), "local:test").unwrap();
+    let e = wf.orc_dismiss_start(key).unwrap_err().message;
+    assert!(e.contains("no longer waiting (state: approved)"), "{e}");
+}
+
+#[test]
+fn a_start_that_fails_without_a_card_leaves_the_waiting_card_in_place() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let key = json!({"project_id": "proj", "proposal_id": out["tool_results"][0]["proposal_id"]});
+    h.chat.push(reply(
+        "Starting it.",
+        vec![start(json!({"definition_id": "adl.no-such-flow"}))],
+    ));
+    let out = chat(&wf, &repo, "Try another flow");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert_eq!(
+        wf.orc_start_proposal(key.clone()).unwrap()["state"],
+        "recorded"
+    );
+    wf.orc_approve_start(key, "local:test").unwrap();
 }

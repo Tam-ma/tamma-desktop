@@ -866,6 +866,8 @@ export const en = {
   "chat.notStarted.denied": "Tamma tried to start it, but the start was not allowed to run then. Nothing changed and nothing waits for your approval. Tamma was told why.",
   "chat.notStarted.notCalled": "You asked for work, but Tamma never sent the start. Nothing changed and nothing waits for your approval. Tamma was told.",
   "chat.start.ready": "Ready to start",
+  "chat.start.superseded": "Superseded by a newer proposal",
+  "chat.tool.needsOk": "Needs your OK",
   "chat.start.approve": "Approve and start",
   "chat.start.dismiss": "Dismiss",
   "chat.start.dismissed": "Dismissed. This work will not start.",

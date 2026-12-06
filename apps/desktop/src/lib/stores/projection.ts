@@ -1115,7 +1115,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         for (const existing of state.threads[projectId]) {
           if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
             existing.proposalId = null;
-            existing.label = "Superseded by a newer proposal";
+            existing.label = i18n.t("chat.start.superseded");
           }
         }
       }
@@ -1136,7 +1136,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
-        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : "Needs your OK",
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : i18n.t("chat.tool.needsOk"),
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };

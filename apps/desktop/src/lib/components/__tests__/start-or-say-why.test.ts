@@ -234,7 +234,13 @@ describe("a start waiting on the person", () => {
     i18n.setLocale("ar");
     const state = initialDaemonState();
     applyStoredEvents(state, benchmark(), false, []);
-    expect(state.threads["default"]!.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ label: "جاهز للبدء" });
+    const thread = state.threads["default"]!;
+    expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ label: "جاهز للبدء" });
+    expect(thread.filter((i) => i.kind === "activity" && i.label === "استُبدل بطلب أحدث")).toHaveLength(2);
+    applyStoredEvents(state, [
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { orcId: ORC, projectId: "default", tool: "shell.run" }, "2026-12-06T03:23:00Z"),
+    ], false, []);
+    expect(state.threads["default"]!.at(-1)).toMatchObject({ label: "ينتظر موافقتك" });
   });
 });
 

@@ -911,6 +911,8 @@ export const ar: Record<MessageKey, string> = {
   "chat.notStarted.denied": "حاول Tamma بدء العمل، لكن البدء لم يُسمح به حينها. لم يتغيّر شيء، ولا شيء ينتظر موافقتك. أُبلغ Tamma بالسبب.",
   "chat.notStarted.notCalled": "طلبت عملًا، لكن Tamma لم يرسل طلب البدء. لم يتغيّر شيء، ولا شيء ينتظر موافقتك. أُبلغ Tamma بذلك.",
   "chat.start.ready": "جاهز للبدء",
+  "chat.start.superseded": "استُبدل بطلب أحدث",
+  "chat.tool.needsOk": "ينتظر موافقتك",
   "chat.start.approve": "وافق وابدأ",
   "chat.start.dismiss": "تجاهل",
   "chat.start.dismissed": "تم التجاهل. لن يبدأ هذا العمل.",

@@ -1950,19 +1950,7 @@ impl Workflows {
                             json!({"origin": "chat", "request_id": chat.message_id});
                     }
                     if decision == Decision::Automated && can_start {
-                        // A start that ran replaces any proposal still waiting on the person,
-                        // so an older card cannot start the work a second time.
-                        self.start_with_approved_lint(args, &principal)
-                            .and_then(|started| {
-                                self.tx(|tx| {
-                                    tx.execute(
-                                        "UPDATE orc_messages SET state = 'superseded'
-                                         WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
-                                        [project],
-                                    )?;
-                                    Ok(started)
-                                })
-                            })
+                        self.start_replacing_cards(project, args, &principal)
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -2189,6 +2177,48 @@ impl Workflows {
             })?;
         }
         Ok(result)
+    }
+
+    /// Starts work that needs no card, replacing any start proposal still waiting in
+    /// `project` so an older card cannot start the work a second time. The cards are replaced
+    /// before the start (an approval racing it then finds them replaced), and given back if
+    /// the start fails. The start runs its own transactions, so it cannot share one with this.
+    fn start_replacing_cards(&self, project: &str, args: Value, principal: &str) -> Result<Value> {
+        let replaced: Vec<String> = self.tx(|tx| {
+            let ids = tx
+                .prepare(
+                    "SELECT message_id FROM orc_messages
+                     WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
+                )?
+                .query_map([project], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            tx.execute(
+                "UPDATE orc_messages SET state = 'superseded'
+                 WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
+                [project],
+            )?;
+            Ok(ids)
+        })?;
+        self.start_with_approved_lint(args, principal)
+            .inspect_err(|_| {
+                // Nothing started: the cards wait again, unless a newer proposal came since.
+                let _ = self.tx(|tx| {
+                    for id in &replaced {
+                        tx.execute(
+                            "UPDATE orc_messages SET state = 'recorded'
+                             WHERE message_id = ?1 AND project_id = ?2 AND state = 'superseded'
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM orc_messages newer
+                                 WHERE newer.project_id = orc_messages.project_id
+                                   AND newer.kind = 'start.proposal'
+                                   AND newer.seq > orc_messages.seq
+                               )",
+                            [id.as_str(), project],
+                        )?;
+                    }
+                    Ok(())
+                });
+            })
     }
 
     /// `orc.dismiss_start {project_id, proposal_id}`: the person turns down a start proposal
@@ -2712,12 +2742,11 @@ impl Workflows {
         let hint = (t.speaker == "User")
             .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
             .flatten();
+        // Only Jev acting on a confident reading (over its threshold) counts; a recommendation
+        // is advice with no threshold, and a plain question must never read as a request.
         let work_request = matches!(
             hint,
-            Some(
-                intent::FlowHint::Selected(intent::Intent::ProposeWork)
-                    | intent::FlowHint::Suggested(intent::Intent::ProposeWork)
-            )
+            Some(intent::FlowHint::Selected(intent::Intent::ProposeWork))
         );
         let cloud_enabled = t.allow_cloud
             && self
@@ -3232,15 +3261,15 @@ struct NotStarted {
 }
 
 impl NotStarted {
-    /// `work_request`: Jev read the person's message as a request for work.
+    /// `work_request`: Jev, acting, read the person's message as a request for work with a
+    /// confidence over its threshold.
     fn of(tool_results: &[Value], work_request: bool, reply: &str) -> Option<Self> {
         let began = tool_results.iter().any(|r| {
             let tool = r["tool"].as_str().unwrap_or_default();
             (r["status"] == "completed" && STARTS_WORK.contains(&tool))
                 || (r["status"] == "approval_required" && tool == "workflow.start")
         });
-        // The Latin and the Arabic question mark: the reply asks the person something.
-        if began || reply.contains(['?', '\u{061F}']) {
+        if began {
             return None;
         }
         let Some(last) = tool_results
@@ -3248,11 +3277,15 @@ impl NotStarted {
             .rev()
             .find(|r| r["tool"] == "workflow.start")
         else {
-            return work_request.then_some(Self {
+            // Only a guess that work was meant: a reply that asks the person something (the
+            // Latin or the Arabic question mark) waits on their answer instead.
+            let asks = reply.contains(['?', '\u{061F}']);
+            return (work_request && !asks).then_some(Self {
                 code: "not_called",
                 refusal: None,
             });
         };
+        // A start that did not run is certain, whatever the reply says.
         Some(match (last["status"].as_str(), last["code"].as_str()) {
             (Some("denied"), _) => Self {
                 code: "denied",
@@ -3279,8 +3312,10 @@ impl NotStarted {
         }
     }
 
-    /// Records the note for the Orchestrator and the event the person sees, unless a start
-    /// proposal (from this turn or an earlier one) already waits on the person's card.
+    /// Records the note for the Orchestrator and the event the person sees. A start this turn
+    /// proposed never gets here ([`Self::of`]); a start that failed is said even while an older
+    /// card waits. Only `not_called` stays quiet while a card waits: the card is then what the
+    /// person acts on, and Tamma must not be told to send another start over it.
     fn record(
         &self,
         tx: &Connection,
@@ -3296,7 +3331,7 @@ impl NotStarted {
             [project],
             |r| r.get(0),
         )?;
-        if waiting {
+        if waiting && self.code == "not_called" {
             return Ok(());
         }
         record_message(
@@ -3636,7 +3671,21 @@ mod not_started_tests {
             "أي غرفة؟ سأبدأ العمل حين تجيب.",
         ] {
             assert_eq!(code(&[], true, reply), None, "{reply}");
-            assert_eq!(code(&[start("failed", None)], true, reply), None, "{reply}");
         }
+    }
+
+    #[test]
+    fn a_start_that_did_not_run_is_said_even_when_the_reply_asks_something() {
+        let reply = "Started it! Anything else?";
+        assert_eq!(code(&[start("failed", None)], false, reply), Some("failed"));
+        assert_eq!(code(&[start("denied", None)], true, reply), Some("denied"));
+        assert_eq!(
+            code(
+                &[start("failed", Some("ORC.START.BAD_ARGUMENTS"))],
+                false,
+                "؟"
+            ),
+            Some("refused")
+        );
     }
 }
