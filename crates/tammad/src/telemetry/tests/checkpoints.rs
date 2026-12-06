@@ -9,6 +9,7 @@ fn a_busy_truncate_records_a_heal_only_after_the_passive_checkpoint_succeeds() {
     let inputs = HealthInputs {
         store: &store,
         native: None,
+        context: None,
     };
     let req = HealRequest {
         checkpoint: Some(CheckpointMode::Truncate),
