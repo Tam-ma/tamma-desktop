@@ -190,6 +190,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.grant" => Some("approve a site for secrets"),
         "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
+        // A project's remembered approval decisions: only the person sees or removes them.
+        "governance.memory.list" => Some("see remembered approval decisions"),
+        "governance.memory.remove" => Some("remove a remembered approval decision"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "orc.dismiss_start" => Some("dismiss workflow starts"),
@@ -402,6 +405,8 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // Only the daemon records a site approved for secrets or put on a caller-info list.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
+            // Only the daemon records a remembered approval decision or its removal.
+            || ty.starts_with("APPROVAL.MEMORY.")
             // Only the daemon records what a storage clear removed.
             || ty.starts_with("STORAGE.")
     })
@@ -1749,6 +1754,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             assert!(required_action(method, None).is_some(), "{method}");
             enforce_if_required(&state, &cli, method, Some(&grant))
@@ -1766,6 +1773,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             let err = enforce_if_required(&state, &agent, method, Some(&grant))
                 .await
@@ -1777,7 +1786,12 @@ mod tests {
             );
         }
         // Nor forge the events through a raw submit.
-        for ty in ["NET.HOST.GRANTED", "NET.CALLER_INFO.CLEARED"] {
+        for ty in [
+            "NET.HOST.GRANTED",
+            "NET.CALLER_INFO.CLEARED",
+            "APPROVAL.MEMORY.REMEMBERED",
+            "APPROVAL.MEMORY.REMOVED",
+        ] {
             assert!(submit_contains_governance_event(Some(
                 &json!({"events": [{"type": ty}]})
             )));
@@ -1788,6 +1802,8 @@ mod tests {
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.memory.list",
+            "governance.memory.remove",
         ] {
             assert!(
                 !tamma_saqr::allowlist::REMOTE_METHODS

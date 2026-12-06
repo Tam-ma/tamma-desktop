@@ -78,6 +78,12 @@ pub enum Command {
         #[arg(long)]
         consent: bool,
     },
+    /// List shell commands Tamma could not read (unknown, opaque or unmapped), by shape and count.
+    WatchCommands {
+        /// Read exported `events.json` files instead of the local event store.
+        #[arg(long)]
+        from: Vec<PathBuf>,
+    },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
     /// Start a workflow headlessly (scripting parity with the TUI workflow selector).

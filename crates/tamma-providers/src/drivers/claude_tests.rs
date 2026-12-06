@@ -230,8 +230,7 @@ fn stream_json_approvals_allow_session_and_deny() {
         assert_eq!(a["response"]["request_id"], "r1");
         assert_eq!(a["response"]["response"]["behavior"], "allow");
         assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
-        // Item 6: a shell grant is never Claude's own (wider) rule; Tamma remembers the
-        // exact command, so the same `ls` below is answered without asking again.
+        // Claude's own (wider) rules are never sent: Tamma's gate answers every request.
         assert!(a["response"]["response"]["updatedPermissions"].is_null());
         m.emit(can_use_tool("r2", "Bash"));
         let b = m.recv();
@@ -249,7 +248,7 @@ fn stream_json_approvals_allow_session_and_deny() {
     let exec = exec.with_approvals(Arc::new(FnApprovals(move |r: &ApprovalRequest| {
         counter.fetch_add(1, Ordering::SeqCst);
         if r.tool_name == "Bash" {
-            ApprovalDecision::AllowSession
+            ApprovalDecision::AllowOnce
         } else {
             ApprovalDecision::deny("writes need review")
         }
@@ -258,8 +257,8 @@ fn stream_json_approvals_allow_session_and_deny() {
     drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "the second Bash request is covered by AllowSession"
+        3,
+        "every request reaches Tamma's gate"
     );
     let asked = sink
         .events()
@@ -557,9 +556,9 @@ fn bridge_interrupt_deny_and_errors() {
         wire.approval_frame(&req, &ApprovalDecision::deny("no")),
         json!({"type": "approval", "requestId": "a2", "behavior": "deny", "message": "no"})
     );
-    assert_eq!(
-        wire.approval_frame(&req, &ApprovalDecision::AllowSession)["updatedPermissions"][0]["type"],
-        "addRules"
+    // Claude's suggested rules are never sent back: Tamma's gate answers every request.
+    assert!(
+        wire.approval_frame(&req, &ApprovalDecision::AllowOnce)["updatedPermissions"].is_null()
     );
     assert_eq!(wire.interrupt_frame(1), json!({"type": "interrupt"}));
 
@@ -1405,7 +1404,8 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
         input: json!({"command": "npm run lint"}),
         ..off.clone()
     };
-    for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
+    {
+        let decision = ApprovalDecision::AllowOnce;
         let f = StreamJsonWire.approval_frame(&off, &decision);
         let r = &f["response"]["response"];
         assert_eq!(r["behavior"], "allow");
