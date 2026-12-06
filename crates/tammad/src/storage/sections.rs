@@ -28,7 +28,7 @@ use tamma_store::Store;
 
 use super::walk::{self, Cancelled, Usage};
 use super::{
-    not_clearable, ClearError, ClearPlan, Clearing, Freed, Gates, Held, Row, Section,
+    not_clearable, ClearAct, ClearError, ClearPlan, Clearing, Freed, Gates, Held, Row, Section,
     SectionReport, SectionStatus,
 };
 
@@ -224,6 +224,8 @@ struct Checkpoints(Arc<Locations>);
 /// Bytes of Git objects reachable only from Tamma's checkpoint refs, or `None` when Git can't
 /// tell (older than 2.38, or the repository is gone).
 fn checkpoint_bytes(ws: &tamma_git::Workspace, repo: &Path) -> Option<u64> {
+    // A read-only query (`rev-list --disk-usage`): it changes nothing, so it records no act
+    // event and is listed as such in docs/spec/act-sites.v1.json.
     let out = ws
         .git()
         .cmd(repo)
@@ -372,7 +374,7 @@ impl Clearing for Worktrees {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, gates: &Gates, act: &ClearAct) -> Result<Freed, ClearError> {
         gates.hold(|held| {
             // Checked again with no run able to start or resume: the run must still be finished.
             let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
@@ -382,9 +384,17 @@ impl Clearing for Worktrees {
             // Only the checkout goes. One with uncommitted changes, or whose commit no branch or
             // checkpoint holds, is refused; the run branch and every checkpoint are kept, so no
             // commit and no undo point is lost.
-            match ws.remove_checkout_only(&rec.worktree_id) {
-                Ok(_) => freed.removed(usage.bytes),
-                Err(e) => freed.failed(e.to_string()),
+            let removed = ws.remove_checkout_only(&rec.worktree_id);
+            let path = &rec.worktree_path;
+            match removed {
+                Ok(_) => {
+                    act.record_cleared("removed", &self.0.root, path, usage, true);
+                    freed.removed(usage.bytes);
+                }
+                Err(e) => {
+                    act.record_cleared("removed", &self.0.root, path, Usage::default(), false);
+                    freed.failed(e.to_string());
+                }
             }
             Ok(freed)
         })
@@ -791,7 +801,7 @@ impl Clearing for Folders {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, gates: &Gates, act: &ClearAct) -> Result<Freed, ClearError> {
         let r = self.find(&plan.row)?;
         let mut freed = Freed::default();
         // Only what the preview listed, each entry checked again and removed with its owner
@@ -804,8 +814,8 @@ impl Clearing for Folders {
             }
             let gone = gates.hold(|held| {
                 e.rule.may_go(held).then(|| match e.rule {
-                    Rule::Truncate => walk::truncate(&self.loc.root, &e.path),
-                    _ => walk::remove(&self.loc.root, &e.path),
+                    Rule::Truncate => walk::truncate_log(&self.loc.root, &e.path, act),
+                    _ => walk::remove_item(&self.loc.root, &e.path, act),
                 })
             });
             match gone {
@@ -926,7 +936,7 @@ impl Clearing for ProviderTools {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, gates: &Gates, act: &ClearAct) -> Result<Freed, ClearError> {
         let mut freed = Freed::default();
         for (i, dir) in plan.paths.iter().enumerate() {
             // Checked again with launches held, per folder: an agent may have started since the
@@ -934,7 +944,7 @@ impl Clearing for ProviderTools {
             // The folders stay (the tool expects them); only what is inside goes.
             let gone = gates.hold(|held| {
                 held.agents_idle
-                    .then(|| walk::empty(&self.0.root, Path::new(dir)))
+                    .then(|| walk::empty_folder(&self.0.root, Path::new(dir), act))
             });
             match gone {
                 None if i == 0 => return Err(agents_running()),

@@ -1089,6 +1089,8 @@ impl Workspace {
     /// Refuses when no ref (a branch, tag, remote branch or checkpoint pin) contains the
     /// checkout's HEAD: removing only the checkout would leave that commit unreachable.
     fn ensure_head_is_held(&self, rec: &WorktreeRecord) -> Result<()> {
+        // Two read-only queries (`rev-parse`, `for-each-ref`): they change nothing, so they
+        // record no act event and are listed as such in docs/spec/act-sites.v1.json.
         let head = self
             .git
             .cmd(&rec.worktree_path)

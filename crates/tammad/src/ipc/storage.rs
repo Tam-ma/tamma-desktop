@@ -6,7 +6,7 @@
 //! | `storage.report` | The last measured report and whether a measurement is running. Never measures on the call: it starts a background measurement when there is none or it is stale. |
 //! | `storage.refresh` | Starts a new background measurement (replacing a running one). |
 //! | `storage.clear.preview` | `{section, row}`: what clearing that row will remove and how much, with a `token` for the clear. |
-//! | `storage.clear` | `{section, row, token}`: clears what that preview listed (and still may go) and records `STORAGE.CLEAR.COMPLETED`, also when some items fail. |
+//! | `storage.clear` | `{section, row, token}`: clears what that preview listed (and still may go), records each item as `ACT.STORAGE.CLEARED` and the whole clear as `STORAGE.CLEAR.COMPLETED`, also when some items fail. |
 //!
 //! Governance. Reading sizes is the `storage.read` action (level 1). Each clear is its own
 //! action (`storage.clear.logs`, `storage.clear.worktree`, …) in the action matrix. Agents may
@@ -25,7 +25,7 @@ use super::router::{params, ServerState};
 use super::rpc::RpcError;
 use super::transport::Peer;
 use super::UserSessionKind;
-use crate::storage::ClearError;
+use crate::storage::{Allowed, By, ClearError};
 
 /// Code for a clear the autonomy policy leaves to the person.
 pub(crate) const CODE_NEEDS_PERSON: &str = "STORAGE.NEEDS_PERSON";
@@ -92,18 +92,26 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| RpcError::new(ErrorCode::Internal, "storage task failed"))?
 }
 
-/// Who is clearing, or why they may not. The person (Tamma Desktop) always may; any other
-/// local client only when the autonomy policy automates the action.
-fn clearer(state: &ServerState, peer: &Peer, action: &str) -> Result<&'static str, RpcError> {
-    if peer.user_session == UserSessionKind::DesktopCapability {
-        return Ok("person");
-    }
-    let automated = state
+/// Who is clearing, with the action's effective level, or why they may not. The person (Tamma
+/// Desktop) always may; any other local client only when the autonomy policy automates the
+/// action.
+fn clearer(state: &ServerState, peer: &Peer, action: &str) -> Result<Allowed, RpcError> {
+    let resolved = state
         .workflows
         .as_ref()
-        .is_some_and(|wf| wf.action_auto_allowed(action));
-    if automated {
-        return Ok("policy");
+        .and_then(|wf| wf.decide_action(action).ok());
+    let level = resolved.as_ref().map(|r| r.min_autonomy);
+    if peer.user_session == UserSessionKind::DesktopCapability {
+        return Ok(Allowed {
+            by: By::Person,
+            level,
+        });
+    }
+    if resolved.is_some_and(|r| r.decision == tamma_workflows::governance::Decision::Automated) {
+        return Ok(Allowed {
+            by: By::Policy,
+            level,
+        });
     }
     Err(RpcError::new(
         ErrorCode::Conflict,
@@ -145,11 +153,18 @@ pub(crate) async fn dispatch(
             let action = storage
                 .previewed_action(&t.section, &t.row, &t.token)
                 .map_err(|e| clear_error(&e))?;
-            let by = clearer(state, peer, action)?;
+            let allowed = clearer(state, peer, action)?;
             let store = state.store.clone();
             blocking(move || {
                 storage
-                    .clear_and_record(&store, &t.section, &t.row, &t.token, by, spawn_blocking)
+                    .clear_and_record(
+                        &store,
+                        &t.section,
+                        &t.row,
+                        &t.token,
+                        allowed,
+                        spawn_blocking,
+                    )
                     .map_err(|e| clear_error(&e))
             })
             .await
@@ -220,15 +235,27 @@ mod tests {
         Some(t)
     }
 
-    fn cleared(state: &ServerState) -> Vec<Value> {
+    fn events(state: &ServerState, ty: &str) -> Vec<Value> {
         let page = state
             .store
             .read_page(&EventQuery::after(Seq::ZERO))
             .unwrap();
         page.events
             .into_iter()
-            .filter(|e| e.event_type.as_str() == crate::storage::CLEARED_EVENT)
+            .filter(|e| e.event_type.as_str() == ty)
             .map(|e| e.payload)
+            .collect()
+    }
+
+    fn cleared(state: &ServerState) -> Vec<Value> {
+        events(state, crate::storage::CLEARED_EVENT)
+    }
+
+    /// Each item's act: `(decision, level)`.
+    fn acts(state: &ServerState) -> Vec<(Value, Value)> {
+        events(state, tamma_core::act_events::STORAGE_CLEARED)
+            .into_iter()
+            .map(|a| (a["decision"].clone(), a["level"].clone()))
             .collect()
     }
 
@@ -293,6 +320,8 @@ mod tests {
         assert_eq!(out["items_failed"], 0);
         assert!(!log.exists());
         assert_eq!(cleared(&state)[0]["by"], "person");
+        // The person was asked; without the workflows service the level is unread.
+        assert_eq!(acts(&state), [(json!("asked"), Value::Null)]);
         // A preview confirms one clear.
         let again = dispatch(&state, &desktop, Method::Clear, Some(confirm))
             .await
@@ -371,6 +400,8 @@ mod tests {
             .unwrap();
         assert!(!log.exists());
         assert_eq!(cleared(&state)[0]["by"], "policy");
+        // The policy ran it without asking, at the action's effective level.
+        assert_eq!(acts(&state), [(json!("auto"), json!(30))]);
     }
 
     /// The daemon's own storage reads finished runs from its workflows database and agents
@@ -414,7 +445,10 @@ mod tests {
                 "provider_tools",
                 "cache:acct",
                 &plan.token,
-                "person",
+                Allowed {
+                    by: By::Person,
+                    level: None,
+                },
                 |_| {},
             )
             .unwrap_err();

@@ -17,6 +17,17 @@ use super::*;
 /// 64 KiB: on APFS, ext4 and NTFS a written file this size takes exactly this much.
 const CHUNK: usize = 64 * 1024;
 
+/// The person, clearing an action at level 3.
+const PERSON: Allowed = Allowed {
+    by: By::Person,
+    level: Some(3),
+};
+/// The autonomy policy, with the level unread.
+const POLICY: Allowed = Allowed {
+    by: By::Policy,
+    level: None,
+};
+
 type Ids = Arc<Mutex<HashSet<String>>>;
 
 struct Fixture {
@@ -98,6 +109,25 @@ impl Fixture {
         self.finished.lock().unwrap().insert(run.to_owned());
     }
 
+    /// Records the person's clears of old logs in this fixture's store.
+    fn act(&self) -> ClearAct {
+        ClearAct {
+            store: self.store.clone(),
+            action: "storage.clear.logs",
+            allowed: PERSON,
+        }
+    }
+
+    /// The `ACT.STORAGE.CLEARED` payloads recorded so far, oldest first.
+    fn acts(&self) -> Vec<Value> {
+        let page = self.store.read_page(&EventQuery::after(Seq::ZERO)).unwrap();
+        page.events
+            .into_iter()
+            .filter(|e| e.event_type.as_str() == tamma_core::act_events::STORAGE_CLEARED)
+            .map(|e| e.payload)
+            .collect()
+    }
+
     fn cleared_events(&self) -> Vec<Value> {
         let page = self.store.read_page(&EventQuery::after(Seq::ZERO)).unwrap();
         page.events
@@ -114,7 +144,7 @@ fn clear(
     store: &Store,
     sec: &str,
     r: &str,
-    by: &str,
+    by: Allowed,
 ) -> Result<Value, ClearError> {
     let plan = storage.plan(sec, r)?;
     storage.clear_and_record(store, sec, r, &plan.token, by, |_| {})
@@ -253,11 +283,16 @@ fn a_walk_stops_when_cancelled() {
         walk::usage(&missing, &AtomicBool::new(false)).unwrap(),
         Usage::default()
     );
+    let fx = Fixture::new();
+    let act = fx.act();
     assert_eq!(
-        walk::remove(dir.path(), &missing).unwrap(),
+        walk::remove_item(dir.path(), &missing, &act).unwrap(),
         Usage::default()
     );
-    assert_eq!(walk::empty(dir.path(), &missing).unwrap(), Usage::default());
+    assert_eq!(
+        walk::empty_folder(dir.path(), &missing, &act).unwrap(),
+        Usage::default()
+    );
     // Nothing outside the root, or the root itself, is ever cleared.
     for outside in [
         PathBuf::from("/etc"),
@@ -437,7 +472,7 @@ fn a_clear_removes_only_what_its_preview_listed_and_uses_it_once() {
     // Another row can't use the token, and a made-up one confirms nothing.
     for (r, token) in [("daemon_log", plan.token.as_str()), ("old_logs", "made-up")] {
         let err = storage
-            .clear_and_record(&fx.store, "logs", r, token, "person", |_| {})
+            .clear_and_record(&fx.store, "logs", r, token, PERSON, |_| {})
             .unwrap_err();
         assert_eq!(err.code(), "STORAGE.PREVIEW_EXPIRED", "{r}");
     }
@@ -446,14 +481,14 @@ fn a_clear_removes_only_what_its_preview_listed_and_uses_it_once() {
         Ok("storage.clear.logs")
     );
     let out = storage
-        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, "person", |_| {})
+        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, PERSON, |_| {})
         .unwrap();
     assert_eq!(out["items_removed"], 1);
     assert!(!old.exists());
     assert_kept(&[&newer, &live]);
     // Used once.
     let again = storage
-        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, "person", |_| {})
+        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, PERSON, |_| {})
         .unwrap_err();
     assert_eq!(again.code(), "STORAGE.PREVIEW_EXPIRED");
 
@@ -470,7 +505,7 @@ fn a_clear_removes_only_what_its_preview_listed_and_uses_it_once() {
     let plan = storage.plan("logs", "old_logs").unwrap();
     storage.register(Arc::new(KeptOnly("logs")));
     let err = storage
-        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, "person", |_| {})
+        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, PERSON, |_| {})
         .unwrap_err();
     assert_eq!(err.code(), "STORAGE.NOT_CLEARABLE");
     assert!(newer.exists());
@@ -557,7 +592,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
         );
         assert_eq!(plan.bytes, removes.len() as u64 * CHUNK as u64, "{sec}/{r}");
         let out = storage
-            .clear_and_record(&fx.store, sec, r, &plan.token, "person", |_| {})
+            .clear_and_record(&fx.store, sec, r, &plan.token, PERSON, |_| {})
             .unwrap();
         assert_eq!(out["bytes_freed"], plan.bytes, "{sec}/{r}");
         gone.extend(removes.iter().map(|p| (*p).clone()));
@@ -583,7 +618,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
     }
 
     // The live service log is emptied in place, never removed.
-    clear(&storage, &fx.store, "logs", "daemon_log", "person").unwrap();
+    clear(&storage, &fx.store, "logs", "daemon_log", PERSON).unwrap();
     assert_eq!(std::fs::metadata(&live_log).unwrap().len(), 0);
 
     // Launch files and tool caches go only while no agent runs.
@@ -611,7 +646,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
             "sandbox",
             "launchers",
             &launchers.token,
-            "person",
+            PERSON,
             |_| {},
         )
         .unwrap();
@@ -622,7 +657,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
             "provider_tools",
             "cache:acct",
             &caches.token,
-            "person",
+            PERSON,
             |_| {},
         )
         .unwrap_err();
@@ -638,23 +673,16 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
             "provider_tools",
             "cache:acct",
             &caches.token,
-            "person",
+            PERSON,
             |_| {},
         )
         .unwrap_err();
     assert_eq!(err.code(), "STORAGE.ACTIVE");
     assert_kept(&[&launcher, &cache, &tmp]);
 
-    clear(&storage, &fx.store, "sandbox", "launchers", "person").unwrap();
+    clear(&storage, &fx.store, "sandbox", "launchers", PERSON).unwrap();
     assert!(!launcher.exists());
-    let out = clear(
-        &storage,
-        &fx.store,
-        "provider_tools",
-        "cache:acct",
-        "policy",
-    )
-    .unwrap();
+    let out = clear(&storage, &fx.store, "provider_tools", "cache:acct", POLICY).unwrap();
     assert_eq!(out["bytes_freed"], 2 * CHUNK as u64);
     assert!(!cache.exists() && !tmp.exists());
     // The cache folders stay for the tool; the account's sign-in is kept.
@@ -704,6 +732,68 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
             "storage.clear.provider_cache",
         ])
     );
+
+    // And each item every clear acted on is its own act event: what was done to which path
+    // (relative to Tamma's folder), what that freed, and the action and decision behind it.
+    let acts = fx.acts();
+    let shown = |rel: &str| rel.split('/').collect::<PathBuf>().display().to_string();
+    for a in &acts {
+        let ty = tamma_core::act_events::STORAGE_CLEARED;
+        assert!(
+            tamma_core::act_events::missing_fields(ty, a).is_empty(),
+            "{a}"
+        );
+        let mut body = a.as_object().unwrap().clone();
+        assert!(
+            tamma_core::act_events::sanitize(ty, &mut body).is_empty(),
+            "{a}"
+        );
+        assert!(
+            !a.to_string().contains(&root),
+            "paths are shown relative: {a}"
+        );
+        assert_eq!(
+            (&a["status"], &a["decidedBy"]),
+            (&json!("ok"), &json!("tamma"))
+        );
+    }
+    let first = &acts[0];
+    assert_eq!(first["op"], "removed");
+    assert_eq!(first["path"], shown("logs/tammad.jsonl.1"));
+    assert_eq!(
+        (&first["bytes"], &first["files"]),
+        (&json!(CHUNK), &json!(1))
+    );
+    assert_eq!(first["actionId"], "storage.clear.logs");
+    assert_eq!(
+        (&first["decision"], &first["level"]),
+        (&json!("asked"), &json!(3))
+    );
+    let truncated: Vec<&Value> = acts.iter().filter(|a| a["op"] == "truncated").collect();
+    assert_eq!(truncated.len(), 1);
+    assert_eq!(truncated[0]["path"], shown("logs/tammad.jsonl"));
+    // The policy's clear of the tool caches: two folders emptied, its level unread.
+    let emptied: Vec<&Value> = acts.iter().filter(|a| a["op"] == "emptied").collect();
+    let paths: HashSet<&str> = emptied.iter().filter_map(|a| a["path"].as_str()).collect();
+    let (cache_dir, tmp_dir) = (
+        shown("providers/acct/xdg/cache"),
+        shown("providers/acct/tmp"),
+    );
+    assert_eq!(paths, HashSet::from([cache_dir.as_str(), tmp_dir.as_str()]));
+    for a in &emptied {
+        assert_eq!(a["actionId"], "storage.clear.provider_cache");
+        assert_eq!(
+            (&a["decision"], &a["level"], &a["bytes"]),
+            (&json!("auto"), &Value::Null, &json!(CHUNK))
+        );
+    }
+    // Every clear that freed bytes is in the acts, to the byte.
+    let summed: u64 = events
+        .iter()
+        .filter_map(|e| e["bytes_freed"].as_u64())
+        .sum();
+    let acted: u64 = acts.iter().filter_map(|a| a["bytes"].as_u64()).sum();
+    assert_eq!(acted, summed);
 }
 
 /// A clear goes on past an item it can't remove and records what it did.
@@ -724,7 +814,7 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
     let storage = fx.storage();
 
     lock(0o555);
-    let out = clear(&storage, &fx.store, "evidence", "run_evidence", "person");
+    let out = clear(&storage, &fx.store, "evidence", "run_evidence", PERSON);
     lock(0o755);
     let out = out.unwrap();
     assert_eq!(out["items_removed"], 1);
@@ -737,7 +827,7 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
 
     // When nothing could go, the clear fails, and the event still says what happened.
     lock(0o555);
-    let err = clear(&storage, &fx.store, "evidence", "run_evidence", "person");
+    let err = clear(&storage, &fx.store, "evidence", "run_evidence", PERSON);
     lock(0o755);
     assert_eq!(err.unwrap_err().code(), "STORAGE.CLEAR_FAILED");
     assert!(b.exists());
@@ -765,6 +855,31 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
             "no paths or reasons in events: {e}"
         );
     }
+
+    // Each item's act says whether it went whole, part way or not at all.
+    let acts: Vec<(String, String, u64)> = fx
+        .acts()
+        .iter()
+        .map(|a| {
+            let s = |k: &str| a[k].as_str().unwrap().to_owned();
+            (s("path"), s("status"), a["bytes"].as_u64().unwrap())
+        })
+        .collect();
+    let run = |id: &str| {
+        format!("workflows/runs/{id}/evidence")
+            .split('/')
+            .collect::<PathBuf>()
+            .display()
+            .to_string()
+    };
+    assert_eq!(
+        acts,
+        vec![
+            (run("run-a"), "ok".to_owned(), CHUNK as u64),
+            (run("run-b"), "partial".to_owned(), CHUNK as u64),
+            (run("run-b"), "failed".to_owned(), 0),
+        ]
+    );
 }
 
 #[test]
@@ -787,7 +902,7 @@ fn an_expired_preview_confirms_nothing() {
         "STORAGE.PREVIEW_EXPIRED"
     );
     let err = storage
-        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, "person", |_| {})
+        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, PERSON, |_| {})
         .unwrap_err();
     assert_eq!(err.code(), "STORAGE.PREVIEW_EXPIRED");
     assert!(old.exists());
@@ -823,7 +938,7 @@ fn each_item_is_checked_again_as_it_goes() {
     let storage = fx.storage_with(changing_on(&fx, 1, move || {
         finished.lock().unwrap().remove("run-b");
     }));
-    let out = clear(&storage, &fx.store, "evidence", "run_evidence", "person").unwrap();
+    let out = clear(&storage, &fx.store, "evidence", "run_evidence", PERSON).unwrap();
     assert_eq!(
         (out["items_removed"].as_u64(), out["items_failed"].as_u64()),
         (Some(1), Some(0))
@@ -839,14 +954,7 @@ fn each_item_is_checked_again_as_it_goes() {
     let storage = fx.storage_with(changing_on(&fx, 1, move || {
         keep.lock().unwrap().push(agents.register(4_000_003));
     }));
-    let out = clear(
-        &storage,
-        &fx.store,
-        "provider_tools",
-        "cache:acct",
-        "person",
-    )
-    .unwrap();
+    let out = clear(&storage, &fx.store, "provider_tools", "cache:acct", PERSON).unwrap();
     assert_eq!(
         (out["items_removed"].as_u64(), out["items_failed"].as_u64()),
         (Some(1), Some(1))
@@ -891,7 +999,7 @@ fn a_clear_never_reaches_through_a_link() {
         ("scratch", "run_temp"),
         ("logs", "daemon_log"),
     ] {
-        let err = clear(&storage, &fx.store, sec, r, "person").unwrap_err();
+        let err = clear(&storage, &fx.store, sec, r, PERSON).unwrap_err();
         assert!(matches!(err, ClearError::Failed(_)), "{sec}/{r}: {err:?}");
     }
     assert_eq!(std::fs::read(&precious).unwrap(), b"keep");
@@ -929,7 +1037,7 @@ fn durable_data_has_no_clear_path() {
         let err = storage.plan(sec, r).unwrap_err();
         assert_eq!(err.code(), "STORAGE.NOT_CLEARABLE", "{sec}/{r}");
         assert!(storage
-            .clear_and_record(&fx.store, sec, r, "any", "person", |_| {})
+            .clear_and_record(&fx.store, sec, r, "any", PERSON, |_| {})
             .is_err());
     }
     for (sec, r) in [
@@ -1070,7 +1178,7 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
                 "worktrees",
                 &done_id,
                 &plan.token,
-                "person",
+                PERSON,
                 |_| {}
             )
             .unwrap_err()
@@ -1088,7 +1196,7 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
         let sec = if r == "setup_logs" { "logs" } else { "scratch" };
         let plan = storage.plan(sec, r).unwrap();
         assert_eq!(plan.paths.len(), 1, "{r}: {:?}", plan.paths);
-        clear(&storage, &fx.store, sec, r, "person").unwrap();
+        clear(&storage, &fx.store, sec, r, PERSON).unwrap();
         assert!(!done_path.exists(), "{r}");
     }
     assert_kept(&[&setup_live, &scratch_live]);
@@ -1096,7 +1204,7 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
     // A finished one with uncommitted changes is refused by the workspace and kept.
     let dirty_id = format!("worktree:{}", dirty.worktree_id);
     assert_eq!(
-        clear(&storage, &fx.store, "worktrees", &dirty_id, "person")
+        clear(&storage, &fx.store, "worktrees", &dirty_id, PERSON)
             .unwrap_err()
             .code(),
         "STORAGE.CLEAR_FAILED"
@@ -1104,7 +1212,7 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
     assert!(dirty.worktree_path.join("unsaved.txt").exists());
 
     // A finished, clean one goes, and only it.
-    let out = clear(&storage, &fx.store, "worktrees", &done_id, "person").unwrap();
+    let out = clear(&storage, &fx.store, "worktrees", &done_id, PERSON).unwrap();
     assert_eq!(out["items_removed"], 1);
     assert!(!done.worktree_path.exists());
     assert!(live.worktree_path.exists());
@@ -1116,6 +1224,28 @@ fn an_active_runs_worktree_is_kept_and_a_finished_ones_can_go() {
     for e in &events {
         assert!(!e.to_string().contains(&done.worktree_id), "{e}");
     }
+    // The checkouts it acted on: the dirty one refused, the clean one removed, each named by
+    // its path (relative to Tamma's folder when inside it) with what it freed.
+    let shown = |p: &Path| tamma_core::act_events::shown_path(&p.to_string_lossy(), Some(&fx.root));
+    let worktree_acts: Vec<(Value, Value, bool)> = fx
+        .acts()
+        .into_iter()
+        .filter(|a| a["actionId"] == "storage.clear.worktree")
+        .map(|a| {
+            (
+                a["path"].clone(),
+                a["status"].clone(),
+                a["bytes"].as_u64().unwrap() > 0,
+            )
+        })
+        .collect();
+    assert_eq!(
+        worktree_acts,
+        vec![
+            (json!(shown(&dirty.worktree_path)), json!("failed"), false),
+            (json!(shown(&done.worktree_path)), json!("ok"), true),
+        ]
+    );
 }
 
 /// The review's reproduction: a commit made inside a checkpointed turn lives only on the run
@@ -1151,7 +1281,7 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
 
     let storage = fx.storage();
     let id = format!("worktree:{}", rec.worktree_id);
-    let out = clear(&storage, &fx.store, "worktrees", &id, "person").unwrap();
+    let out = clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap();
     assert_eq!(out["items_removed"], 1);
     assert!(!rec.worktree_path.exists());
 
@@ -1196,7 +1326,7 @@ fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
     let storage = fx.storage();
     let id = format!("worktree:{}", rec.worktree_id);
 
-    let err = clear(&storage, &fx.store, "worktrees", &id, "person").unwrap_err();
+    let err = clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap_err();
     assert_eq!(err.code(), "STORAGE.CLEAR_FAILED");
     assert!(
         err.message().contains("on no branch or checkpoint"),
@@ -1206,7 +1336,7 @@ fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
 
     // Once a branch holds the commit, the checkout may go, and the commit stays.
     git.cmd(at).args(["branch", "keep-loose"]).run().unwrap();
-    clear(&storage, &fx.store, "worktrees", &id, "person").unwrap();
+    clear(&storage, &fx.store, "worktrees", &id, PERSON).unwrap();
     assert!(!at.exists());
     let kept = git
         .cmd(&repo)

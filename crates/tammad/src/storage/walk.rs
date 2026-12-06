@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::ClearAct;
+
 /// Entries read between two looks at the cancel flag.
 const CANCEL_EVERY: u64 = 256;
 
@@ -218,26 +220,47 @@ fn refused_whole(error: std::io::Error) -> Partial {
     }
 }
 
-/// Removes `path` (a file or a folder under `root`) and returns what it took. Never follows a
-/// symlink: a link is removed as a link, and a link among the folders above it refuses. A
-/// failure inside a folder doesn't stop the rest of it.
-pub(crate) fn remove(root: &Path, path: &Path) -> Result<Usage, Partial> {
-    check_inside(root, path, false).map_err(refused_whole)?;
-    removing(path, || at::remove(root, path))
+/// Records `out`, what clearing `path` did, as one act event.
+fn recorded(
+    act: &ClearAct,
+    op: &str,
+    root: &Path,
+    path: &Path,
+    out: Result<Usage, Partial>,
+) -> Result<Usage, Partial> {
+    match &out {
+        Ok(usage) => act.record_cleared(op, root, path, *usage, true),
+        Err(part) => act.record_cleared(op, root, path, part.freed, false),
+    }
+    out
 }
 
-/// Removes everything inside `dir` (a real folder under `root`, kept itself) and returns what
-/// it took.
-pub(crate) fn empty(root: &Path, dir: &Path) -> Result<Usage, Partial> {
-    check_inside(root, dir, true).map_err(refused_whole)?;
-    removing(dir, || at::empty(root, dir))
+/// Removes `path` (a file or a folder under `root`), records it through `act`, and returns what
+/// it took. Never follows a symlink: a link is removed as a link, and a link among the folders
+/// above it refuses. A failure inside a folder doesn't stop the rest of it.
+pub(crate) fn remove_item(root: &Path, path: &Path, act: &ClearAct) -> Result<Usage, Partial> {
+    let out = check_inside(root, path, false)
+        .map_err(refused_whole)
+        .and_then(|()| removing(path, || at::remove_item(root, path)));
+    recorded(act, "removed", root, path, out)
 }
 
-/// Empties a file under `root` in place (its writer keeps appending) and returns what it took.
-/// The file itself must not be a link either.
-pub(crate) fn truncate(root: &Path, path: &Path) -> Result<Usage, Partial> {
-    check_inside(root, path, false).map_err(refused_whole)?;
-    removing(path, || at::truncate(root, path))
+/// Removes everything inside `dir` (a real folder under `root`, kept itself), records it
+/// through `act`, and returns what it took.
+pub(crate) fn empty_folder(root: &Path, dir: &Path, act: &ClearAct) -> Result<Usage, Partial> {
+    let out = check_inside(root, dir, true)
+        .map_err(refused_whole)
+        .and_then(|()| removing(dir, || at::empty_folder(root, dir)));
+    recorded(act, "emptied", root, dir, out)
+}
+
+/// Empties a file under `root` in place (its writer keeps appending), records it through
+/// `act`, and returns what it took. The file itself must not be a link either.
+pub(crate) fn truncate_log(root: &Path, path: &Path, act: &ClearAct) -> Result<Usage, Partial> {
+    let out = check_inside(root, path, false)
+        .map_err(refused_whole)
+        .and_then(|()| removing(path, || at::truncate_log(root, path)));
+    recorded(act, "truncated", root, path, out)
 }
 
 /// Keeps the first failure of several.
@@ -326,7 +349,7 @@ mod at {
         first.map_or(Ok(()), Err)
     }
 
-    pub(super) fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
+    pub(super) fn remove_item(root: &Path, path: &Path) -> std::io::Result<()> {
         let (above, name) = super::parts_below(root, path)?;
         match open_below(root, &above)? {
             Some(parent) => remove_in(&parent, name),
@@ -334,7 +357,7 @@ mod at {
         }
     }
 
-    pub(super) fn empty(root: &Path, dir: &Path) -> std::io::Result<()> {
+    pub(super) fn empty_folder(root: &Path, dir: &Path) -> std::io::Result<()> {
         let (mut parts, name) = super::parts_below(root, dir)?;
         parts.push(name);
         match open_below(root, &parts)? {
@@ -343,7 +366,7 @@ mod at {
         }
     }
 
-    pub(super) fn truncate(root: &Path, path: &Path) -> std::io::Result<()> {
+    pub(super) fn truncate_log(root: &Path, path: &Path) -> std::io::Result<()> {
         let (above, name) = super::parts_below(root, path)?;
         let Some(parent) = open_below(root, &above)? else {
             return Err(std::io::ErrorKind::NotFound.into());
@@ -369,7 +392,7 @@ mod at {
 mod at {
     use std::fs::File;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::win::{DIRECTORY, OPEN_AS_ITSELF, REPARSE_POINT};
 
@@ -429,67 +452,100 @@ mod at {
         Ok(Some(held))
     }
 
-    /// Removes `path`, whose parent is held: a link or junction as itself, a folder by emptying
-    /// it while held and then removing it, a file directly.
-    fn remove_entry(path: &Path) -> std::io::Result<()> {
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let attrs = meta.file_attributes();
-        let folder = attrs & DIRECTORY != 0;
-        let gone = if is_link(attrs) && folder {
-            std::fs::remove_dir(path)
-        } else if !folder {
-            std::fs::remove_file(path)
-        } else {
-            {
-                let Some(_held) = hold(path, false)? else {
-                    return Ok(());
-                };
-                empty_held(path)?;
-            }
-            std::fs::remove_dir(path)
-        };
-        match gone {
-            // Gone already (removed by someone else meanwhile): nothing left to do.
+    /// A removal that found its entry already gone (someone else removed it meanwhile) has
+    /// nothing left to do.
+    fn gone(result: std::io::Result<()>) -> std::io::Result<()> {
+        match result {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             other => other,
         }
     }
 
-    /// Removes everything in the held folder `dir`. One entry that can't go doesn't keep the
-    /// others: the first failure is returned once every entry has been tried.
-    fn empty_held(dir: &Path) -> std::io::Result<()> {
-        let names: Vec<_> = std::fs::read_dir(dir)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
+    /// A folder being removed: held while its entries go, then let go and removed itself.
+    struct Open {
+        path: PathBuf,
+        _held: File,
+        entries: std::vec::IntoIter<PathBuf>,
+    }
+
+    /// Removes `path` with every folder above it held: a link or junction as itself, a file
+    /// directly, and a folder by holding it, removing each entry the same way (depth first,
+    /// without recursion), then letting it go and removing it. One entry that can't go doesn't
+    /// keep the others: the first failure is returned once every entry has been tried.
+    pub(super) fn remove_item(root: &Path, path: &Path) -> std::io::Result<()> {
+        let (above, _) = super::parts_below(root, path)?;
+        let Some(_above) = hold_below(root, &above)? else {
+            return Ok(());
+        };
         let mut first = None;
-        for path in names {
-            super::first_error(&mut first, remove_entry(&path));
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = Some(path.to_path_buf());
+        loop {
+            if let Some(entry) = next.take() {
+                match std::fs::symlink_metadata(&entry) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => super::first_error(&mut first, Err(e)),
+                    Ok(meta) => {
+                        let attrs = meta.file_attributes();
+                        let folder = attrs & DIRECTORY != 0;
+                        if is_link(attrs) && folder {
+                            super::first_error(&mut first, gone(std::fs::remove_dir(&entry)));
+                        } else if !folder {
+                            super::first_error(&mut first, gone(std::fs::remove_file(&entry)));
+                        } else {
+                            let held = hold(&entry, false).and_then(|held| {
+                                held.map(|h| Ok((h, listed(&entry)?))).transpose()
+                            });
+                            match held {
+                                Ok(Some((held, entries))) => open.push(Open {
+                                    path: entry,
+                                    _held: held,
+                                    entries: entries.into_iter(),
+                                }),
+                                Ok(None) => {}
+                                Err(e) => super::first_error(&mut first, Err(e)),
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(top) = open.last_mut() else { break };
+            match top.entries.next() {
+                Some(entry) => next = Some(entry),
+                None => {
+                    let done = open.pop().expect("an open folder");
+                    let folder = done.path.clone();
+                    drop(done);
+                    super::first_error(&mut first, gone(std::fs::remove_dir(&folder)));
+                }
+            }
         }
         first.map_or(Ok(()), Err)
     }
 
-    pub(super) fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
-        let (above, _) = super::parts_below(root, path)?;
-        match hold_below(root, &above)? {
-            Some(_held) => remove_entry(path),
-            None => Ok(()),
-        }
+    /// The entries of the folder `dir`.
+    fn listed(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect()
     }
 
-    pub(super) fn empty(root: &Path, dir: &Path) -> std::io::Result<()> {
+    /// Removes everything in `dir`, held with every folder above it, each entry as [`remove_item`]
+    /// does. One entry that can't go doesn't keep the others.
+    pub(super) fn empty_folder(root: &Path, dir: &Path) -> std::io::Result<()> {
         let (mut parts, name) = super::parts_below(root, dir)?;
         parts.push(name);
-        match hold_below(root, &parts)? {
-            Some(_held) => empty_held(dir),
-            None => Ok(()),
+        let Some(_held) = hold_below(root, &parts)? else {
+            return Ok(());
+        };
+        let mut first = None;
+        for entry in listed(dir)? {
+            super::first_error(&mut first, remove_item(root, &entry));
         }
+        first.map_or(Ok(()), Err)
     }
 
-    pub(super) fn truncate(root: &Path, path: &Path) -> std::io::Result<()> {
+    pub(super) fn truncate_log(root: &Path, path: &Path) -> std::io::Result<()> {
         let (above, _) = super::parts_below(root, path)?;
         let Some(_held) = hold_below(root, &above)? else {
             return Err(std::io::ErrorKind::NotFound.into());
@@ -615,33 +671,33 @@ mod tests {
     #[test]
     fn the_handle_walk_never_follows_a_link() {
         let (_dir, root, outside) = tree();
-        assert!(at::remove(&root, &root.join("link/sub")).is_err());
-        assert!(at::empty(&root, &root.join("link/sub")).is_err());
-        assert!(at::empty(&root, &root.join("link")).is_err());
-        assert!(at::truncate(&root, &root.join("log")).is_err());
-        assert!(at::truncate(&root, &root.join("link/log")).is_err());
+        assert!(at::remove_item(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty_folder(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty_folder(&root, &root.join("link")).is_err());
+        assert!(at::truncate_log(&root, &root.join("log")).is_err());
+        assert!(at::truncate_log(&root, &root.join("link/log")).is_err());
         kept(&outside);
 
         // A link that is itself the thing to go is removed as a link; its target stays.
-        at::remove(&root, &root.join("link")).unwrap();
+        at::remove_item(&root, &root.join("link")).unwrap();
         assert!(std::fs::symlink_metadata(root.join("link")).is_err());
         kept(&outside);
 
         // Real folders go, nested ones included, and an emptied folder stays.
-        at::empty(&root, &root.join("real")).unwrap();
+        at::empty_folder(&root, &root.join("real")).unwrap();
         assert!(root.join("real").is_dir() && !root.join("real/sub").exists());
         std::fs::create_dir_all(root.join("real/sub")).unwrap();
-        at::remove(&root, &root.join("real")).unwrap();
+        at::remove_item(&root, &root.join("real")).unwrap();
         assert!(!root.join("real").exists());
     }
 
     #[test]
     fn missing_parents_clear_nothing_and_unreadable_ones_refuse() {
         let (_dir, root, _outside) = tree();
-        at::remove(&root, &root.join("gone/deeper")).unwrap();
-        at::empty(&root, &root.join("gone/deeper")).unwrap();
+        at::remove_item(&root, &root.join("gone/deeper")).unwrap();
+        at::empty_folder(&root, &root.join("gone/deeper")).unwrap();
         assert_eq!(
-            at::truncate(&root, &root.join("gone/x"))
+            at::truncate_log(&root, &root.join("gone/x"))
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::NotFound
@@ -651,7 +707,7 @@ mod tests {
         std::fs::create_dir_all(&locked).unwrap();
         std::fs::write(locked.join("f"), b"x").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let err = at::remove(&root, &locked.join("f"));
+        let err = at::remove_item(&root, &locked.join("f"));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             err.unwrap_err().kind(),
@@ -711,20 +767,20 @@ mod windows_tests {
         assert!(check_inside(&root, &root.join("link/sub"), false).is_err());
         assert!(check_inside(&root, &root.join("link"), true).is_err());
         // The removal itself refuses too, as if the junction appeared after the check.
-        assert!(at::remove(&root, &root.join("link/sub")).is_err());
-        assert!(at::empty(&root, &root.join("link/sub")).is_err());
-        assert!(at::empty(&root, &root.join("link")).is_err());
-        assert!(at::truncate(&root, &root.join("link/log")).is_err());
+        assert!(at::remove_item(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty_folder(&root, &root.join("link/sub")).is_err());
+        assert!(at::empty_folder(&root, &root.join("link")).is_err());
+        assert!(at::truncate_log(&root, &root.join("link/log")).is_err());
         kept(&outside);
 
         // A junction inside a folder being removed goes as itself; what it points at stays.
         junction(&root.join("real").join("inner"), &outside);
-        at::remove(&root, &root.join("real")).unwrap();
+        at::remove_item(&root, &root.join("real")).unwrap();
         assert!(std::fs::symlink_metadata(root.join("real")).is_err());
         kept(&outside);
 
         // A junction that is itself the thing to go is removed as itself.
-        at::remove(&root, &root.join("link")).unwrap();
+        at::remove_item(&root, &root.join("link")).unwrap();
         assert!(std::fs::symlink_metadata(root.join("link")).is_err());
         kept(&outside);
     }
@@ -743,6 +799,6 @@ mod windows_tests {
         assert!(at::hold_below(&root, &[OsStr::new("gone")])
             .unwrap()
             .is_none());
-        at::remove(&root, &root.join("gone/x")).unwrap();
+        at::remove_item(&root, &root.join("gone/x")).unwrap();
     }
 }

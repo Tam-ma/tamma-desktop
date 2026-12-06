@@ -16,8 +16,10 @@
 //! A clear is two steps. The preview lists exactly what would go and returns a token; the clear
 //! names that token and removes only those items, and only those still allowed to go at that
 //! moment (anything newly eligible needs a new preview). The check and the delete run inside
-//! [`Gates`]: no run, thread or agent can start between them. A clear goes on past an item it
-//! can't remove and records [`CLEARED_EVENT`] with what was freed and how many items failed.
+//! [`Gates`]: no run, thread or agent can start between them. Each item it acts on is recorded
+//! as [`act_events::STORAGE_CLEARED`] (its path, what it freed, who allowed it). A clear goes on
+//! past an item it can't remove and records [`CLEARED_EVENT`] with what was freed and how many
+//! items failed.
 //!
 //! Another store plugs in by implementing [`Section`] and calling [`Storage::register`]: the
 //! page and the CLI render any section from its rows.
@@ -30,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use tamma_core::{act_events, EventType, NewEvent};
+use tamma_store::AppendRequest;
 
 mod sections;
 pub(crate) mod walk;
@@ -209,6 +213,89 @@ impl Freed {
     }
 }
 
+/// Who allowed a clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// The person, in Tamma Desktop, after the page showed what will go.
+    Person,
+    /// The autonomy policy, which automates the clear's action at the current dial.
+    Policy,
+}
+
+impl By {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            By::Person => "person",
+            By::Policy => "policy",
+        }
+    }
+
+    /// The gate's decision as an act event names it.
+    fn decision(self) -> act_events::Decision {
+        match self {
+            By::Person => act_events::Decision::Asked,
+            By::Policy => act_events::Decision::Auto,
+        }
+    }
+}
+
+/// Who allowed a clear, and the clear action's effective autonomy level (`None` when the
+/// policy could not be read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    pub by: By,
+    pub level: Option<u8>,
+}
+
+/// Records each item a clear acts on as [`act_events::STORAGE_CLEARED`]: what was done to which
+/// path, what that freed, and the action and decision that allowed it.
+pub(crate) struct ClearAct {
+    store: tamma_store::Store,
+    action: &'static str,
+    allowed: Allowed,
+}
+
+impl ClearAct {
+    /// Records one item: `op` (`removed`, `emptied`, `truncated`) on `path`, shown relative to
+    /// Tamma's folder `root` (else with the home folder as `~`), and what it freed. `done` is
+    /// false when the item failed, wholly or part way.
+    pub(crate) fn record_cleared(
+        &self,
+        op: &str,
+        root: &Path,
+        path: &Path,
+        freed: Usage,
+        done: bool,
+    ) {
+        let status = match (done, freed == Usage::default()) {
+            (true, _) => "ok",
+            (false, true) => "failed",
+            (false, false) => "partial",
+        };
+        let payload = json!({
+            "workflowId": null,
+            "turnId": null,
+            "toolCallId": null,
+            "actionId": self.action,
+            "level": self.allowed.level,
+            "decision": self.allowed.by.decision().as_str(),
+            "decidedBy": "tamma",
+            "op": op,
+            "path": act_events::shown_path(&path.to_string_lossy(), Some(root)),
+            "bytes": freed.bytes,
+            "files": freed.files,
+            "status": status,
+        });
+        let ty = EventType::parse(act_events::STORAGE_CLEARED).expect("an act event type parses");
+        if let Err(e) = self
+            .store
+            .append(AppendRequest::events(vec![NewEvent::new(ty, payload)]))
+        {
+            tracing::warn!(error = %e, "failed to record a storage clear");
+        }
+    }
+}
+
 /// Why a clear was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClearError {
@@ -264,8 +351,9 @@ pub(crate) trait Clearing: Send + Sync {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError>;
 
     /// Removes the items `plan` (this section's preview) listed. Each item is checked again and
-    /// removed inside [`Gates::hold`], and the clear goes on past any that fail.
-    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError>;
+    /// removed inside [`Gates::hold`], recorded through `act`, and the clear goes on past any
+    /// that fail.
+    fn clear(&self, plan: &ClearPlan, gates: &Gates, act: &ClearAct) -> Result<Freed, ClearError>;
 }
 
 /// What may go, read while [`Gates`] hold it still: no run can start, resume or finish, and no
@@ -542,23 +630,24 @@ impl Storage {
         Ok(plan)
     }
 
-    /// Clears what the preview `token` listed for `section/row`, records the act-only
-    /// [`CLEARED_EVENT`] (by `person` or `policy`) and starts a fresh measurement through
-    /// `spawn`. The event is recorded whenever the clear ran, failures included.
+    /// Clears what the preview `token` listed for `section/row`, records each item it acted on
+    /// ([`act_events::STORAGE_CLEARED`]) and then the act-only [`CLEARED_EVENT`] summary, and
+    /// starts a fresh measurement through `spawn`. The summary is recorded whenever the clear
+    /// ran, failures included.
     pub(crate) fn clear_and_record(
         self: &Arc<Self>,
         store: &tamma_store::Store,
         section: &str,
         row: &str,
         token: &str,
-        by: &str,
+        allowed: Allowed,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     ) -> Result<Value, ClearError> {
-        let (plan, freed) = self.clear(section, row, token)?;
+        let (plan, freed) = self.clear(section, row, token, store, allowed)?;
         crate::ipc::record_event(
             store,
             CLEARED_EVENT,
-            cleared_payload(&plan, &freed, by),
+            cleared_payload(&plan, &freed, allowed.by.as_str()),
             &[],
         );
         self.start(true, spawn);
@@ -596,12 +685,15 @@ impl Storage {
         }
     }
 
-    /// Clears what the preview `token` listed, inside the [`Gates`]. A token is used once.
+    /// Clears what the preview `token` listed, inside the [`Gates`], recording each item in
+    /// `store`. A token is used once.
     fn clear(
         &self,
         section: &str,
         row: &str,
         token: &str,
+        store: &tamma_store::Store,
+        allowed: Allowed,
     ) -> Result<(ClearPlan, Freed), ClearError> {
         let preview = {
             let mut previews = lock(&self.previews);
@@ -624,7 +716,12 @@ impl Storage {
             .as_deref()
             .and_then(|s| s.clearing())
             .ok_or_else(|| not_clearable(section, row))?;
-        let freed = clearing.clear(&preview, &self.gates)?;
+        let act = ClearAct {
+            store: store.clone(),
+            action: preview.action,
+            allowed,
+        };
+        let freed = clearing.clear(&preview, &self.gates, &act)?;
         Ok((preview, freed))
     }
 }
