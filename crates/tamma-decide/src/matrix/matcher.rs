@@ -7308,10 +7308,12 @@ fn classify_bash_depth(
         // S1 (H17): After any segment that changes filesystem or git state, every later segment
         // floors at `shell.run` (85), except a trailing run of `git commit ...` and/or a verified
         // `git push <configured-remote> tamma/...` when every earlier state change was `git add`
-        // or `git commit`. Deeper analysis still runs so 90/95/101 escalations always win.
-        let prior_state_change = prior_mutated_general
-            || prior_git_stage_or_commit
-            || prior_ran_code && !segment_reads_no_files(matrix, seg_clean);
+        // or `git commit`. A segment that reads no file (`| tail -5`, `echo done`) is exempt:
+        // there is no path for an earlier change to have turned into a link. Deeper analysis
+        // still runs so 90/95/101 escalations always win.
+        let prior_state_change =
+            (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
+                && !segment_reads_no_files(matrix, seg_clean);
         if prior_state_change && !s1_in_trailing_git_run {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
@@ -12127,15 +12129,15 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 }
                 true
             }
-            ArgKind::BranchName => {
-                !value.is_empty()
-                    && !value.starts_with('-')
-                    && value != "HEAD"
-                    && !value.contains("..")
-                    && !value.contains(':')
-                    && value.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')
-                    })
+            ArgKind::BranchName => super::command_map::is_branch_name(value),
+            ArgKind::CheckoutTarget => {
+                let cwd = self
+                    .eff_ctx
+                    .cwd
+                    .as_deref()
+                    .or(self.eff_ctx.run_root.as_deref());
+                super::command_map::is_checkout_target(value)
+                    && cwd.is_some_and(|c| c.join(value).symlink_metadata().is_err())
             }
             ArgKind::RemoteName => {
                 if !is_plain_git_remote_name(value) {

@@ -187,8 +187,14 @@
       "locked": false
     },
     {
-      "about": "Create or switch a local branch.",
+      "about": "Create a local branch.",
       "id": "git.branch.create",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Move the run's worktree to an existing branch or commit.",
+      "id": "git.checkout.existing",
       "level": 20,
       "locked": false
     },

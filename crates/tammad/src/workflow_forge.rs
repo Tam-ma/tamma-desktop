@@ -744,6 +744,48 @@ mod tests {
         );
     }
 
+    /// An agent may check out any commit in its own worktree (`git.checkout.existing`). Work it
+    /// commits on a detached `HEAD` is on no branch, so the merge step refuses to merge until
+    /// the worktree is back on the run's branch: nothing off the branch is merged or dropped.
+    #[test]
+    fn a_merge_refuses_a_worktree_left_off_its_branch() {
+        let fx = setup_forge_fixture(false);
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        git.cmd(&wt)
+            .args(["checkout", "-q", "--detach", &fx.base_oid])
+            .run()
+            .unwrap();
+        std::fs::write(wt.join("detached.txt"), "work on no branch\n").unwrap();
+        git.cmd(&wt).args(["add", "-A"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-q", "--no-verify", "-m", "detached work"])
+            .run()
+            .unwrap();
+        let detached = git.head(&wt).unwrap().unwrap();
+        for head in [detached, fx.head_oid.clone()] {
+            let result = fx.forge.perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(head.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: true,
+            });
+            assert!(result.is_err(), "{head}: {result:?}");
+            let main = git.resolve_commit(&fx.repo, "refs/heads/main").unwrap().oid;
+            assert_eq!(main, fx.base_oid);
+            let run_branch = git.resolve_commit(&fx.repo, &fx.branch).unwrap().oid;
+            assert_eq!(run_branch, fx.head_oid);
+        }
+    }
+
     #[test]
     fn local_merge_never_writes_in_the_checkout() {
         let PrModeFixture {

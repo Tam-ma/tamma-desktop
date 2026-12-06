@@ -133,6 +133,10 @@ impl Run {
             .replace("{PROJ}", self.project.to_str().unwrap())
             .replace("{TMP}", self.scratch.to_str().unwrap())
             .replace("{FIRST}", &self.first)
+            .replace(
+                "{NAME}",
+                self.worktree.file_name().unwrap().to_str().unwrap(),
+            )
             .replace("{SHA}", &self.base)
     }
 
@@ -477,50 +481,90 @@ fn an_unreadable_git_config_makes_every_git_read_ask() {
 }
 
 /// The line that asked in the first benchmark run to reach done (v0.1.44 gridcalc-sort), in the
-/// run's own worktree with a full commit id. The status read and the confirmed lint run without
-/// asking, in a read-only turn and in one that may edit. Only `git checkout -q <commit>` asks
-/// (`shell.run`, 85): the map has no form that moves `HEAD` to an existing commit or branch,
-/// and it should not get one at a level that runs unasked:
-/// - It leaves the run's worktree on a detached `HEAD`. Commits made after it are on no branch,
-///   so the run's branch, which Tamma diffs, reviews and merges, never gets them, and they are
-///   lost when the worktree is cleaned up.
-/// - Uncommitted changes are carried onto another commit (or the checkout stops partway), so
-///   the worktree no longer matches the run's base and head.
-/// - It runs the repository's `post-checkout` hook: code the repository picks.
+/// run's own worktree with a full commit id. `git checkout`/`git switch` to an existing branch
+/// or commit is `git.checkout.existing` (20): the run's worktree is its own disposable copy, so
+/// in a turn that may edit it, nothing on the line asks. (Commits left on a detached `HEAD` are
+/// the merge step's to catch: it lands only what is on the run's branch.) A read-only turn
+/// changes no files, so there it asks like any edit; so does the same checkout anywhere but the
+/// run's worktree, and the checkouts that throw work away or move a branch.
 #[test]
-fn a_checkout_in_a_read_chain_asks_for_the_checkout_only() {
+fn a_checkout_in_the_runs_worktree_runs_without_asking() {
     let run = Run::new("gridcalc");
+    assert_eq!(run.first.len(), 40);
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..run.policy(CHECKS)
+    };
     let line =
         "cd {WT}; git status --short | head -3; git checkout -q {FIRST}; npm run lint | tail -5";
-    assert_eq!(run.first.len(), 40);
-    for policy in [
-        run.policy(CHECKS),
-        ReadPolicy {
-            worktree_edits: true,
-            ..run.policy(CHECKS)
-        },
+    let req = bash(&run.fill(line));
+    let d = edits.classify_decision("", "", Some(&run.worktree), &req);
+    let parts: Vec<(&str, &str)> = d
+        .action
+        .parts
+        .iter()
+        .map(|p| (p.command.as_str(), p.action_id.as_str()))
+        .collect();
+    assert!(
+        parts.contains(&("git", "git.checkout.existing")),
+        "{parts:?}"
+    );
+    assert!(!run.decide(&edits, &req).1, "{parts:?}");
+    table(
+        &run,
+        &edits,
+        &[
+            ("git checkout -q {FIRST}", "git.checkout.existing", false),
+            (
+                "git checkout --detach {SHA}",
+                "git.checkout.existing",
+                false,
+            ),
+            (
+                "git switch --detach {FIRST}",
+                "git.checkout.existing",
+                false,
+            ),
+            ("git checkout {NAME}", "git.checkout.existing", false),
+            ("git switch -q {NAME}", "git.checkout.existing", false),
+        ],
+    );
+    // Anywhere but the run's worktree: the person's own checkout of the project.
+    for line in [
+        "cd {PROJ} && git checkout -q {FIRST}",
+        "git -C {PROJ} checkout -q {FIRST}",
+        "cd {PROJ} && git switch --detach {FIRST}",
     ] {
-        let req = bash(&run.fill(line));
-        let d = policy.classify_decision("", "", Some(&run.worktree), &req);
-        let asking: Vec<_> = d
-            .action
-            .parts
-            .iter()
-            .filter(|p| p.level > 75)
-            .map(|p| (p.command.as_str(), p.action_id.as_str()))
-            .collect();
-        assert_eq!(asking, [("git", "shell.run")], "{:?}", d.action.parts);
-        assert_eq!(run.decide(&policy, &req), ("shell.run".to_owned(), true));
-        table(
-            &run,
-            &policy,
-            &[
-                ("cd {WT}; git status --short | head -3", "fs.read", false),
-                ("npm run lint | tail -5", "test.run", false),
-                ("git checkout -q {FIRST}", "shell.run", true),
-            ],
-        );
+        let line = run.fill(line);
+        let (action, asks) = run.decide(&edits, &bash(&line));
+        assert!(asks, "{line}: {action}");
     }
+    // Checkouts that throw work away, restore files or move a branch keep their own actions.
+    for line in [
+        "git checkout -f {FIRST}",
+        "git checkout --force {NAME}",
+        "git switch --discard-changes {NAME}",
+        "git checkout -- src/ops.js",
+        "git checkout src/ops.js",
+        "git checkout .",
+        "git checkout {FIRST} src/ops.js",
+        "git checkout -B {NAME}",
+        "git switch -C {NAME}",
+        "git checkout -m {NAME}",
+    ] {
+        let line = run.fill(line);
+        let (action, _) = run.decide(&edits, &bash(&line));
+        assert_ne!(action, "git.checkout.existing", "{line}");
+    }
+    // `-b` makes a branch: its own action, at its own level.
+    table(
+        &run,
+        &edits,
+        &[("git checkout -b fix/x", "git.branch.create", false)],
+    );
+    // A read-only turn changes no files.
+    let (action, asks) = run.decide(&run.policy(CHECKS), &req);
+    assert!(asks, "{action}");
 }
 
 /// A check command nobody confirmed still asks.

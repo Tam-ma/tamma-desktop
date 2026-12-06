@@ -136,6 +136,11 @@ pub enum ArgKind {
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
     BranchName,
+    /// What `git checkout`/`git switch` moves `HEAD` to: a branch name or commit id
+    /// ([`ArgKind::BranchName`], with no part that starts with `.`, so never `.`). The host check
+    /// also refuses a name that is a file or folder where the command runs: `git checkout`
+    /// would restore it instead.
+    CheckoutTarget,
     /// Configured git remote with safe effective URL (after repo/global/system/env `insteadOf`)
     /// and no shadowing local file/dir in cwd.
     RemoteName,
@@ -757,6 +762,7 @@ impl FormValidationHost for LexicalHost {
             }
             ArgKind::NonNegDecimal => is_non_neg_decimal(value),
             ArgKind::DateFormat => is_date_format(value),
+            ArgKind::CheckoutTarget => is_checkout_target(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
@@ -1138,6 +1144,26 @@ pub fn is_non_neg_int(value: &str) -> bool {
 
 /// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
 /// character. Without the `+` the word is a time to set the clock to.
+/// A safe local branch name: `[A-Za-z0-9._/-]+`, not `HEAD`, no `..`, no leading `-`.
+pub fn is_branch_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value != "HEAD"
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+/// A branch name or commit id `git checkout` moves to, by its spelling: no part of it starts
+/// with `.` (git refuses such a branch name), so `.` and `./x` are paths, never targets.
+pub fn is_checkout_target(value: &str) -> bool {
+    is_branch_name(value)
+        && value
+            .split('/')
+            .all(|p| !p.is_empty() && !p.starts_with('.'))
+}
+
 pub fn is_date_format(value: &str) -> bool {
     value
         .strip_prefix('+')
