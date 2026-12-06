@@ -3291,12 +3291,14 @@ impl Workflows {
                 && decision == "accept"
                 && bm.request["evidence"]["designBudget"].is_object()
             {
-                if let Some(person) = bm
-                    .consumed_by
-                    .as_deref()
-                    .filter(|by| crate::done_gates::by_person(by))
-                {
-                    crate::design_budget::allow_held(tx, &ctx.workflow_id, person)?;
+                let card = bm.request["evidence"]["designBudget"]["decision_id"].as_str();
+                if let (Some(person), Some(card)) = (
+                    bm.consumed_by
+                        .as_deref()
+                        .filter(|by| crate::done_gates::by_person(by)),
+                    card,
+                ) {
+                    crate::design_budget::allow_held(tx, &ctx.workflow_id, card, person)?;
                 }
             }
             let doc = match &run.current_document_id {

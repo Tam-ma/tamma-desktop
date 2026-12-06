@@ -25,7 +25,8 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
 - **Price.** The last price per design Tamma learned, from the first source available: the
   account (`get_account`'s `estimated_per_design_usd`), a refused create's
   `INSUFFICIENT_FUNDS` details (`estimated_per_design_usd`), or a measured spend divided by its
-  designs. `get` shows it as `per_design_usd`.
+  designs. `get` shows it as `per_design_usd`. A price of $0 (or one that rounds to it) is
+  never learned: it would let every create fit, so the price stays unknown and the budget asks.
 - **Spend.** Measured as the drop in `balance_usd` from `get_account` (a read-only call) before
   and after the create; source `measured`. When the drop can't be measured (the balance was not
   readable, or did not drop), it is designs × the known price; source `estimated`. With neither,
@@ -40,16 +41,20 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
 - **Design step.** When a design step's create is held for the person (`none`, `used_up`,
   `unpriced` or `managed`), the held create (its exact arguments) is kept in `design_held` and
   the step stops and asks. The escalation task's `subject.evidence` carries `question` and
-  `designBudget` (the same object as the tool answer's `budget`); its options are `accept`
+  `designBudget` (the tool answer's `budget`, plus `decision_id`: the ask that held this
+  create). The question names how many designs and the prompt (its first 300 bytes). The options are `accept`
   ("Allow this design"), `request_revision` ("Reply in your own words") and `reject`. Desktop
   shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
   card's project, whichever project is active.
-- **Allow.** The person's `accept` on that card approves exactly the held create: in the answer's
-  transaction Tamma records the person's resolution (`DECISION.AUDIT.MADE`, decider `user`,
-  choice `allow_once`) and `DESIGN.APPROVAL.ALLOWED`. The step's next turn runs that create once,
-  before the designer's turn, records its spend (answered by `person`), and tells the designer it
-  was made so it does not create it again. A reply or reject runs nothing.
+- **Allow.** The person's `accept` on that card approves exactly the held create whose ask the
+  card names (`designBudget.decision_id` must match the held row; a later held create in the
+  same turn replaces both the row and the card). In the answer's transaction Tamma records the
+  person's resolution (`DECISION.AUDIT.MADE`, decider `user`, choice `allow_once`) and
+  `DESIGN.APPROVAL.ALLOWED`. The step's next turn asks the rules again as that person (a create
+  turned off since is refused and nothing runs), then runs that create once, before the
+  designer's turn, records its spend (answered by `person`), and tells the designer it was made
+  so it does not create it again. A reply or reject runs nothing.
 
 ## RPCs
 
@@ -142,8 +147,9 @@ Juice may have charged for a create.
 
 - `crates/tamma-workflows/tests/design_budget.rs`: each rule above, spend sources, the price
   learned from a 402, the records, the period boundary, the design step's card evidence (no
-  budget, used up, room left), Allow running exactly the held create once, and a reply running
-  nothing.
+  budget, used up, room left), Allow running exactly the held create once, Allow running nothing
+  for a create the card did not name or once designs are turned off, a $0 price never learned,
+  and a reply running nothing.
 - `crates/tamma-workflows/src/design_budget.rs` unit tests: the month and its edge, dollar
   parsing, the account answer, settling a spend, the link only where a budget helps.
 - `crates/tammad/src/ipc/governance.rs` `only_the_person_sets_the_juice_budget`, and

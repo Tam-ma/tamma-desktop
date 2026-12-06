@@ -34,6 +34,8 @@ pub const ROLE_TOOL: &str = "design_generate";
 
 /// The most page text one tool answer carries. The whole page is always in the saved file.
 pub const MAX_INLINE_HTML: usize = 96 * 1024;
+/// How much of a held create's prompt its card shows (bytes, cut at a character).
+const MAX_CARD_PROMPT: usize = 300;
 const MAX_PROMPT_CHARS: usize = 32_000;
 const MAX_IMAGES: usize = 4;
 const MAX_REFERENCES: usize = 5;
@@ -526,20 +528,22 @@ impl Workflows {
                 // stops the step, and Allow on the card approves exactly this create.
                 let budget = v.to_json();
                 if let Some(workflow_id) = access.workflow_id.as_deref() {
-                    self.hold_design(
-                        workflow_id,
-                        &project_id,
-                        &juice_args,
-                        held["decision_id"].as_str().unwrap_or_default(),
-                    )?;
+                    let decision_id = held["decision_id"].as_str().unwrap_or_default();
+                    // A later held create in the same turn replaces this one, here and on the
+                    // card alike; Allow runs only the one whose ask the card names.
+                    self.hold_design(workflow_id, &project_id, &juice_args, decision_id)?;
+                    let mut card = budget.clone();
+                    card["decision_id"] = json!(decision_id);
                     crate::service::lock(&self.design_stops).insert(
                         workflow_id.to_owned(),
                         DesignStop {
                             question: format!(
-                                "{} Allow runs this design once and the design step goes on; reply to tell the designer something else.",
-                                v.message()
+                                "{} The designer asked for {designs} design{}: \"{}\". Allow runs this design once and the design step goes on; reply to tell the designer something else.",
+                                v.message(),
+                                if designs == 1 { "" } else { "s" },
+                                bounded(juice_args["prompt"].as_str().unwrap_or_default(), MAX_CARD_PROMPT),
                             ),
-                            budget: Some(budget.clone()),
+                            budget: Some(card),
                         },
                     );
                 }
@@ -680,6 +684,21 @@ impl Workflows {
         let Some(allowed) = self.take_allowed_design(workflow_id)? else {
             return Ok(None);
         };
+        let tool = CREATE_TOOL;
+        let caller = ToolCaller::Person {
+            project_id: allowed.project_id.clone(),
+            principal: allowed.allowed_by.clone(),
+            confirmed: true,
+        };
+        // The rules are asked again, as the person who allowed it: making designs may have been
+        // turned off since the card was shown.
+        let (_, subject) = plan(JuiceOp::CreateGeneration, allowed.args.clone())?;
+        let (request, dial) = self.tool_request(&allowed.project_id, tool, subject)?;
+        if let Governed::Stop(_) = self.govern_tool_call(&caller, tool, &request, dial)? {
+            return Ok(Some(
+                "The person allowed the Juice design you asked for, but Tamma's rules now refuse making designs, so nothing was made. Do not create it again.".to_owned(),
+            ));
+        }
         let ran =
             match self.design_service() {
                 Some(juice) => {
@@ -703,12 +722,6 @@ impl Workflows {
             Err(error) => DesignOutcome::Failed(error.failure),
         };
         self.note_design_outcome(workflow_id, JuiceOp::CreateGeneration, outcome);
-        let tool = CREATE_TOOL;
-        let caller = ToolCaller::Person {
-            project_id: allowed.project_id.clone(),
-            principal: allowed.allowed_by.clone(),
-            confirmed: true,
-        };
         self.tool_event(
             &caller,
             tool,

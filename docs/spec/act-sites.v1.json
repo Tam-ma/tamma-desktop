@@ -5686,7 +5686,7 @@
       "file": "crates/tamma-workflows/src/design_budget.rs",
       "function": "take_allowed",
       "kind": "durable_state",
-      "site": "tx.execute(\"DELETE FROM design_held WHERE workflow_id = ?1\", [workflow_id])?;"
+      "site": "tx.execute("
     },
     {
       "count": 1,

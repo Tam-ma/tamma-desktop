@@ -239,6 +239,11 @@ pub(crate) fn price(conn: &Connection) -> Result<Option<u64>> {
 }
 
 fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Result<()> {
+    // A design is never free: a price of $0 (or one that rounds to it) would let every create
+    // fit any budget, so it is not learned and the price stays unknown (the budget then asks).
+    if micros == 0 {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET per_design_micros = ?1, source = ?2, at = ?3",
@@ -396,11 +401,18 @@ pub(crate) fn hold(
 
 /// The person answered Allow on a held create's card: that create is approved, once. Records
 /// the person's answer to the ask like any person's approval.
-pub(crate) fn allow_held(tx: &Connection, workflow_id: &str, principal: &str) -> Result<()> {
+pub(crate) fn allow_held(
+    tx: &Connection,
+    workflow_id: &str,
+    card_decision_id: &str,
+    principal: &str,
+) -> Result<()> {
+    // Only the create the answered card showed: its ask's decision id must match the held one.
     let held: Option<(String, String)> = tx
         .query_row(
-            "SELECT project_id, decision_id FROM design_held WHERE workflow_id = ?1 AND allowed_by IS NULL",
-            [workflow_id],
+            "SELECT project_id, decision_id FROM design_held
+             WHERE workflow_id = ?1 AND decision_id = ?2 AND allowed_by IS NULL",
+            params![workflow_id, card_decision_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;

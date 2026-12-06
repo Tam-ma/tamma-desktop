@@ -380,6 +380,24 @@ fn without_a_known_price_the_budget_cannot_answer_and_a_402_teaches_the_price() 
 }
 
 #[test]
+fn a_price_of_nothing_is_never_learned_so_the_budget_still_asks() {
+    let f = fx();
+    // An account, and then a refusal for want of money, that both say a design costs $0.
+    f.fake.set_price_usd(0.0);
+    f.set_budget(json!(1));
+    let out = f.design(1);
+    held(&out);
+    assert_eq!(out["budget"]["state"], "unpriced", "{out}");
+    f.fake.set_credits(0);
+    assert_eq!(f.confirmed(1)["outcome"], "out_of_credits");
+    assert!(f.budget().get("per_design_usd").is_none(), "{}", f.budget());
+    f.fake.set_credits(100);
+    held(&f.design(4));
+    assert_eq!(f.fake.count("create_generation"), 1, "only the refused one");
+    assert!(f.h.events_of("DESIGN.BUDGET.APPROVED").is_empty());
+}
+
+#[test]
 fn spend_is_recorded_and_used_and_remaining_follow_the_calendar_month() {
     let f = fx();
     f.set_budget(json!(0.20));
@@ -594,6 +612,15 @@ fn with_no_budget_the_design_step_asks_and_points_at_the_budget_setting() {
     let budget = &task["subject"]["evidence"]["designBudget"];
     assert_eq!(budget["state"], "none", "{task}");
     assert_eq!(budget["settings"], "agents/design-budget");
+    // The card names the create it would allow: its ask, how many designs, and the prompt.
+    assert_eq!(budget["decision_id"], out["decision_id"], "{task}");
+    assert!(
+        task["summary"]
+            .as_str()
+            .unwrap()
+            .contains("The designer asked for 2 designs: \"A settings screen with two panes\"."),
+        "{task}"
+    );
     assert!(run["accepted"]["ux_design"].is_null());
     // The card's first choice is Allow for this one design.
     let card =
@@ -710,6 +737,48 @@ fn allow_on_the_card_runs_exactly_that_create_once() {
     f.wf.workflow_resume(json!({"workflow_id": workflow_id}), "local:test")
         .ok();
     assert_eq!(f.fake.count("create_generation"), 1);
+}
+
+#[test]
+fn allow_runs_only_the_create_the_card_named() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    // The held create is no longer the one this card's ask held.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute("UPDATE design_held SET decision_id = 'another-ask'", [])
+        .unwrap();
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(f.h.events_of("DESIGN.APPROVAL.ALLOWED").is_empty());
+    assert!(f.spent().is_empty());
+}
+
+#[test]
+fn allow_asks_the_rules_again_and_runs_nothing_once_designs_are_turned_off() {
+    let (f, out, run) = design_step(None, 0);
+    held(&out);
+    let workflow_id = run["workflow_id"].as_str().unwrap().to_owned();
+    let card = pending_task(&f.wf, &workflow_id);
+    f.policy(|p| {
+        p.action_assignments
+            .push(tamma_workflows::governance::ActionAssignment {
+                action_key: "design.generation.create".into(),
+                min_autonomy: None,
+                enabled: Some(false),
+            });
+    });
+    f.h.agent.push_body(K::UxSpec, design_brief());
+    respond(&f.wf, &card, "accept", json!({}));
+    assert_eq!(f.fake.count("create_generation"), 0);
+    assert!(f.spent().is_empty());
+    let prompts = design_prompts(&f.h);
+    let last = prompts.last().unwrap();
+    assert!(last.contains("rules now refuse making designs"), "{last}");
+    assert!(!last.contains("Tamma made it once"));
 }
 
 #[test]
