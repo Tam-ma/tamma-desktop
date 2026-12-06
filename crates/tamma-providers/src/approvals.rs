@@ -8701,6 +8701,8 @@ mod ask_reasons {
         std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
         std::fs::write(root.join("a.txt"), "").unwrap();
         std::fs::write(root.join(".env"), "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("a.txt"), "").unwrap();
         let r = Some(root.as_path());
         let opencode = |name: &str| ApprovalRequest {
             tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
@@ -8734,7 +8736,12 @@ mod ask_reasons {
                 "outside the checkout",
                 policy(75, true),
                 r,
-                tool("Read", json!({"file_path": "a.txt", "cwd": "/"})),
+                // A folder outside the checkout Tamma can resolve on every platform (a `/`
+                // with no drive is MSYS's tree on Windows: the access floor asks for that).
+                tool(
+                    "Read",
+                    json!({"file_path": "a.txt", "cwd": elsewhere.path()}),
+                ),
                 AskReason::OutsideCheckout,
             ),
             (
