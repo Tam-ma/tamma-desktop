@@ -1133,9 +1133,21 @@ pub fn changed_between(before: &[(String, String)], after: &[(String, String)]) 
     out
 }
 
-/// The red tests' hash: the files sorted by path, each one's path then its content (a missing
-/// file hashes as its path alone), each part ended by a NUL byte.
+/// The red tests' hash: the files sorted by path, each one's path then its test part with LF
+/// line ends (a missing file hashes as its path alone), each part ended by a NUL byte.
 pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
+    hash_files(root, files, |path, bytes| {
+        test_part(path, &lf_only(bytes)).to_vec()
+    })
+}
+
+/// The red tests' hash as builds before the guarded files recorded it: each whole file as read.
+/// A run recorded then is checked this way (`Facts::whole_file_red_hash`).
+pub fn whole_file_red_tests_sha256(root: &Path, files: &[String]) -> String {
+    hash_files(root, files, |_, bytes| bytes.to_vec())
+}
+
+fn hash_files(root: &Path, files: &[String], part: impl Fn(&str, &[u8]) -> Vec<u8>) -> String {
     let mut sorted: Vec<&String> = files.iter().collect();
     sorted.sort();
     sorted.dedup();
@@ -1144,7 +1156,7 @@ pub fn red_tests_sha256(root: &Path, files: &[String]) -> String {
         buf.extend_from_slice(path.as_bytes());
         buf.push(0);
         if let Ok(bytes) = std::fs::read(root.join(path)) {
-            buf.extend_from_slice(test_part(path, &lf_only(&bytes)));
+            buf.extend_from_slice(&part(path, &bytes));
         }
         buf.push(0);
     }
@@ -1166,49 +1178,153 @@ fn lf_only(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The part of a file that holds its tests: all of a test file; in another file (inline Rust
-/// tests), from its test module (`#[cfg(test)]` on a `mod`) or its first test line to the end,
-/// so code above it that green must change is not guarded. A `#[cfg(test)]` on anything else
-/// (a `use`, a field, a helper above the production code) is not where the tests start. A file
-/// with no test line is hashed whole.
+/// tests), from its test module or its first test line to the end, so code above it that green
+/// must change is not guarded. A test module is a `mod` under a `#[cfg(…)]` whose predicate
+/// names `test` (`test`, `all(test, unix)`, `any(test, …)`; not `not(test)`), the attribute on
+/// one line or several, with other attributes and comments between it and the `mod`. A
+/// `#[cfg(test)]` on anything else (a `use`, a field, a helper above the production code) is
+/// not where the tests start. A file with no test line is hashed whole.
 fn test_part<'a>(path: &str, bytes: &'a [u8]) -> &'a [u8] {
     if is_test_path(path) {
         return bytes;
     }
-    let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
-    let is_mod = |t: &str| {
-        let t = t.trim_start();
-        // Any visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(in path)`.
-        let t = match t.strip_prefix("pub") {
-            Some(rest) if rest.starts_with('(') => {
-                rest.find(')').map_or(rest, |at| &rest[at + 1..])
-            }
-            Some(rest) => rest,
-            None => t,
-        };
-        t.trim_start().starts_with("mod ")
-    };
+    let lines: Vec<String> = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
     let mut at = 0;
     for (i, line) in lines.iter().enumerate() {
-        let text = String::from_utf8_lossy(line);
-        let t = text.trim_start();
-        let test_module = t.strip_prefix("#[cfg(test)]").is_some_and(|rest| {
-            if !rest.trim().is_empty() {
-                return is_mod(rest);
-            }
-            // The item the attribute applies to: the next line that is not blank, another
-            // attribute or a comment.
-            lines[i + 1..]
-                .iter()
-                .map(|l| String::from_utf8_lossy(l).trim().to_owned())
-                .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
-                .is_some_and(|l| is_mod(&l))
-        });
-        if test_module || test_markers(t) > 0 {
+        let t = line.trim_start();
+        if test_module_at(&lines, i) || test_markers(t) > 0 {
             return &bytes[at..];
         }
         at += line.len();
     }
     bytes
+}
+
+/// Whether line `i` starts a `#[cfg(…)]` naming `test` that applies to a `mod`.
+fn test_module_at(lines: &[String], i: usize) -> bool {
+    let Some(first) = lines[i].trim_start().strip_prefix("#[cfg(") else {
+        return false;
+    };
+    // The whole attribute, over as many lines as it takes.
+    let mut text = String::from("#[cfg(");
+    let mut last = i;
+    let mut rest = first.to_owned();
+    loop {
+        if let Some(end) = attribute_end(&format!("{text}{rest}")) {
+            let joined = format!("{text}{rest}");
+            let (attr, after) = joined.split_at(end);
+            if !names_test(attr) {
+                return false;
+            }
+            let after = strip_attributes_and_comments(after);
+            if !after.trim().is_empty() {
+                return is_mod(&after);
+            }
+            break;
+        }
+        text.push_str(&rest);
+        last += 1;
+        let Some(next) = lines.get(last) else {
+            return false;
+        };
+        rest = next.clone();
+    }
+    // The item the attribute applies to: the next line that is not blank, another attribute
+    // or a comment.
+    let mut in_comment = false;
+    for l in &lines[last + 1..] {
+        let mut t = l.trim().to_owned();
+        if in_comment {
+            match t.find("*/") {
+                Some(end) => {
+                    in_comment = false;
+                    t = t[end + 2..].trim().to_owned();
+                }
+                None => continue,
+            }
+        }
+        if t.starts_with("/*") && !t.contains("*/") {
+            in_comment = true;
+            continue;
+        }
+        let t = strip_attributes_and_comments(&t);
+        if !t.trim().is_empty() {
+            return is_mod(&t);
+        }
+    }
+    false
+}
+
+/// The byte just past the `]` that closes the attribute `text` starts with, if it closes.
+fn attribute_end(text: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (at, c) in text.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `#[cfg(…)]` predicate names `test` outside a string and outside `not(…)`.
+fn names_test(attr: &str) -> bool {
+    let mut plain = String::new();
+    let mut quoted = false;
+    for c in attr.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            plain.push(c);
+        }
+    }
+    !plain.contains("not(")
+        && plain
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| w == "test")
+}
+
+/// `text` without leading `#[…]` attributes, `/* … */` comments and a `//` comment.
+fn strip_attributes_and_comments(text: &str) -> String {
+    let mut t = text.trim_start();
+    loop {
+        if t.starts_with("#[") {
+            match attribute_end(t) {
+                Some(end) => t = t[end..].trim_start(),
+                None => return String::new(),
+            }
+        } else if let Some(rest) = t.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => t = rest[end + 2..].trim_start(),
+                None => return String::new(),
+            }
+        } else if t.starts_with("//") {
+            return String::new();
+        } else {
+            return t.to_owned();
+        }
+    }
+}
+
+/// Whether an item is a `mod`, with any visibility (`pub`, `pub(crate)`, `pub(super)`,
+/// `pub(in path)`).
+fn is_mod(t: &str) -> bool {
+    let t = t.trim_start();
+    let t = match t.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.find(')').map_or(rest, |at| &rest[at + 1..]),
+        Some(rest) => rest,
+        None => t,
+    };
+    t.trim_start().starts_with("mod ")
 }
 
 /// The worktree's full diff against `base` (tracked and new files).
@@ -1261,7 +1377,9 @@ pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
 }
 
 /// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
-/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …).
+/// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …), test data (`fixtures/`,
+/// `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's config (`jest.config.*`,
+/// `vitest.config.*`).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let file = p.rsplit('/').next().unwrap_or_default();
@@ -1273,7 +1391,17 @@ pub fn is_test_path(path: &str) -> bool {
                 .iter()
                 .any(|w| dir.contains(w))
     });
-    p.contains("/tests/")
+    // Test data and doubles: fixtures, Go's `testdata/`, Jest's `__mocks__/` and
+    // `__fixtures__/`, and the test runner's own config.
+    let data_dir = p
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|dir| matches!(dir, "fixtures" | "testdata" | "__mocks__" | "__fixtures__"));
+    data_dir
+        || file.starts_with("jest.config.")
+        || file.starts_with("vitest.config.")
+        || p.contains("/tests/")
         || p.starts_with("tests/")
         || p.contains("/test/")
         || p.starts_with("test/")
@@ -1458,6 +1586,71 @@ mod tests {
         assert_eq!(red_tests_sha256(dir.path(), &files), lf);
         std::fs::write(dir.path().join(&files[0]), "#[test]\r\nfn a() { b() }\r\n").unwrap();
         assert_ne!(red_tests_sha256(dir.path(), &files), lf);
+    }
+
+    /// Every way a Rust test module is commonly written starts the guarded part at the module,
+    /// so a helper above its first test is guarded. A `not(test)` module is production code.
+    #[test]
+    fn every_test_module_form_guards_the_helpers_above_its_first_test() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        for attr in [
+            "#[cfg(test)]",
+            "#[cfg(all(test, unix))]",
+            "#[cfg(any(test, feature = \"x\"))]",
+            "#[cfg(test)]\n/* note */",
+            "#[cfg(test)]\n/*\n * note\n */",
+            "#[cfg(test)]\n// note\n#[allow(dead_code)]",
+            "#[cfg(\n    test\n)]",
+            "#[cfg(test)] #[allow(dead_code)]",
+            "#[cfg(test)] /* note */",
+        ] {
+            let (one, two) = (code(attr, "1"), code(attr, "2"));
+            assert_ne!(
+                test_part("src/lib.rs", one.as_bytes()),
+                test_part("src/lib.rs", two.as_bytes()),
+                "{attr}"
+            );
+        }
+        // Production code under `not(test)` or a test-named feature is not a test module: the
+        // guarded part starts at the first test.
+        for attr in ["#[cfg(not(test))]", "#[cfg(feature = \"test\")]"] {
+            let text = format!("{attr}\nmod real {{ pub fn b() {{}} }}\n#[test]\nfn a() {{}}\n");
+            assert_eq!(
+                test_part("src/lib.rs", text.as_bytes()),
+                b"#[test]\nfn a() {}\n",
+                "{attr}"
+            );
+        }
+    }
+
+    /// Test data, doubles and the test runner's config are guarded with the tests.
+    #[test]
+    fn test_data_and_support_paths_are_test_paths() {
+        for p in [
+            "src/__tests__/a.js",
+            "pkg/foo_test.go",
+            "src/a.spec.ts",
+            "fixtures/data.json",
+            "testdata/golden.txt",
+            "pkg/testdata/in.json",
+            "__mocks__/api.js",
+            "src/__fixtures__/x.json",
+            "jest.config.js",
+            "vitest.config.ts",
+            "tests/fixtures/a.json",
+        ] {
+            assert!(is_test_path(p), "{p}");
+        }
+        for p in [
+            "src/fixture.rs",
+            "src/testdata.rs",
+            "src/mocks/api.js",
+            "jest.setup.notes.md",
+        ] {
+            assert!(!is_test_path(p), "{p}");
+        }
     }
 
     #[test]

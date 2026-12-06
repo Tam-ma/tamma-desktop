@@ -1936,12 +1936,7 @@ impl Workflows {
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
     ) -> Result<()> {
-        // The guarded test files (a run recorded before they were kept is loaded with its red
-        // files as them).
-        let red_hash = |facts: &Facts| {
-            let files = &facts.guarded_test_files;
-            (!files.is_empty()).then(|| trusted::red_tests_sha256(root, files))
-        };
+        let red_hash = |facts: &Facts| red_hash(root, facts);
         // After Tamma's own lint run rewrote the guarded tests, a step that left them as the
         // linter did reports verify's hash (`Facts::lint_red_hash`).
         let step_hash = |facts: &Facts| {
@@ -3130,6 +3125,20 @@ fn is_spawned_child(wf: &Workflows, row: &DevRunRow) -> Result<bool> {
             .work_stage
             .as_deref()
             .is_some_and(|s| s.starts_with("child/")))
+}
+
+/// The guarded tests' hash as the run checks it: over the guarded files (a run recorded before
+/// they were kept is loaded with its red files as them), and the way its red hash was recorded
+/// (`Facts::whole_file_red_hash`).
+pub(crate) fn red_hash(root: &Path, facts: &Facts) -> Option<String> {
+    let files = &facts.guarded_test_files;
+    (!files.is_empty()).then(|| {
+        if facts.whole_file_red_hash {
+            trusted::whole_file_red_tests_sha256(root, files)
+        } else {
+            trusted::red_tests_sha256(root, files)
+        }
+    })
 }
 
 #[cfg(test)]
