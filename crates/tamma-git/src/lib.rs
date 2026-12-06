@@ -28,6 +28,7 @@ pub mod error;
 pub mod hook_setup;
 pub mod hygiene;
 pub mod init;
+pub mod observe;
 pub mod reconcile;
 pub mod registry;
 pub mod repo_guard;
