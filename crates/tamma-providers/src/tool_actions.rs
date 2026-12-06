@@ -812,7 +812,8 @@ fn opens_with_a_comment_marker(p: &str) -> bool {
 /// may hold a balanced pair (`Program Files (x86)`).
 const REGEX_ONLY: &[char] = &['+', '*', '?', '[', ']', '{', '}', '|', '^', '$'];
 
-/// The regex operators a glob does not use (`*`, `?` and `[` are glob wildcards too).
+/// The regex operators a glob does not use (`*`, `?` and `[` are glob wildcards too). A name
+/// may hold any of them but `|`, so only after a lone escape letter do they mark a regex.
 const REGEX_OPERATORS: &[char] = &['+', '|', '{', '}', '(', ')', '^', '$'];
 
 /// Whether a name reads as a regex: a regex character, or parentheses that do not pair up
@@ -901,12 +902,18 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();
-    // An escape letter, then a regex operator no glob uses (`\b|`, `\s+`, `\b.*`): the parts
-    // are a regex, and a `\bWord\b` in it (a part that opens with an escape letter, then a lone
-    // escape) is a word, not a folder: `\bTODO\b|\bFIXME\b`. A glob wildcard makes no regex:
-    // `\Users\b*\Documents` is a place.
+    // A regex operator after an escape letter: a lone escape then an operator no glob uses
+    // (`\s+`, `\d{4}`), or a `|` (no Windows name holds one) or `.*` (`\b|`, `\b.*`). Then the
+    // parts are a regex, and a `\bWord\b` in it (a part that opens with an escape letter, then
+    // a lone escape) is a word, not a folder: `\bTODO\b|\bFIXME\b`. A glob wildcard makes no
+    // regex (`\Users\b*\Documents`), and neither does a name that may hold `(`, `+` or `{`
+    // (`\Users\bob (old)`, `\Users\dev+test`).
     let escape_letter = |s: &str| s.starts_with(|c: char| ESCAPE_LETTERS.contains(c));
-    let operator = |s: &str| escape_letter(s) && (s.contains(REGEX_OPERATORS) || s.contains(".*"));
+    let operator = |s: &str| {
+        (lone_escape(s) && s.contains(REGEX_OPERATORS))
+            || s.contains('|')
+            || (escape_letter(s) && s.contains(".*"))
+    };
     let regex = later.iter().any(|s| operator(s));
     let word = |i: usize| {
         regex && escape_letter(later[i]) && later.get(i + 1).is_some_and(|next| lone_escape(next))

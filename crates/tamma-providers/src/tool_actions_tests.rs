@@ -1198,6 +1198,8 @@ fn an_ordinary_acp_text_query_runs() {
         "/** doc",
         // Escaped punctuation first, then one name.
         r"\-\-verbose",
+        // A `|`, which no Windows name holds, in a later part.
+        r"\bfoo\bar|baz\b",
         r"a\b\c",
         // Code comment markers, not a root.
         "// TODO",
@@ -1360,6 +1362,12 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\Users\b|x\bob", "path": "src"}),
         json!({"query": r"\Users\b*\Documents\b", "path": "src"}),
         json!({"query": r"\Users\b|x\Music\b", "path": "src"}),
+        // Parentheses, `+` and the like are legal in a name, so they make no regex.
+        json!({"query": r"\Users\bob (old)", "path": "src"}),
+        json!({"query": r"\Users\Documents (2)", "path": "src"}),
+        json!({"query": r"\Users\dev+test", "path": "src"}),
+        // `.*` marks a regex only after an escape letter: this is a glob.
+        json!({"query": r"\Users\a.*\Documents\b", "path": "src"}),
         // Secret names from the shared list, and a Windows trailing dot.
         json!({"query": r"\Users\.htpasswd", "path": "src"}),
         json!({"query": r"\Users\.envrc", "path": "src"}),
