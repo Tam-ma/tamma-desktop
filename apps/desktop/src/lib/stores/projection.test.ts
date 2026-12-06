@@ -579,6 +579,39 @@ it("replays a late steer mirror with its correlated acknowledgement and reply", 
   expect(s.steerReceipts["two"]).toBeUndefined();
 });
 
+it("reads an older thread that stored session, tool, usage and rate-limit chunks like a newer one", () => {
+  // Turns no longer store these streamed chunks (each has its own record); threads from before
+  // still hold them, and they change nothing that is shown.
+  const stage = { subThreadId: "w:plan", projectId: "p", agent: "planner", workflowId: "w" };
+  const turn = (older: boolean) => [
+    ev("SUBTHREAD.SPAWN.RECORDED", stage),
+    ...(older
+      ? [
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "session_started", native_thread_id: "native-1" } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "tool_call_started", call_id: "c1", name: "Edit", input: { bytes: 10 } } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "tool_call_completed", call_id: "c1", is_error: false, output: { bytes: 2 } } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "usage_updated", input_tokens: 4, output_tokens: 1 } }),
+          ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "rate_limit_observed", status: "allowed", window_id: "session", utilization: 0.25 } }),
+        ]
+      : []),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "steer_delivered", message_id: "one" } }),
+    ev("PROVIDER_RUN.TURN.STREAMED", { event: { type: "turn_finished", consumed_steers: ["one"], result: { output: "Updated the plan" } } }),
+    ev("SUBTHREAD.STEER.SUBMITTED", { ...stage, steerEventId: "one", text: "Include tests" }),
+  ];
+  const run = (old: boolean) => {
+    const s = live();
+    applyStoredEvents(s, turn(old), false, []);
+    return s;
+  };
+  const older = run(true);
+  const newer = run(false);
+  expect(older.threads["p"]).toMatchObject([{ agentReply: "Updated the plan" }]);
+  expect(older.threads).toEqual(newer.threads);
+  expect(older.steerReceipts).toEqual(newer.steerReceipts);
+  expect(older.quota).toEqual(newer.quota);
+  expect(older.accounts).toEqual(newer.accounts);
+});
+
 it("keeps both review rounds under plain numbered conversation titles", () => {
   const s = live();
   const titles = ["Accept the review", "Accept the second review"];
