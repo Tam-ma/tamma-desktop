@@ -1034,7 +1034,8 @@ pub fn replay_turns(
         let registered = registry.register_with_ask(
             Arc::new(tamma_decide::RulesEngine),
             &spec,
-            Some("thread-replay"),
+            // A stage turn's delegated thread, as a workflow names it.
+            Some("wf-replay:implement"),
             false,
             Duration::from_secs(1),
             None,

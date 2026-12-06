@@ -333,6 +333,8 @@ impl LiveTurn {
         if !dropped.is_empty() {
             body.insert("dropped".into(), json!(dropped));
         }
+        // What a reader fills back in ([`act::envelope`]) isn't stored.
+        act::slim(event_type, &mut body, self.act_thread());
         let event = ProviderEvent::new(event_type, Value::Object(body))
             .tag(act::TAG_THREAD, self.act_thread());
         (self.store)(event);

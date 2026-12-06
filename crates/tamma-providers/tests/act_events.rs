@@ -15,6 +15,8 @@ use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::turns::{replay_turn, replay_turns};
 
 /// Text a tool's output and input carry in these tests: none of it may reach an event.
+/// The thread `replay_turns` tags its turns with: a stage's delegated thread.
+const REPLAY_THREAD: &str = "wf-replay:implement";
 const SECRET_OUTPUT: &str = "OUTPUT-CONTENT-7f3a";
 const FILE_CONTENT: &str = "FILE-CONTENT-91bc";
 const ENV_VALUE: &str = "ENV-VALUE-55d0";
@@ -114,11 +116,24 @@ fn assert_contract(events: &[ProviderEvent]) {
         // One tag, the thread: small, and a thread's acts are one tag query.
         assert_eq!(
             e.tags,
-            vec![(act::TAG_THREAD, "thread-replay".to_owned())],
+            vec![(act::TAG_THREAD, REPLAY_THREAD.to_owned())],
             "{}",
             e.event_type
         );
-        assert_eq!(e.payload["workflowId"], "wf-replay");
+        // The thread names the workflow, so it is read from the tag, not stored.
+        assert!(e.payload.get("workflowId").is_none(), "{}", e.payload);
+        assert_eq!(
+            act::envelope(e.event_type, &e.payload, Some(REPLAY_THREAD)).workflow_id,
+            Some("wf-replay")
+        );
+        // What a reader fills back in is never stored (`act::slim`).
+        let p = e.payload.as_object().unwrap();
+        assert!(p.values().all(|v| !v.is_null()), "{}", e.payload);
+        assert_ne!(
+            p.get("decision").and_then(Value::as_str),
+            Some(act::default_decision(e.event_type))
+        );
+        assert_ne!(p.get("decidedBy"), Some(&json!(act::DEFAULT_DECIDED_BY)));
         if let Some(decision) = e.payload.get("decision") {
             assert!(
                 ["auto", "asked", "denied", "pending", "unknown"]
@@ -203,9 +218,14 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(ends.len(), 6);
     for (s, e) in starts.iter().zip(&ends) {
         assert_eq!(s["toolCallId"], e["toolCallId"], "start and end pair up");
+        let (se, ee) = (
+            act::envelope(act::TOOL_STARTED, s, Some(REPLAY_THREAD)),
+            act::envelope(act::TOOL_COMPLETED, e, Some(REPLAY_THREAD)),
+        );
         // Timing ids: both carry the workflow and turn; the start names the stage and step.
         assert_eq!(s["turnId"], e["turnId"]);
-        assert_eq!(s["workflowId"], e["workflowId"]);
+        assert_eq!(se.workflow_id, Some("wf-replay"));
+        assert_eq!(ee.workflow_id, Some("wf-replay"));
         assert_eq!(
             (&s["stageId"], &s["phase"]),
             (&json!("implement"), &json!("implement"))
@@ -213,8 +233,13 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
         assert!(e.get("stageId").is_none() && e.get("phase").is_none());
         assert_eq!(e["status"], "ok");
         assert_eq!(e["outputBytes"], SECRET_OUTPUT.len());
-        assert_eq!(e["decision"], "auto", "no one was asked: {e}");
-        assert_eq!(s["decidedBy"], "harness");
+        assert_eq!(se.decision, Some("pending"), "no one was asked: {s}");
+        assert_eq!(ee.decision, Some("auto"), "no one was asked: {e}");
+        assert_eq!(se.decided_by, Some("harness"));
+        assert_eq!(
+            ee.decided_by, None,
+            "a completion with a start names no decider"
+        );
         assert!(
             e.get("actionId").is_none() && e.get("toolName").is_none(),
             "a completion with a start repeats none of it: {e}"
@@ -767,7 +792,7 @@ fn stored_bytes(e: &ProviderEvent) -> usize {
 /// Store A's budget for act events: per tool call (its start and completion), and per turn on
 /// top (session start and end, file and git acts, and the configuration once per thread). A
 /// recorded run that outgrows it fails here, so growth is a decision, not an accident.
-const TOOL_CALL_BUDGET: usize = 1_400;
+const TOOL_CALL_BUDGET: usize = 1_300;
 const TURN_BUDGET: usize = 20 * TOOL_CALL_BUDGET + 9_000;
 
 #[test]

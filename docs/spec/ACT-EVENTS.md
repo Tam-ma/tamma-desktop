@@ -95,8 +95,22 @@ as `Edit`.
 | `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by `turnId` and `toolCallId` (a harness's ids are unique only within its session), and repo-derived events name the call they followed. `null` for turn-level facts, for what the turn's end read, and for a call whose harness gave it no id (an empty one): such a call can't be paired, and a reader treats its events as unpaired. |
 | `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
-These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test checks them per
-type (`missing_fields`).
+Every payload has `turnId`; the contract test checks the required fields per type
+(`missing_fields`).
+
+**Defaults are left out** (`tamma_core::act_events::slim`, read back by `envelope` and
+`sandboxed`). A writer stores none of these, and a reader fills them in:
+
+| left out | read as |
+|---|---|
+| any field whose value is `null` | `null` |
+| `workflowId` when the `threadId` tag names it (the tag itself, or its part before the first `:` for a stage's sub-thread) | from the tag |
+| `decision: pending` on `ACT.TOOL.STARTED`; `decision: auto` on every other type that carries one | that default |
+| `decidedBy: harness` on an event with the gate's fields | `harness` |
+| `sandboxed: false` on `ACT.TOOL.COMPLETED` | `false` |
+
+Events written before this (every field in full) read the same way, so readers never branch on
+the form.
 
 **One tag: `threadId`.** It is the delegated thread's id for a thread turn, the workflow's
 sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route). A thread's own
@@ -236,8 +250,8 @@ confined the turn and the call didn't ask to leave it), and `observed` (`true` w
 was read after the call, `false` when the turn's read budget was spent, `null` for a read-only
 tool or a call cut off at the turn's end).
 
-A completion whose start Tamma never saw is still recorded as `COMPLETED`, with `toolName: null`,
-`durationMs: null`, and the gate's decision for that call if there was one (else `tool:unknown`
+A completion whose start Tamma never saw is still recorded as `COMPLETED`, with no `toolName` and
+no `durationMs` (both `null`), and the gate's decision for that call if there was one (else `tool:unknown`
 at level 101). Tamma keeps at most 256 open calls and 256 gate answers per turn, dropping the
 oldest; a completion past that is recorded the same way.
 

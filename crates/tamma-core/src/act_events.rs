@@ -92,7 +92,8 @@ pub const ALL_TYPES: &[&str] = &[
 /// The one tag every act event carries: its thread.
 pub const TAG_THREAD: &str = "threadId";
 
-/// Payload fields every act event carries.
+/// The ids every act event has, never removed to fit the size cap. `workflowId` and
+/// `toolCallId` may be left out for their defaults ([`slim`]).
 pub const REQUIRED_FIELDS: &[&str] = &["workflowId", "turnId", "toolCallId"];
 
 /// The gate's fields, which a tool call's start and the acts it causes carry. A completion carries
@@ -1241,22 +1242,114 @@ fn longest_list(v: &Value) -> usize {
     }
 }
 
-/// The required fields missing from an act event's payload (empty for a valid event): the ids
-/// every event carries, the gate's fields on a tool call's start and on what a call caused, and
-/// the final decision on a completion.
+/// The required fields missing from an act event's payload (empty for a valid event): the turn,
+/// and the gate's action and level on a tool call's start and on what a call caused. The other
+/// ids and the decision may be left out for their defaults ([`slim`]); an event written in full
+/// is valid too.
 pub fn missing_fields(event_type: &str, payload: &Value) -> Vec<&'static str> {
-    let gate: &[&'static str] = match event_type {
-        TOOL_COMPLETED => &["decision"],
-        SESSION_STARTED | SESSION_ENDED | MCP_CONFIGURED | MCP_STATUS | PLUGINS_LOADED
-        | SANDBOX_CREATED => &[],
-        _ => GATE_FIELDS,
+    let gate: &[&'static str] = if carries_decision(event_type) && event_type != TOOL_COMPLETED {
+        &["actionId", "level"]
+    } else {
+        &[]
     };
-    REQUIRED_FIELDS
+    ["turnId"]
         .iter()
         .chain(gate)
         .copied()
         .filter(|f| payload.get(*f).is_none())
         .collect()
+}
+
+/// Whether an event of this type carries the gate's decision (every type but the turn's own
+/// facts: session, MCP, plugins, sandbox).
+fn carries_decision(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        SESSION_STARTED
+            | SESSION_ENDED
+            | MCP_CONFIGURED
+            | MCP_STATUS
+            | PLUGINS_LOADED
+            | SANDBOX_CREATED
+    )
+}
+
+/// The decision an event of this type that carries one and leaves it out has: `pending` on a
+/// tool call's start (the gate hadn't answered, or wasn't asked), `auto` on everything after.
+pub fn default_decision(event_type: &str) -> &'static str {
+    if event_type == TOOL_STARTED {
+        "pending"
+    } else {
+        "auto"
+    }
+}
+/// Who decided, for an event with the gate's fields that leaves it out.
+pub const DEFAULT_DECIDED_BY: &str = "harness";
+
+/// The workflow a thread tag names: a delegated thread's (`{workflow}:{stage}`) part before its
+/// first `:`, else the whole tag (a workflow run's own thread).
+fn workflow_of_thread(thread: &str) -> &str {
+    thread
+        .split_once(':')
+        .map_or(thread, |(workflow, _)| workflow)
+}
+
+/// Leaves out of an act event's payload what a reader fills in ([`envelope`], [`sandboxed`]):
+/// null fields, the type's default `decision` ([`default_decision`]), a `decidedBy` of
+/// `harness`, `sandboxed: false`, and `workflowId` when the event's thread tag (`thread`) names
+/// it. Shared by every writer of act-shaped events, so all are read one way.
+pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>, thread: &str) {
+    payload.retain(|k, v| !v.is_null() && !(k == "sandboxed" && *v == Value::Bool(false)));
+    let is = |p: &serde_json::Map<String, Value>, k: &str, v: &str| {
+        p.get(k).and_then(Value::as_str) == Some(v)
+    };
+    if is(payload, "decision", default_decision(event_type)) {
+        payload.remove("decision");
+    }
+    if is(payload, "decidedBy", DEFAULT_DECIDED_BY) {
+        payload.remove("decidedBy");
+    }
+    if is(payload, "workflowId", workflow_of_thread(thread)) {
+        payload.remove("workflowId");
+    }
+}
+
+/// Whether a completed call ran in Tamma's verified sandbox (`sandboxed`, left out when false).
+pub fn sandboxed(payload: &Value) -> bool {
+    payload
+        .get("sandboxed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The ids and the gate's answer every act event has, as written in full or [`slim`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope<'a> {
+    pub workflow_id: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+    /// `None`: a fact about the turn, or a call its harness gave no id.
+    pub tool_call_id: Option<&'a str>,
+    /// `None` for the turn's own facts, which carry no decision.
+    pub decision: Option<&'a str>,
+    /// `None` where the event carries no gate fields (a completion whose start was recorded).
+    pub decided_by: Option<&'a str>,
+}
+
+/// An act event's envelope (`thread` is its thread tag), with the defaults [`slim`] leaves out
+/// filled back in.
+pub fn envelope<'a>(event_type: &str, payload: &'a Value, thread: Option<&'a str>) -> Envelope<'a> {
+    let field = |k: &str| payload.get(k).and_then(Value::as_str);
+    let decision = carries_decision(event_type)
+        .then(|| field("decision").unwrap_or(default_decision(event_type)));
+    // The gate's fields always include the action: an event without one has no `decidedBy`.
+    let gate = payload.get("actionId").is_some();
+    Envelope {
+        workflow_id: field("workflowId").or(thread.map(workflow_of_thread)),
+        turn_id: field("turnId"),
+        tool_call_id: field("toolCallId"),
+        decision,
+        decided_by: gate.then(|| field("decidedBy").unwrap_or(DEFAULT_DECIDED_BY)),
+    }
 }
 
 /// The first items that fit both caps (`max_items`, and `max_bytes` of JSON), and how many were
@@ -1670,6 +1763,79 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// An event written in full (as before [`slim`]) and its slim form read the same, and the
+    /// slim form stores none of the defaults.
+    #[test]
+    fn full_and_slim_events_read_the_same() {
+        let full = |decision: &str| {
+            serde_json::json!({
+                "workflowId": "wf-1", "turnId": "t-1", "toolCallId": null, "actionId": "fs.read",
+                "level": 1, "decision": decision, "decidedBy": "harness", "exitCode": null,
+                "sandboxed": false, "status": "ok",
+            })
+        };
+        let slimmed = |t: &str, v: &Value, thread: &str| {
+            let mut p = v.as_object().cloned().unwrap();
+            slim(t, &mut p, thread);
+            Value::Object(p)
+        };
+        // Each type's own default decision is left out: `pending` on a start, `auto` after.
+        for (t, decision) in [(TOOL_STARTED, "pending"), (FILES_CHANGED, "auto")] {
+            let full = full(decision);
+            let slim_form = slimmed(t, &full, "wf-1");
+            assert_eq!(
+                slim_form,
+                serde_json::json!({"turnId": "t-1", "actionId": "fs.read", "level": 1, "status": "ok"})
+            );
+            let read = envelope(t, &full, Some("wf-1"));
+            assert_eq!(read, envelope(t, &slim_form, Some("wf-1")));
+            assert_eq!(
+                read,
+                Envelope {
+                    workflow_id: Some("wf-1"),
+                    turn_id: Some("t-1"),
+                    tool_call_id: None,
+                    decision: Some(decision),
+                    decided_by: Some("harness"),
+                }
+            );
+            assert_eq!(sandboxed(&full), sandboxed(&slim_form));
+            assert!(missing_fields(t, &slim_form).is_empty());
+        }
+        // Another type's default is no default here: `auto` on a start is kept.
+        assert_eq!(
+            slimmed(TOOL_STARTED, &full("auto"), "wf-1")["decision"],
+            "auto"
+        );
+        // A delegated thread (`{workflow}:{stage}`) names its workflow too.
+        let staged = slimmed(TOOL_STARTED, &full("pending"), "wf-1:plan");
+        assert!(staged.get("workflowId").is_none());
+        assert_eq!(
+            envelope(TOOL_STARTED, &staged, Some("wf-1:plan")).workflow_id,
+            Some("wf-1")
+        );
+        // A workflow the thread doesn't name, and answers that aren't the defaults, are kept.
+        let mut other = full("denied");
+        other["decidedBy"] = "tamma".into();
+        other["sandboxed"] = true.into();
+        let other = slimmed(TOOL_STARTED, &other, "thread-9");
+        let read = envelope(TOOL_STARTED, &other, Some("thread-9"));
+        assert_eq!(
+            (read.workflow_id, read.decision, read.decided_by),
+            (Some("wf-1"), Some("denied"), Some("tamma"))
+        );
+        assert!(sandboxed(&other));
+        // A completion whose start was recorded names no decider; a turn's fact no decision.
+        let done = serde_json::json!({"turnId": "t-1", "toolCallId": "c1", "status": "ok"});
+        let read = envelope(TOOL_COMPLETED, &done, Some("wf-1"));
+        assert_eq!((read.decision, read.decided_by), (Some("auto"), None));
+        let fact = serde_json::json!({"turnId": "t-1"});
+        assert_eq!(
+            envelope(SESSION_STARTED, &fact, Some("wf-1")).decision,
+            None
+        );
+    }
+
     #[test]
     fn command_lines_are_clipped_split_at_newlines_and_keep_variable_names() {
         let long = "a ".repeat(1000);
@@ -1772,11 +1938,18 @@ mod tests {
 
     #[test]
     fn required_fields_depend_on_the_type() {
-        let ids = json!({"workflowId": "w", "turnId": "t", "toolCallId": null});
+        // The decision, `workflowId` and `toolCallId` may be left out for their defaults.
+        let ids = json!({"turnId": "t"});
         assert!(missing_fields(SESSION_ENDED, &ids).is_empty());
-        assert_eq!(missing_fields(TOOL_COMPLETED, &ids), vec!["decision"]);
-        assert_eq!(missing_fields(TOOL_STARTED, &ids), GATE_FIELDS.to_vec());
-        assert_eq!(missing_fields(FILES_CHANGED, &json!({})).len(), 7);
+        assert!(missing_fields(TOOL_COMPLETED, &ids).is_empty());
+        assert_eq!(
+            missing_fields(TOOL_STARTED, &ids),
+            vec!["actionId", "level"]
+        );
+        assert_eq!(
+            missing_fields(FILES_CHANGED, &json!({})),
+            vec!["turnId", "actionId", "level"]
+        );
     }
 
     #[test]
@@ -1862,7 +2035,7 @@ mod tests {
         let mut keys = content_keys(&bad);
         keys.sort();
         assert_eq!(keys, vec!["body", "stdout"]);
-        assert!(missing_fields(SESSION_STARTED, &json!({})).len() == REQUIRED_FIELDS.len());
+        assert_eq!(missing_fields(SESSION_STARTED, &json!({})), vec!["turnId"]);
         assert_eq!(Decision::Auto.as_str(), "auto");
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
