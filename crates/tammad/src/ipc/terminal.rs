@@ -49,8 +49,9 @@ where
         .unwrap_or_else(|_| Err(RpcError::new(ErrorCode::Internal, "terminal task failed")))
 }
 
+/// Lease grants and output pages hold only IDs, numbers and strings, so they serialize.
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, RpcError> {
-    serde_json::to_value(v).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+    Ok(serde_json::to_value(v).expect("terminal results serialize"))
 }
 
 /// Forwards supervisor lifecycle events into the event store as bounded `TERMINAL.*` events.

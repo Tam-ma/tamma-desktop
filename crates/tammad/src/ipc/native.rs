@@ -227,8 +227,8 @@ pub(crate) fn computer_use_history(store: &Store) -> Result<Vec<HistoryEvent>, S
     let types = tamma_computer_use::EVENT_TYPES
         .iter()
         .filter(|t| t.starts_with("COMPUTER_USE."))
-        .map(|t| EventType::parse(t).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|t| EventType::parse(t).expect("EVENT_TYPES holds valid event types"))
+        .collect::<Vec<_>>();
     let mut out = Vec::new();
     let mut after = Seq::ZERO;
     loop {

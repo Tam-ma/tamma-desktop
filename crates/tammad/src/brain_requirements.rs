@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use tamma_brain_client::protocol::{
     ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AwaitHumanDirective, Decision,
-    DocumentKind, DocumentSummary, ErrorCode, NextStepRequest, NextStepResponse,
+    DocumentKind, DocumentSummary, ErrorCode, HumanWaitKind, NextStepRequest, NextStepResponse,
     ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
-    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion,
+    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion, WaitingFor,
 };
 use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
 use tamma_brain_client::{BrainClientError, BrainService};
@@ -188,18 +188,32 @@ fn questions(list: &[WaitQuestion]) -> Vec<ReqQuestion> {
         .collect()
 }
 
-fn kind_str<T: serde::Serialize>(kind: &T) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "question".into())
+/// The wire name of a wait's kind (its `snake_case` serde name).
+fn wait_kind_str(kind: HumanWaitKind) -> String {
+    match kind {
+        HumanWaitKind::Question => "question",
+        HumanWaitKind::PlanDecision => "plan_decision",
+        HumanWaitKind::ActionApproval => "action_approval",
+        HumanWaitKind::Escalation => "escalation",
+    }
+    .to_owned()
+}
+
+/// The wire name of what a run waits for (its `snake_case` serde name).
+fn waiting_for_str(waiting_for: WaitingFor) -> String {
+    match waiting_for {
+        WaitingFor::Human => "human",
+        WaitingFor::Step => "step",
+        WaitingFor::Children => "children",
+    }
+    .to_owned()
 }
 
 pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
         stage_id: a.stage_id.clone(),
-        kind: kind_str(&a.kind),
+        kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
         options: a
@@ -218,7 +232,7 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
         stage_id: a.stage_id.clone(),
-        kind: kind_str(&a.kind),
+        kind: wait_kind_str(a.kind),
         reason_code: a.reason_code.clone(),
         question: a.question.clone(),
         options: a
@@ -280,7 +294,7 @@ pub(crate) fn active(r: &WireActiveRun) -> ActiveRun {
         workflow_id: r.workflow_id.clone(),
         stage_id: r.stage_id.clone(),
         stage_label: r.stage_label.clone(),
-        waiting_for: kind_str(&r.waiting_for),
+        waiting_for: waiting_for_str(r.waiting_for),
         wait: r.wait.as_ref().map(active_wait),
         round: r.round,
         thread_id: r.run_context.as_ref().map(|c| c.thread_id.clone()),
