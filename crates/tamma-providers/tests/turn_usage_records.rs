@@ -207,6 +207,9 @@ fn claude_resumes_record_deltas_and_preserve_the_watermark_across_restart() {
     );
     let budget = fx.hub.budget_status(None).unwrap();
     assert_eq!(budget["totals"]["actual_usd"]["micros"], 1_250_000);
+    // A turn that continued its session says so; the first one, a new session, does not.
+    let resumed: Vec<bool> = fx.records().iter().map(|r| r.trace.resumed).collect();
+    assert_eq!(resumed, [false, true, true]);
 }
 
 #[test]
@@ -446,6 +449,7 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
     ));
     let r = fx.run("orc", Some("run-1"));
     assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["model_reported"], "claude-sonnet-4-5-20250929", "{r}");
     let recs = fx.records();
     assert_eq!(recs.len(), 1, "one record per completed turn");
     let rec = &recs[0];
@@ -472,6 +476,118 @@ fn tamma_turns_are_recorded_with_the_model_that_actually_ran() {
         .map(|e| e.payload.clone())
         .unwrap();
     assert_eq!(completed["actualModel"], "claude-sonnet-4-5-20250929");
+    // Nothing asked for a model, so none is named as requested.
+    assert!(rec.trace.requested_model.is_none(), "{rec:?}");
+
+    // A turn that asked for one model and ran another records both.
+    fx.factory.account("claude-work").next_turn(outcome(
+        Some("claude-sonnet-4-5-20250929"),
+        TokenUsage {
+            input_tokens: 10,
+            ..TokenUsage::default()
+        },
+        Some(UsageReported::all()),
+    ));
+    let pinned = fx
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-pinned", "role": "orc", "input": "go",
+            "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"}
+        })))
+        .unwrap();
+    assert_eq!(pinned["status"], "completed", "{pinned}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.model, "claude-sonnet-4-5-20250929");
+    assert_eq!(
+        rec.trace.requested_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+}
+
+#[test]
+fn a_turn_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{CollectingSink, PersonWaitClock, TurnExecutionContext};
+    let fx = Fixture::new();
+    let clock = Arc::new(PersonWaitClock::default());
+    let during = clock.clone();
+    fx.factory.account("claude-work").next_turn_from(move |_| {
+        let wait = during.begin();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        wait.answered();
+        outcome(
+            Some("claude-haiku-4-5"),
+            TokenUsage {
+                input_tokens: 10,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        )
+    });
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
+}
+
+/// A failed attempt that spent tokens records them, and the time it waited on a person, like
+/// a finished one: its duration includes the wait.
+#[test]
+fn a_failed_attempt_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{
+        ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, PersonWaitClock,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    /// Answers each tool call after a person took 30 ms.
+    struct SlowPerson(Arc<PersonWaitClock>);
+    impl ApprovalHandler for SlowPerson {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            let wait = self.0.begin();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        }
+    }
+
+    let fx = Fixture::new();
+    fx.factory
+        .account("claude-work")
+        .next_interactive_turn(InteractiveTurn {
+            approval_tool: Some("Bash".into()),
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 12,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::Unknown),
+            ..Default::default()
+        });
+    let clock = Arc::new(PersonWaitClock::default());
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_approvals(Arc::new(SlowPerson(clock.clone())))
+        .with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait-failed", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let rec = fx.records().pop().expect("the spent tokens are recorded");
+    assert_eq!(json!(rec.tokens)["input"], 12, "{rec:?}");
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
 }
 
 impl Fixture {
@@ -640,7 +756,22 @@ fn unreported_usage_is_not_zero_and_the_account_default_is_resolved() {
     fx.factory
         .account("claude-work")
         .next_turn(outcome(None, TokenUsage::default(), None));
-    fx.run("implementer", None);
+    let result = fx.run("implementer", None);
+    // The tool reported no model: the result and the role event name the resolved model and
+    // no reported one.
+    assert_eq!(result["model_resolved"], "sonnet", "{result}");
+    assert!(result["model_reported"].is_null(), "{result}");
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["resolvedModel"], "sonnet", "{resolved}");
+    assert!(resolved["actualModel"].is_null(), "{resolved}");
     let rec = fx.records().pop().unwrap();
     assert!(!rec.model.is_empty(), "the model is never empty");
     // The account lists several Sonnet generations, so the alias names no single model: it is
@@ -827,4 +958,96 @@ fn rev586_agent_sdk_turn_without_binary_does_not_record_the_path_claude() {
         cli_of_turn(&hub, &factory),
         tamma_providers::detect::TurnCli::Bundled
     );
+}
+
+/// A step's turn is recorded under the role that does the step, with its stage, step, sub-thread
+/// and live turn, and the ranking that chose its account; a plain turn adds none of those.
+/// (In the v0.1.44 benchmark every requirements and coding-design turn was recorded as
+/// `planner` / `architect`.)
+#[test]
+fn a_step_turn_records_its_place_and_real_role_and_a_plain_turn_adds_nothing() {
+    let fx = Fixture::new();
+    let mut step: TurnSpec = spec(json!({
+        "workflow_id": "wf-steps", "role": "planner", "task": "requirements: assess",
+        "input": "go", "project_id": "p1", "run_id": "wf-steps"
+    }));
+    step.stage_id = Some("requirements".into());
+    step.place.step_id = Some("assess-1".into());
+    step.place.step_role = Some("product_owner".into());
+    step.place.sub_thread_id = Some("wf-steps:requirements".into());
+    step.place.live_turn_id = Some("live-1".into());
+    assert_eq!(fx.hub.run_turn(step).unwrap()["status"], "completed");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.role, "product_owner");
+    let t = &rec.trace;
+    assert_eq!(t.routing_role.as_deref(), Some("planner"));
+    assert_eq!(t.work_role.as_deref(), Some("architect"));
+    assert_eq!(t.stage_id.as_deref(), Some("requirements"));
+    assert_eq!(t.step_id.as_deref(), Some("assess-1"));
+    assert_eq!(t.sub_thread_id.as_deref(), Some("wf-steps:requirements"));
+    assert_eq!(t.live_turn_id.as_deref(), Some("live-1"));
+    assert!(!t.resumed && t.rank_position.is_none() && t.fallback_reason.is_none());
+    let resolved = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.event_type == tamma_providers::events::ROLE_RESOLVED)
+        .map(|e| e.payload.clone())
+        .unwrap();
+    assert_eq!(resolved["role"], "product_owner");
+    assert_eq!(resolved["routingRole"], "planner");
+    assert_eq!(resolved["workRole"], "architect");
+
+    // A plain turn: the record's JSON gains only its work role.
+    fx.run("orc", Some("run-1"));
+    let plain = serde_json::to_value(fx.records().pop().unwrap()).unwrap();
+    assert_eq!(plain["work_role"], "chat");
+    for key in [
+        "live_turn_id",
+        "sub_thread_id",
+        "stage_id",
+        "step_id",
+        "routing_role",
+        "requested_model",
+        "resumed",
+        "rank_position",
+        "fallback_reason",
+        "person_wait_ms",
+    ] {
+        assert!(plain.get(key).is_none(), "{key} left out: {plain}");
+    }
+    // An earlier record, stored before these fields existed, still reads.
+    let mut old = plain.clone();
+    old.as_object_mut().unwrap().remove("work_role");
+    let read: TurnUsageRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(read.trace, Default::default());
+}
+
+#[test]
+fn a_turn_run_through_the_registry_records_its_live_turn_and_sub_thread() {
+    let fx = Fixture::new();
+    let live: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+    let sink = live.clone();
+    let turns = tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(move |e| {
+        sink.lock().unwrap().push(e)
+    }));
+    let mut step: TurnSpec = spec(json!({"workflow_id": "wf-live", "role": "orc", "input": "go"}));
+    step.stage_id = Some("research".into());
+    let r = turns
+        .run_owned(&fx.hub, step, Some("wf-live:research"), None)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let rec = fx.records().pop().unwrap();
+    assert_eq!(rec.trace.sub_thread_id.as_deref(), Some("wf-live:research"));
+    let live_id = rec.trace.live_turn_id.clone().expect("the live turn id");
+    // The same id the registry's own events (and #532's act events) carry as `turnId`.
+    let ids: Vec<String> = live
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.payload["turnId"].as_str().map(str::to_owned))
+        .collect();
+    assert!(ids.contains(&live_id), "{live_id} in {ids:?}");
 }
