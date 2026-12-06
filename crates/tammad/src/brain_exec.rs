@@ -36,9 +36,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Default)]
 struct Delivery {
     change: Option<Value>,
-    authors: Vec<String>,
-    /// The model each of `authors` used (same order).
-    author_models: Vec<String>,
+    /// Who wrote the delivery's steps: each account and its turn's models by kind.
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
     check_output: Zeroizing<String>,
@@ -320,6 +319,11 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
+        let review_authors = if role == Role::Reviewer {
+            tamma_providers::model_kinds::author_lists(&delivery.authors)
+        } else {
+            Default::default()
+        };
         let spec = TurnSpec {
             stage_id: None,
             place: Default::default(),
@@ -348,16 +352,9 @@ Return a JSON object with:
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: if role == Role::Reviewer {
-                delivery.authors.clone()
-            } else {
-                Vec::new()
-            },
-            review_author_models: if role == Role::Reviewer {
-                delivery.author_models.clone()
-            } else {
-                Vec::new()
-            },
+            review_authors: review_authors.0,
+            review_author_models: review_authors.1,
+            review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
             fresh_session: false,
@@ -444,16 +441,12 @@ Return a JSON object with:
                     // author: a later review must not be one of them, nor resume their session.
                     if role != Role::Reviewer {
                         if let Some(author) = &provider {
-                            let model = v
-                                .get("model_used")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
                             record_author(
                                 &mut delivery.authors,
-                                &mut delivery.author_models,
-                                author,
-                                model,
+                                tamma_providers::model_kinds::TurnAuthor {
+                                    provider_instance_id: author.clone(),
+                                    models: tamma_providers::model_kinds::TurnModels::read(&v),
+                                },
                             );
                         }
                     }
@@ -1742,21 +1735,14 @@ fn read_access(
     }
 }
 
-/// Adds `(account, model)` to the authors unless that exact pair is already there: one account
-/// that wrote with two models is two authors (each model is excluded from reviewing).
+/// Adds `author` unless that exact account and models are already there: one account that
+/// wrote with two models is two authors (each model is excluded from reviewing).
 fn record_author(
-    authors: &mut Vec<String>,
-    models: &mut Vec<String>,
-    account: &str,
-    model: String,
+    authors: &mut Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author: tamma_providers::model_kinds::TurnAuthor,
 ) {
-    let known = authors
-        .iter()
-        .zip(models.iter())
-        .any(|(a, m)| a.eq_ignore_ascii_case(account) && *m == model);
-    if !known {
-        authors.push(account.to_owned());
-        models.push(model);
+    if !authors.iter().any(|a| a.same(&author)) {
+        authors.push(author);
     }
 }
 
@@ -1765,12 +1751,22 @@ mod tests {
 
     #[test]
     fn an_account_that_wrote_with_two_models_is_two_authors() {
-        let (mut authors, mut models) = (Vec::new(), Vec::new());
-        super::record_author(&mut authors, &mut models, "claude-1", "sonnet".into());
-        super::record_author(&mut authors, &mut models, "claude-1", "opus".into());
-        super::record_author(&mut authors, &mut models, "CLAUDE-1", "sonnet".into());
-        assert_eq!(authors, ["claude-1", "claude-1"]);
-        assert_eq!(models, ["sonnet", "opus"]);
+        use tamma_providers::model_kinds::{author_lists, TurnAuthor, TurnModels};
+        let author = |id: &str, resolved: &str, reported: Option<&str>| TurnAuthor {
+            provider_instance_id: id.into(),
+            models: TurnModels::new(None, Some(resolved), reported),
+        };
+        let mut authors = Vec::new();
+        super::record_author(&mut authors, author("claude-1", "sonnet", None));
+        super::record_author(
+            &mut authors,
+            author("claude-1", "opus", Some("claude-opus-4-1")),
+        );
+        super::record_author(&mut authors, author("CLAUDE-1", "sonnet", None));
+        let (ids, resolved, reported) = author_lists(&authors);
+        assert_eq!(ids, ["claude-1", "claude-1"]);
+        assert_eq!(resolved, ["sonnet", "opus"]);
+        assert_eq!(reported, ["", "claude-opus-4-1"]);
     }
     use super::*;
 

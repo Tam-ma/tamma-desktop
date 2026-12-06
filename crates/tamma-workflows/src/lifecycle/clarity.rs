@@ -73,8 +73,10 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
         // Decided by the decision layer, not a provider account.
         account_label: None,
         output_tokens: 0,
-        model: None,
+        models: Default::default(),
         reviewer_independence: None,
+        reviewer_independence_basis: None,
+        reviewer_independence_failed: false,
         reviewer_model_listed: None,
     })
 }

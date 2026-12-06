@@ -174,7 +174,7 @@ fn issue(reference: &str) -> Issue {
 /// One turn of `project`'s Tamma that calls `tool` with `args`, then answers.
 fn turn(f: &Fx, project: &str, tool: &str, args: Value) -> Value {
     f.h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: tool.into(),
@@ -252,7 +252,7 @@ fn a_hand_off_runs_in_the_other_project_and_its_result_unblocks_the_issue() {
 
     // The API project's Tamma runs its own turn, labelled with who sent the work.
     f.h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "thread_send".into(),

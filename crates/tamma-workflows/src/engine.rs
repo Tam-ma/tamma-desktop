@@ -836,9 +836,14 @@ fn diff_author_route(
 ) -> Result<Option<tamma_providers::hub::ModelPin>> {
     if let Some(devrun_id) = state["green"]["devrun_id"].as_str() {
         let mut authors = crate::devruns::authors(conn, devrun_id)?;
-        if let Some((instance_id, model)) = authors.pop() {
-            return Ok((!instance_id.is_empty() && !model.is_empty())
-                .then_some(tamma_providers::hub::ModelPin { instance_id, model }));
+        if let Some(author) = authors.pop() {
+            return Ok(author
+                .models
+                .route()
+                .map(|model| tamma_providers::hub::ModelPin {
+                    instance_id: author.provider_instance_id.clone(),
+                    model: model.to_owned(),
+                }));
         }
         return Ok(state["devrun_authors"]
             .as_array()
@@ -1110,10 +1115,7 @@ pub(crate) fn start_completion_remediation(
         state["pending_review_id"] = json!(format!("completion-repair-{generation}"));
         state["pending_review"] = review;
         state["fixes"] = implementation["fixes"].clone();
-        state["fix_authors"] = json!(implementation_authors(&implementation)
-            .into_iter()
-            .map(|(id, model)| json!({"provider_instance_id": id, "model": model}))
-            .collect::<Vec<_>>());
+        state["fix_authors"] = json!(implementation_authors(&implementation));
         state["devrun_authors"] = implementation["devrun_authors"].clone();
         if let Some(state) = state.as_object_mut() {
             state.remove("diff_settle");
@@ -1169,15 +1171,13 @@ pub(crate) fn start_completion_remediation(
 }
 
 /// Authors of the whole reviewed change, including older turns when a repair starts from
-/// the landed commit. Keep account/model pairs aligned even in legacy output with no model.
-fn implementation_authors(state: &Value) -> Vec<(String, String)> {
-    let mut authors: Vec<(String, String)> = Vec::new();
-    let mut add = |id: &str, model: &str| {
-        if !authors
-            .iter()
-            .any(|(a, m)| a.eq_ignore_ascii_case(id) && m == model)
-        {
-            authors.push((id.to_owned(), model.to_owned()));
+/// the landed commit. An author stored before the kinds of model were named (a `model` or
+/// `author_models` entry) keeps its account, with its models unknown.
+fn implementation_authors(state: &Value) -> Vec<crate::ports::TurnAuthor> {
+    let mut authors: Vec<crate::ports::TurnAuthor> = Vec::new();
+    let mut add = |author: crate::ports::TurnAuthor| {
+        if !authors.iter().any(|a| a.same(&author)) {
+            authors.push(author);
         }
     };
     for step in [&state["red"], &state["green"]]
@@ -1186,8 +1186,8 @@ fn implementation_authors(state: &Value) -> Vec<(String, String)> {
         .chain(state["fix_authors"].as_array().into_iter().flatten())
         .chain(state["devrun_authors"].as_array().into_iter().flatten())
     {
-        if let Some(id) = step["provider_instance_id"].as_str() {
-            add(id, step["model"].as_str().unwrap_or_default());
+        if let Some(author) = crate::ports::TurnAuthor::read(step) {
+            add(author);
         }
     }
     for (index, id) in state["authors"]
@@ -1197,13 +1197,23 @@ fn implementation_authors(state: &Value) -> Vec<(String, String)> {
         .enumerate()
     {
         if let Some(id) = id.as_str() {
-            add(
-                id,
-                state["author_models"][index].as_str().unwrap_or_default(),
-            );
+            add(crate::ports::TurnAuthor {
+                provider_instance_id: id.to_owned(),
+                models: crate::ports::TurnModels::new(
+                    None,
+                    state["author_resolved_models"][index].as_str(),
+                    state["author_reported_models"][index].as_str(),
+                ),
+            });
         }
     }
     authors
+}
+
+/// `v` with `models` written into it.
+fn with_models(mut v: Value, models: &crate::ports::TurnModels) -> Value {
+    models.write(&mut v);
+    v
 }
 
 struct DriveClaim<'a> {
@@ -1271,7 +1281,7 @@ const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_FIX_HISTORY: usize = 10;
 
 /// Records a fix attempt in `state["fixes"]` (bounded to the latest `MAX_FIX_HISTORY` entries)
-/// while keeping a compact deduped `(provider_instance_id, model)` list in `state["fix_authors"]`
+/// while keeping a compact deduped list of authors (account and models) in `state["fix_authors"]`
 /// so reviewer independence never forgets earlier authors across review or test fix waves.
 /// Preserve verification context for issues without an explicit coding-devrun reply.
 fn coding_revision_replies(review: &Value, notes: &str, fallback: Option<&str>) -> Vec<Value> {
@@ -1292,16 +1302,13 @@ fn record_fix_entry(state: &mut Value, fix: &Value, entry: Value) {
     let mut fix_authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
     let mut authors_changed = false;
     let mut record_author = |item: &Value| {
-        if let Some(pid) = item["provider_instance_id"].as_str() {
-            let model = item["model"].as_str().unwrap_or_default();
-            let seen = fix_authors.iter().any(|existing| {
-                existing["provider_instance_id"]
-                    .as_str()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(pid))
-                    && existing["model"].as_str().unwrap_or_default() == model
-            });
+        if let Some(author) = crate::ports::TurnAuthor::read(item) {
+            let seen = fix_authors
+                .iter()
+                .filter_map(crate::ports::TurnAuthor::read)
+                .any(|existing| existing.same(&author));
             if !seen {
-                fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
+                fix_authors.push(json!(author));
                 authors_changed = true;
             }
         }
@@ -4416,7 +4423,10 @@ impl Workflows {
                         ctx.review_authors =
                             serde_json::from_value(output["authors"].clone()).unwrap_or_default();
                         ctx.review_author_models =
-                            serde_json::from_value(output["author_models"].clone())
+                            serde_json::from_value(output["author_resolved_models"].clone())
+                                .unwrap_or_default();
+                        ctx.review_author_reported_models =
+                            serde_json::from_value(output["author_reported_models"].clone())
                                 .unwrap_or_default();
                     }
                     let canonical_stage_id = spec.stage_id.clone();
@@ -5699,6 +5709,7 @@ impl Workflows {
             cwd,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
+            review_author_reported_models: Vec::new(),
             user_reviews: self.user_reviews(wf)?,
             workflow_id: wf.workflow_id.clone(),
             origin: run_origin(wf),
@@ -7262,9 +7273,10 @@ impl Workflows {
                 .as_ref()
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
-            Ok(
-                json!({"failed_check": if lint_failed { "lint" } else { "test" }, "derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "model": report.model, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
-            )
+            Ok(with_models(
+                json!({"failed_check": if lint_failed { "lint" } else { "test" }, "derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
+                &report.models,
+            ))
         };
         // A code task (or a bug whose cause is unknown) is handed to a test-first coding run
         // (or a debug run) when one can run here; the stage waits for it, then seals as below.
@@ -7323,15 +7335,17 @@ impl Workflows {
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
-                let review_fix_entry = json!({
-                    "review_id": state["pending_review_id"],
-                    "addressedComments": addressed,
-                    "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
-                    "passed": fix["passed"],
-                    "provider_instance_id": fix["provider_instance_id"],
-                    "model": fix["model"],
-                    "verification": fix,
-                });
+                let review_fix_entry = with_models(
+                    json!({
+                        "review_id": state["pending_review_id"],
+                        "addressedComments": addressed,
+                        "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
+                        "passed": fix["passed"],
+                        "provider_instance_id": fix["provider_instance_id"],
+                        "verification": fix,
+                    }),
+                    &crate::ports::TurnModels::read(&fix),
+                );
                 state["previous_review"] = feedback;
                 record_fix_entry(&mut state, &fix, review_fix_entry);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
@@ -7413,7 +7427,10 @@ impl Workflows {
                 record_fix_entry(
                     &mut state,
                     &fix,
-                    json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
+                    with_models(
+                        json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "verification": fix}),
+                        &crate::ports::TurnModels::read(&fix),
+                    ),
                 );
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
@@ -7431,8 +7448,8 @@ impl Workflows {
                 .map_err(git_err)?,
         };
         // Who wrote the change, and with which model: the reviewer is chosen against both.
-        let (authors, author_models): (Vec<_>, Vec<_>) =
-            implementation_authors(&state).into_iter().unzip();
+        let (authors, author_resolved_models, author_reported_models) =
+            crate::ports::author_lists(&implementation_authors(&state));
         let tree = &sealed_after.tree;
         let title = [&wf.params["title"], &plan["summary"], &wf.params["brief"]]
             .into_iter()
@@ -7515,7 +7532,8 @@ impl Workflows {
             crate::check_pin::reviewed_checkout(&root, &head, wt_head, index_tree)
         });
         state["authors"] = json!(authors);
-        state["author_models"] = json!(author_models);
+        state["author_resolved_models"] = json!(author_resolved_models);
+        state["author_reported_models"] = json!(author_reported_models);
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
         if let Some(reviewed) = reviewed_checkout {
@@ -7687,8 +7705,8 @@ impl Workflows {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                for (id, model) in &run_authors {
-                    let entry = json!({"provider_instance_id": id, "model": model});
+                for author in &run_authors {
+                    let entry = json!(author);
                     if !authors.contains(&entry) {
                         authors.push(entry);
                     }
@@ -7733,20 +7751,22 @@ impl Workflows {
                         ));
                     let addressed =
                         coding_revision_replies(&feedback, &notes.join("\n"), fallback.as_deref());
-                    let author = facts.authors.last().or_else(|| run_authors.last());
+                    let author = facts.turn_authors.last().or_else(|| run_authors.last());
                     let mut verification = state["green"].clone();
                     verification["summary"] = json!(brief);
                     verification["passed"] = json!(true);
-                    let fix = json!({
-                        "review_id": review_id,
-                        "devrun_id": run_id,
-                        "addressedComments": addressed,
-                        "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
-                        "passed": true,
-                        "provider_instance_id": author.map(|(id, _)| id),
-                        "model": author.map(|(_, model)| model),
-                        "verification": verification,
-                    });
+                    let fix = with_models(
+                        json!({
+                            "review_id": review_id,
+                            "devrun_id": run_id,
+                            "addressedComments": addressed,
+                            "requiredReviewIssues": crate::lifecycle::issues_to_address(&feedback),
+                            "passed": true,
+                            "provider_instance_id": author.map(|a| &a.provider_instance_id),
+                            "verification": verification,
+                        }),
+                        &author.map(|a| a.models.clone()).unwrap_or_default(),
+                    );
                     record_fix_entry(state, &fix, fix.clone());
                     if let Some(state) = state.as_object_mut() {
                         state.remove("pending_review_id");
@@ -8503,7 +8523,7 @@ mod settle_declarations {
         let conn = Connection::open_in_memory().unwrap();
         // Only green passed: takes green's route.
         let green_only = json!({
-            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model_resolved": "m-g"},
             "fixes": [],
         });
         let p = diff_author_route(&conn, &green_only).unwrap().unwrap();
@@ -8514,10 +8534,10 @@ mod settle_declarations {
 
         // Passing fix followed by failing fix: takes the last passing fix.
         let with_fixes = json!({
-            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model_resolved": "m-g"},
             "fixes": [
-                {"passed": true, "provider_instance_id": "acct-f1", "model": "m-f1"},
-                {"passed": false, "provider_instance_id": "acct-f2", "model": "m-f2"},
+                {"passed": true, "provider_instance_id": "acct-f1", "model_resolved": "m-f1"},
+                {"passed": false, "provider_instance_id": "acct-f2", "model_resolved": "m-f2"},
             ],
         });
         let p = diff_author_route(&conn, &with_fixes).unwrap().unwrap();
@@ -8528,12 +8548,41 @@ mod settle_declarations {
 
         // Last passing fix has no model: fails closed (does not fall back to green's model).
         let missing_model = json!({
-            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model_resolved": "m-g"},
             "fixes": [
-                {"passed": true, "provider_instance_id": "acct-f1", "model": null},
+                {"passed": true, "provider_instance_id": "acct-f1", "model_resolved": null},
             ],
         });
         assert!(diff_author_route(&conn, &missing_model).unwrap().is_none());
+
+        // A reported model is the route: the model that ran.
+        let reported = json!({
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model_resolved": "m-g", "model_reported": "m-ran"},
+        });
+        let p = diff_author_route(&conn, &reported).unwrap().unwrap();
+        assert_eq!(p.model, "m-ran");
+
+        // A turn stored before the kinds were named: its model is unknown, so no route.
+        let legacy = json!({
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+        });
+        assert!(diff_author_route(&conn, &legacy).unwrap().is_none());
+    }
+
+    #[test]
+    fn implementation_authors_keep_the_kinds_and_read_old_entries_as_unknown() {
+        let state = json!({
+            "green": {"provider_instance_id": "acct-g", "model_resolved": "m-g", "model_reported": "m-ran"},
+            "fixes": [{"provider_instance_id": "acct-old", "model": "m-old"}],
+            "authors": ["acct-a", "acct-legacy"],
+            "author_resolved_models": ["m-a"],
+            "author_reported_models": ["m-a-ran"],
+            "author_models": ["ignored", "ignored"],
+        });
+        let (ids, resolved, reported) = crate::ports::author_lists(&implementation_authors(&state));
+        assert_eq!(ids, ["acct-g", "acct-old", "acct-a", "acct-legacy"]);
+        assert_eq!(resolved, ["m-g", "", "m-a", ""]);
+        assert_eq!(reported, ["m-ran", "", "m-a-ran", ""]);
     }
 
     #[test]

@@ -591,7 +591,7 @@ fn orchestrator_commands_read_the_records_the_workflow_services_persist() {
                 tool: name.into(),
                 args,
             }],
-            model: None,
+            models: Default::default(),
             provider_instance_id: None,
             output_tokens: 1,
         });
