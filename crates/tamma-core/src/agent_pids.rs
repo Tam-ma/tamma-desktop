@@ -6,7 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Environment marker injected into every provider/agent process launched by `tammad`.
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
@@ -29,6 +30,8 @@ pub struct AgentPidRegistry {
     sealed: Arc<AtomicBool>,
     seal_lock: Arc<Mutex<()>>,
     seal_hook: Arc<OnceLock<SealHook>>,
+    /// Lets a caller stop new launches for a moment ([`hold_launches`](Self::hold_launches)).
+    gate: Arc<LaunchGate>,
     /// False for the [`for_quiet_checks`](Self::for_quiet_checks) view: its launches are
     /// tracked like any other but never seal, and never count as an agent having run.
     seals: bool,
@@ -60,6 +63,7 @@ impl AgentPidRegistry {
             sealed: Arc::new(AtomicBool::new(false)),
             seal_lock: Arc::new(Mutex::new(())),
             seal_hook: Arc::new(OnceLock::new()),
+            gate: Arc::default(),
             seals: true,
         }
     }
@@ -99,7 +103,15 @@ impl AgentPidRegistry {
     /// tries again.
     ///
     /// A no-op on the [`for_quiet_checks`](Self::for_quiet_checks) view.
+    ///
+    /// While a [`LaunchHold`] is held this waits for it to be released, so nothing launches
+    /// while something that must not race a launch (clearing a tool's cache) runs.
     pub fn ensure_sealed(&self) -> std::io::Result<()> {
+        self.gate.admit();
+        self.seal()
+    }
+
+    fn seal(&self) -> std::io::Result<()> {
         if !self.seals {
             return Ok(());
         }
@@ -134,9 +146,28 @@ impl AgentPidRegistry {
         }
         // Backstop for a launch that skipped the pre-launch step: the PID is already tracked,
         // and `ever` is set even if sealing fails here, which keeps setup refused in memory.
-        let _ = self.ensure_sealed();
+        // The process already runs, so this never waits for a launch hold.
+        self.gate.note_launch();
+        let _ = self.seal();
         AgentPidGuard {
             pid,
+            registry: self.clone(),
+        }
+    }
+
+    /// Stops new launches until the returned hold is dropped: every launch's pre-launch step
+    /// ([`ensure_sealed`](Self::ensure_sealed)) waits. Holds are taken one at a time.
+    pub fn hold_launches(&self) -> LaunchHold {
+        let mut state = self.gate.lock();
+        while state.held {
+            state = self
+                .gate
+                .changed
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        state.held = true;
+        LaunchHold {
             registry: self.clone(),
         }
     }
@@ -157,6 +188,67 @@ impl AgentPidRegistry {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct LaunchGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    held: bool,
+    /// When a launch last passed its pre-launch step.
+    last_launch: Option<Instant>,
+}
+
+impl LaunchGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits out a hold, then notes the launch.
+    fn admit(&self) {
+        let mut state = self.lock();
+        while state.held {
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        state.last_launch = Some(Instant::now());
+    }
+
+    fn note_launch(&self) {
+        self.lock().last_launch = Some(Instant::now());
+    }
+}
+
+/// While held, nothing new launches through the registry (see
+/// [`AgentPidRegistry::hold_launches`]).
+#[derive(Debug)]
+pub struct LaunchHold {
+    registry: AgentPidRegistry,
+}
+
+impl LaunchHold {
+    /// Whether no provider or agent process runs and none started within `settle`. A launch
+    /// registers its process right after its pre-launch step; `settle` covers that gap, so a
+    /// launch that passed the step just before the hold still counts as running.
+    pub fn idle(&self, settle: Duration) -> bool {
+        let recent = self
+            .registry
+            .gate
+            .lock()
+            .last_launch
+            .is_some_and(|at| at.elapsed() < settle);
+        !recent && self.registry.snapshot().is_empty()
+    }
+}
+
+impl Drop for LaunchHold {
+    fn drop(&mut self) {
+        self.registry.gate.lock().held = false;
+        self.registry.gate.changed.notify_all();
     }
 }
 
@@ -292,6 +384,47 @@ mod tests {
         drop(reg.register(4_000_006));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(reg.ever_registered());
+    }
+
+    #[test]
+    fn a_launch_hold_stops_new_launches_and_sees_recent_ones() {
+        let reg = AgentPidRegistry::new();
+        let settle = Duration::from_secs(60);
+        {
+            let hold = reg.hold_launches();
+            assert!(hold.idle(settle), "nothing ran yet");
+            // A process that already started registers without waiting, and counts.
+            let guard = reg.register(4_000_010);
+            assert!(!hold.idle(settle));
+            drop(guard);
+            assert!(!hold.idle(settle), "it started within the settle time");
+            assert!(hold.idle(Duration::ZERO));
+            // A new launch waits until the hold is released.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let launcher = reg.clone();
+            let waiting = std::thread::spawn(move || {
+                launcher.ensure_sealed().unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+            // A second hold waits for the first too.
+            let (htx, hrx) = std::sync::mpsc::channel();
+            let holder = reg.clone();
+            let second = std::thread::spawn(move || {
+                let _hold = holder.hold_launches();
+                htx.send(()).unwrap();
+            });
+            assert!(hrx.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(hold);
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            hrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            waiting.join().unwrap();
+            second.join().unwrap();
+        }
+        assert!(
+            !reg.hold_launches().idle(settle),
+            "the launch was just admitted"
+        );
     }
 
     #[test]
