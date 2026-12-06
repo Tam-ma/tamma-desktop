@@ -969,6 +969,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
 /// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets
 /// `project.jev_reasoning = true`, and answered only with Fast decisions consent and a key.
 const JEV_DECIDE: &str = "jev.decide";
+/// Tamma asks the person a question in chat. The question is stored with `asks: true`, so the
+/// person's next chat message goes back to Tamma even while a requirements run is open.
+const CHAT_ASK: &str = "chat.ask";
+const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (plain text, as the person should read it). Tamma posts the question in the chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
+/// Longest question `chat.ask` posts (characters).
+const MAX_QUESTION_CHARS: usize = 2_000;
 const JEV_REASONING_KEY: &str = "jev_reasoning";
 /// `jev.decide` in `full` context mode (the default): real text, never secrets.
 const JEV_DECIDE_FULL_DESCRIPTION: &str = "Ask Jev, a fast decision model, a question and get its answer. You may include the real code and text it needs, but never secrets, keys or the content of secret files such as .env or ~/.ssh. Args: question; optional context; optional options ({\"short_id\": \"description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
@@ -1612,6 +1618,7 @@ impl Workflows {
                  {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
+                 When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
                  Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
                  {untrusted}\n\
@@ -1626,7 +1633,7 @@ impl Workflows {
                     }
                 }
                 if !checks.is_empty() {
-                    out.push_str(&format!("Suggested checks: {}. Confirm before use.\n", checks.join(", ")));
+                    out.push_str(&format!("Suggested checks: {}. Confirm them with the person through chat.ask before use.\n", checks.join(", ")));
                 }
             }
             for def in crate::engine::catalog() {
@@ -1635,6 +1642,7 @@ impl Workflows {
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
+            out.push_str(&format!("- {CHAT_ASK}: {CHAT_ASK_DESCRIPTION}\n"));
             if let Some(description) = jev_description {
                 out.push_str(&format!("- {JEV_DECIDE}: {description}\n"));
             }
@@ -1838,6 +1846,56 @@ impl Workflows {
                 json!({"tool": JEV_DECIDE, "status": "failed", "error": e.code(), "reason": format!("{e}. Continue without Jev.")})
             }
         }
+    }
+
+    /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
+    /// `asks`, caused by the person message this turn answers.
+    fn orc_chat_ask(
+        &self,
+        orc_id: &str,
+        project: &str,
+        message_id: &str,
+        command_id: Option<&str>,
+        call: &ToolCall,
+    ) -> Result<Value> {
+        let question: String = call.args["question"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(MAX_QUESTION_CHARS)
+            .collect();
+        if question.is_empty() {
+            return Ok(
+                json!({"tool": CHAT_ASK, "status": "failed", "reason": "chat.ask needs a question."}),
+            );
+        }
+        let id = self.tx(|tx| {
+            let id = record_message(
+                tx,
+                &OrcMessage {
+                    channel: "chat",
+                    direction: "outbound",
+                    project_id: project,
+                    kind: "orc",
+                    body: json!({"text": question, "asks": true}),
+                    correlation_id: command_id,
+                    causation_id: Some(message_id),
+                },
+                &self.now(),
+            )?;
+            ev(
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": question, "author": "orc", "failure": Value::Null, "messageId": id, "inReplyTo": message_id, "asks": true}),
+            )
+            .tag("projectId", project)
+            .tag("orcId", orc_id)
+            .emit(tx)?;
+            Ok(id)
+        })?;
+        Ok(
+            json!({"tool": CHAT_ASK, "status": "completed", "result": {"asked": true, "message_id": id}}),
+        )
     }
 
     fn orc_tool(
@@ -2509,7 +2567,7 @@ impl Workflows {
                     direction: "inbound",
                     project_id: &project,
                     kind: "user",
-                    body: json!({"text": text, "author": principal}),
+                    body: json!({"text": text, "author": principal, "person": person}),
                     correlation_id: p.command_id.as_deref(),
                     causation_id: None,
                 },
@@ -2983,6 +3041,11 @@ impl Workflows {
                     })
                 {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
+                } else if call.tool == CHAT_ASK {
+                    let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
+                    // The question is already in the chat: an empty final reply adds nothing.
+                    emitted_step_text |= r["status"] == "completed";
+                    r
                 } else {
                     self.orc_tool(
                         &orc_id,
@@ -3001,7 +3064,10 @@ impl Workflows {
                     serde_json::to_string(call)?,
                     prompt_tool_result(&r)
                 ));
-                self.tx(|tx| {
+                // An asked question shows as itself in the chat, not as an action.
+                let asked = r["tool"] == CHAT_ASK && r["status"] == "completed";
+                if !asked {
+                    self.tx(|tx| {
                     let ty = match r["status"].as_str() {
                         Some("completed") => "ORC.TOOL.COMPLETED",
                         Some("approval_required") => "ORC.TOOL.APPROVAL_REQUIRED",
@@ -3026,6 +3092,7 @@ impl Workflows {
                         .tag("orcId", &orc_id)
                         .emit(tx)
                 })?;
+                }
                 tool_results.push(r);
             }
             req.prompt
