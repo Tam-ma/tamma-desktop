@@ -178,8 +178,9 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   | `python`, `node`, `bash`, … | the script's path |
 
   An argument after an option that may have taken it as its value is not shown. A login is
-  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`) and another user's
-  home (`~name/…` is `<arg>`).
+  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`, `host:<arg>`) and
+  another user's home (`~name/…` is `<arg>`). A word with more than one `@` is `<arg>`: a
+  password may hold one.
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
@@ -192,8 +193,9 @@ and the words of a command another program runs (`docker exec`, `find -exec`,
 or a parameter (`$(…)`, backticks, `<(…)`, `${…}`) is one word and never shown. Where it ends is
 read only through plain content (letters, digits, blanks, `-_./=:,+@%^~*!?[]` and its own
 brackets, as in `$((1 + 2))`); anything else inside it (a quote, an escape, another expansion,
-a comment, a heredoc, a newline, an operator, a `case` pattern) may hold a close of its own, so
-it runs to the end of the input. So do ANSI-C quoting holding a backslash (`$'it\'s'`) and a
+a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letters) may hold a
+close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
+is exactly its delimiter (after leading tabs, for `<<-`). So do ANSI-C quoting holding a backslash (`$'it\'s'`) and a
 heredoc whose delimiter holds one (`<<\EOF`, `<<'E\OF'`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
