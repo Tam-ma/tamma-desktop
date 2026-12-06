@@ -196,11 +196,26 @@ enum Token {
     Op(String),
 }
 
+/// A control or BiDi character (other than a newline or tab) as a space; any other unchanged.
+fn spaced_control(c: char) -> char {
+    let bidi = matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    );
+    if bidi || (c.is_control() && c != '\n' && c != '\t') {
+        ' '
+    } else {
+        c
+    }
+}
+
 /// Splits a command into words and operators as a POSIX shell reads it: a quoted word may span
 /// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
 /// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out. A backslash stays in
 /// its word (except a line continuation): it may be a Windows path's separator rather than an
-/// escape (`C:\Users\<name>`), and a word holding one is never shown.
+/// escape (`C:\Users\<name>`), and a word holding one is never shown. A control or BiDi
+/// character other than a newline or tab is read as a space, so it never joins two words into
+/// one (`echo\x0bSECRET`).
 fn tokens(command: &str) -> Vec<Token> {
     /// A heredoc delimiter no line equals: a line never holds a newline.
     const UNMATCHED_DELIMITER: &str = "\n";
@@ -243,7 +258,7 @@ fn tokens(command: &str) -> Vec<Token> {
             self.dollar_quoted = false;
         }
     }
-    let chars: Vec<char> = command.chars().collect();
+    let chars: Vec<char> = command.chars().map(spaced_control).collect();
     let mut w = Words {
         out: Vec::new(),
         word: String::new(),
@@ -1452,6 +1467,7 @@ mod tests {
         let win = ["C:", "Users", &name, "bin", "x.exe"].join("\\");
         let win_file = ["C:", "Users", &name, "f"].join("\\");
         let nbsp = '\u{a0}';
+        let pin = ["12", "34"].concat();
         let cases: Vec<(String, &str)> = vec![
             // Shown: programs, operators, option names, variable names, URLs without their
             // credentials, query and fragment.
@@ -1781,12 +1797,33 @@ mod tests {
                 format!("curl https://u:{}\\@h.example/x", ["48", "21"].concat()),
                 "curl <arg>",
             ),
-            // A heredoc or here-string after an fd number.
-            (format!("x 3<<EOF\n{pw}\nEOF\nls"), "x 3<< EOF ; ls"),
-            (format!("exec 3<<EOF\n{pw}\nEOF\nls"), "exec 3<< EOF ; ls"),
-            (format!("cat 0<<-EOF\n\t{pw}\n\tEOF\nls"), "cat 0<<- EOF ; ls"),
-            (format!("cat 0<<<{pw} && ls"), "cat 0<<< <arg> && ls"),
-            (format!("cat 10<<EOF\n{pw}\nEOF\nls"), "cat 10<< EOF ; ls"),
+            // Round 4 of #539's copy (`record_command.rs`), spelled as there so the two tables
+            // stay comparable. A `:` before the `@` is a login with its password, or a path
+            // holding `@`.
+            (format!("ls u:p@{pw}"), "ls <arg>"),
+            (format!("ssh u:{pw}@h.example"), "ssh <arg>"),
+            (format!("git clone u:{pw}@h.example:r"), "git clone <arg>"),
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>"),
+            // A heredoc or here-string after a fd number.
+            (format!("x 3<<EOF\n{pw}\nEOF\nls src"), "x 3<< EOF ; ls src"),
+            (format!("exec 3<<EOF\n{pw}\nEOF"), "exec 3<< EOF"),
+            (format!("cat 0<<-EOF\n\t{pw}\n\tEOF\nls src"), "cat 0<<- EOF ; ls src"),
+            (format!("cat >f 1<<EOF\n{pw}\nEOF"), "cat > f 1<< EOF"),
+            (format!("cat 0<<<{pw}"), "cat 0<<< <arg>"),
+            (format!("cat 10<<EOF\n{pw}\nEOF"), "cat 10<< EOF"),
+            // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
+            (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
+            (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
+            // A control character is a space, never a join.
+            (format!("echo\u{b}{pw}"), "echo <arg>"),
+            // A number given as an option is shown only as `head`'s or `tail`'s count, at most 4
+            // digits.
+            (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
+            (format!("tool -{pin}"), "tool -<arg>"),
+            (format!("tail -{pin} f"), "tail -1234 f"),
+            (format!("head -{pin}5 f"), "head -<arg> <arg>"),
+            // End of #539's round 4. A BiDi mark is a space too.
+            (format!("echo\u{202e}{pw}"), "echo <arg>"),
             // A heredoc or here-string right after another operator is an operator of its own.
             (format!("x|<<EOF\n{pw}\nEOF\nls"), "x | << EOF ; ls"),
             (format!("x&<<EOF\n{pw}\nEOF\nls"), "x & << EOF ; ls"),

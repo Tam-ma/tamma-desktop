@@ -214,7 +214,9 @@ a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letter
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). Only a space or a tab separates words, so
-a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
+a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so. A
+control or BiDi character (other than a newline or tab) is read as a space first, so it never
+joins two words into one (`echo\x0bSECRET` is `echo <arg>`).
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
 heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
 `$"EOF"`. A
