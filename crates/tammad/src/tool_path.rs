@@ -33,7 +33,7 @@ pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
     tool_path::install_long_path_expander(crate::win_short_path::long_path);
     #[cfg(windows)]
     let registry: Option<std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry>> =
-        Some(std::sync::Arc::new(crate::win_env::SystemRegistry));
+        Some(std::sync::Arc::new(tamma_core::tool_path::SystemRegistry));
     // Read-only, to tell a desktop app installed without its command-line tool.
     #[cfg(windows)]
     tool_path::install_app_registry(std::sync::Arc::new(crate::win_env::SystemApps));

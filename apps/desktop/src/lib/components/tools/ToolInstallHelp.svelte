@@ -3,7 +3,8 @@
   Install guidance for a non-provider command-line tool Tamma couldn't find (git, node, npm,
   gh, …): official HTTPS install docs from the compiled-in `SYSTEM_TOOL_INSTALLS` table
   (never fetched from the network), per-OS vendor package-manager commands to copy (or text
-  only on Linux), where Tamma looked, and an optional person-only "Choose the file…".
+  only on Linux), and an optional person-only "Choose the file…". Where Tamma looked goes to the
+  log, not here.
   Never runs an install command on its own.
 -->
 <script lang="ts">
@@ -24,8 +25,6 @@
     tool: SystemToolId;
     /** Override OS (defaults to the connected host's OS). */
     os?: ToolOs | undefined;
-    /** Folders Tamma looked in when the tool wasn't found. */
-    searched?: readonly string[] | undefined;
     /** Person-only "Choose the file…"; hidden when not given. */
     onChooseFile?: (() => void) | undefined;
     disabled?: boolean;
@@ -35,7 +34,6 @@
   let {
     tool,
     os = undefined,
-    searched = undefined,
     onChooseFile = undefined,
     disabled = false,
     compact = false,
@@ -106,15 +104,6 @@
   data-tool={tool}
   data-os={resolvedOs}
 >
-  {#if searched?.length}
-    <p class="text-xs text-muted">{i18n.t("provider.tool.lookedIn")}</p>
-    <ul class="max-h-28 overflow-auto rounded border border-line px-2 py-1 font-mono text-2xs text-muted" dir="ltr">
-      {#each searched as dir (dir)}
-        <li class="truncate" title={dir}>{dir}</li>
-      {/each}
-    </ul>
-  {/if}
-
   <div class="flex flex-wrap items-center gap-2">
     <button
       type="button"
