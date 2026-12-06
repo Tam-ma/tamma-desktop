@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { openAddProject, startWithoutProject } from "../../shell/new-project.svelte";
   import { updates } from "../../stores/updates.svelte";
   import { Command, Dialog } from "bits-ui";
@@ -128,7 +129,7 @@
       class="pop-surface fixed top-[14%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden">
       <Dialog.Title class="sr-only">Command palette</Dialog.Title>
       <Command.Root class="flex flex-col" label="Command palette" filter={(value, search, keywords) => Math.max(fuzzyScore(search, value), keywordScore(search, keywords))}>
-        <Command.Input class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-faint" placeholder="Type a command, project or setting…" />
+        <Command.Input {...plainText} class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-faint" placeholder="Type a command, project or setting…" />
         <Command.List class="max-h-[22rem] overflow-y-auto p-1.5">
           <Command.Viewport>
             <Command.Empty class="px-3 py-8 text-center text-[13px] text-muted">Nothing matches that.</Command.Empty>
