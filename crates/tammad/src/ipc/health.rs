@@ -73,6 +73,7 @@ pub(crate) async fn dispatch(
                 let inputs = HealthInputs {
                     store: &state.store,
                     native: state.native.as_deref(),
+                    context: state.context.as_deref(),
                 };
                 let findings = state.health.check(&inputs, p.deep)?;
                 let healthy = findings.is_empty();
@@ -93,6 +94,7 @@ pub(crate) async fn dispatch(
                 let inputs = HealthInputs {
                     store: &state.store,
                     native: state.native.as_deref(),
+                    context: state.context.as_deref(),
                 };
                 state.health.heal(&inputs, &req, "rpc")
             })
