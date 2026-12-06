@@ -77,6 +77,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "THREAD.APPROVAL.RESOLVED",
     "READING_ROOM.ANSWER.RECORDED",
     "PROVIDER_RUN.TURN.STREAMED",
+    "ACT.TOOL.STARTED",
+    "ACT.TOOL.COMPLETED",
     "WORKSPACE.DIFF.CAPTURED",
     "CHECKPOINT.CAPTURE.SUCCEEDED",
     "PR.LINK.CHANGED",
@@ -1062,6 +1064,10 @@ fn item(
     }
 }
 
+/// What `tool_names` holds for a call whose row `ACT.TOOL.COMPLETED` already made: no tool kind
+/// matches it, so the older STREAMED `tool_call_completed` of the same call makes none.
+const TOOL_ROW_MADE: &str = "";
+
 fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
     match name.to_ascii_lowercase().as_str() {
         "edit" | "write" | "multiedit" | "notebookedit" | "file_write" => {
@@ -1070,6 +1076,51 @@ fn tool_kind(name: &str) -> Option<(&'static str, &'static str)> {
         "bash" | "shell" | "shell_execute" => Some(("Ran a command", "Command failed")),
         _ => None,
     }
+}
+
+/// What a tool call is remembered by: its turn and its call id (a harness's call ids are unique
+/// only within its session), or the call id alone for an event without a turn. `None` when
+/// either isn't a safe id. Each is checked on its own: the key is never shown, so a call id
+/// as long as any id may be is still remembered with its turn.
+fn call_key(p: &Map<String, Value>, call: &str) -> Option<String> {
+    let call = activity_id(call)?;
+    Some(match string(p, &["turnId"]) {
+        Some(turn) => format!("{}/{call}", activity_id(turn)?),
+        None => call.to_owned(),
+    })
+}
+
+/// The row for a finished call of a tool that changes files or runs commands.
+fn tool_row(
+    event: &StoredEvent,
+    project: String,
+    run: Option<String>,
+    agent: Option<String>,
+    name: &str,
+    failed: bool,
+) -> Option<ActivityItem> {
+    let (success, failure) = tool_kind(name)?;
+    Some(if failed {
+        item(
+            event,
+            project,
+            run,
+            agent,
+            ActivityCategory::Error,
+            failure,
+            None,
+        )
+    } else {
+        item(
+            event,
+            project,
+            run,
+            agent,
+            ActivityCategory::Change,
+            success,
+            None,
+        )
+    })
 }
 
 fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option<ActivityItem> {
@@ -1498,34 +1549,42 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             });
             approval
         }
+        // A tool call's row. Turns record `ACT.TOOL.*`; threads from before them have only the
+        // STREAMED `tool_call_*` chunks below, and threads in between have both, ACT first.
+        "ACT.TOOL.STARTED" => {
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
+            let name = string(p, &["toolName"])?;
+            tool_kind(name)?;
+            context.tool_names.insert(&call, name);
+            return None;
+        }
+        "ACT.TOOL.COMPLETED" => {
+            let call = call_key(p, string(p, &["toolCallId"])?)?;
+            let name = context.tool_names.get(&call)?.to_owned();
+            context.tool_names.insert(&call, TOOL_ROW_MADE);
+            let failed = match string(p, &["status"])? {
+                "ok" => false,
+                "error" | "denied" => true,
+                // Cut off: the call never finished, so it made no change and no row.
+                _ => return None,
+            };
+            tool_row(event, project, run, payload_agent, &name, failed)?
+        }
         "PROVIDER_RUN.TURN.STREAMED" => {
             let nested = p.get("event")?.as_object()?;
             match nested.get("type").and_then(Value::as_str)? {
                 "tool_call_started" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
                     let name = string(nested, &["name"])?;
                     tool_kind(name)?;
-                    context.tool_names.insert(call, name);
+                    context.tool_names.insert(&call, name);
                     return None;
                 }
                 "tool_call_completed" => {
-                    let call = string(nested, &["call_id"]).and_then(activity_id)?;
-                    let name = context.tool_names.get(call)?.to_owned();
-                    let (success, failure) = tool_kind(&name)?;
+                    let call = call_key(p, string(nested, &["call_id"])?)?;
+                    let name = context.tool_names.get(&call)?.to_owned();
                     let failed = nested.get("is_error").and_then(Value::as_bool) == Some(true);
-                    item(
-                        event,
-                        project,
-                        run,
-                        payload_agent,
-                        if failed {
-                            ActivityCategory::Error
-                        } else {
-                            ActivityCategory::Change
-                        },
-                        if failed { failure } else { success },
-                        None,
-                    )
+                    tool_row(event, project, run, payload_agent, &name, failed)?
                 }
                 "approval_requested" => item(
                     event,
@@ -3031,6 +3090,14 @@ mod tests {
                 "PROVIDER_RUN.TURN.STREAMED",
                 json!({"event": {"type": "approval_requested", "input": {"bytes": 100}}}),
             ),
+            case(
+                "ACT.TOOL.STARTED",
+                json!({"toolCallId": "call2", "toolName": "Bash", "command": "not copied"}),
+            ),
+            case(
+                "ACT.TOOL.COMPLETED",
+                json!({"toolCallId": "call2", "status": "ok", "outputBytes": 100}),
+            ),
             case("WORKSPACE.DIFF.CAPTURED", json!({"checkpoint_id": "cp1"})),
             case(
                 "CHECKPOINT.CAPTURE.SUCCEEDED",
@@ -3091,8 +3158,10 @@ mod tests {
 
         for event in &mut cases {
             let projected = project_event(&mut context, event);
-            if event.event_type.as_str() == "PROVIDER_RUN.TURN.STREAMED"
-                && event.payload["event"]["type"] == "tool_call_started"
+            let ty = event.event_type.as_str();
+            if ty == "ACT.TOOL.STARTED"
+                || ty == "PROVIDER_RUN.TURN.STREAMED"
+                    && event.payload["event"]["type"] == "tool_call_started"
             {
                 assert!(
                     projected.is_none(),
@@ -3134,6 +3203,228 @@ mod tests {
                     event.event_type
                 );
             }
+        }
+    }
+
+    /// One tool call as a turn records it now: `ACT.TOOL.*`, tagged with the thread only, so the
+    /// project and agent come from the run.
+    fn act_call(run: &str, call: &str, name: Option<&str>, status: &str) -> Vec<StoredEvent> {
+        let event = |ty: &str, extra: Value| {
+            let mut base = json!({"workflowId": run, "turnId": "t1", "toolCallId": call});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stored(ty, base)
+        };
+        let mut out = Vec::new();
+        if let Some(name) = name {
+            out.push(event(
+                "ACT.TOOL.STARTED",
+                json!({"toolName": name, "command": "not copied"}),
+            ));
+        }
+        out.push(event(
+            "ACT.TOOL.COMPLETED",
+            json!({"status": status, "decision": "auto"}),
+        ));
+        out
+    }
+
+    /// The same call as threads from before `ACT.TOOL.*` recorded it, in turn `t1`.
+    fn streamed_call(run: &str, call: &str, name: &str, is_error: bool) -> Vec<StoredEvent> {
+        vec![
+            stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_started", "call_id": call, "name": name}}),
+            ),
+            stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": run, "turnId": "t1", "event": {"type": "tool_call_completed", "call_id": call, "is_error": is_error}}),
+            ),
+        ]
+    }
+
+    /// A call id as long as any id may be is remembered with its turn: the two are checked one
+    /// by one, not joined.
+    #[test]
+    fn a_call_id_of_any_allowed_length_is_keyed_with_its_turn() {
+        let turn = "t".repeat(MAX_ACTIVITY_ID_LEN);
+        let call = "c".repeat(MAX_ACTIVITY_ID_LEN);
+        let p = json!({"turnId": turn}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&p, &call), Some(format!("{turn}/{call}")));
+        assert_eq!(call_key(&p, &format!("{call}c")), None);
+        let bad_turn = json!({"turnId": "bad turn"}).as_object().cloned().unwrap();
+        assert_eq!(call_key(&bad_turn, "c1"), None);
+        assert_eq!(call_key(&Map::new(), "c1"), Some("c1".to_owned()));
+    }
+
+    #[test]
+    fn tool_rows_read_act_events_and_older_threads_still_show_theirs() {
+        let (_dir, store) = fixture();
+        let mut events = Vec::new();
+        for run in ["new", "old", "both"] {
+            events.push(stored(
+                "WORKFLOW.RUN.STARTED",
+                json!({"project_id": "p1", "workflow_id": run, "stage_id": "implement", "status": "running"}),
+            ));
+        }
+        // A thread recorded now: ACT only.
+        events.extend(act_call("new", "n1", Some("Edit"), "ok"));
+        events.extend(act_call("new", "n2", Some("Bash"), "error"));
+        events.extend(act_call("new", "n3", Some("Bash"), "denied"));
+        // No row: cut off, a tool that changes nothing, a completion with no start.
+        events.extend(act_call("new", "n4", Some("Edit"), "cut_off"));
+        events.extend(act_call("new", "n5", Some("Read"), "ok"));
+        events.extend(act_call("new", "n6", None, "ok"));
+        // A thread from before ACT: STREAMED only, with the session, usage and rate-limit
+        // chunks such threads hold (no longer stored), which make no row.
+        for chunk in [
+            json!({"type": "session_started", "native_thread_id": "native-1"}),
+            json!({"type": "usage_updated", "input_tokens": 4, "output_tokens": 1}),
+            json!({"type": "rate_limit_observed", "status": "allowed", "window_id": "session"}),
+        ] {
+            events.push(stored(
+                "PROVIDER_RUN.TURN.STREAMED",
+                json!({"workflowId": "old", "turnId": "t1", "event": chunk}),
+            ));
+        }
+        events.extend(streamed_call("old", "o1", "Edit", false));
+        events.extend(streamed_call("old", "o2", "Bash", true));
+        // The oldest chunks name no turn: the call id alone pairs them.
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_started", "call_id": "o3", "name": "Edit"}}),
+        ));
+        events.push(stored(
+            "PROVIDER_RUN.TURN.STREAMED",
+            json!({"workflowId": "old", "event": {"type": "tool_call_completed", "call_id": "o3", "is_error": false}}),
+        ));
+        // A thread from in between: both, ACT first, as a turn writes them.
+        let act = act_call("both", "b1", Some("Bash"), "ok");
+        let streamed = streamed_call("both", "b1", "Bash", false);
+        events.extend([
+            act[0].clone(),
+            streamed[0].clone(),
+            act[1].clone(),
+            streamed[1].clone(),
+        ]);
+        // Two turns reuse a call id: each completion finds its own turn's tool.
+        let reused = |ty: &str, turn: &str, extra: Value| {
+            let mut base = json!({"workflowId": "reuse", "turnId": turn, "toolCallId": "c1"});
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            stored(ty, base)
+        };
+        events.push(stored(
+            "WORKFLOW.RUN.STARTED",
+            json!({"project_id": "p1", "workflow_id": "reuse", "stage_id": "implement", "status": "running"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t1",
+            json!({"toolName": "Edit"}),
+        ));
+        events.push(reused(
+            "ACT.TOOL.STARTED",
+            "t2",
+            json!({"toolName": "Bash"}),
+        ));
+        events.push(reused("ACT.TOOL.COMPLETED", "t2", json!({"status": "ok"})));
+        events.push(reused("ACT.TOOL.COMPLETED", "t1", json!({"status": "ok"})));
+        append(&store, events);
+
+        let rows = |items: &Value, run: &str| -> Vec<(String, String, String)> {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["run_id"] == run && item["title"] != "Run started")
+                .map(|item| {
+                    (
+                        item["title"].as_str().unwrap().to_owned(),
+                        item["category"].as_str().unwrap().to_owned(),
+                        item["agent_id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let row = |title: &str, category: &str| {
+            (
+                title.to_owned(),
+                category.to_owned(),
+                "implementer".to_owned(),
+            )
+        };
+        let list = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        let mut new = rows(&list["items"], "new");
+        new.reverse();
+        assert_eq!(
+            new,
+            vec![
+                row("Edited project files", "change"),
+                row("Command failed", "error"),
+                row("Command failed", "error"),
+            ]
+        );
+        let mut old = rows(&list["items"], "old");
+        old.reverse();
+        assert_eq!(
+            old,
+            vec![
+                row("Edited project files", "change"),
+                row("Command failed", "error"),
+                row("Edited project files", "change"),
+            ]
+        );
+        let mut reuse = rows(&list["items"], "reuse");
+        reuse.reverse();
+        assert_eq!(
+            reuse,
+            vec![
+                row("Ran a command", "change"),
+                row("Edited project files", "change")
+            ]
+        );
+        // The same call is one row, whichever events recorded it.
+        assert_eq!(
+            rows(&list["items"], "both"),
+            vec![row("Ran a command", "change")]
+        );
+        assert!(!list.to_string().contains("not copied"));
+
+        // Errors filter, live updates and replay show the same rows.
+        let errors = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "kind": "errors", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        assert_eq!(rows(&errors["items"], "new").len(), 2);
+        assert_eq!(rows(&errors["items"], "old").len(), 1);
+        assert!(rows(&errors["items"], "reuse").is_empty());
+        let live = call(
+            &store,
+            "activity.updates",
+            Some(json!({"project_id": "p1", "after_seq": "0", "limit": MAX_PAGE})),
+        )
+        .unwrap();
+        for run in ["new", "old", "both"] {
+            let mut listed = rows(&list["items"], run);
+            listed.reverse();
+            assert_eq!(rows(&live["items"], run), listed, "{run}");
+            let replay = call(
+                &store,
+                "activity.replay",
+                Some(json!({"project_id": "p1", "run_id": run})),
+            )
+            .unwrap();
+            assert_eq!(rows(&replay["steps"], run), listed, "{run}");
         }
     }
 
@@ -3829,6 +4120,14 @@ mod tests {
                 case(
                     "PROVIDER_RUN.TURN.STREAMED",
                     json!({"event": {"type": "tool_call_completed", "call_id": bad}}),
+                ),
+                case(
+                    "ACT.TOOL.STARTED",
+                    json!({"toolCallId": bad, "toolName": "bash"}),
+                ),
+                case(
+                    "ACT.TOOL.COMPLETED",
+                    json!({"toolCallId": bad, "status": "ok"}),
                 ),
                 case(
                     "PROVIDER.QUOTA.UPDATED",
