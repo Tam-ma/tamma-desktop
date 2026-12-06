@@ -1429,3 +1429,48 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
     let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
     assert!(d.get("updatedInput").is_none());
 }
+
+/// Each of Claude Code's tools, asked for through the driver's own decoders (the CLI's
+/// `can_use_tool` control request and the SDK bridge's `approval_request`), reaches the gate
+/// with an action: none is `tool:unknown`.
+#[test]
+fn every_claude_tool_decoded_from_its_frame_has_an_action() {
+    use crate::tool_actions::{resolve, Own, ToolAction};
+    let mut tools: Vec<&str> = CLAUDE_TOOLS.to_vec();
+    tools.push("mcp__acme__lookup");
+    for name in tools {
+        let frames = [
+            (
+                "stream-json",
+                StreamJsonWire.decode(
+                    json!({"type": "control_request", "request_id": "r1", "request": {
+                        "subtype": "can_use_tool", "tool_name": name, "input": {}}}),
+                    &mut StreamState::default(),
+                ),
+            ),
+            (
+                "bridge",
+                BridgeWire.decode(
+                    json!({"type": "approval_request", "requestId": "r1", "toolName": name,
+                        "input": {}}),
+                    &mut StreamState::default(),
+                ),
+            ),
+        ];
+        for (wire, out) in frames {
+            let reqs: Vec<&ApprovalRequest> = out
+                .iter()
+                .filter_map(|i| match i {
+                    Inbound::Approval(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reqs.len(), 1, "{wire} `{name}`");
+            assert_ne!(
+                resolve(reqs[0]),
+                ToolAction::Own(Own::Unknown),
+                "{wire} `{name}` maps to tool:unknown"
+            );
+        }
+    }
+}

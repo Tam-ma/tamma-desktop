@@ -2741,3 +2741,91 @@ fn a_separate_antigravity_sign_in_fails_closed() {
 
 #[path = "codex_and_acp/acp_models.rs"]
 mod acp_models;
+
+/// A gate that records each request's tool and whether it maps to no action
+/// (`tool:unknown`), then refuses it.
+fn recording_gate() -> (Arc<Mutex<Vec<(String, bool)>>>, TurnExecutionContext) {
+    use tamma_providers::tool_actions::{resolve, Own, ToolAction};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let slot = seen.clone();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(move |r: &ApprovalRequest| {
+            let unknown = resolve(r) == ToolAction::Own(Own::Unknown);
+            slot.lock().unwrap().push((r.tool_name.clone(), unknown));
+            ApprovalDecision::deny("no")
+        }),
+    ));
+    (seen, exec)
+}
+
+/// Every approval request a Codex app server sends reaches the gate, through the driver's own
+/// handler, as a tool of Codex's set with an action: none is `tool:unknown`.
+#[test]
+fn every_codex_approval_request_names_a_tool_with_an_action() {
+    const METHODS: &[&str] = &[
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+    ];
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        for (i, method) in METHODS.iter().enumerate() {
+            let id = 900 + i as u64;
+            a.request(
+                id,
+                method,
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": format!("i{i}"), "command": "ls"}),
+            );
+            assert_eq!(a.recv()["id"], id);
+        }
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let (seen, exec) = recording_gate();
+    let driver = codex(&launcher);
+    driver
+        .run_turn_streaming(&f.ctx, &turn("m", "go"), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), METHODS.len(), "{seen:?}");
+    assert!(seen.iter().all(|(_, unknown)| !unknown), "{seen:?}");
+}
+
+/// Every ACP tool kind but `other` reaches the gate, through the driver's own permission
+/// handler, with an action: none is `tool:unknown`. `other` says nothing and asks as unknown.
+#[test]
+fn every_acp_tool_kind_names_a_tool_with_an_action() {
+    use tamma_providers::tool_actions::ACP_KINDS;
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        for (i, kind) in ACP_KINDS.iter().enumerate() {
+            let id = 10 + i as u64;
+            a.request(id, "session/request_permission", json!({"sessionId": "s-1",
+                "toolCall": {"toolCallId": format!("t{i}"), "title": "A title", "kind": kind, "rawInput": {}},
+                "options": [{"optionId": "no", "kind": "reject_once"}]}));
+            assert_eq!(a.recv()["id"], id);
+        }
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let (seen, exec) = recording_gate();
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    driver
+        .run_turn_streaming(&f.ctx, &turn("", "go"), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), ACP_KINDS.len(), "{seen:?}");
+    for (name, unknown) in &seen {
+        assert_eq!(*unknown, name.starts_with("other"), "{name}: {seen:?}");
+    }
+}

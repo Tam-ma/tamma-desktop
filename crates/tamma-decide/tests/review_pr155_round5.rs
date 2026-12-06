@@ -240,8 +240,8 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101()
         );
         assert_eq!(
             (cl.action_id.as_str(), cl.level),
-            ("unknown", 101),
-            "over expanded-path budget must fail closed to unknown (101)"
+            ("shell.oversize", 101),
+            "over expanded-path budget must fail closed to shell.oversize (101)"
         );
 
         // Also verify a live 20-deep symlink chain under the budget finishes fast via canon cache.

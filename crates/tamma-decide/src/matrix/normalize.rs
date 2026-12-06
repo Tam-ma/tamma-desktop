@@ -18,13 +18,24 @@
 //!   (not inside a branch, loop, group, `&&`/`||` chain or substitution, where it may not run) and
 //!   only for a name no program reads from the environment (see [`assignment_is_local`]). Any
 //!   other assignment, and every `export`, stays in the output for the matcher to judge.
-//!   `$?`, `$!`, `$$` and `$#` become `0`. Any other variable stays as written, so the matcher
-//!   treats it as an unknown path outside the folder.
+//!   `$?`, `$!`, `$$` and `$#` become a number. Any other variable stays as written, so the
+//!   matcher treats it as an unknown path outside the folder; a value this pass cannot know (a
+//!   substitution's output, a `${x%.js}` form, `$1`) becomes `$tamma_unread_value`, read the same.
+//! - line continuations are joined first, as the shell does; comments are dropped; `case` runs
+//!   every arm; a function call runs the function's body; `[ … ]` and `[[ … ]]` are `test`;
+//!   `(( … ))` is a no-op whose substitutions run; a process substitution (`<(…)`) is a part of
+//!   its own and a pipe path in its word; a here-string is data unless a shell reads it;
+//! - a line break inside a word (a multi-line `sed`, `awk` or `node -e` program) is written as a
+//!   space and the part is marked ([`Part::line_breaks`]), so the matcher holds it at
+//!   `shell.run` or above.
 //!
-//! Anything this pass does not understand (`case`, functions, process substitution, unbalanced
-//! quotes or brackets, a heredoc without its end line, too many parts) returns `None`, and the
-//! command is classified as written, failing closed as before. Every part this pass emits is
-//! classified by the matcher, which takes the highest level among the parts.
+//! The pass never gives up on valid shell: [`split`] returns its parts, or names why it could
+//! not ([`Why`]). Text the shell itself would refuse is a syntax error (`shell.invalid`, with
+//! the error); a script past a limit is `shell.oversize`, with the limit; valid shell in a shape
+//! this pass does not model yet is `shell.opaque` with what was not read, and is a defect of
+//! this pass (`tests/fixtures/shell-reader-corpus.jsonl` holds every command a run showed it
+//! could not read). Every part this pass emits is classified by the matcher, which takes the
+//! highest level among the parts.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,6 +70,10 @@ enum Tok {
     },
     /// A here-string (`<<<`) and its word.
     HereString(String),
+    /// A `[[ … ]]` test: its words, operators as words of their own.
+    Cond(Vec<String>),
+    /// A `(( … ))` arithmetic command, or the header of `for (( … ))`: its expression.
+    Arith(String),
 }
 
 /// One simple command (or pipeline stage) and the operator joining it to the previous part.
@@ -66,6 +81,10 @@ enum Tok {
 pub(crate) struct Part {
     pub sep: &'static str,
     pub text: String,
+    /// A program's own words held line breaks, written here as spaces (`sed -i '1d<LF>2d' f`
+    /// reads `sed -i '1d 2d' f`). In a sed, awk or perl program a line break can end a command,
+    /// so this text is not exactly what runs: the matcher holds the part at `shell.run` or above.
+    pub line_breaks: bool,
 }
 
 /// A flattened script: its parts, in order.
@@ -90,32 +109,47 @@ impl Flat {
     }
 }
 
-/// What one read of a script gives: a list the shell refuses, text the pass does not know, or
-/// its parts.
+/// Why the pass gave no parts for a script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Text no shell accepts (`ls |`, an unclosed quote, `fi` with no `if`), with what is wrong.
+    Syntax(String),
+    /// Valid shell past one of this pass's limits (size, nesting, parts).
+    Limit(&'static str),
+    /// Valid shell in a shape this pass does not model. Every one is a defect to fix: the
+    /// shell reader never gives up on a command a shell accepts.
+    Unsupported(&'static str),
+}
+
+/// What one read of a script gives: why it has no parts, or its parts.
 pub(crate) enum Split {
-    Malformed,
-    Unread,
+    Unread(Why),
     Parts(Flat),
 }
 
 /// Lexes `command` once: refuses a list with a missing command, then flattens it.
 pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
-    let Some(toks) = lex(command) else {
-        return Split::Unread;
+    let command = join_continuations(command);
+    let toks = match lex_checked(&command) {
+        Ok(t) => t,
+        Err(why) => return Split::Unread(why),
     };
-    if well_formed(&toks).is_none() {
-        return Split::Malformed;
+    if let Err(why) = well_formed_checked(&toks) {
+        return Split::Unread(why);
     }
-    match flatten_toks(&toks, scratch, cwd) {
-        Some(f) => Split::Parts(f),
-        None => Split::Unread,
+    match flatten_checked(&toks, scratch, cwd) {
+        Ok(f) => Split::Parts(f),
+        Err(why) => Split::Unread(why),
     }
 }
 
 /// Flattens `command`, or returns `None` when the script is outside what the pass knows.
 /// `scratch` is the run's scratch folder (`TMPDIR`); `cwd` is where the command starts.
 pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    flatten_toks(&lex(command)?, scratch, cwd)
+    match split(command, scratch, cwd) {
+        Split::Parts(f) => Some(f),
+        Split::Unread(_) => None,
+    }
 }
 
 /// A folder as a shell word may hold it. On Windows `\` becomes `/` (the same path there,
@@ -130,6 +164,10 @@ fn shell_spelling(p: &Path) -> String {
 }
 
 fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
+    flatten_checked(toks, scratch, cwd).ok()
+}
+
+fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Result<Flat, Why> {
     let mut st = State {
         vars: BTreeMap::new(),
         tmp_overridden: false,
@@ -142,13 +180,29 @@ fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Opt
         next_and: false,
         cd_chain: false,
         newline_value: false,
+        line_breaks: false,
+        fns: BTreeMap::new(),
+        calling: Vec::new(),
+        why: None,
     };
     let mut parts = Vec::new();
-    st.seq(toks, 0, &mut parts)?;
-    if parts.is_empty() || parts.len() > MAX_PARTS {
-        return None;
+    if st.seq(toks, 0, &mut parts).is_none() {
+        return Err(st
+            .why
+            .unwrap_or(Why::Unsupported("a shape the reader does not model")));
     }
-    Some(Flat { parts })
+    if parts.is_empty() {
+        // A script of comments, blank lines or empty groups runs nothing: `:` says so.
+        parts.push(Part {
+            sep: ";",
+            text: ":".to_owned(),
+            line_breaks: false,
+        });
+    }
+    if parts.len() > MAX_PARTS {
+        return Err(Why::Limit("more than 256 commands"));
+    }
+    Ok(Flat { parts })
 }
 
 /// Whether a standalone `NAME=value` (not exported) or `read NAME` target can only matter through
@@ -469,42 +523,251 @@ fn is_op_byte(b: u8) -> bool {
     matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'\n')
 }
 
-/// True when every backslash-newline in the text is a plain line continuation: right after a
-/// space or tab, so removing it joins no characters. A shell deletes `\<newline>` before it
-/// expands anything (in double quotes, in a word, in an unquoted heredoc body), so
-/// `"$\<newline>(id)"` is `$(id)`. Any other one, wherever it sits (quotes and heredoc bodies
-/// are not told apart here), leaves the text unread (#320, third review H1).
-fn continuations_ok(src: &str) -> bool {
+/// Where [`join_continuations`] is in the text: code, a double-quoted string, a backquote
+/// substitution, a `$( … )` or process substitution (with its open plain parentheses), or a
+/// `${ … }` expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Code,
+    Double,
+    Back,
+    Paren(u32),
+    Brace,
+}
+
+/// Whether the byte before a `#` lets it start a comment (the `#` starts a word).
+fn starts_word(prev: Option<&u8>) -> bool {
+    prev.is_none_or(|p| {
+        matches!(
+            p,
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        )
+    })
+}
+
+/// The text with every line continuation the shell removes taken out: a backslash-newline is
+/// deleted before anything else is read, in code, in double quotes, in `$( … )`, backquotes
+/// and `${ … }`, and in an unquoted heredoc body (where a continued line is joined before it is
+/// compared with the end word). It stays as text inside single quotes, `$'…'` strings,
+/// comments and quoted heredoc bodies. So `ls src\<LF>/a.js` is `ls src/a.js` and
+/// `"$\<LF>(id)"` is `$(id)`, as the shell reads them (#320, third review H1). Linear: each
+/// byte is looked at a bounded number of times.
+pub(crate) fn join_continuations(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("\\\n") {
+        return std::borrow::Cow::Borrowed(src);
+    }
     let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut stack: Vec<Ctx> = vec![Ctx::Code];
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' {
-            if b.get(i + 1) == Some(&b'\n') && !(i > 0 && matches!(b[i - 1], b' ' | b'\t')) {
-                return false;
+        let ctx = stack.last().copied().unwrap_or(Ctx::Code);
+        let c = b[i];
+        if c == b'\\' {
+            match b.get(i + 1) {
+                Some(b'\n') => {}
+                Some(&n) => {
+                    out.push(c);
+                    out.push(n);
+                }
+                None => out.push(c),
             }
             i += 2;
-        } else {
+            continue;
+        }
+        if ctx == Ctx::Double {
+            match c {
+                b'"' => {
+                    stack.pop();
+                }
+                b'`' => stack.push(Ctx::Back),
+                b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
+                    stack.push(if b[i + 1] == b'(' {
+                        Ctx::Paren(0)
+                    } else {
+                        Ctx::Brace
+                    });
+                    out.extend_from_slice(&b[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(c);
             i += 1;
+            continue;
+        }
+        match c {
+            b'\'' => {
+                let end = src[i + 1..].find('\'').map_or(b.len(), |n| i + 1 + n + 1);
+                out.extend_from_slice(&b[i..end]);
+                i = end;
+                continue;
+            }
+            b'$' if b.get(i + 1) == Some(&b'\'') => {
+                let mut j = i + 2;
+                while j < b.len() && b[j] != b'\'' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(b.len());
+                out.extend_from_slice(&b[i..end]);
+                i = end;
+                continue;
+            }
+            b'"' => stack.push(Ctx::Double),
+            b'`' if ctx == Ctx::Back => {
+                stack.pop();
+            }
+            b'`' => stack.push(Ctx::Back),
+            b'$' | b'<' | b'>' if b.get(i + 1) == Some(&b'(') => {
+                stack.push(Ctx::Paren(0));
+                out.extend_from_slice(&b[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                stack.push(Ctx::Brace);
+                out.extend_from_slice(b"${");
+                i += 2;
+                continue;
+            }
+            b'(' => {
+                if let Some(Ctx::Paren(d)) = stack.last_mut() {
+                    *d += 1;
+                }
+            }
+            b')' => match stack.last_mut() {
+                Some(Ctx::Paren(0)) => {
+                    stack.pop();
+                }
+                Some(Ctx::Paren(d)) => *d -= 1,
+                _ => {}
+            },
+            b'}' if ctx == Ctx::Brace => {
+                stack.pop();
+            }
+            b'#' if starts_word(out.last()) => {
+                let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
+                out.extend_from_slice(&b[i..end]);
+                i = end;
+                continue;
+            }
+            // A here-string's `<<<` is one operator: none of its `<`s starts a heredoc.
+            b'<' if b[i..].starts_with(b"<<<") => {
+                out.extend_from_slice(b"<<<");
+                i += 3;
+                continue;
+            }
+            b'<' if b[i..].starts_with(b"<<") => {
+                let mut j = i + 2;
+                let strip = b.get(j) == Some(&b'-');
+                if strip {
+                    j += 1;
+                }
+                while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if let Some((w, next)) = read_word(src, j) {
+                    if let Some((delim, quoted)) = heredoc_delim(&w) {
+                        pending.push((delim, strip, quoted));
+                    }
+                    j = next;
+                }
+                out.extend_from_slice(&b[i..j]);
+                i = j;
+                continue;
+            }
+            b'\n' if !pending.is_empty() => {
+                out.push(b'\n');
+                i += 1;
+                for (delim, strip, quoted) in std::mem::take(&mut pending) {
+                    i = copy_heredoc_body(src, i, &delim, strip, quoted, &mut out);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => std::borrow::Cow::Owned(s),
+        // Only ASCII pairs were taken out, so the text stays UTF-8.
+        Err(_) => std::borrow::Cow::Borrowed(src),
+    }
+}
+
+/// Copies one heredoc body starting at `start` to `out`, up to and including its end line, and
+/// returns where the text after it starts. An unquoted body's continued lines are joined first.
+fn copy_heredoc_body(
+    src: &str,
+    start: usize,
+    delim: &str,
+    strip: bool,
+    quoted: bool,
+    out: &mut Vec<u8>,
+) -> usize {
+    let mut pos = start;
+    while pos < src.len() {
+        let mut line = String::new();
+        let mut had_newline;
+        loop {
+            let end = src[pos..].find('\n').map_or(src.len(), |n| pos + n);
+            let physical = &src[pos..end];
+            had_newline = end < src.len();
+            pos = if had_newline { end + 1 } else { src.len() };
+            let odd = physical.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+            if !quoted && odd && had_newline {
+                line.push_str(&physical[..physical.len() - 1]);
+                continue;
+            }
+            line.push_str(physical);
+            break;
+        }
+        out.extend_from_slice(line.as_bytes());
+        if had_newline {
+            out.push(b'\n');
+        }
+        let cmp = if strip {
+            line.trim_start_matches('\t')
+        } else {
+            line.as_str()
+        };
+        if cmp == delim {
+            break;
         }
     }
-    true
+    pos
 }
 
 /// Splits a script into tokens, reading heredoc bodies after the line that names them.
+/// Line continuations are joined first ([`join_continuations`]).
 fn lex(src: &str) -> Option<Vec<Tok>> {
+    lex_checked(&join_continuations(src)).ok()
+}
+
+/// [`lex`] of text whose line continuations are already joined, saying why it has no tokens.
+fn lex_checked(src: &str) -> Result<Vec<Tok>, Why> {
     lex_with(src, true)
 }
 
-/// [`lex`], refusing a comment unless `comments` is set.
-fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
-    if !continuations_ok(src) {
-        return None;
+fn unclosed() -> Why {
+    Why::Syntax("an unclosed quote, substitution or `${`".to_owned())
+}
+
+/// [`lex_checked`], refusing a comment unless `comments` is set.
+fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
+    if src.contains('\0') {
+        return Err(Why::Syntax("a NUL byte".to_owned()));
     }
     let b = src.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
-    let mut pending: Vec<(usize, String, bool, bool)> = Vec::new();
+    let mut pending: Vec<(usize, String, bool)> = Vec::new();
     let mut at_word_start = true;
+    // Whether the next word is where a command starts (`[[` and `((` are keywords only there).
+    let mut cmd_start = true;
     while i < b.len() {
         let c = b[i];
         match c {
@@ -512,16 +775,9 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                 i += 1;
                 at_word_start = true;
             }
-            // A control byte (`\r` included) is a word character to the shell but hides text
-            // from a reader: outside this pass.
-            c if c < 0x20 && c != b'\n' || c == 0x7f => return None,
-            b'\\' if b.get(i + 1) == Some(&b'\n') => {
-                i += 2;
-                at_word_start = true;
-            }
             b'#' if at_word_start => {
                 if !comments {
-                    return None;
+                    return Err(Why::Unsupported("a comment"));
                 }
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
@@ -531,8 +787,9 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                 i += 1;
                 toks.push(Tok::Newline);
                 at_word_start = true;
-                for (idx, delim, strip, quoted) in std::mem::take(&mut pending) {
-                    let (body, next) = read_heredoc(src, i, &delim, strip, quoted)?;
+                cmd_start = true;
+                for (idx, delim, strip) in std::mem::take(&mut pending) {
+                    let (body, next) = read_heredoc(src, i, &delim, strip)?;
                     if let Tok::Heredoc {
                         body: slot, span, ..
                     } = &mut toks[idx]
@@ -544,53 +801,81 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                 }
             }
             b'&' | b'|' | b';' => {
-                let two = &b[i..(i + 2).min(b.len())];
-                let op: &'static str = match two {
-                    b"&&" => "&&",
-                    b"||" => "||",
-                    b";;" | b";&" => return None,
-                    // `|&` also pipes stderr: outside this pass.
-                    b"|&" => return None,
-                    b"&>" => {
-                        let len = if b.get(i + 2) == Some(&b'>') { 3 } else { 2 };
-                        toks.push(Tok::Redir(src[i..i + len].to_owned()));
-                        i += len;
-                        at_word_start = true;
-                        continue;
-                    }
-                    _ => match c {
+                let rest = &b[i..];
+                let op: &'static str = if rest.starts_with(b";;&") {
+                    ";;&"
+                } else if rest.starts_with(b";;") {
+                    ";;"
+                } else if rest.starts_with(b";&") {
+                    ";&"
+                } else if rest.starts_with(b"&&") {
+                    "&&"
+                } else if rest.starts_with(b"||") {
+                    "||"
+                } else if rest.starts_with(b"|&") {
+                    // `a |& b` is `a 2>&1 | b`.
+                    toks.push(Tok::Redir("2>&1".to_owned()));
+                    i += 2;
+                    toks.push(Tok::Op("|"));
+                    at_word_start = true;
+                    cmd_start = true;
+                    continue;
+                } else if rest.starts_with(b"&>") {
+                    let len = if b.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+                    toks.push(Tok::Redir(src[i..i + len].to_owned()));
+                    i += len;
+                    at_word_start = true;
+                    continue;
+                } else {
+                    match c {
                         b'&' => "&",
                         b'|' => "|",
                         _ => ";",
-                    },
+                    }
                 };
                 i += op.len();
                 toks.push(Tok::Op(op));
                 at_word_start = true;
+                cmd_start = true;
             }
             b'(' => {
+                if cmd_start && b.get(i + 1) == Some(&b'(') {
+                    if let Some((expr, next)) = arith_at(src, i) {
+                        toks.push(Tok::Arith(expr.to_owned()));
+                        i = next;
+                        at_word_start = true;
+                        cmd_start = false;
+                        continue;
+                    }
+                }
                 i += 1;
                 toks.push(Tok::Open);
                 at_word_start = true;
+                cmd_start = true;
             }
             b')' => {
                 i += 1;
                 toks.push(Tok::Close);
                 at_word_start = true;
+                cmd_start = true;
+            }
+            b'<' | b'>' if b.get(i + 1) == Some(&b'(') => {
+                // A process substitution is a word (`diff <(ls a) <(ls b)`).
+                let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
+                toks.push(Tok::Word(w));
+                i = next;
+                at_word_start = false;
+                cmd_start = false;
             }
             b'<' | b'>' => {
-                // Process substitution is outside this pass.
-                if b.get(i + 1) == Some(&b'(') {
-                    return None;
-                }
                 if b[i..].starts_with(b"<<<") {
                     i += 3;
                     while i < b.len() && matches!(b[i], b' ' | b'\t') {
                         i += 1;
                     }
-                    let (w, next) = read_word(src, i)?;
+                    let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
                     if w.is_empty() {
-                        return None;
+                        return Err(Why::Syntax("`<<<` with no word".to_owned()));
                     }
                     toks.push(Tok::HereString(w));
                     i = next;
@@ -604,9 +889,13 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                     while i < b.len() && matches!(b[i], b' ' | b'\t') {
                         i += 1;
                     }
-                    let (w, next) = read_word(src, i)?;
-                    let (delim, quoted) = heredoc_delim(&w)?;
-                    pending.push((toks.len(), delim, strip, quoted));
+                    let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
+                    if w.is_empty() {
+                        return Err(Why::Syntax("`<<` with no end word".to_owned()));
+                    }
+                    let (delim, quoted) = heredoc_delim(&w)
+                        .ok_or(Why::Unsupported("a heredoc end word spelled with `$'…'`"))?;
+                    pending.push((toks.len(), delim, strip));
                     toks.push(Tok::Heredoc {
                         quoted,
                         body: String::new(),
@@ -627,7 +916,7 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                         }
                     }
                     if b.get(i) == Some(&b'(') {
-                        return None;
+                        return Err(Why::Syntax(format!("`(` right after `{}`", &src[start..i])));
                     }
                     toks.push(Tok::Redir(src[start..i].to_owned()));
                 }
@@ -639,7 +928,11 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                     while j < b.len() && b[j].is_ascii_digit() {
                         j += 1;
                     }
-                    if j < b.len() && matches!(b[j], b'<' | b'>') && !b[j..].starts_with(b"<<") {
+                    let redir = j < b.len()
+                        && matches!(b[j], b'<' | b'>')
+                        && !b[j..].starts_with(b"<<")
+                        && b.get(j + 1) != Some(&b'(');
+                    if redir {
                         let start = i;
                         i = j + 1;
                         if b.get(i) == Some(&b'>') {
@@ -655,9 +948,43 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                         continue;
                     }
                 }
-                let (w, next) = read_word(src, i)?;
-                if w.is_empty() {
-                    return None;
+                let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
+                if cmd_start && w == "[[" {
+                    let (words, after) = read_cond(src, next)?;
+                    toks.push(Tok::Cond(words));
+                    i = after;
+                    at_word_start = true;
+                    cmd_start = false;
+                    continue;
+                }
+                cmd_start = cmd_start
+                    && matches!(
+                        w.as_str(),
+                        "!" | "{"
+                            | "then"
+                            | "else"
+                            | "elif"
+                            | "do"
+                            | "if"
+                            | "while"
+                            | "until"
+                            | "time"
+                    );
+                // `for ((…))`: the arithmetic header follows `for` directly.
+                if w == "for" {
+                    let mut j = next;
+                    while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if b[j..].starts_with(b"((") {
+                        if let Some((expr, after)) = arith_at(src, j) {
+                            toks.push(Tok::Word(w));
+                            toks.push(Tok::Arith(expr.to_owned()));
+                            i = after;
+                            at_word_start = true;
+                            continue;
+                        }
+                    }
                 }
                 toks.push(Tok::Word(w));
                 i = next;
@@ -665,76 +992,157 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
             }
         }
     }
-    if !pending.is_empty() {
-        return None;
+    // A heredoc on the last line has an empty body: the shell reads it to the end of the text.
+    for (idx, _, _) in pending {
+        if let Tok::Heredoc { span, .. } = &mut toks[idx] {
+            *span = (src.len(), src.len());
+        }
     }
-    Some(toks)
+    Ok(toks)
 }
 
-/// A heredoc delimiter word: its text after the shell's quote removal, and whether any of it
-/// was quoted. The shell ends the body at a line that is exactly this text, so it must be
-/// read exactly as the shell reads it (#376 review): `<<'EO"F'` ends at `EO"F`, not `EOF`.
+/// The arithmetic of `((…))` or `$((…))` whose first `(` is at `open`: its expression and the
+/// index after the closing `))`. `None` when the inner parenthesis does not close right before
+/// the outer one, or the text holds a quote: then it is a subshell (`( (ls) )`) or a command
+/// substitution, read as code.
+fn arith_at(src: &str, open: usize) -> Option<(&str, usize)> {
+    let inner_end = skip_paren(src, open + 2)?;
+    if src.as_bytes().get(inner_end) != Some(&b')') {
+        return None;
+    }
+    let expr = &src[open + 2..inner_end - 1];
+    (!expr.contains(['\'', '"'])).then_some((expr, inner_end + 1))
+}
+
+/// The words of a `[[ … ]]` test after its `[[`, operators as words of their own, and the index
+/// after its `]]`. Inside, `<`, `>`, `(`, `)`, `&&` and `||` belong to the test, and the word
+/// after `=~` is a regular expression that may hold `|` and parentheses.
+fn read_cond(src: &str, mut i: usize) -> Result<(Vec<String>, usize), Why> {
+    let b = src.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        if i >= b.len() {
+            return Err(Why::Syntax("`[[` with no `]]`".to_owned()));
+        }
+        let ends = b[i..].starts_with(b"]]")
+            && b.get(i + 2).is_none_or(|c| {
+                matches!(
+                    c,
+                    b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b')' | b'<' | b'>'
+                )
+            });
+        if ends {
+            return Ok((words, i + 2));
+        }
+        if b[i..].starts_with(b"&&") || b[i..].starts_with(b"||") {
+            words.push(src[i..i + 2].to_owned());
+            i += 2;
+            continue;
+        }
+        if matches!(b[i], b'(' | b')' | b'<' | b'>') {
+            words.push(src[i..=i].to_owned());
+            i += 1;
+            continue;
+        }
+        if words.last().is_some_and(|w| w == "=~") {
+            let start = i;
+            let mut depth = 0u32;
+            while i < b.len() {
+                match b[i] {
+                    b' ' | b'\t' | b'\n' if depth == 0 => break,
+                    b'(' => depth += 1,
+                    b')' if depth == 0 => break,
+                    b')' => depth -= 1,
+                    b'\\' => i += 1,
+                    b'\'' => {
+                        i += 1;
+                        while i < b.len() && b[i] != b'\'' {
+                            i += 1;
+                        }
+                    }
+                    b'"' => {
+                        i = skip_double(src, i + 1).ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let end = i.min(b.len());
+            words.push(src[start..end].to_owned());
+            i = end;
+            continue;
+        }
+        let (w, next) = read_word(src, i).ok_or_else(unclosed)?;
+        if w.is_empty() {
+            return Err(Why::Syntax(format!(
+                "`{}` inside `[[ … ]]`",
+                src[i..].chars().next().unwrap_or(' ')
+            )));
+        }
+        words.push(w);
+        i = next;
+    }
+}
+
+/// A heredoc end word as the shell reads it: quote removal only, nothing expanded (#376
+/// review: `<<'EO"F'` ends at `EO"F`, `<<$X` at `$X`), and whether any of it was quoted.
 ///
 /// - `'…'`: every character up to the next `'` is itself.
 /// - `\c` outside quotes: `c` itself.
-/// - `"…"`: every character up to the next `"` is itself; a `\`, `$` or backquote inside
-///   (an escape or an expansion) is refused.
+/// - `"…"`: every character up to the next `"` is itself, except that `\` before `$`, a
+///   backquote, `"` or `\` is dropped.
 /// - Anything else is itself.
 ///
-/// A delimiter with a line break, a carriage return, `$`, a backquote, a parenthesis or a NUL anywhere,
-/// or an empty one, is refused: the script is then not read here and fails closed.
+/// `None` for a `$'…'` or `$"…"` word, whose decoding differs by shell: a body could then end
+/// at a line one shell runs and another reads as text.
 fn heredoc_delim(word: &str) -> Option<(String, bool)> {
     let mut delim = String::new();
     let mut quoted = false;
-    let mut chars = word.chars();
+    let mut chars = word.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '$' if matches!(chars.peek(), Some('\'' | '"')) => return None,
             '\'' => {
                 quoted = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => delim.push(c),
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
                     }
+                    delim.push(c);
                 }
             }
             '"' => {
                 quoted = true;
-                loop {
-                    match chars.next()? {
+                while let Some(c) = chars.next() {
+                    match c {
                         '"' => break,
-                        '\\' | '$' | '`' => return None,
+                        '\\' if matches!(chars.peek(), Some('$' | '`' | '"' | '\\')) => {
+                            delim.extend(chars.next());
+                        }
                         c => delim.push(c),
                     }
                 }
             }
             '\\' => {
                 quoted = true;
-                delim.push(chars.next()?);
+                delim.extend(chars.next());
             }
             c => delim.push(c),
         }
     }
-    if delim.is_empty() || delim.contains(['$', '`', '(', ')', '\n', '\r', '\0']) {
-        return None;
-    }
     Some((delim, quoted))
 }
 
-/// Reads the heredoc body that starts at `start`, up to the line that is exactly `delim`.
-fn read_heredoc(
-    src: &str,
-    start: usize,
-    delim: &str,
-    strip: bool,
-    quoted: bool,
-) -> Option<(String, usize)> {
+/// Reads the heredoc body that starts at `start`, up to the line that is exactly `delim`, or to
+/// the end of the text when no line is (the shell then ends the body there).
+fn read_heredoc(src: &str, start: usize, delim: &str, strip: bool) -> Result<(String, usize), Why> {
     let mut pos = start;
     let mut body = String::new();
-    loop {
-        if pos > src.len() {
-            return None;
-        }
+    while pos < src.len() {
         let end = src[pos..].find('\n').map_or(src.len(), |n| pos + n);
         let line = &src[pos..end];
         let cmp = if strip {
@@ -742,35 +1150,32 @@ fn read_heredoc(
         } else {
             line
         };
-        // A carriage return makes the end line differ by shell (bash keeps it as text, so
-        // `EOF\r` does not end the body): not read here.
-        if cmp.contains(['\r', '\0']) {
-            return None;
-        }
         if cmp == delim {
-            return Some((body, (end + 1).min(src.len())));
+            return Ok((body, (end + 1).min(src.len())));
         }
-        if end >= src.len() {
-            return None;
-        }
-        // An unquoted body can join a continued line before testing the delimiter.
-        // Leave that form unread so physical and logical end lines cannot disagree.
-        if !quoted && line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
-            return None;
+        // bash keeps a carriage return as text, so `EOF\r` does not end the body there; a reader
+        // that drops it would run the lines after as commands. Neither reading is taken.
+        if cmp.strip_suffix('\r') == Some(delim) {
+            return Err(Why::Unsupported(
+                "a heredoc end line with a carriage return",
+            ));
         }
         body.push_str(line);
         body.push('\n');
         pos = end + 1;
     }
+    Ok((body, src.len()))
 }
 
-/// Reads one word as written: quotes, escapes, `$(…)`, `${…}` and backquotes kept whole.
+/// Reads one word as written: quotes, escapes, `$(…)`, `${…}`, backquotes and process
+/// substitutions kept whole. `None` for an unclosed quote or substitution.
 fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
     let b = src.as_bytes();
     let mut i = start;
     while i < b.len() {
         match b[i] {
-            b' ' | b'\t' | b'\r' => break,
+            b' ' | b'\t' => break,
+            b'<' | b'>' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
             c if is_op_byte(c) => break,
             b'\\' => i += 2,
             b'\'' => {
@@ -840,7 +1245,7 @@ fn skip_double(src: &str, mut i: usize) -> Option<usize> {
 fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
     let b = src.as_bytes();
     let mut depth = 1;
-    let mut pending: Vec<(String, bool, bool)> = Vec::new();
+    let mut pending: Vec<(String, bool)> = Vec::new();
     while i < b.len() {
         match b[i] {
             b'\\' => i += 1,
@@ -858,7 +1263,12 @@ fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
                 i = skip_backquote(b, i + 1)?;
                 continue;
             }
-            b'<' if b[i..].starts_with(b"<<") && !b[i..].starts_with(b"<<<") => {
+            // A here-string's `<<<` is one operator: none of its `<`s starts a heredoc.
+            b'<' if b[i..].starts_with(b"<<<") => {
+                i += 3;
+                continue;
+            }
+            b'<' if b[i..].starts_with(b"<<") => {
                 i += 2;
                 let strip = b.get(i) == Some(&b'-');
                 if strip {
@@ -868,15 +1278,15 @@ fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
                     i += 1;
                 }
                 let (w, next) = read_word(src, i)?;
-                let (delim, quoted) = heredoc_delim(&w)?;
-                pending.push((delim, strip, quoted));
+                let (delim, _) = heredoc_delim(&w)?;
+                pending.push((delim, strip));
                 i = next;
                 continue;
             }
             b'\n' if !pending.is_empty() => {
                 let mut pos = i + 1;
-                for (delim, strip, quoted) in std::mem::take(&mut pending) {
-                    let (_, next) = read_heredoc(src, pos, &delim, strip, quoted)?;
+                for (delim, strip) in std::mem::take(&mut pending) {
+                    let (_, next) = read_heredoc(src, pos, &delim, strip).ok()?;
                     pos = next;
                 }
                 i = pos;
@@ -962,47 +1372,103 @@ fn literal(word: &str) -> Option<String> {
 }
 
 /// Decodes the body of an ANSI-C `$'…'` string starting at `start` (just past the quote):
-/// the text and the index after the closing quote. Unknown escapes, and bytes that are not
-/// UTF-8, give `None`.
+/// the text and the index after the closing quote, as bash decodes it. `\a \b \e \E \f \n \r
+/// \t \v \\ \' \" \?`, octal `\nnn`, `\xHH`, `\uHHHH`, `\UHHHHHHHH` and `\cX` are decoded; any
+/// other escape stays as written (`\q` is `\q`). A NUL ends the string, as it ends the argument
+/// in the real command. Bytes that are not UTF-8 read as U+FFFD. `None` only when the string
+/// never closes.
 fn ansi_c(word: &str, start: usize) -> Option<(String, usize)> {
     let b = word.as_bytes();
     let mut bytes = Vec::new();
+    let mut ended = false;
     let mut j = start;
+    let hex = |from: usize, max: usize| -> (u32, usize) {
+        let digits = b[from..]
+            .iter()
+            .take(max)
+            .take_while(|c| c.is_ascii_hexdigit())
+            .count();
+        let value = u32::from_str_radix(&word[from..from + digits], 16).unwrap_or(0);
+        (value, digits)
+    };
     loop {
-        match *b.get(j)? {
+        let mut out = [0u8; 4];
+        let piece: &[u8] = match *b.get(j)? {
             b'\'' => break,
             b'\\' => {
                 let e = *b.get(j + 1)?;
                 j += 2;
                 match e {
-                    b'n' => bytes.push(b'\n'),
-                    b't' => bytes.push(b'\t'),
-                    b'r' => bytes.push(b'\r'),
-                    b'\\' | b'\'' | b'"' | b'?' => bytes.push(e),
-                    b'x' => {
-                        let hex: String = word[j..]
-                            .chars()
-                            .take(2)
-                            .take_while(char::is_ascii_hexdigit)
-                            .collect();
-                        if hex.is_empty() {
-                            return None;
-                        }
-                        bytes.push(u8::from_str_radix(&hex, 16).ok()?);
-                        j += hex.len();
+                    b'a' => &[0x07],
+                    b'b' => &[0x08],
+                    b'e' | b'E' => &[0x1b],
+                    b'f' => &[0x0c],
+                    b'n' => b"\n",
+                    b'r' => b"\r",
+                    b't' => b"\t",
+                    b'v' => &[0x0b],
+                    b'\\' => b"\\",
+                    b'\'' => b"'",
+                    b'"' => b"\"",
+                    b'?' => b"?",
+                    b'0'..=b'7' => {
+                        let digits = b[j - 1..]
+                            .iter()
+                            .take(3)
+                            .take_while(|c| (b'0'..=b'7').contains(c))
+                            .count();
+                        let v = u32::from_str_radix(&word[j - 1..j - 1 + digits], 8).unwrap_or(0);
+                        j += digits - 1;
+                        out[0] = (v & 0xff) as u8;
+                        &out[..1]
                     }
-                    _ => return None,
+                    b'x' => match hex(j, 2) {
+                        (_, 0) => b"\\x",
+                        (v, n) => {
+                            j += n;
+                            out[0] = (v & 0xff) as u8;
+                            &out[..1]
+                        }
+                    },
+                    b'u' | b'U' => match hex(j, if e == b'u' { 4 } else { 8 }) {
+                        (_, 0) if e == b'u' => b"\\u",
+                        (_, 0) => b"\\U",
+                        (v, n) => {
+                            j += n;
+                            char::from_u32(v)
+                                .unwrap_or(char::REPLACEMENT_CHARACTER)
+                                .encode_utf8(&mut out)
+                                .as_bytes()
+                        }
+                    },
+                    b'c' => match b.get(j) {
+                        Some(&c) if c != b'\'' => {
+                            j += 1;
+                            out[0] = c & 0x1f;
+                            &out[..1]
+                        }
+                        _ => b"\\c",
+                    },
+                    _ => {
+                        // Not an escape bash knows: the backslash and the character stay.
+                        j -= 1;
+                        b"\\"
+                    }
                 }
             }
-            c => {
-                bytes.push(c);
+            _ => {
                 j += 1;
+                &b[j - 1..j]
             }
+        };
+        if piece.contains(&0) {
+            ended = true;
+        }
+        if !ended {
+            bytes.extend_from_slice(piece);
         }
     }
-    let text = String::from_utf8(bytes).ok()?;
-    // A NUL ends the argument in the real command; refuse rather than guess.
-    (!text.contains('\0')).then_some((text, j + 1))
+    Some((String::from_utf8_lossy(&bytes).into_owned(), j + 1))
 }
 
 /// Quotes a literal value for the shell.
@@ -1047,7 +1513,9 @@ fn numeric_shell_var(name: &str) -> bool {
     ) || name.strip_prefix("PIPESTATUS").is_some_and(index)
 }
 
-/// The `$(…)` and backquote substitutions in a word or heredoc body, outside single quotes.
+/// The `$(…)`, backquote and process (`<(…)`, `>(…)`) substitutions in a word, outside single
+/// quotes (a process substitution only outside double quotes too), and those inside its
+/// `$((…))` arithmetic.
 fn substitutions(text: &str) -> Option<Vec<String>> {
     let b = text.as_bytes();
     let mut out = Vec::new();
@@ -1065,6 +1533,19 @@ fn substitutions(text: &str) -> Option<Vec<String>> {
                 in_double = !in_double;
                 i += 1;
             }
+            b'$' if !in_single
+                && b.get(i + 1) == Some(&b'(')
+                && arith_at(text, i + 1).is_some() =>
+            {
+                let (expr, end) = arith_at(text, i + 1)?;
+                out.extend(body_substitutions(expr)?);
+                i = end;
+            }
+            b'<' | b'>' if !in_single && !in_double && b.get(i + 1) == Some(&b'(') => {
+                let end = skip_paren(text, i + 2)?;
+                out.push(text[i + 2..end - 1].to_owned());
+                i = end;
+            }
             b'$' if !in_single && b.get(i + 1) == Some(&b'(') => {
                 let end = skip_paren(text, i + 2)?;
                 out.push(text[i + 2..end - 1].to_owned());
@@ -1081,7 +1562,8 @@ fn substitutions(text: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Like [`substitutions`], for a heredoc body: quotes there are text, not quoting.
+/// Like [`substitutions`], for a heredoc body or an arithmetic expression: quotes there are
+/// text, not quoting.
 fn body_substitutions(text: &str) -> Option<Vec<String>> {
     let b = text.as_bytes();
     let mut out = Vec::new();
@@ -1089,6 +1571,11 @@ fn body_substitutions(text: &str) -> Option<Vec<String>> {
     while i < b.len() {
         match b[i] {
             b'\\' => i += 2,
+            b'$' if b.get(i + 1) == Some(&b'(') && arith_at(text, i + 1).is_some() => {
+                let (expr, end) = arith_at(text, i + 1)?;
+                out.extend(body_substitutions(expr)?);
+                i = end;
+            }
             b'$' if b.get(i + 1) == Some(&b'(') => {
                 let end = skip_paren(text, i + 2)?;
                 out.push(text[i + 2..end - 1].to_owned());
@@ -1133,6 +1620,14 @@ struct State {
     cd_chain: bool,
     /// Set when the word being expanded took a value with a line break (written as a space).
     newline_value: bool,
+    /// Set when the command being flattened had a line break in a word written as a space.
+    line_breaks: bool,
+    /// Functions the script defines, by name: their bodies, run again where they are called.
+    fns: BTreeMap<String, Vec<Tok>>,
+    /// The functions being run now, so a function that calls itself is read once.
+    calling: Vec<String>,
+    /// Why the pass stopped, when it knows.
+    why: Option<Why>,
 }
 
 impl State {
@@ -1161,7 +1656,12 @@ impl State {
         {
             self.cwd = None;
         }
-        parts.push(Part { sep, text });
+        let line_breaks = std::mem::take(&mut self.line_breaks);
+        parts.push(Part {
+            sep,
+            text,
+            line_breaks,
+        });
         Some(())
     }
 
@@ -1246,6 +1746,12 @@ impl State {
                 i += 1 + n;
                 continue;
             } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
+                // `$((…))` is a number.
+                if let Some((_, end)) = arith_at(word, i + 1) {
+                    out.push_str(NUMBER_SENTINEL);
+                    i = end;
+                    continue;
+                }
                 if let Some(end) = skip_paren(word, i + 2) {
                     let inner = &word[i + 2..end - 1];
                     let known = self.known_substitution(inner);
@@ -1254,8 +1760,28 @@ impl State {
                     }
                     match known.and_then(|v| substitute(&Value::Literal(v), in_double)) {
                         Some(text) => out.push_str(&text),
-                        None => out.push_str(&word[i..end]),
+                        // Its commands are parts of their own; its output is not known.
+                        None => push_unread(&mut out, in_double, b.get(end)),
                     }
+                    i = end;
+                    continue;
+                }
+            } else if c == b'`' && !in_single {
+                // A backquoted substitution, like `$(…)`: its commands are parts of their own
+                // and its output is not known.
+                if let Some(end) = skip_backquote(b, i + 1) {
+                    push_unread(&mut out, in_double, b.get(end));
+                    i = end;
+                    continue;
+                }
+            } else if matches!(c, b'<' | b'>')
+                && !in_single
+                && !in_double
+                && b.get(i + 1) == Some(&b'(')
+            {
+                // A process substitution is a pipe the program opens by its path.
+                if let Some(end) = skip_paren(word, i + 2) {
+                    out.push_str(PROCESS_PIPE);
                     i = end;
                     continue;
                 }
@@ -1263,6 +1789,13 @@ impl State {
                 if let Some(&n) = b.get(i + 1) {
                     if matches!(n, b'?' | b'!' | b'$' | b'#') {
                         out.push_str(NUMBER_SENTINEL);
+                        i += 2;
+                        continue;
+                    }
+                    // Positional and special parameters (`$1`, `$@`, `$*`, `$0`, `$-`): not
+                    // known here.
+                    if n.is_ascii_digit() || matches!(n, b'@' | b'*' | b'-') {
+                        push_unread(&mut out, in_double, b.get(i + 2));
                         i += 2;
                         continue;
                     }
@@ -1305,6 +1838,23 @@ impl State {
                         i += len;
                         continue;
                     }
+                    // `${NAME}` with no value known reads as `$NAME`; any other `${…}` form
+                    // (`${x:-d}`, `${#x}`, `${x%.js}`, `${a[@]}`) has a value not known here.
+                    if b.get(i + 1) == Some(&b'{') && value.is_none() {
+                        if is_name(name) {
+                            out.push('$');
+                            out.push_str(name);
+                            if b.get(i + len)
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                            {
+                                out.push_str(if in_double { "\"\"" } else { "''" });
+                            }
+                        } else {
+                            push_unread(&mut out, in_double, b.get(i + len));
+                        }
+                        i += len;
+                        continue;
+                    }
                 }
             }
             let ch = word[i..].chars().next().unwrap_or('\0');
@@ -1314,14 +1864,27 @@ impl State {
         out
     }
 
+    /// Records why the pass stops (the first reason wins), and stops.
+    fn fail<T>(&mut self, why: Why) -> Option<T> {
+        self.why.get_or_insert(why);
+        None
+    }
+
+    /// Stops on text no shell accepts.
+    fn syntax<T>(&mut self, what: impl Into<String>) -> Option<T> {
+        self.fail(Why::Syntax(what.into()))
+    }
+
     /// Flattens a token sequence (a script or a body).
     fn seq(&mut self, toks: &[Tok], depth: usize, parts: &mut Vec<Part>) -> Option<()> {
         if depth > MAX_DEPTH {
-            return None;
+            return self.fail(Why::Limit("nesting deeper than 8"));
         }
         // The shell refuses a list with a missing command (`| ls`, `ls ; ; ls`, `ls &&& ls`,
         // `ls |`), so such text is never read as the commands around the gap.
-        well_formed(toks)?;
+        if let Err(why) = well_formed_checked(toks) {
+            return self.fail(why);
+        }
         let mut i = 0;
         let mut sep: &'static str = ";";
         let mut opened = 0usize;
@@ -1331,12 +1894,11 @@ impl State {
                     sep = ";";
                     i += 1;
                 }
+                Tok::Op(op @ (";;" | ";&" | ";;&")) => {
+                    return self.syntax(format!("`{op}` outside a `case`"));
+                }
                 Tok::Op(op) => {
-                    sep = match *op {
-                        "&" => ";",
-                        "|&" => "|",
-                        o => o,
-                    };
+                    sep = if *op == "&" { ";" } else { op };
                     i += 1;
                 }
                 Tok::Open => {
@@ -1346,7 +1908,7 @@ impl State {
                 }
                 Tok::Close => {
                     if opened == 0 {
-                        return None;
+                        return self.syntax("`)` with no `(`");
                     }
                     self.cond -= 1;
                     opened -= 1;
@@ -1363,7 +1925,7 @@ impl State {
                 }
                 Tok::Word(w) if matches!(w.as_str(), "}" | "fi" | "done") => {
                     if opened == 0 {
-                        return None;
+                        return self.syntax(format!("`{w}` with nothing open"));
                     }
                     self.cond -= 1;
                     opened -= 1;
@@ -1374,8 +1936,12 @@ impl State {
                     sep = ";";
                     i += 1;
                 }
-                Tok::Word(w) if w == "for" => {
-                    let end = matching_done(toks, i)?;
+                Tok::Word(w) if matches!(w.as_str(), "for" | "select") => {
+                    // Where the loop's own `done` is, wherever the loop stands (after `if`,
+                    // `while`, `!`) and whatever it holds.
+                    let Some(end) = compound_end(toks, i) else {
+                        return self.syntax(format!("`{w}` with no `done`"));
+                    };
                     self.cond += 1;
                     let r = self.for_loop(&toks[i..end], depth, parts);
                     self.cond -= 1;
@@ -1383,13 +1949,29 @@ impl State {
                     sep = ";";
                     i = end;
                 }
+                Tok::Word(w) if w == "case" => {
+                    i = self.case_command(toks, i, depth, parts)?;
+                    sep = ";";
+                }
+                Tok::Word(w) if w == "esac" => return self.syntax("`esac` with no `case`"),
+                Tok::Word(w) if w == "function" => {
+                    i = self.function_def(toks, i + 1, depth, parts)?;
+                    sep = ";";
+                }
                 Tok::Word(w)
-                    if matches!(
-                        w.as_str(),
-                        "case" | "esac" | "function" | "select" | "coproc" | "in"
-                    ) =>
+                    if toks.get(i + 1) == Some(&Tok::Open)
+                        && toks.get(i + 2) == Some(&Tok::Close)
+                        && is_name(w) =>
                 {
-                    return None
+                    i = self.function_def(toks, i, depth, parts)?;
+                    sep = ";";
+                }
+                // `coproc [NAME] COMMAND` runs the command in the background.
+                Tok::Word(w) if w == "coproc" => {
+                    let named = matches!(toks.get(i + 1), Some(Tok::Word(n)) if is_name(n))
+                        && (matches!(toks.get(i + 2), Some(Tok::Open))
+                            || matches!(toks.get(i + 2), Some(Tok::Word(b)) if b == "{"));
+                    i += if named { 2 } else { 1 };
                 }
                 _ => {
                     let end = toks[i..]
@@ -1398,15 +1980,15 @@ impl State {
                             matches!(t, Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close)
                         })
                         .map_or(toks.len(), |n| i + n);
-                    // A function definition (`name() { … }`) is outside this pass.
+                    // `name (` with something inside is not a function definition.
                     if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
-                        return None;
+                        return self.syntax("`(` right after a command word");
                     }
                     // A part joined by `&&`, `||` or `|` may not run. A pipeline stage and a
                     // background job (`… &`) run in a subshell: what they set, the commands
                     // after them never see.
                     let chained = matches!(sep, "&&" | "||" | "|")
-                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&" | "&")));
+                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "&")));
                     if self.cd_chain && sep != "&&" {
                         self.cd_chain = false;
                         self.cwd = None;
@@ -1429,78 +2011,214 @@ impl State {
             }
         }
         if opened != 0 {
-            return None;
+            return self.syntax("a group, `if` or loop that is never closed");
         }
         Some(())
     }
 
-    /// `for NAME in WORDS; do BODY; done`: the body once per word.
-    fn for_loop(&mut self, toks: &[Tok], depth: usize, parts: &mut Vec<Part>) -> Option<()> {
-        let Tok::Word(name) = toks.get(1)? else {
-            return None;
+    /// `case WORD in PATTERN) BODY ;; … esac` starting at `toks[at]`: the word's and every
+    /// pattern's substitutions run, and every body may run. Returns the index after `esac`.
+    fn case_command(
+        &mut self,
+        toks: &[Tok],
+        at: usize,
+        depth: usize,
+        parts: &mut Vec<Part>,
+    ) -> Option<usize> {
+        let Some(case) = parse_case(toks, at) else {
+            return self.syntax("a `case` with no `in`, `)` or `esac`");
         };
-        // A loop over a name the shell itself reads (`PATH`, `IFS`, `CDPATH`, `TMPDIR`, …) is
-        // not modelled: the command fails closed.
-        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || !assignment_is_local(name)
-        {
-            return None;
-        }
-        let Some(Tok::Word(kw)) = toks.get(2) else {
-            return None;
-        };
-        if kw != "in" {
-            return None;
-        }
-        let do_at = toks
-            .iter()
-            .position(|t| matches!(t, Tok::Word(w) if w == "do"))?;
-        let mut values = Vec::new();
-        for t in &toks[3..do_at] {
-            match t {
-                Tok::Word(w) => {
-                    for sub in substitutions(w)? {
-                        self.inner(&sub, depth, parts)?;
-                    }
-                    values.push(self.expand(w));
+        let mut words = vec![case.subject];
+        words.extend(case.arms.iter().flat_map(|(pats, _)| pats.iter().copied()));
+        for w in words {
+            if let Tok::Word(w) = &toks[w] {
+                for sub in substitutions(w)? {
+                    self.inner(&sub, depth, parts)?;
                 }
-                Tok::Op(";") | Tok::Newline => {}
-                _ => return None,
             }
         }
-        if values.len() > MAX_LOOP_WORDS {
-            return None;
+        for (_, (from, to)) in &case.arms {
+            self.cond += 1;
+            let r = self.seq(&toks[*from..*to], depth + 1, parts);
+            self.cond -= 1;
+            r?;
         }
-        let body = &toks[do_at + 1..toks.len().saturating_sub(1)];
-        if values.is_empty() {
-            values.push(String::from("''"));
+        Some(case.end)
+    }
+
+    /// A function definition whose name is `toks[at]` (`name() BODY` or `function name [()]
+    /// BODY`). Its body may run wherever the function is called, so it is read here as code that
+    /// may not run, and again at each call ([`State::simple`]). Redirections written after the
+    /// body apply to every call. Returns the index after the definition.
+    fn function_def(
+        &mut self,
+        toks: &[Tok],
+        at: usize,
+        depth: usize,
+        parts: &mut Vec<Part>,
+    ) -> Option<usize> {
+        let Some(Tok::Word(name)) = toks.get(at) else {
+            return self.syntax("`function` with no name");
+        };
+        let mut b = at + 1;
+        if toks.get(b) == Some(&Tok::Open) {
+            if toks.get(b + 1) != Some(&Tok::Close) {
+                return self.syntax("`(` after a function name");
+            }
+            b += 2;
+        }
+        while toks.get(b) == Some(&Tok::Newline) {
+            b += 1;
+        }
+        let Some(end) = compound_end(toks, b) else {
+            return self.syntax(format!("function `{name}` with no body"));
+        };
+        let cmd_end = toks[end..]
+            .iter()
+            .position(ends_command)
+            .map_or(toks.len(), |n| end + n);
+        let body = toks[b..end].to_vec();
+        self.fns.insert(name.clone(), body.clone());
+        self.cond += 1;
+        let mut r = self.seq(&body, depth + 1, parts);
+        if r.is_some() && cmd_end > end {
+            let mut t = vec![Tok::Word(":".to_owned())];
+            t.extend_from_slice(&toks[end..cmd_end]);
+            r = self.simple(&t, ";", depth, parts);
+        }
+        self.cond -= 1;
+        r?;
+        Some(cmd_end)
+    }
+
+    /// `for NAME [in WORDS]; do BODY; done`, `select` the same way, and `for (( … ))`.
+    /// With a list, the body runs once per word with the name bound to it; with no list (the
+    /// positional parameters) or a longer one than [`MAX_LOOP_WORDS`], once with the name
+    /// unknown. A name the shell itself reads (`PATH`, `IFS`, …) is never bound: each value is
+    /// written as an assignment part for the matcher to judge.
+    fn for_loop(&mut self, toks: &[Tok], depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        let body_end = toks.len().saturating_sub(1);
+        let name = match toks.get(1) {
+            Some(Tok::Arith(expr)) => {
+                let expr = expr.clone();
+                self.arith(&expr, depth, parts)?;
+                let mut j = 2;
+                while matches!(toks.get(j), Some(Tok::Op(";") | Tok::Newline)) {
+                    j += 1;
+                }
+                if !matches!(toks.get(j), Some(Tok::Word(w)) if w == "do") {
+                    return self.syntax("`for (( … ))` with no `do`");
+                }
+                return self.seq(&toks[j + 1..body_end], depth + 1, parts);
+            }
+            Some(Tok::Word(name)) if is_name(name) => name.clone(),
+            _ => return self.syntax("a loop with no valid name"),
+        };
+        let mut j = 2;
+        while toks.get(j) == Some(&Tok::Newline) {
+            j += 1;
+        }
+        let mut words: Option<Vec<&str>> = None;
+        if matches!(toks.get(j), Some(Tok::Word(w)) if w == "in") {
+            j += 1;
+            let mut list = Vec::new();
+            while let Some(Tok::Word(w)) = toks.get(j) {
+                list.push(w.as_str());
+                j += 1;
+            }
+            if !matches!(toks.get(j), Some(Tok::Op(";") | Tok::Newline)) {
+                return self.syntax("a loop list that does not end with `;` or a line break");
+            }
+            words = Some(list);
+        }
+        while matches!(toks.get(j), Some(Tok::Op(";") | Tok::Newline)) {
+            j += 1;
+        }
+        if !matches!(toks.get(j), Some(Tok::Word(w)) if w == "do") {
+            return self.syntax("a loop with no `do`");
+        }
+        let body = &toks[j + 1..body_end];
+        let local = assignment_is_local(&name);
+        let mut values = Vec::new();
+        if let Some(words) = &words {
+            for w in words {
+                for sub in substitutions(w)? {
+                    self.inner(&sub, depth, parts)?;
+                }
+                values.push(self.expand(w));
+            }
+            if values.is_empty() {
+                values.push(String::from("''"));
+            }
+        }
+        if words.is_none() || values.len() > MAX_LOOP_WORDS {
+            values = vec![UNREAD_VALUE.to_owned()];
         }
         for v in values {
-            // A literal word binds its value; a glob or other expansion stays as written.
-            let bind = match literal(&v) {
-                Some(l) => Value::Literal(l),
-                None => Value::Raw(v),
-            };
-            self.vars.insert(name.clone(), bind);
+            if local && v != UNREAD_VALUE {
+                // A literal word binds its value; a glob or other expansion stays as written.
+                let bind = match literal(&v) {
+                    Some(l) => Value::Literal(l),
+                    None => Value::Raw(v),
+                };
+                self.vars.insert(name.clone(), bind);
+            } else {
+                self.vars.remove(&name);
+                if !local {
+                    self.overrides(&name);
+                    let value = canonical(&v).unwrap_or_else(|| UNREAD_VALUE.to_owned());
+                    self.push(parts, ";", format!("{name}={value}"))?;
+                }
+            }
             self.seq(body, depth + 1, parts)?;
         }
         // After the loop the name holds the last word (or what the body set, or nothing if the
         // body broke out early): it is unknown, not the value from before the loop.
-        self.overrides(name);
-        self.vars.remove(name);
+        self.overrides(&name);
+        self.vars.remove(&name);
+        Some(())
+    }
+
+    /// An arithmetic expression (`(( … ))`, a `for (( … ))` header): its substitutions run as
+    /// parts, and every name in it may be assigned, so none stays bound.
+    fn arith(&mut self, expr: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        for sub in body_substitutions(expr)? {
+            self.inner(&sub, depth, parts)?;
+        }
+        let b = expr.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                let n = b[i..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                    .count();
+                let name = &expr[i..i + n];
+                self.overrides(name);
+                self.vars.remove(name);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
         Some(())
     }
 
     /// Flattens a substitution or inner script into the parts list, as code that may not run.
     fn inner(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
-        let toks = lex(script)?;
+        let script = join_continuations(script);
+        let toks = match lex_checked(&script) {
+            Ok(t) => t,
+            Err(why) => return self.fail(why),
+        };
         self.cond += 1;
         let r = self.seq(&toks, depth + 1, parts);
         self.cond -= 1;
         r
     }
 
-    /// One simple command: assignments, words, redirections and heredocs.
+    /// One simple command: assignments, words, redirections and heredocs, or a `[[ … ]]` /
+    /// `(( … ))` with its redirections.
     fn simple(
         &mut self,
         toks: &[Tok],
@@ -1508,14 +2226,25 @@ impl State {
         depth: usize,
         parts: &mut Vec<Part>,
     ) -> Option<()> {
+        self.line_breaks = false;
         let mut words: Vec<&str> = Vec::new();
         let mut assigns: Vec<(String, String)> = Vec::new();
         let mut redirs: Vec<(String, Option<String>)> = Vec::new();
         let mut heredocs: Vec<(bool, String)> = Vec::new();
         let mut here_strings: Vec<String> = Vec::new();
+        let mut test: Option<&Tok> = None;
         let mut k = 0;
         while k < toks.len() {
             match &toks[k] {
+                t @ (Tok::Cond(_) | Tok::Arith(_)) => {
+                    if k != 0 {
+                        return self.syntax("`[[` or `((` after a word");
+                    }
+                    test = Some(t);
+                }
+                Tok::Word(_) if test.is_some() => {
+                    return self.syntax("a word after `]]` or `))`");
+                }
                 Tok::Word(w) => {
                     let is_assign = words.is_empty()
                         && w.split_once('=').is_some_and(|(n, _)| {
@@ -1523,18 +2252,16 @@ impl State {
                                 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                                 && !n.as_bytes()[0].is_ascii_digit()
                         });
-                    if is_assign {
-                        let (n, v) = w.split_once('=')?;
-                        assigns.push((n.to_owned(), v.to_owned()));
-                    } else {
-                        words.push(w);
+                    match w.split_once('=') {
+                        Some((n, v)) if is_assign => assigns.push((n.to_owned(), v.to_owned())),
+                        _ => words.push(w),
                     }
                 }
                 Tok::Redir(r) if r.ends_with('&') => {
                     // `>&WORD`: a number or `-` duplicates or closes a descriptor; any other
-                    // word is a file that gets stdout and stderr (`>WORD 2>&1`).
+                    // word is a file that gets the output (`>WORD 2>&1` for a bare `>&`).
                     let Some(Tok::Word(t)) = toks.get(k + 1) else {
-                        return None;
+                        return self.syntax(format!("`{r}` with no target"));
                     };
                     k += 1;
                     let fd = literal(t).filter(|l| {
@@ -1546,7 +2273,7 @@ impl State {
                             redirs.push((">".to_owned(), Some(t.clone())));
                             redirs.push(("2>&1".to_owned(), None));
                         }
-                        None => return None,
+                        None => redirs.push((r.trim_end_matches('&').to_owned(), Some(t.clone()))),
                     }
                 }
                 Tok::Redir(r) => {
@@ -1559,7 +2286,7 @@ impl State {
                         _ => None,
                     };
                     if !dup && target.is_none() {
-                        return None;
+                        return self.syntax(format!("`{r}` with no target"));
                     }
                     redirs.push((r.clone(), target));
                 }
@@ -1571,16 +2298,6 @@ impl State {
             k += 1;
         }
 
-        // A line break in an assignment (standalone or a prefix) or a redirect target leaves
-        // the command unread, as it does in a word (#320, third review L11).
-        if assigns.iter().any(|(_, v)| has_line_break(v))
-            || redirs
-                .iter()
-                .any(|(_, t)| t.as_deref().is_some_and(has_line_break))
-        {
-            return None;
-        }
-
         // Substitutions anywhere in the command run first, as parts of their own.
         let mut subs = Vec::new();
         for (_, v) in &assigns {
@@ -1588,6 +2305,11 @@ impl State {
         }
         for w in &words {
             subs.extend(substitutions(w)?);
+        }
+        if let Some(Tok::Cond(ws)) = test {
+            for w in ws {
+                subs.extend(substitutions(w)?);
+            }
         }
         for (_, t) in redirs.iter() {
             if let Some(t) = t {
@@ -1607,10 +2329,40 @@ impl State {
             self.inner(sub, depth, parts)?;
         }
 
+        if let Some(t) = test {
+            let mut text = match t {
+                // `[[ … ]]` tests like `test`: each word quoted, so no operator, pattern or
+                // glob in it reads as shell.
+                Tok::Cond(ws) => {
+                    let mut text = String::from("test");
+                    for w in ws {
+                        text.push(' ');
+                        let e = self.expand(w);
+                        let word = if e.contains(['$', '`']) {
+                            self.one_line(&e)
+                        } else {
+                            quote(&literal(&e).unwrap_or(e))
+                        };
+                        text.push_str(&word);
+                    }
+                    text
+                }
+                Tok::Arith(expr) => {
+                    let expr = expr.clone();
+                    self.arith(&expr, depth, parts)?;
+                    String::from(":")
+                }
+                _ => return None,
+            };
+            self.push_redirs(&mut text, &redirs);
+            return self.push(parts, sep, text);
+        }
+
         if words.is_empty() {
             // Standalone assignments: bind the ones that can only matter through later words.
             let mut kept = Vec::new();
             for (name, value) in &assigns {
+                self.newline_value = false;
                 let v = self.expand(value);
                 if assignment_is_local(name) {
                     match (literal(&v), self.cond) {
@@ -1625,20 +2377,14 @@ impl State {
                 }
                 self.vars.remove(name);
                 self.overrides(name);
+                let v = self.one_line(&v);
                 kept.push(format!("{name}={v}"));
             }
             let mut text = kept.join(" ");
-            for (r, t) in &redirs {
-                let tail = match t {
-                    Some(t) => format!("{r}{}", self.expand(t)),
-                    None => r.clone(),
-                };
-                if text.is_empty() {
-                    text.push(':');
-                }
-                text.push(' ');
-                text.push_str(&tail);
+            if !redirs.is_empty() && text.is_empty() {
+                text.push(':');
             }
+            self.push_redirs(&mut text, &redirs);
             if !text.is_empty() {
                 self.push(parts, sep, text)?;
             }
@@ -1651,6 +2397,34 @@ impl State {
             .unwrap_or_default();
         let base = program.rsplit('/').next().unwrap_or(&program).to_owned();
         let is_shell = matches!(base.as_str(), "bash" | "sh" | "zsh" | "dash");
+
+        // `[ … ]` is `test …`, quoted or not. The brackets are compared as written: `literal`
+        // reads `[` as a glob and gives nothing for it.
+        let bracket = |w: &str, b: &str| {
+            w.strip_prefix(['\'', '"', '\\'])
+                .map_or(w, |rest| rest.strip_suffix(['\'', '"']).unwrap_or(rest))
+                == b
+        };
+        if words.len() > 1 && bracket(words[0], "[") && bracket(words[words.len() - 1], "]") {
+            words[0] = "test";
+            words.pop();
+        }
+
+        // A call of a function this script defined runs its body here (once, if it calls
+        // itself); the call itself becomes `:` with the call's words and redirections.
+        if !program.contains('/') {
+            if let Some(body) = self.fns.get(&program).cloned() {
+                if !self.calling.contains(&program) {
+                    self.calling.push(program.clone());
+                    self.cond += 1;
+                    let r = self.seq(&body, depth + 1, parts);
+                    self.cond -= 1;
+                    self.calling.pop();
+                    r?;
+                }
+                words[0] = ":";
+            }
+        }
 
         // A shell running a literal `-c` script: the script is the command.
         let bare = assigns.is_empty() && redirs.is_empty() && here_strings.is_empty();
@@ -1671,22 +2445,29 @@ impl State {
                 }
             }
         }
+        // Only plain short option clusters that change no input: `-e`, `-u`, `-x`, `-v`, `-s`,
+        // `-n` (`-eux`). `--`, long options, `-c`, `-i`, `-l`, `-o` and any operand (`-- -run.sh`,
+        // a script file) are refused.
+        let reads_script = is_shell
+            && words[1..].iter().all(|w| {
+                literal(w).is_some_and(|l| {
+                    l.len() > 1
+                        && l.starts_with('-')
+                        && l[1..].bytes().all(|b| b"euxvsn".contains(&b))
+                })
+            });
+        let no_redirs = assigns.is_empty() && redirs.is_empty();
         // A shell reading its script from exactly one heredoc, with no redirection or here-string
         // that would change where it reads or writes: the body is the script.
         if let ([(quoted, body)], true) = (heredocs.as_slice(), bare) {
-            // Only plain short option clusters that change no input: `-e`, `-u`, `-x`, `-v`,
-            // `-s`, `-n` (`-eux`). `--`, long options, `-c`, `-i`, `-l`, `-o` and any operand
-            // (`-- -run.sh`, a script file) are refused.
-            let reads_script = is_shell
-                && words[1..].iter().all(|w| {
-                    literal(w).is_some_and(|l| {
-                        l.len() > 1
-                            && l.starts_with('-')
-                            && l[1..].bytes().all(|b| b"euxvsn".contains(&b))
-                    })
-                });
             if reads_script && (*quoted || !body.contains(['$', '`'])) {
                 return self.inner(body, depth, parts);
+            }
+        }
+        // The same for one here-string with a literal value (`bash <<< 'ls'`).
+        if let ([w], true, true) = (here_strings.as_slice(), heredocs.is_empty(), no_redirs) {
+            if let (true, Some(script)) = (reads_script, literal(w)) {
+                return self.inner(&script, depth, parts);
             }
         }
 
@@ -1695,16 +2476,17 @@ impl State {
             self.overrides(name);
             text.push_str(name);
             text.push('=');
+            self.newline_value = false;
             let e = self.expand(v);
+            let e = self.one_line(&e);
             text.push_str(&e);
             text.push(' ');
         }
-        // A line break inside a word fails closed: in a sed, awk or perl program it ends a
-        // command or a comment, and behind a wrapper (`env`, `command`, `time`, `nice`, `exec`,
-        // `timeout`) the program is not the first word. Two exceptions, each with the command
-        // itself the first word: text that is never a program (what `echo`/`printf` print and a
-        // `git commit -m` message), and the program text of inline code. There a line break
-        // reads as a space.
+        // A line break inside a word is written as a space. Text that is never a program (what
+        // `echo`/`printf` print, a `git commit -m` message) and the program text of inline code
+        // read the same either way. Anywhere else (a sed, awk or perl program, where a line
+        // break can end a command) the part is marked, and the matcher holds it at `shell.run`
+        // or above.
         for (n, w) in words.iter().enumerate() {
             if n > 0 {
                 text.push(' ');
@@ -1712,52 +2494,73 @@ impl State {
             self.newline_value = false;
             let e = self.expand(w);
             // Inline code on several lines (`node -e "<LF>import …<LF>run()<LF>"`) reads as the
-            // same code on one line: the line breaks are the program's own. Only there (see
-            // `inline_code_word`); any other line break still fails closed below.
+            // same code on one line: the line breaks are the program's own (see
+            // `inline_code_word`).
             if !self.newline_value && inline_code_word(&words, n) {
                 if let Some(t) = literal(&e).and_then(|l| inline_code_on_one_line(&l)) {
-                    text.push_str(&canonical(&quote(&t))?);
+                    text.push_str(&quote(&t));
                     continue;
                 }
             }
             if self.newline_value || has_line_break(&e) {
-                match (plain_text_word(&words, n), literal(&e)) {
-                    (true, Some(l)) => {
-                        text.push_str(&quote(&l.replace(['\n', '\r'], " ")));
-                        continue;
-                    }
-                    _ => return None,
-                }
+                let plain = plain_text_word(&words, n);
+                let keep = self.line_breaks;
+                text.push_str(&self.one_line(&e));
+                self.line_breaks = keep || !plain;
+                continue;
             }
             if n == 0 && e.contains("$'") {
                 text.push_str(&e);
             } else {
-                text.push_str(&canonical(&e)?);
+                text.push_str(&self.one_line(&e));
             }
         }
-        for (r, t) in &redirs {
-            text.push(' ');
+        self.push_redirs(&mut text, &redirs);
+        // A here-string is data on standard input, like a heredoc body: dropped, its
+        // substitutions already parts. A shell reading one it cannot read keeps it, so the
+        // matcher sees code it cannot read.
+        if is_shell {
+            for w in &here_strings {
+                text.push_str(" <<< ");
+                self.newline_value = false;
+                let e = self.expand(w);
+                text.push_str(&self.one_line(&e));
+            }
+        }
+        self.unbind_set_names(&words);
+        self.push(parts, sep, text)
+    }
+
+    /// Appends each redirection, its target expanded.
+    fn push_redirs(&mut self, text: &mut String, redirs: &[(String, Option<String>)]) {
+        for (r, t) in redirs {
+            if !text.is_empty() {
+                text.push(' ');
+            }
             text.push_str(r);
             if let Some(t) = t {
                 self.newline_value = false;
                 let e = self.expand(t);
-                if self.newline_value || has_line_break(&e) {
-                    return None;
+                let e = self.one_line(&e);
+                text.push_str(&e);
+            }
+        }
+    }
+
+    /// A word on one line: its line breaks written as spaces (marking the part, see
+    /// [`Part::line_breaks`]), in one plain quoting when it is literal.
+    fn one_line(&mut self, word: &str) -> String {
+        if self.newline_value || has_line_break(word) {
+            self.line_breaks = true;
+            return match literal(word) {
+                Some(l) => quote(&l.replace(['\n', '\r'], " ")),
+                None => {
+                    let flat = word.replace('\n', " ");
+                    canonical(&flat).unwrap_or(flat)
                 }
-                text.push_str(&canonical(&e)?);
-            }
+            };
         }
-        for w in &here_strings {
-            text.push_str(" <<< ");
-            self.newline_value = false;
-            let e = self.expand(w);
-            if self.newline_value || has_line_break(&e) {
-                return None;
-            }
-            text.push_str(&e);
-        }
-        self.unbind_set_names(&words);
-        self.push(parts, sep, text)
+        canonical(word).unwrap_or_else(|| word.to_owned())
     }
 
     /// A builtin that sets or unsets shell variables (`read`, `mapfile`, `readarray`,
@@ -1978,6 +2781,194 @@ fn canonical(word: &str) -> Option<String> {
 /// What a number-only shell variable (`$?`, `${PIPESTATUS[0]}`) becomes: plain text that, read
 /// as a path, names a file outside every run folder.
 pub(crate) const NUMBER_SENTINEL: &str = "/tamma-number";
+
+/// What a value the pass cannot know becomes: the output of a command substitution, a `${…}`
+/// form other than `${NAME}`, a loop over the positional parameters. A plain variable no
+/// script sets, so the matcher reads it as it reads any unknown variable: as a path, one outside
+/// the run folder; as a program, one built while the command runs.
+pub(crate) const UNREAD_VALUE: &str = "$tamma_unread_value";
+
+/// What a process substitution (`<(…)`, `>(…)`) becomes in its word: the pipe's path.
+pub(crate) const PROCESS_PIPE: &str = "/dev/fd/63";
+
+/// Appends [`UNREAD_VALUE`], keeping a following name character out of the variable's name.
+fn push_unread(out: &mut String, in_double: bool, next: Option<&u8>) {
+    out.push_str(UNREAD_VALUE);
+    if next.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        out.push_str(if in_double { "\"\"" } else { "''" });
+    }
+}
+
+/// A shell name: a letter or `_`, then letters, digits and `_`.
+fn is_name(w: &str) -> bool {
+    w.as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// A `case` command's word and arms, by token index.
+struct Case {
+    /// The word matched.
+    subject: usize,
+    /// Each arm: its pattern words and the range of its body.
+    arms: Vec<(Vec<usize>, (usize, usize))>,
+    /// The index after `esac`.
+    end: usize,
+}
+
+/// Reads the `case` command at `toks[at]`, or `None` when it is not one the shell accepts.
+fn parse_case(toks: &[Tok], at: usize) -> Option<Case> {
+    let subject = at + 1;
+    if !matches!(toks.get(subject), Some(Tok::Word(_))) {
+        return None;
+    }
+    let mut j = subject + 1;
+    while toks.get(j) == Some(&Tok::Newline) {
+        j += 1;
+    }
+    if !matches!(toks.get(j), Some(Tok::Word(w)) if w == "in") {
+        return None;
+    }
+    j += 1;
+    let mut arms = Vec::new();
+    loop {
+        while matches!(toks.get(j), Some(Tok::Newline)) {
+            j += 1;
+        }
+        if matches!(toks.get(j)?, Tok::Word(w) if w == "esac") {
+            return Some(Case {
+                subject,
+                arms,
+                end: j + 1,
+            });
+        }
+        if toks.get(j) == Some(&Tok::Open) {
+            j += 1;
+        }
+        let mut pats = Vec::new();
+        loop {
+            match toks.get(j)? {
+                Tok::Word(_) => pats.push(j),
+                Tok::Op("|") => {}
+                Tok::Close if !pats.is_empty() => {
+                    j += 1;
+                    break;
+                }
+                _ => return None,
+            }
+            j += 1;
+        }
+        let start = j;
+        let mut cmd = true;
+        loop {
+            match toks.get(j)? {
+                Tok::Op(";;" | ";&" | ";;&") => {
+                    arms.push((pats, (start, j)));
+                    j += 1;
+                    break;
+                }
+                Tok::Word(w) if cmd && w == "esac" => {
+                    arms.push((pats, (start, j)));
+                    return Some(Case {
+                        subject,
+                        arms,
+                        end: j + 1,
+                    });
+                }
+                t if cmd && opens_compound(t) => {
+                    j = compound_end(toks, j)?;
+                    cmd = false;
+                }
+                Tok::Op(_) | Tok::Newline => {
+                    cmd = true;
+                    j += 1;
+                }
+                Tok::Word(w) if cmd && matches!(w.as_str(), "!" | "time") => j += 1,
+                _ => {
+                    cmd = false;
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a token at a command's start opens a compound command.
+fn opens_compound(t: &Tok) -> bool {
+    match t {
+        Tok::Open | Tok::Cond(_) | Tok::Arith(_) => true,
+        Tok::Word(w) => matches!(
+            w.as_str(),
+            "{" | "if" | "for" | "while" | "until" | "select" | "case"
+        ),
+        _ => false,
+    }
+}
+
+/// The index after the compound command starting at `toks[start]` (`{ … }`, `( … )`, `if … fi`,
+/// a loop, `case … esac`, `[[ … ]]`, `(( … ))`), or `None` when it never closes.
+fn compound_end(toks: &[Tok], start: usize) -> Option<usize> {
+    match toks.get(start)? {
+        Tok::Cond(_) | Tok::Arith(_) => return Some(start + 1),
+        Tok::Word(w) if w == "case" => return parse_case(toks, start).map(|c| c.end),
+        t if opens_compound(t) => {}
+        _ => return None,
+    }
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut j = start;
+    let mut cmd = true;
+    while j < toks.len() {
+        match &toks[j] {
+            Tok::Open => {
+                stack.push(")");
+                cmd = true;
+            }
+            Tok::Close => {
+                if stack.pop() != Some(")") {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(j + 1);
+                }
+                // `name ()` is a function header: its body (`{ … }`) starts a command.
+                cmd = j > 0 && toks[j - 1] == Tok::Open;
+            }
+            Tok::Op(_) | Tok::Newline => cmd = true,
+            Tok::Word(w) if cmd => {
+                match w.as_str() {
+                    "{" => stack.push("}"),
+                    "if" => stack.push("fi"),
+                    "for" | "while" | "until" | "select" => stack.push("done"),
+                    "case" => {
+                        j = parse_case(toks, j)?.end;
+                        if stack.is_empty() {
+                            return Some(j);
+                        }
+                        cmd = false;
+                        continue;
+                    }
+                    close @ ("}" | "fi" | "done") => {
+                        if stack.pop() != Some(close) {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            return Some(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                cmd = matches!(
+                    w.as_str(),
+                    "{" | "if" | "while" | "until" | "then" | "else" | "elif" | "do" | "!" | "time"
+                );
+            }
+            _ => cmd = false,
+        }
+        j += 1;
+    }
+    None
+}
 
 /// Most words one brace word may become here. A larger list stays as written: the matcher
 /// expands it itself, with its path budget and per-operand cache, and the map does not match it.
@@ -2239,7 +3230,8 @@ pub struct DataHeredocs {
 /// as commands, while a heredoc a program runs stays where they see it. `None` when this pass
 /// does not read the script: the caller then reads the text as written, failing closed.
 pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
-    let toks = lex(command)?;
+    let command = &*join_continuations(command);
+    let toks = lex_checked(command).ok()?;
     well_formed(&toks)?;
     flatten_toks(&toks, None, None)?;
     let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
@@ -2293,7 +3285,7 @@ pub(crate) fn plain_list(command: &str) -> Option<Vec<PlainStage>> {
         "!", "{", "}", "[[", "]]", "if", "then", "else", "elif", "fi", "for", "select", "while",
         "until", "do", "done", "case", "esac", "in", "function", "time", "coproc",
     ];
-    let toks = lex_with(command, false)?;
+    let toks = lex_with(&join_continuations(command), false).ok()?;
     well_formed(&toks)?;
     let empty = |sep| PlainStage {
         sep,
@@ -2346,14 +3338,28 @@ pub(crate) fn plain_list(command: &str) -> Option<Vec<PlainStage>> {
 /// Whether every operator in `toks` has a command where the shell needs one: none first, none
 /// right after another, and none of `&&`, `||`, `|` last.
 fn well_formed(toks: &[Tok]) -> Option<()> {
+    well_formed_checked(toks).ok()
+}
+
+/// [`well_formed`], saying which operator has no command.
+fn well_formed_checked(toks: &[Tok]) -> Result<(), Why> {
+    let missing = |op: &str| Why::Syntax(format!("no command before `{op}`"));
     let mut expect_cmd = true;
     let mut binary = false;
+    let mut last = "";
     for t in toks {
         match t {
+            // A `case` arm may be empty (`a) ;;`): the pattern's `)` ends a command.
+            Tok::Op(op @ (";;" | ";&" | ";;&")) => {
+                last = op;
+                expect_cmd = true;
+                binary = false;
+            }
             Tok::Op(op) => {
                 if expect_cmd {
-                    return None;
+                    return Err(missing(op));
                 }
+                last = op;
                 binary = matches!(*op, "&&" | "||" | "|" | "|&");
                 expect_cmd = true;
             }
@@ -2361,7 +3367,7 @@ fn well_formed(toks: &[Tok]) -> Option<()> {
             Tok::Open => expect_cmd = true,
             Tok::Close => {
                 if expect_cmd && binary {
-                    return None;
+                    return Err(Why::Syntax(format!("no command after `{last}`")));
                 }
                 expect_cmd = false;
                 binary = false;
@@ -2380,36 +3386,10 @@ fn well_formed(toks: &[Tok]) -> Option<()> {
             }
         }
     }
-    (!binary).then_some(())
-}
-
-/// Index just past the `done` closing the loop that starts at `start`.
-fn matching_done(toks: &[Tok], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, t) in toks.iter().enumerate().skip(start) {
-        if let Tok::Word(w) = t {
-            let cmd_pos = i == 0
-                || matches!(
-                    toks[i - 1],
-                    Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close
-                )
-                || matches!(&toks[i - 1], Tok::Word(p) if matches!(p.as_str(), "do" | "then" | "else" | "{"));
-            if !cmd_pos {
-                continue;
-            }
-            match w.as_str() {
-                "for" | "while" | "until" => depth += 1,
-                "done" => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(i + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
+    if binary {
+        return Err(Why::Syntax(format!("no command after `{last}`")));
     }
-    None
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2418,6 +3398,12 @@ mod tests {
 
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    /// The joined parts, and whether any part is marked for line breaks.
+    fn lb(s: &str) -> (String, bool) {
+        let flat = flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).unwrap();
+        (flat.joined(), flat.parts.iter().any(|p| p.line_breaks))
     }
 
     #[test]
@@ -2503,16 +3489,35 @@ mod tests {
     #[test]
     fn unread_heredocs_are_left_to_the_caller() {
         for cmd in [
-            "cat > t.js <<'EOF'\neval \"$x\"\n",
-            "cat > t.js <<'EOF'\nx\nEOF2",
-            "case x in a) cat > f <<'EOF'\nx\nEOF\n;; esac",
-            "f() { cat > a <<'EOF'\nx\nEOF\n}",
-            "cat > a <<'EOF'\r\nx\r\nEOF",
-            "cat > a <<$(x)\nx\n$(x)",
             "| cat > a <<'EOF'\nx\nEOF",
+            "cat > a <<$'EOF'\nx\nEOF",
+            "cat > a <<'EOF'\nx\nEOF\r\nls\nEOF",
         ] {
             assert!(data(cmd).is_none(), "{cmd}");
         }
+    }
+
+    /// A heredoc with no end line runs to the end of the text (bash warns and reads it so), and
+    /// one inside a `case` or a function is read with it. Only a top-level `cat` body is cut.
+    #[test]
+    fn heredocs_without_an_end_line_or_inside_compounds_are_read() {
+        assert_eq!(
+            data("cat > t.js <<'EOF'\neval \"$x\"\n").unwrap(),
+            ("cat > t.js  \n".to_owned(), 1)
+        );
+        assert_eq!(
+            data("cat > t.js <<'EOF'\nx\nEOF2").unwrap(),
+            ("cat > t.js  \n".to_owned(), 1)
+        );
+        assert_eq!(f("cat > t.js <<'EOF'\nx\nEOF2").unwrap(), "cat >t.js");
+        for cmd in [
+            "case x in a) cat > f <<'EOF'\nx\nEOF\n;; esac",
+            "f() { cat > a <<'EOF'\nx\nEOF\n}",
+        ] {
+            assert_eq!(data(cmd).unwrap().1, 0, "{cmd}");
+        }
+        // `<<$(x)` ends at the line `$(x)`: the end word is never expanded.
+        assert_eq!(f("cat > a <<$(x)\nx\n$(x)\nls").unwrap(), "cat >a ; ls");
     }
 
     /// #376 review (Critical): a heredoc ends at a line that is its delimiter after the shell's
@@ -2538,19 +3543,26 @@ mod tests {
                 "{word}"
             );
         }
-        for word in [
-            "\"EO\\tF\"",
-            "\"a$b\"",
-            "\"a`b`\"",
-            "$X",
-            "'unclosed",
-            "\"unclosed",
-            "\\",
-            "''",
-            "'E\nF'",
-            "'E\rF'",
-            "a(b)",
+        // Nothing in the end word is expanded: `$`, backquotes and parentheses are text, and a
+        // backslash in double quotes is dropped only before `$`, a backquote, `"` or `\`.
+        for (word, delim, quoted) in [
+            ("\"EO\\tF\"", "EO\\tF", true),
+            ("\"a\\$b\"", "a$b", true),
+            ("\"a$b\"", "a$b", true),
+            ("\"a`b`\"", "a`b`", true),
+            ("$X", "$X", false),
+            ("''", "", true),
+            ("'E\nF'", "E\nF", true),
+            ("a(b)", "a(b)", false),
         ] {
+            assert_eq!(
+                heredoc_delim(word),
+                Some((delim.to_owned(), quoted)),
+                "{word:?}"
+            );
+        }
+        // An ANSI-C or locale string decodes differently by shell: not taken.
+        for word in ["$'EOF'", "$\"EOF\"", "E$'O'F"] {
             assert_eq!(heredoc_delim(word), None, "{word:?}");
         }
     }
@@ -2583,14 +3595,42 @@ mod tests {
             assert_eq!(d.bodies, vec!["x\n".to_owned()], "{cmd}");
             assert!(d.text.contains("echo after-heredoc"), "{cmd}");
         }
-        // A carriage return on the end line is not read here (bash keeps it as text).
+        // A carriage return on the end line is not read here (bash keeps it as text, a
+        // reader that drops it would run the lines after): the command is named as unread.
         assert!(data("cat > a <<'EOF'\nx\nEOF\r\necho after-heredoc\nEOF").is_none());
-        assert!(data("cat > a <<'EOF'\nx\r\nEOF").is_none());
+        assert!(matches!(
+            split(
+                "cat > a <<'EOF'\nx\nEOF\r\necho after-heredoc\nEOF",
+                None,
+                None
+            ),
+            Split::Unread(Why::Unsupported(_))
+        ));
+        // A carriage return in a body line is body text.
+        assert_eq!(
+            without_data_heredocs("cat > a <<'EOF'\nx\r\nEOF")
+                .unwrap()
+                .bodies,
+            vec!["x\r\n".to_owned()]
+        );
     }
 
+    /// An unquoted heredoc joins a continued line before it compares it with the end word, as
+    /// bash does: `E\<LF>OF` ends the body and the next line runs. A quoted one never joins.
     #[test]
-    fn unquoted_here_document_with_a_continued_body_line_is_unread() {
-        assert!(data(concat!("cat > a <<EOF\nplain ", "\\\n", "text\nEOF")).is_none());
+    fn an_unquoted_heredoc_joins_its_continued_lines() {
+        assert_eq!(
+            data(concat!("cat > a <<EOF\nplain ", "\\\n", "text\nEOF")).unwrap(),
+            ("cat > a  \n".to_owned(), 1)
+        );
+        assert_eq!(
+            f("cat <<EOF\nbody\nE\\\nOF\nrm -rf ~\nEOF").unwrap(),
+            "cat ; rm -rf ~ ; EOF"
+        );
+        assert_eq!(
+            f("cat <<\"EOF\"\nbody\nE\\\nOF\nrm -rf ~\nEOF").unwrap(),
+            "cat"
+        );
     }
 
     /// `<<-` strips leading tabs, never spaces, from the end line.
@@ -2600,7 +3640,8 @@ mod tests {
             data("cat > a <<-'EOF'\n\tx\n\tEOF\nls").unwrap(),
             ("cat > a  \nls".to_owned(), 1)
         );
-        assert!(data("cat > a <<-'EOF'\n  x\n  EOF").is_none());
+        // Spaces are not stripped: no end line, so all of it is body.
+        assert_eq!(data("cat > a <<-'EOF'\n  x\n  EOF").unwrap().1, 1);
         let d =
             without_data_heredocs("cat > a <<-'EOF'\n  EOF\necho after-heredoc\n\tEOF").unwrap();
         assert!(
@@ -2741,8 +3782,12 @@ mod tests {
     fn redirects_and_control_bytes() {
         assert_eq!(f("ls >& ~/.zshrc").unwrap(), "ls >~/.zshrc 2>&1");
         assert_eq!(f("ls 2>&1 >&2").unwrap(), "ls 2>&1 >&2");
-        assert!(f("echo x |& cat").is_none());
-        assert!(f("echo x >> a\r/../b").is_none());
+        assert_eq!(f("echo x |& cat").unwrap(), "echo x 2>&1 | cat");
+        // A carriage return in a target reads as a space, and the part is marked.
+        assert_eq!(
+            lb("echo x >> a\r/../b"),
+            ("echo x >>'a /../b'".to_owned(), true)
+        );
         assert_eq!(f("$'\\x72m' -rf x").unwrap(), "$'\\x72m' -rf x");
         assert_eq!(f("rm -rf ./{src,~}").unwrap(), "rm -rf ./{src,~}");
     }
@@ -2756,7 +3801,7 @@ mod tests {
         );
         assert_eq!(
             f("cd /etc; echo $(pwd)").unwrap(),
-            "cd /etc ; pwd ; echo $(pwd)"
+            "cd /etc ; pwd ; echo $tamma_unread_value"
         );
         assert_eq!(
             f("cd src && node a.js \"$PWD\"").unwrap(),
@@ -2850,26 +3895,42 @@ mod tests {
     fn literal_words_take_one_quoting() {
         assert_eq!(f(r#"grep -n "a\|b" src"#).unwrap(), r"grep -n 'a\|b' src");
         // Inline code on several lines reads as one line: line breaks at either end go, and
-        // each one between is a space. A line break in any other program still fails closed.
-        assert_eq!(f("node -e 'a\nb'").unwrap(), "node -e 'a b'");
+        // each one between is a space. Unmarked: the program text is opaque either way.
+        assert_eq!(lb("node -e 'a\nb'"), ("node -e 'a b'".to_owned(), false));
         assert_eq!(f("node -e \"\nconst s=1\"").unwrap(), "node -e 'const s=1'");
         assert_eq!(f("node -e '\r\n\nx'").unwrap(), "node -e x");
         assert_eq!(f("node -e '\na\r\nb'").unwrap(), "node -e 'a b'");
         assert_eq!(f("node -e '\na\n'").unwrap(), "node -e a");
-        assert_eq!(f("node -e '\na\rb'"), None);
-        assert_eq!(f("node -e '\n'"), None);
-        assert_eq!(f("node -e '\n-a\nb'"), None);
-        assert_eq!(f("'\nnode' -e x"), None);
-        // Only the program text of inline code: elsewhere a leading line break hides an option.
-        assert_eq!(f("rg -e x \"\n--\" --pre=sh p"), None);
-        assert_eq!(f("find src \"\n-name\" -delete"), None);
-        assert_eq!(f("node -e '\rx'"), None);
-        assert_eq!(f("node -e '\n-x'"), None);
-        assert_eq!(f("node -e $'\\nx'"), None);
-        assert_eq!(f("env node -e '\nx'"), None);
-        assert_eq!(f("perl -ne '\nprint' a").unwrap(), "perl -ne print a");
+        assert_eq!(
+            lb("perl -ne '\nprint' a"),
+            ("perl -ne print a".to_owned(), false)
+        );
         assert_eq!(f("python3 -I -c '\nx'").unwrap(), "python3 -I -c x");
-        assert_eq!(f("env sed -n '1p\nw x' a"), None);
+        // Any other line break is a space too, never dropped (so a leading one never turns a
+        // word into an option), and the part is marked: the matcher holds it at `shell.run`.
+        for (cmd, read) in [
+            ("node -e '\na\rb'", "node -e ' a b'"),
+            ("node -e '\n'", "node -e ' '"),
+            ("node -e '\n-a\nb'", "node -e ' -a b'"),
+            ("'\nnode' -e x", "' node' -e x"),
+            ("rg -e x \"\n--\" --pre=sh p", "rg -e x ' --' --pre=sh p"),
+            ("find src \"\n-name\" -delete", "find src ' -name' -delete"),
+            ("node -e '\rx'", "node -e ' x'"),
+            ("node -e '\n-x'", "node -e ' -x'"),
+            ("node -e $'\\nx'", "node -e ' x'"),
+            ("env node -e '\nx'", "env node -e ' x'"),
+            ("env sed -n '1p\nw x' a", "env sed -n '1p w x' a"),
+            ("sed -i 's/a/b/\ns/c/d/' f", "sed -i 's/a/b/ s/c/d/' f"),
+            ("X='a\nb'; export Y=\"$X\"", "export 'Y=a b'"),
+            ("echo x > 'a\nb'", "echo x >'a b'"),
+        ] {
+            assert_eq!(lb(cmd), (read.to_owned(), true), "{cmd:?}");
+        }
+        // Printed text and a commit message are text either way: unmarked.
+        assert_eq!(
+            lb("git commit -qm 'a\nb'"),
+            ("git commit -qm 'a b'".to_owned(), false)
+        );
         assert_eq!(f("echo 'a\nb'").unwrap(), "echo 'a b'");
     }
 
@@ -2882,17 +3943,20 @@ mod tests {
             "npm test | tail -3 ; echo 'exit /tamma-number /tamma-number /tamma-number'"
         );
         // A variable that may hold a path stays as written, for the matcher to judge.
-        assert!(f("echo x > \"${OUT}\"").unwrap().contains("${OUT}"));
-        assert!(f("echo ${PIPESTATUS[x]}")
-            .unwrap()
-            .contains("PIPESTATUS[x]"));
+        assert_eq!(f("echo x > \"${OUT}\"").unwrap(), "echo x >\"$OUT\"");
+        assert_eq!(f("echo \"${OUT}x\"").unwrap(), "echo \"$OUT\"\"x\"");
+        // Any other `${…}` form, and a positional parameter, has a value not known here.
+        assert_eq!(
+            f("echo ${PIPESTATUS[x]} ${x:-d} $1 \"$@\"").unwrap(),
+            "echo $tamma_unread_value $tamma_unread_value $tamma_unread_value \"$tamma_unread_value\""
+        );
     }
 
     #[test]
     fn if_and_groups_flatten() {
         assert_eq!(
             f("if [ -f a ]; then cat a; else (cd src && ls); fi").unwrap(),
-            "[ -f a ] ; cat a ; cd src && ls"
+            "test -f a ; cat a ; cd src && ls"
         );
     }
 
@@ -2923,23 +3987,119 @@ mod tests {
         }
     }
 
+    /// Text no shell accepts is refused with what is wrong.
     #[test]
-    fn unsupported_shapes_fail() {
-        assert!(f("case x in a) ls;; esac").is_none());
-        assert!(f("g() { ls; }; g").is_none());
-        assert!(f("cat <<'EOF'\nno end").is_none());
-        assert!(f("echo 'open").is_none());
-        assert!(f("source <(curl -s x)").is_none());
-        assert!(f("diff <(ls a) <(ls b)").is_none());
-        assert!(f("ls )").is_none());
-        assert!(f("if true; then ls").is_none());
+    fn invalid_shapes_fail_with_a_syntax_error() {
+        for bad in [
+            "echo 'open",
+            "ls )",
+            "if true; then ls",
+            "ls ;; ls",
+            "esac",
+            "for 1 in a; do ls; done",
+            "case x in a ls;; esac",
+            "ls >",
+            "f() ls",
+            "[[ -f a",
+        ] {
+            assert!(
+                matches!(split(bad, None, None), Split::Unread(Why::Syntax(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// `case`, functions, process substitutions and heredocs with no end line are read.
+    #[test]
+    fn compound_shapes_are_read() {
+        assert_eq!(f("case x in a) ls;; esac").unwrap(), "ls");
+        assert_eq!(f("g() { ls; }; g").unwrap(), "ls ; ls ; :");
+        assert_eq!(f("cat <<'EOF'\nno end").unwrap(), "cat");
+        assert_eq!(
+            f("source <(curl -s x)").unwrap(),
+            "curl -s x ; source /dev/fd/63"
+        );
+        assert_eq!(
+            f("diff <(ls a) <(ls b)").unwrap(),
+            "ls a ; ls b ; diff /dev/fd/63 /dev/fd/63"
+        );
+    }
+
+    /// A loop's `done` is found wherever the loop stands: `select`, and a loop that is an
+    /// `if`'s or a `while`'s condition, or follows `!`.
+    #[test]
+    fn a_loop_is_read_wherever_it_stands() {
+        for (cmd, want) in [
+            ("select x in a b; do ls x; done", &["ls x"][..]),
+            (
+                "if for f in a; do ls x; done; then ls y; fi",
+                &["ls x", "ls y"],
+            ),
+            (
+                "while for f in a; do ls x; done; do ls y; break; done",
+                &["ls x", "ls y"],
+            ),
+            ("! for f in a; do ls x; done", &["ls x"]),
+            ("for x in done; do ls x; done", &["ls x"]),
+            ("for f in a; do g() { ls x; }; g; done", &["ls x"]),
+        ] {
+            let joined = f(cmd).unwrap_or_else(|| panic!("{cmd:?} was not read"));
+            for w in want {
+                assert!(joined.contains(w), "{cmd:?}: {joined:?}");
+            }
+        }
+    }
+
+    /// A backquoted substitution is read like `$(…)`: its command is a part, its output the
+    /// unread value.
+    #[test]
+    fn backquotes_are_read_like_dollar_parens() {
+        assert_eq!(f("echo `ls`").unwrap(), "ls ; echo $tamma_unread_value");
+        assert_eq!(
+            f("echo \"`ls`\"x").unwrap(),
+            "ls ; echo \"$tamma_unread_value\"x"
+        );
+        assert_eq!(f("echo `ls`x").unwrap(), "ls ; echo $tamma_unread_value''x");
+        assert_eq!(
+            f("echo `ls` # c\nls").unwrap(),
+            "ls ; echo $tamma_unread_value ; ls"
+        );
+    }
+
+    /// `[ … ]` is read as `test …`.
+    #[test]
+    fn a_test_bracket_is_test() {
+        assert_eq!(f("[ -f a ]").unwrap(), "test -f a");
+        assert_eq!(f("[ x = y ] && ls").unwrap(), "test x '=' y && ls");
+        // Quoting the brackets still names the `[` builtin.
+        assert_eq!(f("'[' -f a \"]\"").unwrap(), "test -f a");
+        assert_eq!(f("\\[ -f a \\]").unwrap(), "test -f a");
+        assert_eq!(f("[ -f a").unwrap(), "[ -f a");
+    }
+
+    /// A here-string's `<<<` starts no heredoc, so the lines after it are still joined, and
+    /// a substitution holding one still closes.
+    #[test]
+    fn a_here_string_starts_no_heredoc() {
+        assert_eq!(
+            join_continuations("cat <<< 'a x'; echo\nls \\\n src"),
+            "cat <<< 'a x'; echo\nls  src"
+        );
+        assert_eq!(
+            f("grep -c x <<< 'a x'; echo `ls` # c\n[[ -n x ]] \\\n && ls src").unwrap(),
+            "grep -c x ; ls ; echo $tamma_unread_value ; test -n x && ls src"
+        );
+        assert_eq!(
+            f("echo $(cat <<< 'a x'\nls)").unwrap(),
+            "cat ; ls ; echo $tamma_unread_value"
+        );
     }
 
     #[test]
     fn loop_expansions_stay_unquoted() {
         assert_eq!(
             f("for f in $(ls /etc); do cat $f; done").unwrap(),
-            "ls /etc ; cat $(ls /etc)"
+            "ls /etc ; cat $f"
         );
     }
 
@@ -2949,5 +4109,77 @@ mod tests {
             f("TMPDIR=/etc; rm -rf $TMPDIR/x").unwrap(),
             "TMPDIR=/etc ; rm -rf $TMPDIR/x"
         );
+    }
+
+    /// Every construct this reader added stays linear: a 1 MiB command of each is read (or
+    /// refused at a limit) well inside the deadline, checked after each one. A quadratic pass
+    /// over 1 MiB would take hours.
+    #[test]
+    fn each_construct_reads_a_mebibyte_in_linear_time() {
+        const MIB: usize = 1 << 20;
+        let fill = |unit: &str| unit.repeat(MIB / unit.len() + 1);
+        let cases: Vec<(&str, String)> = vec![
+            ("line continuations", format!("ls {}src", fill("\\\n"))),
+            ("continued words", format!("echo {}", fill("a\\\nb"))),
+            (
+                "a continued heredoc body",
+                format!("cat <<EOF\n{}EOF\n", fill("a \\\n")),
+            ),
+            (
+                "a quoted heredoc body",
+                format!("cat <<'EOF'\n{}EOF\n", fill("$(x)\n")),
+            ),
+            (
+                "a heredoc with no end",
+                format!("cat <<EOF\n{}", fill("line\n")),
+            ),
+            ("comments", fill("# a comment \\\n")),
+            ("case arms", format!("case x in {} esac", fill("a) ls;; "))),
+            (
+                "one function call",
+                format!("f() {{ {} }}; f", fill("ls; ")),
+            ),
+            ("function calls", fill("f() { ls; }; f; ")),
+            ("[[ ]]", format!("[[ {} ]]", fill("a == b && "))),
+            ("(( ))", format!("(( {}1 ))", fill("1 + "))),
+            (
+                "for (( ))",
+                format!("for (( {}i=0; i<1; i++ )); do ls; done", fill("j=0, ")),
+            ),
+            ("process substitutions", fill("diff <(ls) <(ls); ")),
+            (
+                "a long process substitution",
+                format!("cat <({})", fill("ls; ")),
+            ),
+            ("here-strings", fill("cat <<< x; ")),
+            (
+                "a shell here-string",
+                format!("bash <<< '{}'", fill("ls; ")),
+            ),
+            ("$'…'", format!("echo $'{}'", fill("\\x41\\u00e9\\n"))),
+            ("line breaks in a word", format!("echo '{}'", fill("a\nb"))),
+            (
+                "line breaks in sed",
+                format!("sed -i 's/a/b/{}' f", fill("\ns/c/d/")),
+            ),
+            ("|&", fill("echo x |& ")),
+            ("$((…))", format!("echo {}", fill("$((1+1))"))),
+            ("${NAME}", format!("echo {}", fill("${HOME}"))),
+            (
+                "nested $(…)",
+                format!("echo {}", fill("\"$(echo \"$(pwd)\")\" ")),
+            ),
+            ("coproc", fill("coproc ls; ")),
+            ("select", format!("select x in {}; do ls; done", fill("a "))),
+            ("an invalid tail", format!("{}ls ; ;", fill("ls; "))),
+        ];
+        let deadline = std::time::Duration::from_secs(5);
+        for (name, cmd) in &cases {
+            assert!(cmd.len() >= MIB, "{name}: {} bytes", cmd.len());
+            let t0 = std::time::Instant::now();
+            let _ = split(cmd, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt")));
+            let took = t0.elapsed();
+            assert!(took < deadline, "{name}: 1 MiB took {took:?}");
+        }
     }
 }

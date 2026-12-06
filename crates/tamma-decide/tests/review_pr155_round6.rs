@@ -129,15 +129,14 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
             "echo x |& cat & rm -rf ~",
         ],
     );
-    // Benign uses of `&>`, `>&`, `&&` stay low; `|&` floors at 85 under round-7 A'1.
+    // Benign uses of `&>`, `>&`, `&&`, `|&` stay low.
     table(
         "B1 benign redirections and && stay low",
         &[
             ("echo x &>/dev/null", "fs.read", 1),
             ("ls 2>&1", "fs.read", 1),
-            // dial-75: `|&` is not split into parts, so it is shell.opaque (101) and asks.
-            // #320: `|&` is not read by the normalizer: `unknown`, still 101.
-            ("echo x |& cat", "unknown", 101),
+            // `|&` is `2>&1 |`: both parts are read, and nothing here writes.
+            ("echo x |& cat", "fs.read", 1),
             ("echo a && echo b", "fs.read", 1),
         ],
     );
@@ -167,14 +166,14 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
 
     // A1: Unbalanced quotes / brackets fail closed to `unknown` (101).
     table(
-        "A1 unbalanced syntax fails closed -> unknown (101)",
+        "A1 unbalanced syntax is shell.invalid (101)",
         &[
-            ("echo 'unterminated", "unknown", 101),
-            ("echo \"unterminated", "unknown", 101),
-            ("echo $'unterminated\\'", "unknown", 101),
-            ("echo $(ls", "unknown", 101),
-            ("(ls", "unknown", 101),
-            ("echo `ls", "unknown", 101),
+            ("echo 'unterminated", "shell.invalid", 101),
+            ("echo \"unterminated", "shell.invalid", 101),
+            ("echo $'unterminated\\'", "shell.invalid", 101),
+            ("echo $(ls", "shell.invalid", 101),
+            ("(ls", "shell.invalid", 101),
+            ("echo `ls", "shell.invalid", 101),
         ],
     );
 
@@ -438,8 +437,8 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
     let (id, lv) = bash_with(&c, &bomb);
     let elapsed = t0.elapsed();
     assert_eq!(
-        id, "unknown",
-        "over-budget glob bomb must fail closed to unknown"
+        id, "shell.oversize",
+        "over-budget glob bomb must fail closed to shell.oversize"
     );
     assert_eq!(lv, 101);
     assert!(

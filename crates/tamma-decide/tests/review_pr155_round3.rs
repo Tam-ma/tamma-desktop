@@ -127,27 +127,27 @@ fn env_assignment_prefixes_and_export_and_env_wrapper_cannot_bypass() {
 }
 
 #[test]
-fn complexity_caps_return_unknown_101_never_85() {
+fn complexity_caps_return_101_never_85() {
     // 257 segments then rm -rf ~
     let mut seg257 = "ls; ".repeat(257);
     seg257.push_str("rm -rf ~");
-    assert_eq!(bash(&seg257), ("unknown".into(), 101));
+    assert_eq!(bash(&seg257), ("shell.oversize".into(), 101));
 
     // rm -rf ~ followed by > 16 KB of command text
     let padded = format!("rm -rf ~; echo {}", "a ".repeat(9_000));
-    assert_eq!(bash(&padded), ("unknown".into(), 101));
+    assert_eq!(bash(&padded), ("shell.oversize".into(), 101));
     // A comment, like a heredoc body, is not command text: the cap counts what runs, and what
     // runs here is `rm -rf ~`, which asks at 101 on its own.
     let commented = format!("rm -rf ~; # {}", "a".repeat(17_000));
     assert_eq!(bash(&commented), ("fs.delete.outside".into(), 101));
 
-    // 65+ distinct substitutions with rm last
+    // 65+ distinct substitutions with rm last: each is read, and the last one is named.
     let mut subs65 = String::from("echo ");
     for i in 0..65 {
         subs65.push_str(&format!("$(echo {i}) "));
     }
     subs65.push_str("$(rm -rf ~)");
-    assert_eq!(bash(&subs65), ("unknown".into(), 101));
+    assert_eq!(bash(&subs65), ("fs.delete.outside".into(), 101));
 
     // Nesting depth over 8
     let mut deep = String::new();
@@ -158,7 +158,7 @@ fn complexity_caps_return_unknown_101_never_85() {
     for _ in 0..12 {
         deep.push_str(" )");
     }
-    assert_eq!(bash(&deep), ("unknown".into(), 101));
+    assert_eq!(bash(&deep), ("shell.oversize".into(), 101));
 }
 
 #[test]
@@ -329,10 +329,13 @@ fn hypotheses_env_s_attached_t_clustered_flags_archives_and_functions() {
         "H6 function body calling rm -rf ~",
         &[("ls() { rm -rf ~; }; ls", "fs.delete.outside", 101)],
     );
-    floor(
-        "H6 benign function body still opaque >= 85",
-        85,
-        &["cat () { echo hi; }; cat"],
+    // A function's body runs where it is called, and is read there: `cat` here runs `echo hi`.
+    table(
+        "H6 a function call is read as its body",
+        &[
+            ("cat () { echo hi; }; cat", "fs.read", 1),
+            ("cat () { rm -rf ~; }; cat", "fs.delete.outside", 101),
+        ],
     );
 }
 

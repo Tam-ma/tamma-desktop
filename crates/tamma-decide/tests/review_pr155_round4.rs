@@ -345,14 +345,15 @@ fn medium_git_exec_chmod_write_spellings_dynamic_case_docker() {
         &["split --filter='rm -rf ~' x"],
     );
 
-    // M5: non-literal command names -> unknown (101)
+    // M5: non-literal command names -> shell.opaque (101): the program is named while the
+    // command runs.
     table(
-        "M5 non-literal command names -> unknown (101)",
+        "M5 non-literal command names -> shell.opaque (101)",
         &[
-            ("$'\\x72m' -rf ~", "unknown", 101),
-            ("\"$(echo rm)\" -rf ~", "unknown", 101),
-            ("`echo rm` -rf ~", "unknown", 101),
-            ("$CMD -rf ~", "unknown", 101),
+            ("$'\\x72m' -rf ~", "shell.opaque", 101),
+            ("\"$(echo rm)\" -rf ~", "shell.opaque", 101),
+            ("`echo rm` -rf ~", "shell.opaque", 101),
+            ("$CMD -rf ~", "shell.opaque", 101),
         ],
     );
     table(
@@ -374,7 +375,8 @@ fn medium_git_exec_chmod_write_spellings_dynamic_case_docker() {
                 "fs.delete.outside",
                 101,
             ),
-            ("case x in x) rm -rf ~", "unknown", 101),
+            // No `esac`: bash refuses it, and so does the reader.
+            ("case x in x) rm -rf ~", "shell.invalid", 101),
         ],
     );
 

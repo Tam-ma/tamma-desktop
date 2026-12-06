@@ -3,6 +3,7 @@
 //! and R3 abstract-only fallback logging.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -121,6 +122,17 @@ struct PathEvalState {
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
     walk_deadline: Option<std::time::Instant>,
+}
+
+impl PathEvalState {
+    /// Starts the counted budget again and keeps every cache.
+    fn restart_budget(&mut self) {
+        self.expanded_brace_paths = 0;
+        self.total_path_evals = 0;
+        self.budget_exceeded = false;
+        self.total_tree_walk_entries = 0;
+        self.walk_deadline = None;
+    }
 }
 
 const MAX_TOTAL_EXPANDED_PATHS: usize = 512;
@@ -601,6 +613,59 @@ pub const ACTION_MISSING: &str = "ACTION.MISSING";
 
 /// The action id for a shell structure that cannot be reduced to known parts.
 pub const SHELL_OPAQUE: &str = "shell.opaque";
+
+/// The action id for a shell command no shell accepts. Its part keeps the parse error.
+pub const SHELL_INVALID: &str = "shell.invalid";
+
+/// The action id for valid shell past what one decision reads (size, nesting, commands, paths).
+pub const SHELL_OVERSIZE: &str = "shell.oversize";
+
+/// A shell command whose parts are not read, named for why: [`SHELL_INVALID`] (with the parse
+/// error), [`SHELL_OVERSIZE`] (with the limit) or [`SHELL_OPAQUE`]. One part, `command`, records
+/// `reason`. Every one is 101: it never runs without a person. Only a matrix without the
+/// action (a test's own matrix) gives `unknown`, still with the reason.
+fn unreadable(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    action_id: &str,
+    command: &str,
+    reason: String,
+) -> Classification {
+    let mut cls = match matrix.action_by_id(action_id) {
+        Some(act) => build_classification(
+            matrix,
+            act,
+            resolver,
+            MatchedBy::Fallback,
+            0,
+            1,
+            false,
+            action_id == SHELL_OPAQUE,
+        ),
+        None => unknown_classification(1),
+    };
+    cls.part_decisions = vec![PartDecision {
+        command: command.to_owned(),
+        subcommand: None,
+        action_id: cls.action_id.clone(),
+        level: cls.level,
+        reason,
+        raised_by: None,
+        net: None,
+    }];
+    cls
+}
+
+/// [`unreadable`] for a limit the matcher itself reached while reading a part.
+fn oversize(matrix: &ActionMatrix, resolver: &dyn LevelResolver, what: &str) -> Classification {
+    unreadable(
+        matrix,
+        resolver,
+        SHELL_OVERSIZE,
+        "<size>",
+        format!("limit: {what}"),
+    )
+}
 
 /// One part of a shell command, as recorded with the decision. It names only the program and
 /// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs.
@@ -5283,39 +5348,46 @@ fn classify_bash(
         }
     }
     let start_cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    // A script past the size cap is never lexed: the whole command is `unknown` (101). Otherwise
-    // it is lexed once, and a list the shell itself refuses (`ls |`, `ls ; ; ls`) fails closed.
-    let split = (command.len() <= MAX_BASH_SCRIPT_BYTES)
-        .then(|| super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd));
-    if let None | Some(super::normalize::Split::Malformed) = split {
-        let mut cls = unknown_classification(1);
-        let what = if split.is_none() {
-            "<size>"
-        } else {
-            "<syntax>"
-        };
-        cls.part_decisions = vec![PartDecision {
-            command: what.to_owned(),
-            subcommand: None,
-            action_id: cls.action_id.clone(),
-            level: cls.level,
-            reason: "unknown".to_owned(),
-            raised_by: None,
-            net: None,
-        }];
-        return cls;
+    // The shell removes a backslash-newline before it reads anything else, so every reader
+    // below sees the command with its line continuations joined.
+    let joined_src = super::normalize::join_continuations(command);
+    let command: &str = &joined_src;
+    // A script past the size cap is never lexed: it is `shell.oversize` (101).
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OVERSIZE,
+            "<size>",
+            format!("limit: over {MAX_BASH_SCRIPT_BYTES} bytes"),
+        );
     }
-    // Text the normalizer does not read (a `case`, a function, a line break inside a word, a
-    // shape it refuses) never runs at any dial: it keeps main's parser's decision only when that
-    // is already 101, and is otherwise `unknown` (101).
-    let unread = matches!(split, Some(super::normalize::Split::Unread));
-    // The 16 KB cap is on the command text that runs: a heredoc body is data the normalizer
-    // drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit.
-    let flat = match split {
-        Some(super::normalize::Split::Parts(f)) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => {
-            Some(f)
+    // A list the shell itself refuses (`ls |`, `ls ; ; ls`, an unclosed quote) is
+    // `shell.invalid` with its parse error; valid shell past a limit is `shell.oversize`.
+    let mut unsupported = None;
+    let flat = match super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd) {
+        super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
+            return unreadable(
+                matrix,
+                resolver,
+                SHELL_INVALID,
+                "<invalid>",
+                format!("syntax: {error}"),
+            );
         }
-        _ => None,
+        super::normalize::Split::Unread(super::normalize::Why::Limit(what)) => {
+            unsupported = Some((SHELL_OVERSIZE, "<size>", format!("limit: {what}")));
+            None
+        }
+        super::normalize::Split::Unread(super::normalize::Why::Unsupported(what)) => {
+            unsupported = Some((SHELL_OPAQUE, "<unread>", format!("unread: {what}")));
+            None
+        }
+        // The 16 KB cap is on the command text that runs: a heredoc body is data the
+        // normalizer drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same
+        // write through Edit.
+        super::normalize::Split::Parts(f) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => Some(f),
+        super::normalize::Split::Parts(_) => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole = classify_bash_depth(
@@ -5326,27 +5398,34 @@ fn classify_bash(
         resolver,
         0,
     );
-    if unread && whole.level < 101 {
-        let mut cls = unknown_classification(1);
-        cls.part_decisions = vec![PartDecision {
-            command: "<unread>".to_owned(),
-            subcommand: None,
-            action_id: cls.action_id.clone(),
-            level: cls.level,
-            reason: "unknown".to_owned(),
-            raised_by: None,
-            net: None,
-        }];
-        return cls;
+    // Valid shell in a shape the reader does not model yet, or past one of its limits, never
+    // runs at any dial: it keeps main's parser's decision only when that already always asks
+    // under a name of its own, and is otherwise `shell.opaque` (101) with what was not read, or
+    // `shell.oversize` (101) with the limit. Each unread shape is a reader defect; the watch
+    // query (`scripts/unread-shell.py`) lists them.
+    if let Some((action_id, part, reason)) = unsupported {
+        if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
+            return unreadable(matrix, resolver, action_id, part, reason);
+        }
     }
 
     let mut part_ctx = ctx.clone();
     part_ctx.log_fallbacks = false;
+    // The parts are read on a budget of their own: the whole-command pass above spent the
+    // shared one, and a part should not be named oversize because the line it sits in was
+    // long. The caches stay, so repeated parts are not walked again.
+    if let Ok(mut st) = part_ctx.eval_state.lock() {
+        st.restart_budget();
+    }
     let mut parts: Vec<PartDecision> = Vec::new();
     match &flat {
         // One part with no `cd`: the whole command is that part.
         Some(f) if f.parts.len() == 1 && literal_cd_target(&f.parts[0].text).is_none() => {
-            parts.push(part_decision(matrix, &f.parts[0].text, &whole));
+            let mut d = part_decision(matrix, &f.parts[0].text, &whole);
+            if f.parts[0].line_breaks {
+                hold_line_breaks(matrix, &mut d);
+            }
+            parts.push(d);
             redirect_parts(
                 matrix,
                 &part_ctx,
@@ -5357,6 +5436,11 @@ fn classify_bash(
             );
         }
         Some(f) => {
+            // Each part is read on its own, from its text, whether it reads a pipe, whether it
+            // held a line break, and where it runs: a part repeated in the same folder
+            // (`rg foo src` 250 times) is read once.
+            type Seen<'a> = HashMap<(&'a str, bool, bool, Option<PathBuf>), Range<usize>>;
+            let mut seen: Seen<'_> = HashMap::new();
             for p in &f.parts {
                 // Track `cd` so each part is placed where it runs (details only: the level
                 // comes from the whole command above).
@@ -5381,6 +5465,17 @@ fn classify_bash(
                     }
                     continue;
                 }
+                let key = (
+                    p.text.as_str(),
+                    p.sep == "|",
+                    p.line_breaks,
+                    part_ctx.cwd.clone(),
+                );
+                if let Some(earlier) = seen.get(&key) {
+                    parts.extend_from_within(earlier.clone());
+                    continue;
+                }
+                let first = parts.len();
                 let cls = if p.sep == "|" {
                     classify_bash_segment(
                         matrix,
@@ -5395,8 +5490,13 @@ fn classify_bash(
                 } else {
                     classify_bash_depth(matrix, &part_ctx, &p.text, map, resolver, 0)
                 };
-                parts.push(part_decision(matrix, &p.text, &cls));
+                let mut d = part_decision(matrix, &p.text, &cls);
+                if p.line_breaks {
+                    hold_line_breaks(matrix, &mut d);
+                }
+                parts.push(d);
                 redirect_parts(matrix, &part_ctx, &p.text, map, resolver, &mut parts);
+                seen.insert(key, first..parts.len());
             }
         }
         None => parts.push(part_decision(matrix, command, &whole)),
@@ -6102,6 +6202,19 @@ fn raised_by(cls: &Classification) -> Option<String> {
 }
 
 /// What one flattened part is, from its own classification.
+/// A part whose program words held line breaks (written as spaces, see
+/// `normalize::Part::line_breaks`) is held at `shell.run`'s level or above: in a sed, awk or
+/// perl program a line break can end a command (`sed -n '1p<LF>w /tmp/x'`), so the one-line text
+/// the map read is not exactly what runs.
+fn hold_line_breaks(matrix: &ActionMatrix, d: &mut PartDecision) {
+    if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+        if d.level < floor {
+            d.level = floor;
+            d.raised_by = Some("line_breaks".to_owned());
+        }
+    }
+}
+
 fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> PartDecision {
     let parsed = parse_segment_redirects(text);
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
@@ -6124,6 +6237,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     // refuses) is `shell.opaque`.
     let opaque = stripped.opaque
         || is_stdin_shell_interpreter(matrix, text)
+        || sources_unread_script(&stripped.argv)
         || shape.rejection_reason == MapRejectionReason::GrammarRejected && fallback;
     let (action_id, level, reason) = if fallback && opaque {
         let lvl = matrix
@@ -6992,6 +7106,18 @@ fn extract_literal_pipe_payload(matrix: &ActionMatrix, seg: &str) -> Option<Stri
     }
 }
 
+/// Returns true for `source`/`.` of a script whose name is only known while the command runs: a
+/// variable (`source $x`) or a process substitution (`source <(curl …)`). Like `bash <(curl …)`,
+/// the script's text is unread.
+fn sources_unread_script(argv: &[String]) -> bool {
+    let mut args = argv.iter().map(String::as_str);
+    if !matches!(args.next(), Some("source" | ".")) {
+        return false;
+    }
+    args.find(|a| *a != "--")
+        .is_some_and(|script| script.contains('$') || script == super::normalize::PROCESS_PIPE)
+}
+
 /// Returns true if `seg` invokes a shell interpreter reading commands from stdin (e.g. `| sh`, `| bash`).
 fn is_stdin_shell_interpreter(matrix: &ActionMatrix, seg: &str) -> bool {
     let parsed = parse_segment_redirects(seg);
@@ -7015,16 +7141,19 @@ fn classify_bash_depth(
     depth: usize,
 ) -> Classification {
     if ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     let trimmed = trim_shell_ws(command);
     if trimmed.is_empty() {
         return bash_fallback(matrix, ctx, resolver, false, false, 0, 1);
     }
     // Per "never lower because of incomplete understanding", hitting a hard complexity cap
-    // returns `unknown` (101) immediately so nothing past the cap can ever be hidden at 85.
-    if depth > MAX_SHELL_RECURSION || trimmed.len() > MAX_BASH_COMMAND_BYTES {
-        return unknown_classification(1);
+    // returns `shell.oversize` (101) immediately so nothing past the cap can ever be hidden at 85.
+    if depth > MAX_SHELL_RECURSION {
+        return oversize(matrix, resolver, "nesting deeper than 8");
+    }
+    if trimmed.len() > MAX_BASH_COMMAND_BYTES {
+        return oversize(matrix, resolver, "over 16384 bytes once split into parts");
     }
     // A' positive simple-subset gate: anything outside the strict simple subset (compound
     // keywords, subshells/groups, lone `&`, `|&`, substitutions, `${...}`, `$'...'`/`$"..."`,
@@ -7107,12 +7236,16 @@ fn classify_bash_depth(
     // Recursively classify any embedded `$(...)`, backticks, `<(...)`, or `>(...)` substitutions.
     let (substitutions, subs_exceeded) = extract_shell_substitutions(effective_cmd);
     if subs_exceeded {
-        return unknown_classification(1);
+        return oversize(
+            matrix,
+            resolver,
+            "more than 64 substitutions in one command",
+        );
     }
 
     let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
-        return unknown_classification(u16::try_from(segments.len()).unwrap_or(u16::MAX));
+        return oversize(matrix, resolver, "more than 256 commands");
     }
 
     // Whole-command patterns that span pipes or backgrounding (e.g. `curl ... | sh`, `curl |& sh`,
@@ -7451,7 +7584,7 @@ fn classify_bash_depth(
     }
 
     if ctx.is_path_budget_exceeded() {
-        return unknown_classification(part_count.max(1));
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     drop(consider);
     if !in_simple_subset {
@@ -12393,8 +12526,18 @@ fn classify_bash_segment(
     depth: usize,
 ) -> Classification {
     let parsed = parse_segment_redirects(segment);
-    if parsed.cmd0_is_dynamic || ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+    // A program named by a variable or substitution (`$CMD args`) is built while it runs.
+    if parsed.cmd0_is_dynamic {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OPAQUE,
+            "<dynamic>",
+            "a program named while the command runs".to_owned(),
+        );
+    }
+    if ctx.is_path_budget_exceeded() {
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     let parsed_argv_len = parsed.argv.len();
     let parsed_starts_with_var = parsed.argv_starts_with_var;
@@ -14524,7 +14667,7 @@ fn classify_bash_segment(
     }
 
     if eff_ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
 
     // The scan's facts ride with the part whatever decided it.

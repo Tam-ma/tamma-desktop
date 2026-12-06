@@ -958,12 +958,12 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 329);
+        assert_eq!(m.actions.len(), 331);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 58);
+        assert_eq!(always_ask_count, 60);
 
         let locked: Vec<&str> = m
             .actions
@@ -976,6 +976,8 @@ mod tests {
             vec![
                 "net.request.local.tamma",
                 "net.request.tamma_token",
+                "shell.invalid",
+                "shell.oversize",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "shell.run.unsandboxed",
