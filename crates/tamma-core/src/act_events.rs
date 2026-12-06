@@ -791,6 +791,12 @@ fn count(program: &str, text: &str) -> bool {
 /// comments are left out. The home folder becomes `~`, the checkout `.`, and the line passes
 /// [`crate::redact::redact`]. Clipped to [`MAX_COMMAND_CHARS`].
 pub fn shown_command(command: &str, root: Option<&Path>) -> String {
+    clip(&shown_command_unclipped(command, root), MAX_COMMAND_CHARS)
+}
+
+/// [`shown_command`] at any length, for a record that clips it to a limit of its own (a
+/// handoff record keeps the same command line, longer).
+pub fn shown_command_unclipped(command: &str, root: Option<&Path>) -> String {
     let mut line = rendered(command);
     if let Some(root) = root.map(|r| r.to_string_lossy().into_owned()) {
         if !root.is_empty() && root != "/" {
@@ -798,7 +804,7 @@ pub fn shown_command(command: &str, root: Option<&Path>) -> String {
         }
     }
     let line = crate::homes::scrub_with_homes(&line, &[]);
-    clip(&crate::redact::redact(&line), MAX_COMMAND_CHARS)
+    crate::redact::redact(&line)
 }
 
 /// Where the current simple command is.

@@ -172,33 +172,36 @@ pub(crate) fn run_bounded(
     })
 }
 
-/// Text saying the account cannot serve the requested model (lowercase input). What counts:
-/// - a vendor's own sentence or error name (Claude Code's plan, deployment and selected-model
-///   messages; Codex's "model is not supported when using Codex"; OpenAI's "The model `x` does
-///   not exist"; Gemini's "models/x is not found for API version"; OpenCode's
-///   `ProviderModelNotFoundError` as an error's name; Anthropic's `not_found_error`);
-/// - a short message that is the whole text ("Model is unavailable.");
-/// - in the text that is itself the error (its first line, after nothing but error labels such
-///   as `Error:`, `API Error: 404`, `unexpected status 404 Not Found:`): OpenAI's and Codex's
-///   `"code":"model_not_found"`, or a short phrase and a model id, quoted (`unknown model
-///   'gpt-9'`) or, in a short one-line text, bare (`model not found: qwen3-coder`). A JSON body
-///   counts when its `error.code` or `error.type` says so. An id has two letters in a row, a
-///   digit and a `-`, `/` or `.`, and is not a file name.
+/// Text saying the account cannot serve the requested model (lowercase input). It must be in the
+/// text that is itself the error: its first line, after nothing but error labels such as
+/// `Error:`, `API Error: 404`, `unexpected status 404 Not Found:`, or a JSON body that starts
+/// there (a whole text that is JSON, pretty-printed or not, starts there too). What counts:
+/// - a vendor's own sentence or error name: Claude Code's "There's an issue with the selected
+///   model" and "API model not found:"; Codex's "The 'x' model is not supported when using
+///   Codex"; OpenAI's "The model `x` does not exist"; Gemini's "models/x is not found for API
+///   version"; OpenCode's "Request failed: Model is unavailable" and
+///   `ProviderModelNotFoundError` as an error's name; Anthropic's `not_found_error` with
+///   `"message":"model: x"`;
+/// - OpenAI's and Codex's `"code":"model_not_found"` / `"type":"invalid_model"` in the body (a
+///   body cut short counts by the code alone);
+/// - a short phrase and a model id, quoted (`unknown model 'gpt-9'`) or, in a short one-line
+///   text, bare (`model not found: qwen3-coder`). An id has two letters in a row, a digit and a
+///   `-`, `/` or `.`, and is not a file name;
+/// - anywhere: Claude Code's plan and deployment messages, each two clauses that name its plan
+///   or its admin; and a short message that is the whole text ("Model is unavailable.").
 ///
 /// A false match moves the work to the next account and sets the model aside, so a tool's own
 /// output after it ran is not the account refusing a model: "unknown model flag --foo",
-/// "invalid model v2", "invalid model src/lib.rs:3:1", a panic or an assertion that names a
-/// model, a fixture or log that holds the JSON code, or a test log with a line "Model is
-/// unavailable" in it.
+/// "invalid model v2", "invalid model src/lib.rs:3:1", a panic, an assertion, a test or a source
+/// line that names a model or holds the JSON code, a vendor sentence on a later line of a log,
+/// or a log line (`<time> ERROR codex: unknown model 'x'` is a log, not the error itself).
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     use std::sync::OnceLock;
     static NAMED: OnceLock<regex::Regex> = OnceLock::new();
-    static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
     static FILE: OnceLock<regex::Regex> = OnceLock::new();
+    static SENTENCE: OnceLock<regex::Regex> = OnceLock::new();
     static CODE: OnceLock<regex::Regex> = OnceLock::new();
-    static OPENCODE: OnceLock<regex::Regex> = OnceLock::new();
-    static OPENAI: OnceLock<regex::Regex> = OnceLock::new();
-    static GEMINI: OnceLock<regex::Regex> = OnceLock::new();
+    static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
     // The phrase, a colon or a blank (never a line break), maybe a quote, then the word.
     let named = NAMED.get_or_init(|| {
         regex::Regex::new(
@@ -209,6 +212,35 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     // A file name, maybe with a line and column, maybe followed by punctuation: `lib.rs:3:1.`.
     let file = FILE.get_or_init(|| {
         regex::Regex::new(r"\.[a-z][a-z0-9]{0,5}(?::[0-9]+)*[.,;:]*$")
+            .expect("constant regex compiles")
+    });
+    // The vendors' own sentences, each from where it starts.
+    let sentence = SENTENCE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            // OpenCode.
+            r"request failed: model is unavailable",
+            // Claude Code (its own text, from the CLI's bundle).
+            r"|there's an issue with the selected model|api model not found:",
+            // Codex: "The 'x' model is not supported when using Codex with a ChatGPT account."
+            r#"|(?:the [`'"][^`'"\n]+[`'"] )?model is not supported when using codex"#,
+            // OpenAI's API: "The model `gpt-x` does not exist (or you do not have access to it)."
+            r#"|the model [`'"][^`'"\n]+[`'"] does not exist"#,
+            // Gemini: "models/gemini-x is not found for API version v1beta".
+            r"|models/[a-z0-9._\-]+ is not found for api version",
+            // OpenCode's error, by its name.
+            r"|providermodelnotfounderror:",
+        ))
+        .expect("constant regex compiles")
+    });
+    let code = CODE.get_or_init(|| {
+        regex::Regex::new(
+            r#""(?:code|type)"\s*:\s*"(?:model_not_found|invalid_model)"|"name"\s*:\s*"providermodelnotfounderror""#,
+        )
+        .expect("constant regex compiles")
+    });
+    // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
+    let anthropic = ANTHROPIC.get_or_init(|| {
+        regex::Regex::new(r#""not_found_error".*"message"\s*:\s*"model:"#)
             .expect("constant regex compiles")
     });
     let model_id = |id: &str| {
@@ -225,7 +257,7 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     // The text that is itself the error: its first line. A log, a panic's message or an echoed
     // fixture after it is not.
     let first = trimmed.lines().next().unwrap_or_default();
-    // Only error labels, an HTTP status and punctuation before it on that line.
+    // Only error labels, an HTTP status and punctuation.
     let error_label = |before: &str| {
         before
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -241,80 +273,54 @@ pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
                         | "status"
                         | "not"
                         | "found"
+                        | "upstream"
                 ) || w.bytes().all(|b| b.is_ascii_digit())
             })
     };
+    // A JSON body right after the labels, where the first line's `{` is.
+    let body_at = first.find('{').filter(|&b| error_label(&first[..b]));
+    // Whether a match at `at` on the first line is in the error: after labels only, or in its
+    // body.
+    let in_error = |at: usize| error_label(&first[..at]) || body_at.is_some_and(|b| b <= at);
     let short = !trimmed.contains('\n') && trimmed.len() <= 120;
     let refused = |c: &regex::Captures| {
         let quoted = !c[1].is_empty();
         let at = c.get(0).map_or(0, |m| m.start());
-        model_id(&c[2]) && error_label(&first[..at]) && (quoted || short)
+        model_id(&c[2]) && in_error(at) && (quoted || short)
     };
-    let anthropic = ANTHROPIC.get_or_init(|| {
-        regex::Regex::new(r#""message"\s*:\s*"model:"#).expect("constant regex compiles")
-    });
-    let code = CODE.get_or_init(|| {
-        regex::Regex::new(r#""(?:code|type)"\s*:\s*"(?:model_not_found|invalid_model)""#)
-            .expect("constant regex compiles")
-    });
-    // A JSON body (pretty-printed over several lines) whose error says so.
-    let json_code = || {
-        serde_json::from_str::<serde_json::Value>(trimmed).is_ok_and(|body| {
-            ["/error/code", "/error/type"].iter().any(|at| {
-                matches!(
-                    body.pointer(at).and_then(serde_json::Value::as_str),
-                    Some("model_not_found" | "invalid_model")
-                )
+    // The body read as JSON (over several lines when the whole text is one): its error's code,
+    // type, name or message.
+    let body_says = || {
+        let Some(body) =
+            body_at.and_then(|b| serde_json::from_str::<serde_json::Value>(&trimmed[b..]).ok())
+        else {
+            return false;
+        };
+        let text = |at: &str| body.pointer(at).and_then(serde_json::Value::as_str);
+        matches!(
+            text("/error/code").or(text("/error/type")),
+            Some("model_not_found" | "invalid_model")
+        ) || text("/name") == Some("providermodelnotfounderror")
+            || text("/error/type") == Some("not_found_error")
+                && text("/error/message").is_some_and(|m| m.starts_with("model:"))
+            || text("/error/message").is_some_and(|m| {
+                sentence.is_match(m) || named.captures_iter(m).any(|c| model_id(&c[2]))
             })
-        })
     };
-    let opencode = OPENCODE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?m)^providermodelnotfounderror:|"name"\s*:\s*"providermodelnotfounderror""#,
-        )
-        .expect("constant regex compiles")
-    });
-    // OpenAI's API: "The model `gpt-x` does not exist (or you do not have access to it)."
-    let openai = OPENAI.get_or_init(|| {
-        regex::Regex::new(r#"the model [`'"][^`'"\n]+[`'"] does not exist"#)
-            .expect("constant regex compiles")
-    });
-    // Gemini: "models/gemini-x is not found for API version v1beta".
-    let gemini = GEMINI.get_or_init(|| {
-        regex::Regex::new(r"models/[a-z0-9._\-]+ is not found for api version")
-            .expect("constant regex compiles")
-    });
     let whole = matches!(
         trimmed.trim_end_matches(['.', '!']),
         "model is unavailable" | "model not found" | "model not available on your plan"
     );
-    [
-        // OpenCode.
-        "request failed: model is unavailable",
-        // Claude Code (its own text, from the CLI's bundle).
-        "there's an issue with the selected model",
-        "api model not found:",
-        // Codex: "The 'x' model is not supported when using Codex with a ChatGPT account."
-        "model is not supported when using codex",
-    ]
-    .iter()
-    .any(|m| lc.contains(m))
-        // OpenCode's error, by its name.
-        || opencode.is_match(lc)
-        // OpenAI's and Codex's error code, in the error itself.
-        || code.is_match(first)
-        || json_code()
+    sentence.find_iter(first).any(|m| in_error(m.start()))
+        || body_at.is_some_and(|b| code.is_match(&first[b..]) || anthropic.is_match(&first[b..]))
+        || body_says()
+        || named.captures_iter(first).any(|c| refused(&c))
         // Claude Code: "Claude Opus is not available with the Claude Pro plan. … run /logout
         // and /login for the plan to take effect." (a model the plan lacks, not a lost login).
         || (lc.contains("is not available with the claude") && lc.contains(" plan"))
         // Claude Code: "The model x is not available on your Bedrock deployment. … ask your
         // admin to enable this model."
         || (lc.contains("is not available on your") && lc.contains("enable this model"))
-        // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
-        || (lc.contains("not_found_error") && anthropic.is_match(lc))
-        || openai.is_match(lc)
-        || gemini.is_match(lc)
-        || named.captures_iter(first).any(|c| refused(&c))
         || whole
 }
 
@@ -1049,7 +1055,7 @@ mod tests {
             "The model `gpt-x` does not exist or you do not have access to it.",
             "Error: model not found: qwen3-coder",
             "error: unknown model 'gpt-9'",
-            // Quoted, the id counts anywhere in the text.
+            // Quoted, the id counts in a longer text too, on its first line.
             "request failed: unknown model `gpt-9` (see the log)\nretrying",
             // Claude Code's own message, whatever the model's name.
             "API model not found: sonnet",
@@ -1079,6 +1085,15 @@ mod tests {
             "invalid model anthropic/claude-9",
             // Anthropic's error, written with spaces.
             r#"{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
+            // A JSON body after error labels, by its error's message; cut short, by its code.
+            r#"{"error":{"code":404,"message":"models/gemini-9 is not found for API version v1beta","status":"NOT_FOUND"}}"#,
+            "{\n  \"error\": {\n    \"message\": \"The model `gpt-8` does not exist\"\n  }\n}",
+            r#"Error: {"error":{"message":"unknown model 'gpt-9'"}}"#,
+            r#"unexpected status 404 Not Found: {"error":{"message":"The model x is gone","code":"model_not_found","#,
+            // Bodies over several lines, by their name, Anthropic's error, or a message.
+            "{\n  \"name\": \"ProviderModelNotFoundError\",\n  \"data\": {}\n}",
+            "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"model: claude-x\"\n  }\n}",
+            "{\n  \"error\": {\n    \"message\": \"unknown model 'gpt-9'\"\n  }\n}",
         ];
         // A tool's own output that mentions a model is not the account refusing one.
         let unknown = [
@@ -1110,6 +1125,27 @@ mod tests {
             // A panic or an assertion that names a model.
             "thread 'x' panicked at src/a.rs:3: unknown model `gpt-9`",
             "assertion failed: invalid model 'node-18'",
+            // The code on the first line, but not after error labels.
+            r#"thread 'x' panicked at src/a.rs:3: {"error":{"code":"model_not_found"}}"#,
+            r#"assertion failed: body == {"code":"model_not_found"}"#,
+            r#"test client::maps {"code":"model_not_found"} ... FAILED"#,
+            r#"src/a.rs:12:    "code": "model_not_found","#,
+            // A vendor's sentence after the first line, in a test log or a log.
+            "running 1 test\ntest x ... FAILED\nThe model `gpt-8` does not exist: want ModelUnavailable",
+            "running 1 test\nmodels/gemini-9 is not found for API version v1beta",
+            "running 1 test\nAPI model not found: x",
+            "log\nthere's an issue with the selected model (x)",
+            "log\nthe 'x' model is not supported when using codex",
+            r#"running 1 test
+{"name":"ProviderModelNotFoundError"}"#,
+            r#"running 1 test
+{"type":"not_found_error","message":"model: claude-x"}"#,
+            // Bodies over several lines whose error is about something else.
+            "{\n  \"error\": {\n    \"type\": \"not_found_error\",\n    \"message\": \"file: x\"\n  }\n}",
+            "{\n  \"error\": {\n    \"message\": \"unknown model flag\"\n  }\n}",
+            "{\n  \"name\": \"OtherError\"\n}",
+            // A log line is a log, whatever program wrote it: not the error itself.
+            "2026-01-01T00:00:00Z ERROR codex: unknown model 'gpt-9'",
             // Not OpenAI's or Gemini's sentence: no quoted model, no `models/`.
             "The model registry does not exist yet",
             "the file is not found for API version 2",

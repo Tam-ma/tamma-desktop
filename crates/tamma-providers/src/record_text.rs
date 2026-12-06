@@ -15,6 +15,8 @@
 //!   redis' password, form data), attached (`-pPW`) or not (`-u user:pw`). Other programs give
 //!   those letters other meanings; their value is hidden all the same;
 //! - a heredoc's body (only its line count is kept) and a here-string's word (`<<< x`);
+//! - every word after a `\` before a CRLF: the shell reads no continuation there, so what it
+//!   runs isn't what was written (`curl -u \` CRLF `pw` runs `pw`);
 //! - what is piped into an option that reads a credential from stdin
 //!   (`echo x | docker login --password-stdin`, `echo x | sudo -S ls`), across line breaks,
 //!   blank lines and comment lines.
@@ -124,7 +126,7 @@ fn heredocs_in(text: &str, line_start: bool) -> Vec<Heredoc> {
 
 /// A heredoc a line opens: the line that ends it, whether `<<-` opened it (its lines lose their
 /// leading tabs), and whether its body reads `\` (an unquoted delimiter: a body line ending in
-/// an odd run of `\` goes on into the next, which then can't end it).
+/// an odd run of `\` goes on into the next; see [`body_lines`]).
 struct Heredoc {
     delim: String,
     tabs: bool,
@@ -345,18 +347,7 @@ fn scrub_command_line(text: &str) -> String {
         // A heredoc's body is content the command was given: only its size is kept. The bodies
         // of a line's heredocs follow it in order.
         for Heredoc { delim, tabs, joins } in heredocs(line) {
-            // Only a line that is exactly the delimiter ends it (`<<-`: after leading tabs), and
-            // not one a continuation joined onto the line before.
-            let mut continued = false;
-            let body = all[at..]
-                .iter()
-                .position(|l| {
-                    let ends =
-                        !continued && delim == if tabs { l.trim_start_matches('\t') } else { l };
-                    continued = joins && odd_backslashes(l);
-                    ends
-                })
-                .unwrap_or(all.len() - at);
+            let body = body_lines(&all[at..], &delim, tabs, joins);
             lines.push(format!("<heredoc: {body} line(s) hidden>"));
             at += body;
             if at < all.len() {
@@ -371,6 +362,36 @@ fn scrub_command_line(text: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// How many of `lines` are a heredoc's body: up to the first that is exactly its delimiter
+/// (`<<-`: after leading tabs), else all of them. With `joins` (an unquoted delimiter) a line
+/// ending in an odd run of `\` goes on into the next, and the joined line is what is compared.
+/// Lines that join into the delimiter (`EO\⏎F`) end the body in bash and zsh but not in dash:
+/// where it ends can't be told, so it runs to the end.
+fn body_lines(lines: &[&str], delim: &str, tabs: bool, joins: bool) -> usize {
+    let mut joined = String::new();
+    let mut continued = false;
+    for (n, line) in lines.iter().enumerate() {
+        // `<<-` drops leading tabs where a line starts, not after a join.
+        let line = if tabs && !continued {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if joins && odd_backslashes(line) {
+            joined.push_str(&line[..line.len() - 1]);
+            continued = true;
+            continue;
+        }
+        joined.push_str(line);
+        if joined == delim {
+            return if continued { lines.len() } else { n };
+        }
+        joined.clear();
+        continued = false;
+    }
+    lines.len()
 }
 
 /// Whether a line, joined onto a command, makes it go on into the next line: it ends in an
@@ -404,11 +425,22 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
 /// `text` as a handoff record may keep it: credentials and personal details removed (see the
 /// module docs), line breaks shown as ` ⏎ `, at most `max` characters.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    // A `\` before a CRLF still continues the line. Any other `\r`, like any control or BiDi
-    // character, stays in its word, which is then hidden (and a heredoc's `EOF\r` line doesn't
-    // end a body the shell reads on).
-    let clean = text.trim().replace("\\\r\n", "\\\n");
-    let scrubbed = scrub_command_line(&clean);
+    // A `\r`, like any control or BiDi character, stays in its word, which is then hidden (and
+    // a heredoc's `EOF\r` line doesn't end a body the shell reads on). A `\` before a CRLF
+    // escapes the `\r` and joins no lines, but its author meant a continuation: what the shell
+    // reads after it isn't what was meant (`curl -u \` CRLF `pw` runs `pw`), so no word after
+    // it is shown.
+    let clean = text.trim();
+    let (head, after) = match clean.find("\\\r\n") {
+        Some(at) => (&clean[..at + 2], Some(&clean[at + 3..])),
+        None => (clean, None),
+    };
+    let mut scrubbed = scrub_command_line(head);
+    for line in after.into_iter().flat_map(|a| a.split('\n')) {
+        scrubbed.push('\n');
+        let words = line.split([' ', '\t']).filter(|w| !w.is_empty());
+        scrubbed.push_str(&words.map(|_| HIDDEN).collect::<Vec<_>>().join(" "));
+    }
     let redacted = redact(&scrubbed);
     let personal = redact_personal(&redacted);
     let one_line = personal
@@ -688,10 +720,20 @@ mod tests {
                 format!("cat <<$EOF\n$EOF\n{fake}"),
                 "cat <<$EOF ⏎ <heredoc: 2 line(s) hidden>",
             ),
-            // A CRLF line break still continues a line after `\`.
+            // A `\` before a CRLF escapes the `\r` and joins no lines, but its author meant a
+            // continuation: what the shell reads after it isn't what was meant (here it runs the
+            // value as a program), so no word after it is shown.
             (
                 format!("curl -u \\\r\n  user:{fake} https://x.example"),
-                "curl -u <hidden> https://x.example",
+                "curl -u <hidden> ⏎ <hidden> <hidden>",
+            ),
+            (
+                format!("curl -u \\\r\n {fake} https://h.example/x"),
+                "curl -u <hidden> ⏎ <hidden> <hidden>",
+            ),
+            (
+                format!("cat <\\\r\n<EOF\n{fake}\nEOF\nls src"),
+                "cat <hidden> ⏎ <hidden> ⏎ <hidden> ⏎ <hidden> ⏎ <hidden> <hidden>",
             ),
             // `\` and a line break inside a word: the shell reads one word.
             (
@@ -717,11 +759,47 @@ mod tests {
                 format!("cat <<<\\\nw -u \\\n{fake}"),
                 "cat <<<<hidden> -u <hidden>",
             ),
-            // Only a `\` before a CRLF is folded: an `EOF\r` line doesn't end the body.
+            // An `EOF\r` line doesn't end the body.
             (
                 format!("cat <<EOF\nEOF\r\n{fake}\nEOF"),
                 "cat <<EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF",
             ),
+            // Lines that join into the delimiter end the body in bash and zsh but not in dash:
+            // it runs to the end (in bash, here, a second heredoc holds the value).
+            (
+                format!("cat <<EOF\nEO\\\nF\ncat <<X\nEOF\n{fake}\nX\nls src"),
+                "cat <<EOF ⏎ <heredoc: 7 line(s) hidden>",
+            ),
+            (
+                format!("cat <<EOF\n\\\nEOF\necho after {fake}"),
+                "cat <<EOF ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            // `<<-` drops tabs only where a joined line starts: `EO\` then a tab and `F` is no
+            // delimiter.
+            (
+                format!("cat <<-EOF\n\tEO\\\n\tF\n{fake}\n\tEOF\nls src"),
+                "cat <<-EOF ⏎ <heredoc: 3 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // A delimiter with only an opening quote has no end.
+            (
+                format!("cat <<'EOF\n{fake}\nEO\nls src"),
+                "cat <<'EOF ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            (
+                format!("cat <<\"EOF\n{fake}\nEO\nls src"),
+                "cat <<\"EOF ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            // An operator glued to `<<` still opens a heredoc.
+            (
+                format!("echo hi &<<EOF\n{fake}\nEOF\necho after"),
+                "echo hi &<<EOF ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ echo after",
+            ),
+            (
+                format!("cat <-<<EOF\n{fake}\nEOF\necho after"),
+                "cat <-<<EOF ⏎ <heredoc: 1 line(s) hidden> ⏎ EOF ⏎ echo after",
+            ),
+            // An opening quote alone is not a quoted word.
+            ("tool '--user x".into(), "tool '--user x"),
         ];
         // Every row is checked, and a failure names each wrong row by its place and what was
         // wanted, never the input or the output: either may hold the dummy value.
