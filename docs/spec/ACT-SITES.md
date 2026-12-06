@@ -37,11 +37,11 @@ acts **Tamma itself** performs outside a turn.
 
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
-| spawn | 251 | 243 |
-| fs_write | 363 | 357 |
+| spawn | 254 | 246 |
+| fs_write | 382 | 372 |
 | network | 101 | 101 |
-| durable_state | 576 | 215 |
-| **all** | **1291** | **916** |
+| durable_state | 596 | 235 |
+| **all** | **1333** | **954** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -124,7 +124,7 @@ acts **Tamma itself** performs outside a turn.
 | `secret_hook.rs` | `hook_path`: 1 spawn; `install_for`: 1 fs_write, 1 spawn; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `staged_secret_names`: 1 spawn; `write_new`: 1 fs_write | none |
 | `setup.rs` | `append_log`: 2 fs_write; `shell`: 2 spawn; `spawn_deps_install`: 2 fs_write, 1 spawn; `spawn_setup`: 2 fs_write | none |
 | `sync.rs` | `ensure_on_branch`: 1 spawn; `fetch_remote_branch`: 1 spawn; `materialize_commit`: 2 spawn; `remote_for_branch`: 3 spawn; `resolve_oid`: 1 spawn; `resolve_tree`: 1 spawn; `sync_branch`: 4 spawn | none |
-| `worktrees.rs` | `ahead_behind`: 1 spawn; `branch_pushed`: 1 spawn; `commit_child`: 2 spawn; `create_checkout`: 2 fs_write, 3 spawn; `fast_forward_root`: 5 spawn; `fetch_origin_default`: 2 spawn; `git_worktrees`: 1 spawn; `in_the_way`: 1 spawn; `is_dirty`: 1 spawn; `land`: 1 spawn; `merge_back`: 7 spawn; `paused_on`: 1 spawn; `prune_merged`: 3 spawn; `refresh_detached_from_origin`: 2 spawn; `remove_inner`: 1 fs_write, 10 spawn; `resume_archived`: 7 spawn | none |
+| `worktrees.rs` | `ahead_behind`: 1 spawn; `branch_pushed`: 1 spawn; `commit_child`: 2 spawn; `create_checkout`: 2 fs_write, 3 spawn; `ensure_head_is_held`: 2 spawn; `fast_forward_root`: 5 spawn; `fetch_origin_default`: 2 spawn; `git_worktrees`: 1 spawn; `in_the_way`: 1 spawn; `is_dirty`: 1 spawn; `land`: 1 spawn; `merge_back`: 7 spawn; `paused_on`: 1 spawn; `prune_merged`: 3 spawn; `refresh_detached_from_origin`: 2 spawn; `remove_inner`: 1 fs_write, 10 spawn; `resume_archived`: 7 spawn | none |
 
 ## The event store itself: events, projections, blobs, backups
 
@@ -137,6 +137,15 @@ acts **Tamma itself** performs outside a turn.
 | `migrations.rs` | `migrate_to`: 3 durable_state | none |
 | `projection.rs` | `apply`: 2 durable_state | none |
 | `store.rs` | `backup_to`: 4 durable_state, 1 fs_write; `copy_projection`: 1 durable_state; `ensure_store_id`: 1 durable_state; `evict_expendable`: 1 durable_state; `get_blob`: 2 durable_state; `new`: 2 durable_state; `open_at`: 2 durable_state; `put_blob`: 1 durable_state; `read`: 1 durable_state; `reconcile_blobs`: 1 durable_state; `restore_before`: 2 durable_state; `restrict_permissions`: 1 fs_write | none |
+
+## The context store (store B): segments, index, blobs, quarantine
+
+`crates/tamma-context/`. **Event after:** none needed: Tamma's own context store files, not an agent act; the turn whose output lands here is recorded on store A.
+
+| File | Function: sites | Event today |
+|---|---|---|
+| `perms.rs` | `private_options`: 1 fs_write; `tighten`: 1 fs_write; `write_atomic`: 2 fs_write | none |
+| `project.rs` | `commit`: 5 durable_state; `delete_from`: 2 durable_state; `drop_segment_rows`: 1 durable_state; `index_frames`: 6 durable_state; `keep_named`: 2 fs_write; `open`: 1 durable_state; `open_index`: 2 durable_state; `put_blob`: 1 fs_write; `quarantine`: 2 fs_write; `recount`: 1 durable_state; `recover`: 1 durable_state, 1 fs_write; `recover_segment`: 3 fs_write; `seal`: 1 durable_state, 2 fs_write | none |
 
 ## Workflow read models written with their events
 
@@ -340,6 +349,8 @@ acts **Tamma itself** performs outside a turn.
 | `lock.rs` | `open_private`: 1 fs_write; `publish`: 2 fs_write; `release`: 1 fs_write | none |
 | `logging.rs` | `open_log`: 2 fs_write | none |
 | `parent_watch.rs` | `unpublish_own_pid`: 1 fs_write | none |
+| `storage/sections.rs` | `checkpoint_bytes`: 1 spawn | none |
+| `storage/walk.rs` | `remove_item`: 3 fs_write; `truncate_log`: 1 fs_write | (event via helper) |
 | `telemetry.rs` | `sample_rss`: 2 spawn | none [DAEMON.HEALTH.DEGRADED, DAEMON.HEALTH.HEALED] |
 | `workflow_forge.rs` | `github_binding`: 1 spawn; `perform`: 4 spawn; `skip`: 1 spawn | none |
 | `workflow_issues.rs` | `project_repo`: 1 spawn | none |
