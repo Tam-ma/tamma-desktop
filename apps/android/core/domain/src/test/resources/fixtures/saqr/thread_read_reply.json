@@ -1,0 +1,100 @@
+{
+  "approvals": [],
+  "attempts": [
+    {
+      "attempt_id": "<attempt_id>",
+      "finished_at": "2026-01-01T00:00:00.000Z",
+      "generation": 1,
+      "handoff": null,
+      "model_id": "<model_id>",
+      "ordinal": 1,
+      "provider_instance_id": "<provider_instance_id>",
+      "started_at": "2026-01-01T00:00:00.000Z",
+      "state": "completed",
+      "switched_from": null,
+      "tokens": 34
+    }
+  ],
+  "children": [],
+  "cleanup": [],
+  "context": [],
+  "messages": [
+    {
+      "body": "Run the tests",
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "hop": 0,
+      "kind": "message",
+      "message_id": "<message_id>",
+      "mode": "queue",
+      "ordinal": 1,
+      "sender_attempt_id": null,
+      "sender_kind": "user",
+      "sender_thread_id": null,
+      "sender_thread_title": null,
+      "state": "done",
+      "text": "Run the tests",
+      "thread_id": "<thread_id>"
+    }
+  ],
+  "notices": [],
+  "outputs": [
+    {
+      "attempt_id": "<attempt_id>",
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "kind": "summary",
+      "output_id": 1,
+      "payload": {
+        "text": "Tests passed {\"verdict\":\"approve\",\"findings\":[]}"
+      }
+    },
+    {
+      "attempt_id": "<attempt_id>",
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "kind": "review",
+      "output_id": 2,
+      "payload": {
+        "findings": [],
+        "verdict": "approve"
+      }
+    }
+  ],
+  "thread": {
+    "autonomy_level": 75,
+    "base_ref": null,
+    "branch": null,
+    "cancel_fenced": false,
+    "created_at": "2026-01-01T00:00:00.000Z",
+    "depth": 0,
+    "family": null,
+    "fork_of": null,
+    "fork_point": null,
+    "generation": 1,
+    "kind": "interactive",
+    "last_error": null,
+    "model_id": "<model_id>",
+    "options": {},
+    "panel_id": null,
+    "parent_thread_id": null,
+    "project_id": "<project_id>",
+    "provider_instance_id": "<provider_instance_id>",
+    "repo_path": null,
+    "requires_approval": false,
+    "role_id": "<role_id>",
+    "root_thread_id": "<root_thread_id>",
+    "root_workflow_id": null,
+    "status": "running",
+    "summary": "Tests passed {\"verdict\":\"approve\",\"findings\":[]}",
+    "target_instance_id": null,
+    "task": "Fixture thread",
+    "thread_id": "<thread_id>",
+    "title": "Fixture thread",
+    "tokens": 34,
+    "turns": 1,
+    "updated_at": "2026-01-01T00:00:00.000Z",
+    "work_state": "idle",
+    "workspace_mode": "scratch",
+    "workspace_state": "ready",
+    "worktree_id": null,
+    "worktree_path": null
+  }
+}

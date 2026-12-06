@@ -1704,4 +1704,5 @@ mod tests {
         assert_eq!(reply["tool_results"][0]["flow_kind"], "adl.issue-to-pr");
     }
     mod route_selection;
+    mod thread_read_fixture;
 }
