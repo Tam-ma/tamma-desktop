@@ -1009,6 +1009,9 @@ fn a_glob_that_can_spell_a_place_outside_the_folder_asks() {
         ("Glob", json!({"pattern": ".*/x", "path": "src"})),
         ("Glob", json!({"pattern": "..*/x", "path": "src"})),
         ("Glob", json!({"pattern": "a/.**/x", "path": "src"})),
+        ("Glob", json!({"pattern": ".[a]/x", "path": "src"})),
+        // `\.` is an escaped `.` to a POSIX glob, so this is `../x`.
+        ("Glob", json!({"pattern": r".\./x", "path": "src"})),
         // Whitespace before a root.
         ("Glob", json!({"pattern": " /etc/x", "path": "src"})),
         ("Glob", json!({"pattern": "\n/etc/x", "path": "src"})),
@@ -1135,10 +1138,25 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": "@(/etc)/*", "path": "src"}),
         json!({"query": "[/]etc/*", "path": "src"}),
         json!({"query": "[.][.]/x", "path": "src"}),
+        json!({"query": ".[.]/x", "path": "src"}),
+        json!({"query": r".\./x", "path": "src"}),
+        json!({"query": "@(@(/etc))/*", "path": "src"}),
+        json!({"query": "{/etc,src}/*{", "path": "src"}),
         json!({"globPattern": "[/]etc/*", "path": "src"}),
         json!({"globPattern": ".?/x", "path": "src"}),
     ] {
         let (runs, _) = run.decide(&tool("acp", "search: Find", input.clone()));
         assert!(!runs, "{input}");
     }
+}
+
+/// A query of thousands of nested extglob openers is judged without recursing on each one.
+#[test]
+fn a_deeply_nested_query_is_judged_without_overflowing() {
+    let run = Run::new();
+    let query = format!("{}/etc", "@(".repeat(200_000));
+    assert!(
+        !run.decide(&tool("acp", "search: Find", json!({"query": query})))
+            .0
+    );
 }

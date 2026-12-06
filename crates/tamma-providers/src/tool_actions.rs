@@ -548,41 +548,53 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 
 /// Whether a text pattern is spelled like a place outside its folder, in any form its braces
 /// expand to: a root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`), a
-/// variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), a `..` part or a folder part
-/// a glob matches to `..` (`.*/`), or a leading extglob group or class around one of those.
-/// Leading whitespace is skipped. This is narrower than the gate's glob test on purpose: ordinary
+/// variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the gate's
+/// [`climbs_out`](crate::approvals::climbs_out) finds climbing through `..`, or a leading
+/// extglob group or class around a root. Leading whitespace is skipped. This is narrower than the gate's glob test on purpose: ordinary
 /// searches (`TODO:`, `std::fs`, `[^/]+`, `{}`, `${x}`, `%d`) are text and must not ask; a
 /// real glob field is judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
-    let forms =
-        crate::approvals::glob_alternatives(pattern).unwrap_or_else(|| vec![pattern.to_owned()]);
+    // Braces that cannot be followed (unbalanced, too many) are judged as written and piece by
+    // piece, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`.
+    let forms = crate::approvals::glob_alternatives(pattern).unwrap_or_else(|| {
+        std::iter::once(pattern)
+            .chain(pattern.split(['{', ',', '}']))
+            .map(str::to_owned)
+            .collect()
+    });
     forms
         .iter()
         .any(|form| spelled_like_a_place(form.trim_start()))
 }
 
+/// The extglob group openers a leading group may start with.
+const EXTGLOB_OPENERS: [&str; 5] = ["@(", "!(", "+(", "*(", "?("];
+
 fn spelled_like_a_place(p: &str) -> bool {
-    let parts: Vec<&str> = p.split(['/', '\\']).collect();
-    p.starts_with(['/', '~'])
-        || p.starts_with(r"\\")
-        || matches!(p.as_bytes(), [d, b':', rest @ ..]
-            if d.is_ascii_alphabetic() && rest.first() != Some(&b':'))
-        || opens_with_variable(p)
-        || parts.iter().any(|part| *part == "..")
-        // A folder part a shell or libc glob matches to `..` (`.?/x`, `.*/x`, `..*/x`).
-        || parts[..parts.len() - 1]
-            .iter()
-            .any(|part| matches!(part.as_bytes(), [b'.', b'?' | b'*' | b'.', ..]))
-        // A leading extglob group around a place (`@(/etc)/*`).
-        || ["@(", "!(", "+(", "*(", "?("]
-            .iter()
-            .any(|g| p.strip_prefix(g).is_some_and(spelled_like_a_place))
+    // Leading extglob groups are stripped in a loop, not by recursion: `@(@(/etc))/*`.
+    let mut inner = p;
+    while let Some(rest) = EXTGLOB_OPENERS.iter().find_map(|g| inner.strip_prefix(g)) {
+        inner = rest;
+    }
+    opens_at_a_root(p)
+        || opens_at_a_root(inner)
+        || crate::approvals::climbs_out(p)
         // A leading class that can match a root, a home, a dot or a drive (`[/]etc`,
         // `[.][.]/x`); a negated class such as `[^/]+` is a regex and cannot.
         || p.strip_prefix('[').is_some_and(|rest| {
             let class = rest.split(']').next().unwrap_or("");
             !class.starts_with(['^', '!']) && class.contains(['/', '\\', '~', '.', ':'])
         })
+}
+
+/// A root (`/`, a `\\server` share, a drive letter and `:`), a home (`~`), or a variable
+/// that opens a path.
+fn opens_at_a_root(p: &str) -> bool {
+    p.starts_with(['/', '~'])
+        || p.starts_with(r"\\")
+        || matches!(p.as_bytes(), [d, b':', rest @ ..]
+            if d.is_ascii_alphabetic() && rest.first() != Some(&b':'))
+        || opens_with_variable(p)
 }
 
 /// `$NAME/…`, `${NAME}/…` or `%NAME%…`: a variable a shell or Windows expands to a folder.

@@ -3386,23 +3386,46 @@ pub(crate) fn relative_glob(pattern: &str) -> bool {
 
 /// One brace-free form of a search pattern stays under its folder.
 fn plain_relative_glob(pattern: &str) -> bool {
-    let parts: Vec<&str> = pattern.split(['/', '\\']).collect();
-    // A folder part (not the last, which only names what is listed) that starts with `.` and
-    // a wildcard or a second `.` can match `..`: `.?/x`, `.*/x`, `..*/x`. `**/.*` still runs.
-    let folders = &parts[..parts.len() - 1];
-    let climbs = folders
-        .iter()
-        .any(|p| matches!(p.as_bytes(), [b'.', b'?' | b'*' | b'.', ..]));
     !pattern.is_empty()
-        && !climbs
+        && !climbs_out(pattern)
         && !pattern.starts_with(char::is_whitespace)
         && !pattern.starts_with(['/', '\\', '~', '$', '%'])
         && !pattern.contains(':')
-        && !pattern.split(['/', '\\']).any(|part| part == "..")
         && !["@(", "!(", "+(", "*(", "?("]
             .iter()
             .any(|g| pattern.contains(g))
         && narrow_classes(pattern)
+}
+
+/// Whether a pattern can climb out of its folder through `..`: a `..` part, or a folder part
+/// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
+/// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
+/// `.[.]/x`, `.@(.)/x`). Shells, libc and minimatch match `.` and `..` only from a literal
+/// leading `.`. Both readings of `\` are checked: a separator (Windows) and an escape
+/// (POSIX, where `.\./x` is `../x`).
+pub(crate) fn climbs_out(pattern: &str) -> bool {
+    let unescape = |part: &str| {
+        let mut out = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let windows: Vec<String> = pattern.split(['/', '\\']).map(str::to_owned).collect();
+    let posix: Vec<String> = pattern.split('/').map(unescape).collect();
+    [windows, posix].iter().any(|parts| {
+        parts.iter().any(|p| p == "..")
+            || parts[..parts.len() - 1].iter().any(|p| {
+                matches!(
+                    p.as_bytes(),
+                    [b'.', b'.' | b'?' | b'*' | b'[' | b'@' | b'!' | b'+', ..]
+                )
+            })
+    })
 }
 
 /// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: closed, not
