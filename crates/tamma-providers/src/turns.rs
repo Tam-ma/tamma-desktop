@@ -649,10 +649,11 @@ impl LiveTurn {
     /// is its decision (`decider: orchestrator`, its answer and reason); when it passes the
     /// ask to the person, the rules' audit stands with the routing added.
     ///
-    /// An unclear ask is judged by the Orchestrator's model first
+    /// An unclear ask is mapped by the Orchestrator's model first
     /// ([`crate::orchestrator_judge`]): this turn waits up to the deadline, nothing else does.
-    /// A clear yes is recorded as `decider: llm_judged` with the model and its reason; anything
-    /// else goes to the person, with `routing.judge` saying how the judge went.
+    /// The model names the actions; when the engine classes every one within the dial, the ask
+    /// is recorded as `decider: llm_judged` with the model, the engine's reason and the named
+    /// actions. Anything else goes to the person, with `routing.judge` saying how it went.
     fn route_to_orchestrator(
         &self,
         policy: &crate::approvals::ReadPolicy,

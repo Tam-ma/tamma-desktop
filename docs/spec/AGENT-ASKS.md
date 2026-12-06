@@ -16,9 +16,9 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
-| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have), or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model, else the person |
-| 2 | `always_ask` | level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
-| 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model, else the person |
+| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or the engine could not take the command apart at all (`actionId: "unknown"`, level 101, as seq 902 was) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person |
+| 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
+| 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model maps it, the engine decides, else the person |
 | 4 | `above_dial` | any other ask above the dial | the person |
 | 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
 | 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own): policy and scope guards | the person |
@@ -35,13 +35,13 @@ Rule 5 answers by rule. The Orchestrator:
 
 Remembered decisions are not consulted yet. When they are, they come after the guard rules: a
 remembered decision may answer an ask above the dial, but never an always-ask action or an ask
-the rules could not prove safe (`unclear`).
+the rules could not read (`unclear`).
 
 Every rule but `unclear` is a clear case: the decision engine settles it, with no model call,
 within the 100 ms budget. Rule 6 used to be called `unclear` (pending the model); it is policy
 and scope guards (an always-ask rule, a changed project check, a folder or revision the run does
-not own), which the model never judges, so it is `guard_needs_person` again. The unclear asks the
-model judges are rules 1 and 3; see below.
+not own), which the model never sees, so it is `guard_needs_person` again. The unclear asks the
+model maps are rules 1 and 3; see below.
 
 ## No delay under the threshold
 
@@ -70,13 +70,16 @@ The Orchestrator's allow is checked again when the tool call is dispatched, as t
 allow is. If the answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
 the new decision recorded: a refusal, or a card to the person.
 
-## Unclear asks: the Orchestrator's model judges
+## Unclear asks: the Orchestrator's model maps them, the engine decides
 
 The owner's ruling: "no you should involve llm when its not clear". An ask is unclear when the rules
-escalated it because they could not prove the act safe, not by policy (rules 1 and 4). Policy is
-never unclear and never reaches the model: a managed refusal (never an ask), turning the sandbox
-off (`shell.run.unsandboxed`, 101), any level-101 action, an always-ask rule, a part whose own
+escalated it because they could not read the act, not by policy (rules 1 and 3). Policy is never
+unclear and never reaches the model: a managed refusal (never an ask), turning the sandbox off
+(`shell.run.unsandboxed`, 101), a known level-101 action, an always-ask rule, a part whose own
 action is above the dial, and an ask that is also out of scope.
+
+The supervisor's ruling on #587: the model never grants anything on its own authority. It only
+says what the action IS, and the engine decides by levels.
 
 Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon as
 `ChatJudge` over `HubChat` (`crates/tamma-workflows/src/ports.rs`).
@@ -93,10 +96,23 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   exactly what runs, so nothing is cut, masked or stripped: an input over 16 KiB (`too_large`), or
   one holding a secret or control or direction characters (`withheld`), is not judged, and the
   person answers. In a read-only step the prompt says the step may not change project files.
-- **Only a clear yes.** The reply must be exactly `{"verdict":"allow","reason":"…"}` (optionally
-  in one code fence). `"ask"`, any other verdict ("maybe"), prose, extra fields, a failed turn, no
-  judge attached, or no reply by the deadline: the ask goes to the person in the main chat, as any
-  other card. The judge never refuses on its own.
+- **An action list, not a verdict.** The prompt numbers the parts the rules could not read (or
+  the whole call, when they read none of it) and gives the action map's ids. The reply must be
+  exactly `{"parts":[{"part":1,"actions":[{"action":"<id>","paths":[…],"hosts":[…]}]}]}`, or
+  `{"cannot_map":"…"}` (optionally in one code fence). Anything else is `unreadable`, an
+  `{"verdict":"allow"}` included.
+- **The engine decides.** The list must map every numbered part once, name only ids the action
+  map has, and name every path, dotted file name and URL host in the call (`unmapped`
+  otherwise). The engine then classes each named action at its own level, and each path and host
+  as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
+  `Read`; a host as a fetch. Every one within the dial and allowed in the step: it runs
+  (`allowed`). Any action above the dial or always-ask, or any target the rules would not run
+  (outside the project, a secret, a write in a read-only step): the person (`escalated`). So text
+  in the command (an injected allow, or a list) cannot widen anything past what the engine
+  classifies. A `cannot_map`, a failed turn, no judge attached, or no reply by the deadline: the
+  person. The judge never refuses on its own.
+- **Never remembered.** A judged decision is not kept: the same call asked again is mapped
+  again.
 
 ## What is recorded
 
@@ -112,12 +128,16 @@ text, and the usual `auditId` (a stable decision id), `actionId`, `level`, `dial
 The tool's `ACT.TOOL.STARTED` / `ACT.TOOL.COMPLETED` say `decidedBy: "orchestrator"` with
 `decision: "auto"` (allowed) or `"denied"` (refused). See [ACT-EVENTS.md](ACT-EVENTS.md).
 
-When the Orchestrator's model allows an unclear ask, the audit has `decider: "llm_judged"`,
-`reasonCode: "llm_judged_allowed"`, a reason naming the model and its one-sentence reason,
-`routing.rule: "unclear"`, `routing.answer: "judged"`, and `routing.judge`:
-`{ outcome, model, reason, delayMs }`. Whenever the model was asked, `routing.judge` is there,
-whatever it answered (`allowed`, `declined`, `unreadable`, `timed_out`, `failed`, `unavailable`,
-`too_large`, `withheld`), so a card the person answers says why the model did not clear it.
+When the engine allows an unclear ask from the model's list, the audit has
+`decider: "llm_judged"`, `reasonCode: "llm_judged_allowed"`, a reason naming the model and the
+engine's reason (the actions and levels, "each within the dial 75"), `routing.rule: "unclear"`,
+`routing.answer: "judged"`, and `routing.judge`: `{ outcome, model, reason, actions, delayMs }`.
+`actions` is the model's list as the engine classed it: `{ part, action, level, targets }`, each
+target `{ kind: "path" | "host", action, level, allowed }`. The paths and hosts themselves are not
+recorded, as the rest of the audit records none. `reason` is always the engine's words, never the
+model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
+`escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `too_large`,
+`withheld`), so a card the person answers says why the engine did not clear it.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the

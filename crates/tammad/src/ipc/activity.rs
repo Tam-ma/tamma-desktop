@@ -856,7 +856,8 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
             "Tamma refused it for the agent because it does not fit the step".into()
         }
         Some(ReasonCode::LlmJudgedAllowed) => {
-            "Tamma's model allowed it for the agent after its rules could not prove it safe".into()
+            "Tamma's rules allowed it for the agent once its model named what the command does"
+                .into()
         }
         None => "the reason was not recorded.".into(),
     }

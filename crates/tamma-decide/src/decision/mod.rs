@@ -128,8 +128,9 @@ pub enum DeciderKind {
     User,
     /// The Orchestrator answered an agent's ask itself, bound by a [`RouteRule`].
     Orchestrator,
-    /// The Orchestrator's model allowed an ask the rules could not prove safe
-    /// ([`RouteRule::Unclear`]); the audit's `routing.judge` names the model and its reason.
+    /// The rules allowed an ask they could not read once the Orchestrator's model named its
+    /// actions ([`RouteRule::Unclear`]); the audit's `routing.judge` names the model, the
+    /// engine's reason and the actions as the engine classed them.
     LlmJudged,
 }
 
@@ -244,7 +245,7 @@ impl ReasonCode {
                 "the Orchestrator refused it: the act does not fit the step"
             }
             Self::LlmJudgedAllowed => {
-                "the Orchestrator's model allowed it: the rules could not prove it safe"
+                "the rules allowed it once the Orchestrator's model named its actions"
             }
         }
     }
@@ -336,7 +337,7 @@ impl DecisionReason {
             ),
             OrchestratorAnswer::Judged => (
                 ReasonCode::LlmJudgedAllowed,
-                "the Orchestrator's model judged it safe to run",
+                "the rules allowed it once the Orchestrator's model named its actions",
             ),
         };
         Self {
@@ -345,8 +346,8 @@ impl DecisionReason {
         }
     }
 
-    /// The reason with the judge's model and its own reason added, for an ask the
-    /// Orchestrator's model judged.
+    /// The reason with the judge's model and the engine's reason added, for an ask the
+    /// Orchestrator's model mapped.
     pub fn with_judge(mut self, judge: &JudgeRecord) -> Self {
         if let Some(model) = &judge.model {
             self.message = format!("{} ({model})", self.message);
@@ -1253,7 +1254,8 @@ pub enum OrchestratorAnswer {
     LocalRun,
     /// Refused: a read-only step tried to change project files.
     ProjectWrite,
-    /// Allowed: the rules could not prove it safe, and the Orchestrator's model said yes.
+    /// Allowed: the rules could not read it all; the Orchestrator's model named its actions
+    /// and the engine classed each within the dial.
     Judged,
 }
 
@@ -1272,9 +1274,10 @@ pub enum RouteRule {
     /// check, a policy that names the person, a revision or folder the run does not own): the
     /// person answers. The model is not asked: these are policy and scope guards.
     GuardNeedsPerson,
-    /// The rules escalated it only because they could not prove it safe (a file written then
-    /// read or run, a structural disqualifier, an unknown action): the Orchestrator's model
-    /// judges it, and anything but a clear yes goes to the person.
+    /// The rules escalated it only because they could not read it (a file written then read or
+    /// run, a structural disqualifier, an unknown action or command): the Orchestrator's model
+    /// names its actions, and the engine decides by their levels. Anything it cannot clear
+    /// goes to the person.
     Unclear,
 }
 
@@ -1284,20 +1287,27 @@ pub enum RouteRule {
 pub enum RouteTo {
     Orchestrator,
     Person,
-    /// The Orchestrator's model judges it ([`RouteRule::Unclear`]). [`Routing::judge`] records
+    /// The Orchestrator's model maps it ([`RouteRule::Unclear`]). [`Routing::judge`] records
     /// how that went, and the routing then names who answered.
     Judge,
 }
 
-/// How the Orchestrator's model judged an unclear ask.
+/// How an unclear ask went through the Orchestrator's model. The model never grants anything
+/// itself: it names the actions the call performs, from the action map, and the engine decides
+/// by their levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JudgeOutcome {
-    /// A clear yes in the structured reply: the act runs.
+    /// The model mapped every unread part, and the engine classed every action it named, and
+    /// every path and host it touches, within the dial: the act runs.
     Allowed,
-    /// A structured reply that did not say yes: the person answers.
-    Declined,
-    /// A reply that was not the structured answer: the person answers.
+    /// The engine classed a named action, path or host above the dial, always-ask, or out of
+    /// the step's scope: the person answers.
+    Escalated,
+    /// The model could not map the call to named actions, or its list did not cover the call
+    /// (a part or a path or host left out, an action the map does not have): the person answers.
+    Unmapped,
+    /// A reply that was not the structured action list: the person answers.
     Unreadable,
     /// No reply before the deadline: the person answers.
     TimedOut,
@@ -1312,7 +1322,34 @@ pub enum JudgeOutcome {
     Withheld,
 }
 
-/// The Orchestrator's model's judgement of one unclear ask.
+/// What the engine made of one path or host a named action touches: the action and level it
+/// classed that target at. The target itself is not recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedTarget {
+    /// `path` or `host`.
+    pub kind: String,
+    pub action: String,
+    pub level: u8,
+    /// Whether the engine runs this target at the turn's dial and step.
+    pub allowed: bool,
+}
+
+/// One action the model named for a part of the call, as the engine classed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgedAction {
+    /// The unread part it maps, counted from 1 as the prompt listed them.
+    pub part: u16,
+    /// The action map's id for the named action.
+    pub action: String,
+    /// The engine's level for that action.
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<JudgedTarget>,
+}
+
+/// The Orchestrator's model's mapping of one unclear ask, and the engine's decision on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JudgeRecord {
@@ -1320,9 +1357,13 @@ pub struct JudgeRecord {
     /// The model that answered, when the reply named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The model's one-sentence reason, when it gave a structured reply (bounded, plain text).
+    /// The engine's reason for the outcome, in its own words (never the model's text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The actions the model named, as the engine classed them. Never remembered: the same
+    /// ask is mapped again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<JudgedAction>,
     /// How long the asking turn waited on the judge: the LLM path's delay, kept apart from the
     /// rules' own (which decide within milliseconds and record none).
     pub delay_ms: u64,

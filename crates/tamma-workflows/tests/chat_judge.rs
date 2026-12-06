@@ -88,7 +88,7 @@ impl ChatModel for Recorded {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         self.0.lock().unwrap().push(req.clone());
         Ok(ChatReply {
-            text: r#"{"verdict":"ask","reason":"Not sure."}"#.into(),
+            text: r#"{"cannot_map":"Not sure."}"#.into(),
             tool_calls: Vec::new(),
             provider_instance_id: None,
             output_tokens: 0,
@@ -103,7 +103,7 @@ fn a_judge_turn_runs_on_its_own_key_with_no_tools() {
     let judge = ChatJudge::new(chat.clone());
     let key = judge_key();
     let reply = judge.judge(&judge_request(&key)).unwrap();
-    assert_eq!(reply.text, r#"{"verdict":"ask","reason":"Not sure."}"#);
+    assert_eq!(reply.text, r#"{"cannot_map":"Not sure."}"#);
     let seen = chat.0.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].workflow_id.as_deref(), Some(key.as_str()));

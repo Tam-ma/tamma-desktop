@@ -7,14 +7,16 @@
 //!   allows a write into the run's temp folder or a local run, and refuses a change to project
 //!   files with a reason the agent can act on ([`RouteRule::ReadOnlyStep`]).
 //! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
-//!   the rules escalated them only because they could not prove the act safe, not by policy.
-//!   That is a tool the harness does not have, a program the command map does not know, or a
-//!   level above the dial that comes only from parts the rules could not read (a file written
-//!   then read or run, or a structural disqualifier such as `$(…)` naming the files a program
-//!   reads, which the rules place at `fs.read.outside`).
+//!   the rules escalated them only because they could not read the act, not by policy.
+//!   That is a tool the harness does not have, a program the command map does not know, a
+//!   command the engine could not take apart at all (`unknown`, level 101), or a level above
+//!   the dial that comes only from parts the rules could not read (a file written then read or
+//!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
+//!   the rules place at `fs.read.outside`). The model names the actions the call performs; the
+//!   engine decides by their levels.
 //!   Nothing that is policy is ever unclear: a managed refusal (never an ask), turning the
-//!   sandbox off (`shell.run.unsandboxed`, level 101), an always-human action (level 101), an
-//!   always-ask rule, or a part whose own action is above the dial.
+//!   sandbox off (`shell.run.unsandboxed`, level 101), a known always-human action (level
+//!   101), an always-ask rule, or a part whose own action is above the dial.
 //!   [`crate::orchestrator_judge`] runs the judge.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
@@ -84,9 +86,11 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         asked_by: ask.asked_by.clone(),
         judge: None,
     };
-    // A tool the harness does not have, or a program the command map does not know whose
-    // other parts are all within the dial: the rules have no proof either way.
+    // A tool the harness does not have, a command the engine could not take apart, or a
+    // program the command map does not know, whose other parts are all within the dial: the
+    // rules cannot read it either way.
     if guard == ReasonCode::UnknownAction
+        || (ask.rules.action_id == UNKNOWN && read_parts_within_dial(ask))
         || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return routing(RouteTo::Judge, RouteRule::Unclear, None);
@@ -121,16 +125,29 @@ fn unproven(part: &PartDecision) -> bool {
             == Some(MapRejectionReason::StructuralDisqualifier.as_str())
 }
 
-/// A part the rules could not read: unproven, or a program the command map does not know.
+/// The action id the engine gives a call it could not take apart at all.
+const UNKNOWN: &str = "unknown";
+
+/// A part the rules could not read: unproven, a program the command map does not know, or one
+/// the engine could not take apart.
 pub(crate) fn unread(part: &PartDecision) -> bool {
-    unproven(part) || part.reason == ACTION_MISSING
+    unproven(part) || part.reason == ACTION_MISSING || part.action_id == UNKNOWN
+}
+
+/// Whether every part the rules did read is at or below the dial.
+fn read_parts_within_dial(ask: &Ask<'_>) -> bool {
+    ask.rules
+        .shape
+        .iter()
+        .flat_map(|s| s.parts.iter())
+        .filter(|p| !unread(p))
+        .all(|p| p.level <= ask.rules.dial)
 }
 
 /// Whether only parts the rules could not read carry the ask's level: an unread part is at
 /// that level, and every part they read is at or below the dial. Any part whose own action is
 /// above the dial is policy, and the person answers.
 fn only_unread_parts_reach(ask: &Ask<'_>) -> bool {
-    let parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
-    let (unread, read): (Vec<_>, Vec<_>) = parts.partition(|p| unread(p));
-    unread.iter().any(|p| p.level >= ask.level) && read.iter().all(|p| p.level <= ask.rules.dial)
+    let mut parts = ask.rules.shape.iter().flat_map(|s| s.parts.iter());
+    parts.any(|p| unread(p) && p.level >= ask.level) && read_parts_within_dial(ask)
 }

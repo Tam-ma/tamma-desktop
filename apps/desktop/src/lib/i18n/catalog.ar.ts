@@ -982,7 +982,7 @@ export const ar: Record<MessageKey, string> = {
   "approval.route.above_dial": "أعلى من مستوى الاستقلالية لديك، لذا يسألك Tamma",
   "approval.route.always_ask": "هذا الإجراء يسألك دائمًا",
   "approval.route.guard_needs_person": "فحص أمان يحتاج إليك",
-  "approval.route.unclear": "لم يتمكن Tamma من إثبات أمانه ولم يجزه نموذجه، لذا يسألك",
+  "approval.route.unclear": "لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك",
   "dock.waitingOnOrchestrator": "{agent} بانتظار Tamma ({tool})",
   "dock.waitingOnOrchestrator.open": "افتح البطاقة في المحادثة",
   "approval.title": "يطلب {tool} التشغيل",

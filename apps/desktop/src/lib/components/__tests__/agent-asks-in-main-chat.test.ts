@@ -56,7 +56,7 @@ describe("normalizeTurnPage reads the Orchestrator's routing", () => {
     expect(agentAsk(ABOVE).routing).toEqual({ rule: "above_dial", role: "tester", stage: "verify" });
   });
 
-  it("keeps an unclear ask the Orchestrator's model did not clear", () => {
+  it("keeps an unclear ask the engine did not clear from the model's list", () => {
     const unclear = { ...ABOVE, rule: "unclear", judge: { outcome: "timed_out", delayMs: 20_000 } };
     expect(agentAsk(unclear).routing).toEqual({ rule: "unclear", role: "tester", stage: "verify" });
   });
@@ -147,15 +147,15 @@ describe("the card is in the main chat, not the agent's thread", () => {
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("طلب @tester ذلك في الخطوة الحالية");
   });
 
-  it("an unclear ask says the model did not clear it, in English and Arabic", () => {
+  it("an unclear ask says what the model named needs the person, in English and Arabic", () => {
     daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "unclear" }), projectId: "p", subThreadId: "wf:verify" }];
     render(Approvals, { props: { projectId: "p" } });
-    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not prove it safe and its model did not clear it, so it asks you");
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("Tamma could not read all of it, and what its model said it does needs you, so it asks you");
     cleanup();
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     render(Approvals, { props: { projectId: "p" } });
-    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يتمكن Tamma من إثبات أمانه ولم يجزه نموذجه، لذا يسألك");
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("لم يتمكن Tamma من قراءته كله، وما قال نموذجه إنه يفعله يحتاج إليك، لذا يسألك");
   });
 
   it("an always-ask card names its rule in Arabic too", () => {

@@ -199,7 +199,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
                 "Tamma refused it for the agent because it does not fit the step"
             }
             LlmJudgedAllowed => {
-                "Tamma's model allowed it for the agent after its rules could not prove it safe"
+                "Tamma's rules allowed it for the agent once its model named what the command does"
             }
         };
         assert_eq!(row["decision"]["reason"], expected);

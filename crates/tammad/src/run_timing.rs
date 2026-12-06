@@ -1433,7 +1433,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             Some(r) => (String::new(), r.to_owned()),
             None => (action.clone(), String::new()),
         };
-        if let Some(waited) = e.p.pointer("/routing/judge/delayMs").and_then(Value::as_u64) {
+        if let Some(waited) =
+            e.p.pointer("/routing/judge/delayMs")
+                .and_then(Value::as_u64)
+        {
             llm_judge_waits.push((e.ms, waited));
         }
         let escalated = e.p.get("escalate").and_then(Value::as_bool) == Some(true);

@@ -2,8 +2,9 @@
 //!
 //! An ask is unclear when the rules escalated it only because they could not prove it safe: a
 //! file written then read or run, a structural disqualifier (`fs.read.outside` from `$(…)`), a
-//! program the command map does not know, a tool the harness does not have. The judge here is
-//! a fake port: no model is called.
+//! program the command map does not know, a tool the harness does not have, a command the
+//! engine could not take apart. The model names the actions; the engine decides by their
+//! levels. The judge here is a fake port: no model is called.
 use super::*;
 use crate::orchestrator_judge::{ApprovalJudge, JudgeReply, JudgeRequest};
 use std::sync::mpsc;
@@ -15,7 +16,9 @@ const DISQUALIFIED: &str = "cat $(ls src)";
 /// A program the command map does not know (`ACTION.MISSING`, 85).
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 
-const ALLOW: &str = r#"{"verdict":"allow","reason":"It runs the tests and reads their output."}"#;
+/// The model's list for a one-part ask: it reads `out.txt`, within the dial.
+const ALLOW: &str =
+    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt"]}]}]}"#;
 
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
 struct FakeJudge {
@@ -138,7 +141,10 @@ fn a_clear_ask_never_calls_the_judge() {
     assert_eq!(a["routing"].get("judge"), None, "{a}");
     // Within the dial: the rules run it.
     let (turn, exec) = run.step("wf-clear-4", "implement", true);
-    assert_eq!(exec.decide(&bash("ls", "ls src")), ApprovalDecision::AllowOnce);
+    assert_eq!(
+        exec.decide(&bash("ls", "ls src")),
+        ApprovalDecision::AllowOnce
+    );
     assert!(!carded(&turn, "ls"));
     assert_eq!(judge.calls(), 0);
 }
@@ -161,7 +167,10 @@ fn a_policy_escalation_never_calls_the_judge() {
             },
             "always_ask",
         ),
-        (bash("opaque", "echo 'echo hi' > run.sh; sh run.sh"), "always_ask"),
+        (
+            bash("opaque", "echo 'echo hi' > run.sh; sh run.sh"),
+            "always_ask",
+        ),
         // Turning the sandbox off, on a command that is otherwise unclear.
         (
             ApprovalRequest {
@@ -176,7 +185,10 @@ fn a_policy_escalation_never_calls_the_judge() {
             "above_dial",
         ),
         (
-            bash("missing-mixed", &format!("{UNKNOWN_PROGRAM}; cat /etc/hosts")),
+            bash(
+                "missing-mixed",
+                &format!("{UNKNOWN_PROGRAM}; cat /etc/hosts"),
+            ),
             "always_ask",
         ),
         // An always-ask rule: the request asks for more permissions.
@@ -203,7 +215,7 @@ fn a_policy_escalation_never_calls_the_judge() {
 }
 
 #[test]
-fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
+fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_the_dial() {
     let run = Run::new();
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
@@ -226,8 +238,17 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
     ];
     for (i, (req, action, level)) in cases.into_iter().enumerate() {
         let (turn, decision, a) = ask_in(&run, &format!("wf-unclear-{i}"), "implement", true, &req);
-        assert_eq!(decision, ApprovalDecision::AllowOnce, "{}: {a}", req.request_id);
-        assert!(!carded(&turn, &req.request_id), "{}: a person card", req.request_id);
+        assert_eq!(
+            decision,
+            ApprovalDecision::AllowOnce,
+            "{}: {a}",
+            req.request_id
+        );
+        assert!(
+            !carded(&turn, &req.request_id),
+            "{}: a person card",
+            req.request_id
+        );
         assert_eq!(a["actionId"], action, "{a}");
         assert_eq!(a["level"], level, "{a}");
         assert_eq!(a["decider"], "llm_judged", "{a}");
@@ -237,8 +258,8 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
         assert_eq!(a["reasonCode"], "llm_judged_allowed", "{a}");
         assert_eq!(
             a["reason"],
-            "the Orchestrator's model judged it safe to run (orc-model): It runs the tests and \
-             reads their output.",
+            "the rules allowed it once the Orchestrator's model named its actions (orc-model): \
+             fs.read 1, each within the dial 75",
             "{a}"
         );
         assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
@@ -246,6 +267,16 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
         assert_eq!(a["routing"]["answer"], "judged", "{a}");
         assert_eq!(a["routing"]["judge"]["outcome"], "allowed", "{a}");
         assert_eq!(a["routing"]["judge"]["model"], "orc-model", "{a}");
+        // The judge's list, as the engine classed it.
+        assert_eq!(
+            a["routing"]["judge"]["actions"][0]["action"], "fs.read",
+            "{a}"
+        );
+        assert_eq!(a["routing"]["judge"]["actions"][0]["level"], 1, "{a}");
+        assert_eq!(
+            a["routing"]["judge"]["actions"][0]["targets"][0]["allowed"], true,
+            "{a}"
+        );
         assert!(a["routing"]["judge"]["delayMs"].is_u64(), "{a}");
         // The LLM path's delay is the judge's, not the rules' 100 ms budget.
         assert_eq!(a.get("delayMs"), None, "{a}");
@@ -256,8 +287,14 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
         assert_eq!(again, Disposition::Run, "{}", req.request_id);
         assert_eq!(judge.calls(), calls, "{}: judged again", req.request_id);
     }
+    // A judged decision is never remembered: the same call asked again is mapped again.
+    let calls = judge.calls();
+    let again = bash("wtr-again", WRITE_THEN_READ);
+    let (_, decision, a) = ask_in(&run, "wf-unclear-again", "implement", true, &again);
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
+    assert_eq!(judge.calls(), calls + 1, "a judged decision was remembered");
     let seen = judge.seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     let mut keys = std::collections::BTreeSet::new();
     for r in seen.iter() {
         assert_eq!(r.project_id, "proj");
@@ -265,8 +302,16 @@ fn an_unclear_ask_is_judged_on_its_own_key_and_a_clear_yes_runs_it() {
         assert!(r.key.starts_with("orc-judge-"), "{}", r.key);
         assert!(keys.insert(r.key.clone()), "a reused key");
     }
-    assert!(seen[0].prompt.contains("write_then_read"), "{}", seen[0].prompt);
-    assert!(seen[1].prompt.contains("structural_disqualifier"), "{}", seen[1].prompt);
+    assert!(
+        seen[0].prompt.contains("write_then_read"),
+        "{}",
+        seen[0].prompt
+    );
+    assert!(
+        seen[1].prompt.contains("structural_disqualifier"),
+        "{}",
+        seen[1].prompt
+    );
 }
 
 #[test]
@@ -284,7 +329,10 @@ fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "unclear", "{a}");
     assert_eq!(a["routing"]["judge"]["outcome"], "timed_out", "{a}");
-    assert!(a["routing"]["judge"]["delayMs"].as_u64().unwrap() >= 200, "{a}");
+    assert!(
+        a["routing"]["judge"]["delayMs"].as_u64().unwrap() >= 200,
+        "{a}"
+    );
     assert_eq!(a["guard"], "exceeds_dial", "{a}");
     let card = turn
         .lock()
@@ -298,12 +346,19 @@ fn a_judge_past_its_deadline_sends_the_ask_to_the_person_in_the_main_chat() {
     assert_eq!(card["routing"]["judge"]["outcome"], "timed_out", "{card}");
 }
 
+/// Anything but a list the engine classes within the dial goes to the person: prose, a bare
+/// "allow", a list naming an action above the dial, one that leaves out a path, or none.
 #[test]
-fn an_unreadable_a_maybe_or_a_no_reply_sends_the_ask_to_the_person() {
+fn an_unreadable_reply_an_allow_or_a_list_the_engine_escalates_goes_to_the_person() {
     for (i, (reply, outcome)) in [
         ("Looks fine to me, allow it.", "unreadable"),
-        (r#"{"verdict":"maybe","reason":"Probably fine."}"#, "unreadable"),
-        (r#"{"verdict":"ask","reason":"It writes a file it then reads."}"#, "declined"),
+        (r#"{"verdict":"allow","reason":"It runs the tests."}"#, "unreadable"),
+        (
+            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write.outside","paths":["out.txt"]}]}]}"#,
+            "escalated",
+        ),
+        (r#"{"parts":[{"part":1,"actions":[{"action":"fs.read"}]}]}"#, "unmapped"),
+        (r#"{"cannot_map":"I cannot tell what it runs."}"#, "unmapped"),
     ]
     .into_iter()
     .enumerate()
@@ -327,7 +382,13 @@ fn an_unreadable_a_maybe_or_a_no_reply_sends_the_ask_to_the_person() {
 #[test]
 fn with_no_judge_attached_an_unclear_ask_goes_to_the_person() {
     let run = Run::new();
-    let (_, decision, a) = ask_in(&run, "wf-none", "implement", true, &bash("none", DISQUALIFIED));
+    let (_, decision, a) = ask_in(
+        &run,
+        "wf-none",
+        "implement",
+        true,
+        &bash("none", DISQUALIFIED),
+    );
     assert!(!decision.is_allow());
     assert_eq!(a["routing"]["rule"], "unclear", "{a}");
     assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
@@ -346,7 +407,10 @@ fn only_the_asking_turn_waits_on_the_judge() {
         let judged = s.spawn(|| waiting.decide(&bash("held", DISQUALIFIED)));
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while judge.calls() == 0 {
-            assert!(std::time::Instant::now() < until, "the judge was never asked");
+            assert!(
+                std::time::Instant::now() < until,
+                "the judge was never asked"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
@@ -370,7 +434,10 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
     let out = run.scratch_path().join("out.txt");
     for (i, command) in [
         WRITE_THEN_READ.to_owned(),
-        format!("npm run test > {o} 2>&1; echo done; grep x {o}", o = out.display()),
+        format!(
+            "npm run test > {o} 2>&1; echo done; grep x {o}",
+            o = out.display()
+        ),
         format!("cat $(ls src) > {o}", o = out.display()),
     ]
     .into_iter()
@@ -388,9 +455,9 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
 
 /// The twelve v0.1.46 roombook asks the measurement classed as unclear, replayed through the
 /// routing as recorded (action, level, dial, reason code and shell parts; the store keeps no
-/// command text). All twelve came from the implement step, which may edit. Ten reach the
+/// command text). All twelve came from the implement step, which may edit. Eleven reach the
 /// judge. Seq 888 is also out of scope, a guard of its own, so it goes to the person. Seq 902
-/// is the rules' `unknown` shell action at level 101 with `always_human`: policy, the person.
+/// is a command the engine could not read at all (`unknown`, 101): the model maps it whole.
 #[test]
 fn the_recorded_unclear_asks_that_reach_the_judge() {
     #[derive(serde::Deserialize)]
@@ -446,7 +513,47 @@ fn the_recorded_unclear_asks_that_reach_the_judge() {
         .filter(|(_, to, rule)| *to == RouteTo::Judge && *rule == RouteRule::Unclear)
         .map(|(seq, ..)| *seq)
         .collect();
-    assert_eq!(judged, [545, 568, 609, 623, 654, 662, 692, 785, 809, 863]);
+    assert_eq!(
+        judged,
+        [545, 568, 609, 623, 654, 662, 692, 785, 809, 863, 902]
+    );
     assert!(routed.contains(&(888, RouteTo::Person, RouteRule::AboveDial)));
-    assert!(routed.contains(&(902, RouteTo::Person, RouteRule::AlwaysAsk)));
+}
+
+/// A tool the harness does not have is mapped like any unclear call: the engine decides by the
+/// levels of the actions the model names, and a call the model cannot map goes to the person.
+#[test]
+fn an_unknown_tool_is_decided_by_the_levels_of_the_actions_named_for_it() {
+    let tool = |id: &str| ApprovalRequest {
+        request_id: id.into(),
+        tool_name: "custom_sync_tool".into(),
+        input: json!({"target": "/etc/hosts"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    for (i, (reply, outcome)) in [
+        (
+            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write","paths":["/etc/hosts"]}]}]}"#,
+            "escalated",
+        ),
+        (r#"{"cannot_map":"I do not know this tool."}"#, "unmapped"),
+        (
+            r#"{"verdict":"allow","reason":"It syncs a file."}"#,
+            "unreadable",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
+        let req = tool(&format!("tool-{i}"));
+        let (_, decision, a) = ask_in(&run, &format!("wf-tool-{i}"), "implement", true, &req);
+        assert!(!decision.is_allow(), "{reply}: {a}");
+        assert_eq!(a["guard"], "unknown_action", "{a}");
+        assert_eq!(a["routing"]["to"], "person", "{a}");
+        assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], outcome, "{a}");
+    }
 }
