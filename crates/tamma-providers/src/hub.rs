@@ -9599,7 +9599,7 @@ mod account_reuse_tests {
         let (removed_tx, removed) = std::sync::mpsc::channel::<()>();
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
         let home = folder.join("home");
-        factory.account("claude").during_next_call(move || {
+        factory.account("claude").during_next_discovery(move || {
             // Like an agent's own session file, open for the whole call.
             let open = std::fs::File::create(home.join("session.log")).unwrap();
             out_tx.send(()).unwrap();
