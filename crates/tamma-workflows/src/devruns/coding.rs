@@ -77,11 +77,14 @@ pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "
 /// The label the issue cycle puts on a revision child.
 pub const REVISION_LABEL: &str = "tamma:revision";
 
-/// Green's note when Tamma has no hash of the red test files to compare (it hashes them after
-/// every red, green and refactor step; the agent never computes one).
 /// Verify or self-review changed the red tests: they check the work, so nothing after green
 /// may change them.
 pub const RED_TESTS_CHANGED_LATE_NOTE: &str = "The red tests changed after green, and only green may change them, with a reason a reviewer accepts. Restore them and make the code pass them.";
+/// A revision run that adds no tests, in a project where Tamma found no test file to keep
+/// unchanged: nothing would show that later steps left the tests alone, so red writes one.
+pub const NO_TESTS_TO_KEEP_NOTE: &str = "Tamma found no test file in the project to keep unchanged, so nothing would show that the later steps left the tests alone. Add a test that covers this change and fails until it is made.";
+/// Green's note when Tamma has no hash of the red test files to compare (it hashes them after
+/// every step from red on; the agent never computes one).
 pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files after this step, so it cannot tell whether they were edited. Keep the red tests in their files and run the tests again.";
 
 /// The checklist items each stage's receipt must cover, with evidence.
@@ -153,8 +156,8 @@ pub(crate) fn already_passing_note(passing: u32, written: u32, names: Option<&[S
 pub fn check_text(stage: &str, id: &str) -> &'static str {
     match (stage, id) {
         (DESIGN, "conventions") => "read the code around the change and the project's conventions; name the patterns this change follows",
-        (DESIGN, "error_handling") => "error handling: which failures are expected, what is retried, what fails closed, what the user sees; no swallowed errors",
-        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger",
+        (DESIGN, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
+        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
         (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
         (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility",
         (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
@@ -172,8 +175,8 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (VERIFY, "logs") => "the logs it produces were read: no noise, no secrets, errors logged once with context",
         (VERIFY, "traces") => "the traces or metrics it adds show up",
         (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one",
-        (SELF_REVIEW, "error_handling") => "error handling matches the design notes; no swallowed errors",
-        (SELF_REVIEW, "logging") => "logging matches the design notes; no secrets or personal data",
+        (SELF_REVIEW, "error_handling") => "error handling matches the design notes, in the new code and in the existing code the change edits or relies on; no swallowed errors on those paths",
+        (SELF_REVIEW, "logging") => "logging matches the design notes: each failure on the existing paths the change edits or relies on is reported where a person or an operator sees it; no secrets or personal data",
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
         (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
@@ -655,6 +658,16 @@ impl State {
             DESIGN => next.go(RED),
             RED => {
                 if self.is_revision_run && c.tests_written == Some(0) {
+                    // Never accepted unchecked: with no hash, red writes a test to keep.
+                    if c.red_tests_sha256.is_none() {
+                        return next.revise(
+                            RED,
+                            RED,
+                            Some(NO_TESTS_TO_KEEP_NOTE),
+                            true,
+                            "no_tests_to_keep",
+                        );
+                    }
                     next.red_tests_sha256 = c.red_tests_sha256;
                     return next.go(GREEN);
                 }
@@ -1101,6 +1114,7 @@ impl State {
             "red_change_rejected" => "the change to the failing tests was rejected".to_owned(),
             "red_tests_edited" => "the failing tests were edited".to_owned(),
             "red_hash_missing" => "the failing tests could not be checked".to_owned(),
+            "no_tests_to_keep" => "the project had no test file to keep unchanged".to_owned(),
             "wrong_fail_reason" => {
                 "the new tests were not accepted as failing for the missing behaviour".to_owned()
             }
@@ -1242,7 +1256,7 @@ impl State {
         match self.stage.as_str() {
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.fail_reason (assertion | missing_code | test_error | environment) and the run output as a test_report document. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -1515,6 +1529,33 @@ mod tests {
         assert_eq!(
             unnamed,
             format!("2 of the 3 new tests already pass before any code change; Tamma could not tell which from the run. {RED_MUST_FAIL_RULE}")
+        );
+    }
+
+    /// A revision run that adds no tests is accepted only with Tamma's hash of the tests it
+    /// keeps; with none, red is sent back to write one.
+    #[test]
+    fn a_revision_without_tests_or_a_hash_is_sent_back_to_red() {
+        let s = State::initial(&[REVISION_LABEL.into()], 0)
+            .advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let none = |sha: Option<&str>| {
+            ok(
+                RED,
+                CodingReceipt {
+                    tests_written: Some(0),
+                    red_tests_sha256: sha.map(str::to_owned),
+                    ..CodingReceipt::default()
+                },
+            )
+        };
+        let back = s.clone().advance(Some(&none(None)), 0);
+        assert_eq!(back.stage, RED);
+        assert_eq!(back.last_notes.as_deref(), Some(NO_TESTS_TO_KEEP_NOTE));
+        assert_eq!(back.failures[RED], ["no_tests_to_keep"]);
+        let kept = s.advance(Some(&none(Some(SHA))), 0);
+        assert_eq!(
+            (kept.stage.as_str(), kept.red_tests_sha256.as_deref()),
+            (GREEN, Some(SHA))
         );
     }
 

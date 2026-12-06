@@ -18,7 +18,7 @@
 //!
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
-
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![deny(unsafe_code)]
 
 use std::ffi::OsString;

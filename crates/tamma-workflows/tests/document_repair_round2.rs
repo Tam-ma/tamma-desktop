@@ -1,4 +1,5 @@
 //! The repair turn needs the exact field to edit when a document contains duplicate IDs.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use tamma_workflows::documents::{

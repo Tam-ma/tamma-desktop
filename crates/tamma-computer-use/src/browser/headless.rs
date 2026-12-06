@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tamma_core::process::Cmd;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -205,14 +206,13 @@ struct ChromeProcessGuard {
 
 impl ChromeProcessGuard {
     fn spawn(bin: &Path, args: &[String]) -> Result<Self> {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Cmd::new(bin);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| {
@@ -294,7 +294,7 @@ impl ChromeProcessGuard {
         #[cfg(windows)]
         {
             let pid_s = self.pid.to_string();
-            let _ = Command::new("taskkill")
+            let _ = Cmd::new("taskkill")
                 .args(["/PID", pid_s.as_str(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

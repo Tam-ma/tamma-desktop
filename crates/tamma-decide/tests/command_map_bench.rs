@@ -1,6 +1,7 @@
 //! Latency benchmark for the CommandMap checker covering fast-path hits, misses, and worst-case
 //! stress inputs (4096-byte path, 12 KiB / 2000-component path, 256-segment compound command,
 //! and 16 KiB command string).
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -18,7 +18,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
 use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
 use crate::policy::{Deny, Policy};
@@ -63,9 +63,9 @@ impl Backend for Seatbelt {
         }
     }
 
-    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable> {
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Cmd, Unavailable> {
         let profile = render(policy, probe.program())?;
-        let mut cmd = Command::new(&self.tool);
+        let mut cmd = Cmd::new(&self.tool);
         cmd.arg("-p")
             .arg(profile)
             .arg("--")

@@ -3,6 +3,7 @@
 //!
 //! Deterministic: scripted agents, implementers, test runners, forges and chat models; a real
 //! store, real SQLite workflow state and real system Git; no network or provider accounts.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

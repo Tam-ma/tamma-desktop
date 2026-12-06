@@ -1,7 +1,7 @@
 //! Safe system-Git runner.
 //!
-//! Every Git invocation is a direct `Command::new(git).args(argv)` — never a shell string — with
-//! a scrubbed environment:
+//! Every Git invocation is a direct `Cmd::new(git).args(argv)` — never a shell string — with
+//! a scrubbed environment, and is recorded as `ACT.PROCESS.STARTED` ([`tamma_core::process`]):
 //!
 //! * inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, … are removed so a caller's
 //!   environment can never redirect a command at another repository or index;
@@ -16,9 +16,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 
@@ -183,7 +183,7 @@ impl Git {
 
     /// Uses an explicit binary (verified with `git --version`).
     pub fn with_binary(binary: PathBuf) -> Result<Git> {
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Cmd::new(&binary);
         cmd.arg("--version").env("LC_ALL", "C").stdin(Stdio::null());
         // On Windows, programs git starts by name are never taken from the working folder.
         if cfg!(windows) {
@@ -419,7 +419,7 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = Cmd::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -503,8 +503,10 @@ impl<'a> GitCmd<'a> {
         self
     }
 
-    fn build(&self) -> Command {
-        let mut cmd = Command::new(&self.git.binary);
+    /// The command line. Running it records `ACT.PROCESS.STARTED` with the subcommand's action
+    /// id ([`Cmd`]), so every git run Tamma makes is an act event.
+    fn build(&self) -> Cmd {
+        let mut cmd = Cmd::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
         if let Some(kind) = self.hook_env {
             cmd.env_clear();
@@ -577,7 +579,6 @@ impl<'a> GitCmd<'a> {
         let mut cmd = self.build();
         #[cfg(unix)]
         if self.timeout.is_some() {
-            use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
         let mut child = cmd
@@ -649,11 +650,17 @@ impl<'a> GitCmd<'a> {
 
     /// Runs regardless of exit status, reading at most `max_stdout` bytes of stdout. Once the
     /// cap is exceeded, closes the pipe and terminates the child so arbitrarily large outputs
-    /// (such as huge generated diffs) are never buffered in memory. Returns `(output, truncated)`.
+    /// (such as huge generated diffs) are never buffered in memory. Honors [`Self::timeout`]:
+    /// past it the child's process tree is killed and the exit code is `None`. Returns
+    /// `(output, truncated)`.
     pub fn run_allow_fail_bounded(self, max_stdout: usize) -> Result<(GitOutput, bool)> {
         use std::io::Read;
 
         let mut cmd = self.build();
+        #[cfg(unix)]
+        if self.timeout.is_some() {
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn_retrying()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
@@ -670,18 +677,47 @@ impl<'a> GitCmd<'a> {
                 buf
             })
         });
-        let mut stdout_buf = Vec::new();
-        let mut truncated = false;
-        if let Some(pipe) = child.stdout.take() {
-            let limit = max_stdout.saturating_add(1) as u64;
-            let _ = pipe.take(limit).read_to_end(&mut stdout_buf);
-            if stdout_buf.len() > max_stdout {
-                stdout_buf.truncate(max_stdout);
-                truncated = true;
-                let _ = child.kill();
+        let limit = max_stdout.saturating_add(1) as u64;
+        let hit_cap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stdout_reader = child.stdout.take().map(|pipe| {
+            let hit_cap = hit_cap.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(limit).read_to_end(&mut buf);
+                if buf.len() > max_stdout {
+                    hit_cap.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                buf
+            })
+        });
+        let deadline = self.timeout.map(|t| Instant::now() + t);
+        let mut over_cap = false;
+        let mut timed_out = false;
+        let code = loop {
+            if let Some(status) = child.try_wait()? {
+                break status.code();
             }
+            // The reader stops at the cap while git still writes: stop git.
+            if !over_cap && hit_cap.load(std::sync::atomic::Ordering::SeqCst) {
+                over_cap = true;
+                kill_tree(&mut child);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                kill_tree(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut stdout_buf = stdout_reader
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        let mut truncated = false;
+        if stdout_buf.len() > max_stdout {
+            stdout_buf.truncate(max_stdout);
+            truncated = true;
         }
-        let status = child.wait()?;
         if let Some(w) = writer {
             let _ = w.join();
         }
@@ -690,11 +726,14 @@ impl<'a> GitCmd<'a> {
             .unwrap_or_default();
         let mut stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         truncate_utf8(&mut stderr, MAX_STDERR);
+        if timed_out {
+            stderr.push_str("\nTimed out.");
+        }
         Ok((
             GitOutput {
                 stdout: stdout_buf,
                 stderr,
-                code: status.code(),
+                code,
             },
             truncated,
         ))
@@ -943,6 +982,37 @@ mod tests {
         assert!(!truncated_small);
         assert!(small.success());
         assert_eq!(small.text(), head);
+    }
+
+    /// A bounded run honors its timeout: a git that never finishes is stopped, not waited on.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_run_stops_at_its_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("git");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = Git::with_binary(fake).unwrap();
+        let started = Instant::now();
+        let (out, truncated) = git
+            .cmd(dir.path())
+            .args(["status"])
+            .timeout(Duration::from_millis(300))
+            .run_allow_fail_bounded(1024)
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.code, None);
+        assert!(out.stderr.contains("Timed out."), "{}", out.stderr);
+        assert!(!truncated);
     }
 }
 

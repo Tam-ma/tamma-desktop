@@ -432,8 +432,30 @@ pub struct PreparedTurnSandbox {
     pub receipt: Confined,
 }
 
+/// The first word of a value's debug form: an enum's variant name without its fields.
+fn variant_name(debug: &str) -> String {
+    debug
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn sandbox_profile(prepared: &PreparedTurnSandbox) -> serde_json::Value {
+    let policy = &prepared.policy;
+    serde_json::json!({
+        "backend": variant_name(&format!("{:?}", prepared.receipt.backend())),
+        "purpose": variant_name(&format!("{:?}", policy.purpose())),
+        "network": variant_name(&format!("{:?}", policy.network())),
+        "writes": ["run folder", "scratch folder"],
+        "extraReadRoots": policy.read_roots().len() + prepared.read_only.len(),
+        "writableFiles": policy.write_files().len(),
+    })
+}
+
 #[derive(Debug, Default)]
 struct ControllerInner {
+    profile: Option<serde_json::Value>,
     attempt_gen: u64,
     prepared: Option<PreparedTurnSandbox>,
     receipt: Option<Confined>,
@@ -488,7 +510,17 @@ impl TurnSandboxController {
         if self.latched_failed.load(Ordering::SeqCst) {
             return;
         }
-        self.lock().prepared = Some(prepared);
+        let profile = sandbox_profile(&prepared);
+        let mut inner = self.lock();
+        inner.profile = Some(profile);
+        inner.prepared = Some(prepared);
+    }
+
+    /// What the turn's sandbox allows, for its act event: backend, purpose, network rule and
+    /// counts of extra read roots and writable files. The run folder and scratch folder are
+    /// named by role only; no path, environment value or secret.
+    pub fn profile(&self) -> Option<serde_json::Value> {
+        self.lock().profile.clone()
     }
 
     /// Takes the prepared turn sandbox for this dispatch, if any.
@@ -1097,11 +1129,10 @@ fn should_bypass_mcp(cmd_args: &[OsString], bypass: &McpBypass) -> bool {
 }
 
 fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
-    let mut cmd = std::process::Command::new(&bypass.program);
+    let mut cmd = tamma_core::process::Cmd::new(&bypass.program);
     cmd.args(&bypass.args).env_remove(MCP_BYPASS_TOKEN_ENV);
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         let _err = cmd.exec();
         tamma_sandbox::probe::EXIT_EXEC_FAILED
     }
@@ -1435,7 +1466,7 @@ fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
-    let Ok(child) = std::process::Command::new("/bin/ps")
+    let Ok(child) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-g", &pgid.to_string(), "-o", "pid="])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
@@ -1720,7 +1751,7 @@ fn process_identity(pid: u32) -> ProcessIdentityLookup {
     ) {
         return ProcessIdentityLookup::NotFound;
     }
-    let Ok(out) = std::process::Command::new("/bin/ps")
+    let Ok(out) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-o", "uid=,pgid=,ppid=,lstart=", "-p", &pid.to_string()])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
@@ -1803,7 +1834,7 @@ fn group_owned_by_uid(pgid: u32, expected_uid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_owned_by_uid(pgid: u32, expected_uid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("/bin/ps")
+    let Ok(out) = tamma_core::process::Cmd::new("/bin/ps")
         .args(["-g", &pgid.to_string(), "-o", "uid="])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")

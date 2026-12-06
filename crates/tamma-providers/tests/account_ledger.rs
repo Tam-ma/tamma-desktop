@@ -1,4 +1,5 @@
 //! What budget admission and the reset-credit dispatcher see after a ledger change.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_providers::cost::{Attribution, CostLedger, HoldState, Period, Price, PriceBook};
 use tamma_providers::credits::{CreditLedger, Redemption, RedemptionStatus};

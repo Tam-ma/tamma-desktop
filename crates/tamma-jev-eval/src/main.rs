@@ -1,4 +1,5 @@
 //! `tamma-jev-eval`: run the Jev eval offline (scripted fake) or live (`--live`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 use std::{collections::BTreeMap, path::PathBuf, process::ExitCode, sync::Arc};
 

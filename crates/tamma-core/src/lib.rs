@@ -10,7 +10,10 @@
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
 //! * [`spawn_retry`] — starts a program that may be busy being written (Linux `ETXTBSY`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
+pub mod act_events;
+pub mod act_own;
 pub mod agent_pids;
 pub mod check_definitions;
 pub mod command;
@@ -23,6 +26,7 @@ pub mod origin;
 pub mod os_keychain;
 pub mod paths;
 pub mod private_dir;
+pub mod process;
 pub mod protocol;
 pub mod redact;
 pub mod seq;

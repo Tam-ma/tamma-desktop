@@ -25,11 +25,11 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde_json::{json, Map, Value};
 
@@ -278,12 +278,11 @@ impl RpcLauncher for ProcessLauncher {
         let (resolved, args) =
             crate::detect::launch_target(program, &launch.args, &env, cfg!(windows))
                 .map_err(not_started)?;
-        let mut cmd = Command::new(resolved);
+        let mut cmd = Cmd::new(resolved);
+        // The agent CLI for a turn.
+        cmd.act_as("model.turn");
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut cmd,
-            crate::detect::WINDOWS_CREATE_NO_WINDOW,
-        );
+        cmd.creation_flags(crate::detect::WINDOWS_CREATE_NO_WINDOW);
         cmd.args(args)
             .env_clear()
             .envs(&launch.env)
@@ -1038,6 +1037,13 @@ fn content_text(v: &Value) -> String {
     }
 }
 
+/// A completed Codex command's exit status (`exitCode`), when it has one.
+fn tool_exit_code(item: &Value) -> Option<i32> {
+    item.get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok())
+}
+
 /// Output text and error flag for a completed Codex tool item.
 fn tool_result(item: &Value) -> (String, bool) {
     let status = str_at(item, "status").unwrap_or("completed");
@@ -1181,6 +1187,7 @@ impl CodexTurn {
                             call_id: id,
                             name,
                             input,
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 } else if str_at(item, "type") == Some("agentMessage") {
@@ -1208,6 +1215,7 @@ impl CodexTurn {
                                     call_id: id.clone(),
                                     name,
                                     input,
+                                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                                 });
                             }
                             if self.tools_done.insert(id.clone()) {
@@ -1219,6 +1227,7 @@ impl CodexTurn {
                                         TOOL_OUTPUT_BUDGET,
                                     ),
                                     is_error,
+                                    exit_code: tool_exit_code(item),
                                 });
                             }
                         }
@@ -1921,6 +1930,7 @@ impl CodexDriver {
                             call_id: item_id,
                             name: item_ty.to_owned(),
                             input: item.clone(),
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 }
@@ -1948,6 +1958,10 @@ impl CodexDriver {
                             call_id: item_id,
                             output: tamma_core::redact::sanitize(&output, TOOL_OUTPUT_BUDGET),
                             is_error,
+                            exit_code: item
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .and_then(|c| i32::try_from(c).ok()),
                         });
                     }
                 },

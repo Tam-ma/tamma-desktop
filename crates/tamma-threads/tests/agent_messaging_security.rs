@@ -4,7 +4,7 @@
 //! an attacker or a runaway agent would try: spoofed sender fields on every write path,
 //! forged / revoked / superseded credentials, exact hop and rate boundaries, text and wait
 //! clamps, and concurrent senders and waiters.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

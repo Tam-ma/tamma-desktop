@@ -1,4 +1,5 @@
 //! End-to-end CLI & provider-turn security tests for automation-level / governance changes.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -4,6 +4,7 @@
 //! multiplexed event stream to the Svelte 5 UI; workflow logic lives in `tammad`.
 //! [`daemon_client`] speaks tammad's framed JSON-RPC; [`daemon_link`] attaches
 //! on startup and forwards the event stream.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod account_env;
 pub mod cli_install;
