@@ -4,16 +4,20 @@
 //! prose, with every field, is `docs/spec/ACT-EVENTS.md`; the two must change together.
 //!
 //! The rule: every action (a tool call of any provider's agent, or something Tamma does in a
-//! run's checkout) is an event that names the act — the action id, the program, the path, the
-//! commit sha — and never carries content: no command output, file contents, diffs, request or
-//! response bodies, prompts, query strings or environment values. Sizes stand in for content.
-//! No stored event names a network host: command lines show `[HOST]`, and a web fetch records
-//! only its scheme and the class of its target (loopback, LAN, public, …).
+//! run's checkout) is an event that names the act, as tracing needs it: the action id, the
+//! program and its command line, paths, the host and path a fetch reaches, commit shas, branches
+//! and remote names. Secrets never: every string passes [`crate::redact::redact`], a URL loses its
+//! credentials, query and fragment, and option values that hold secrets become `<arg>`. Content
+//! never: no output, file contents, diffs, bodies, prompts, commit messages, inline code or
+//! heredoc bodies. Those belong in the context store (store B) once it exists. Sizes stand in.
 //!
-//! Every act event carries `actionId`, `level`, `decision`, `workflowId`, `threadId`, `turnId`
-//! and `toolCallId` in its payload (the last is `null` for what a turn's end observes), and is
-//! tagged `workflowId`, `threadId` and `turnId` (plus `projectId` when known), so a thread's own
-//! acts are one tag query.
+//! Store A is permanent, so every event is small: lists, names, paths and command lines are
+//! capped ([`MAX_ITEMS`], [`MAX_NAME_CHARS`], [`MAX_COMMAND_CHARS`]), a whole payload is at most
+//! [`MAX_EVENT_BYTES`], and [`sanitize`] enforces all of it when an event is written.
+//!
+//! Every act event carries `workflowId`, `turnId` and `toolCallId` in its payload (the last is
+//! `null` for turn-level facts and for what a turn's end observes) and is tagged `threadId`, so a
+//! thread's own acts are one tag query.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -57,8 +61,6 @@ pub const PLUGINS_LOADED: &str = "ACT.PLUGINS.LOADED";
 pub const SANDBOX_CREATED: &str = "ACT.SANDBOX.CREATED";
 /// A command ran with the sandbox turned off, and the decision that allowed it.
 pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
-/// The turn's sandbox was torn down.
-pub const SANDBOX_REMOVED: &str = "ACT.SANDBOX.REMOVED";
 /// Tamma itself started a program (its own git, a check, a dev server, a helper), outside any
 /// agent's tool call. Recorded by [`crate::process::Cmd`] and the git runner.
 pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
@@ -92,36 +94,33 @@ pub const ALL_TYPES: &[&str] = &[
     PLUGINS_LOADED,
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
-    SANDBOX_REMOVED,
     PROCESS_STARTED,
     ACTS_DROPPED,
 ];
 
-/// Tag keys every act event carries (`projectId` too, when the turn has one).
-pub const TAG_WORKFLOW: &str = crate::event::tag_keys::WORKFLOW_ID;
+/// The one tag every act event carries: its thread.
 pub const TAG_THREAD: &str = "threadId";
-pub const TAG_TURN: &str = "turnId";
-pub const TAG_PROJECT: &str = crate::event::tag_keys::PROJECT_ID;
 
 /// Payload fields every act event carries.
-pub const REQUIRED_FIELDS: &[&str] = &[
-    "actionId",
-    "level",
-    "decision",
-    "workflowId",
-    "threadId",
-    "turnId",
-    "toolCallId",
-];
+pub const REQUIRED_FIELDS: &[&str] = &["workflowId", "turnId", "toolCallId"];
+
+/// The gate's fields, which a tool call's start and the acts it causes carry. A completion carries
+/// only `decision` (the final answer), unless no start was recorded for it.
+pub const GATE_FIELDS: &[&str] = &["actionId", "level", "decision", "decidedBy"];
 
 /// Most paths listed in one event; the rest are counted in `more`.
 pub const MAX_PATHS: usize = 50;
 /// Most items in any other list (commits, servers, plugins); the rest are counted.
 pub const MAX_ITEMS: usize = 50;
+/// Most bytes one list may take in an event; the items past it are counted, like those past the
+/// item cap.
+pub const MAX_LIST_BYTES: usize = 2048;
 /// Longest redacted command line kept.
 pub const MAX_COMMAND_CHARS: usize = 300;
-/// Longest name, path, ref or subject line kept.
+/// Longest name, path or ref kept.
 pub const MAX_NAME_CHARS: usize = 200;
+/// Largest payload one act event may have, as JSON.
+pub const MAX_EVENT_BYTES: usize = 4096;
 
 /// Payload keys that would carry content. No act event may have one, at any depth.
 pub const CONTENT_KEYS: &[&str] = &[
@@ -184,9 +183,9 @@ pub fn clip(text: &str, max: usize) -> String {
 
 fn env_assignment() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // A whole word that assigns a variable: `NAME=value`, the name an identifier.
     RE.get_or_init(|| {
-        Regex::new(r#"\b([A-Z_][A-Z0-9_]*)=("[^"]*"|'[^']*'|\S+)"#)
-            .expect("constant env-assignment regex compiles")
+        Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").expect("constant env-assignment regex compiles")
     })
 }
 
@@ -202,45 +201,6 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     clip(&crate::redact::redact_local_paths(&homed), MAX_NAME_CHARS)
 }
 
-/// Programs whose first word after the options names what they do (`git commit`, `cargo test`).
-const SUBCOMMAND_PROGRAMS: &[&str] = &[
-    "git",
-    "cargo",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "npx",
-    "go",
-    "docker",
-    "kubectl",
-    "gh",
-    "pip",
-    "pip3",
-    "uv",
-    "poetry",
-    "make",
-    "brew",
-    "apt",
-    "apt-get",
-    "dotnet",
-    "swift",
-    "rustup",
-    "deno",
-    "terraform",
-    "helm",
-    "systemctl",
-    "tamma",
-];
-
-/// Short options whose letters right after them are a value (`-pSECRET`, `-uuser`, `-HAuth`).
-const VALUE_SHORT_OPTIONS: &[char] = &[
-    'p', 'P', 'u', 'U', 'H', 'd', 'k', 'K', 't', 'T', 'a', 'e', 'm', 'c', 'b', 'o', 'w',
-];
-
-/// Options of `sudo`, `env`, `nice` and `time` that take the next word as their value.
-const PREFIX_VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-C", "-p", "-o", "-f", "-S", "-h"];
-
 /// A shell token: a word (quotes removed), or an operator.
 #[derive(Debug, PartialEq)]
 enum Token {
@@ -248,168 +208,301 @@ enum Token {
     Op(String),
 }
 
-/// Splits one command line into words and operators, removing heredoc bodies (the lines after a
-/// `<<DELIM`, up to `DELIM`).
+/// Splits a command into words and operators as a POSIX shell reads it: a quoted word may span
+/// lines, `#` starts a comment to the end of its line, a newline ends a command (`;`), and a
+/// heredoc's body (the lines after `<<DELIM`, up to `DELIM`) is left out.
 fn tokens(command: &str) -> Vec<Token> {
-    let mut out = Vec::new();
-    let mut heredocs: Vec<String> = Vec::new();
-    let mut lines = command.lines();
-    while let Some(line) = lines.next() {
-        let start = out.len();
-        tokenize_line(line, &mut out);
-        // A `<<` operator's next word is its delimiter; its body follows this line.
-        let mut i = start;
-        while i < out.len() {
-            if matches!(&out[i], Token::Op(op) if op.starts_with("<<") && op != "<<<") {
-                if let Some(Token::Word { text, .. }) = out.get(i + 1) {
-                    heredocs.push(text.clone());
-                }
-            }
-            i += 1;
-        }
-        for delim in heredocs.drain(..) {
-            for body in lines.by_ref() {
-                if body.trim() == delim {
-                    break;
-                }
-            }
-        }
-        out.push(Token::Op(";".into()));
+    struct Words {
+        out: Vec<Token>,
+        word: String,
+        quoted: bool,
+        in_word: bool,
+        /// The next word is a heredoc's delimiter.
+        want_delim: bool,
+        /// Delimiters whose bodies start after the current line.
+        heredocs: Vec<String>,
     }
-    out
-}
-
-fn tokenize_line(line: &str, out: &mut Vec<Token>) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut word = String::new();
-    let mut quoted = false;
-    let mut in_word = false;
-    let flush = |word: &mut String, quoted: &mut bool, in_word: &mut bool, out: &mut Vec<Token>| {
-        if *in_word {
-            out.push(Token::Word {
-                text: std::mem::take(word),
-                quoted: *quoted,
-            });
+    impl Words {
+        fn flush(&mut self) {
+            if self.in_word {
+                let text = std::mem::take(&mut self.word);
+                if std::mem::take(&mut self.want_delim) {
+                    self.heredocs.push(text.clone());
+                }
+                self.out.push(Token::Word {
+                    text,
+                    quoted: self.quoted,
+                });
+            }
+            self.quoted = false;
+            self.in_word = false;
         }
-        *quoted = false;
-        *in_word = false;
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut w = Words {
+        out: Vec::new(),
+        word: String::new(),
+        quoted: false,
+        in_word: false,
+        want_delim: false,
+        heredocs: Vec::new(),
     };
+    let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         match c {
-            '\'' | '"' => {
-                in_word = true;
-                quoted = true;
-                let close = chars[i + 1..].iter().position(|x| *x == c);
-                let end = close.map_or(chars.len(), |p| i + 1 + p);
-                word.extend(&chars[i + 1..end]);
+            '\'' => {
+                w.in_word = true;
+                w.quoted = true;
+                let end = chars[i + 1..]
+                    .iter()
+                    .position(|x| *x == '\'')
+                    .map_or(chars.len(), |p| i + 1 + p);
+                w.word.extend(&chars[i + 1..end]);
                 i = end;
             }
-            '\\' => {
-                in_word = true;
-                if let Some(n) = chars.get(i + 1) {
-                    word.push(*n);
-                }
+            '"' => {
+                w.in_word = true;
+                w.quoted = true;
                 i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                    }
+                    w.word.push(chars[i]);
+                    i += 1;
+                }
             }
-            '#' if !in_word => break,
-            c if c.is_whitespace() => flush(&mut word, &mut quoted, &mut in_word, out),
+            '\\' => match chars.get(i + 1) {
+                // A line continuation joins the lines.
+                Some('\n') => i += 1,
+                Some(n) => {
+                    w.in_word = true;
+                    w.word.push(*n);
+                    i += 1;
+                }
+                None => {}
+            },
+            '#' if !w.in_word => {
+                while i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    i += 1;
+                }
+            }
+            '\n' => {
+                w.flush();
+                w.out.push(Token::Op(";".into()));
+                // Heredoc bodies follow the line that opened them; none of it is kept.
+                let mut pos = i + 1;
+                for delim in std::mem::take(&mut w.heredocs) {
+                    while pos < chars.len() {
+                        let end = chars[pos..]
+                            .iter()
+                            .position(|x| *x == '\n')
+                            .map_or(chars.len(), |p| pos + p);
+                        let line: String = chars[pos..end].iter().collect();
+                        pos = end + 1;
+                        if line.trim() == delim {
+                            break;
+                        }
+                    }
+                }
+                i = pos - 1;
+            }
+            c if c.is_whitespace() => w.flush(),
             '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
                 // A fd number before a redirect (`2>`) belongs to the operator.
-                let fd = in_word
+                let fd = w.in_word
                     && matches!(c, '<' | '>')
-                    && !quoted
-                    && word.chars().all(|d| d.is_ascii_digit());
+                    && !w.quoted
+                    && w.word.chars().all(|d| d.is_ascii_digit());
                 let mut op = if fd {
-                    std::mem::take(&mut word)
+                    w.in_word = false;
+                    std::mem::take(&mut w.word)
                 } else {
+                    w.flush();
                     String::new()
                 };
-                if fd {
-                    in_word = false;
-                } else {
-                    flush(&mut word, &mut quoted, &mut in_word, out);
-                }
                 op.push(c);
                 while let Some(n) = chars.get(i + 1) {
-                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && !(op == ";") {
+                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && op != ";" {
                         op.push(*n);
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                out.push(Token::Op(op));
+                w.want_delim = op.starts_with("<<") && op != "<<<";
+                w.out.push(Token::Op(op));
             }
             c => {
-                in_word = true;
-                word.push(c);
+                w.in_word = true;
+                w.word.push(c);
             }
         }
         i += 1;
     }
-    flush(&mut word, &mut quoted, &mut in_word, out);
+    w.flush();
+    w.out
 }
 
-/// An option as an act event shows it: its name, never its value. `--name=value` and `-pVALUE`
-/// keep only the name, marking the dropped value with `<arg>`; a short cluster of up to four
-/// letters (`-la`, `-rf`) stays whole.
-fn shown_option(word: &str) -> String {
-    if let Some(long) = word.strip_prefix("--") {
-        let (name, value) = long
-            .split_once('=')
-            .map_or((long, None), |(n, v)| (n, Some(v)));
-        let valid = !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            && name.len() <= 40;
-        return match (valid, value) {
-            (true, None) => format!("--{name}"),
-            (true, Some(_)) => format!("--{name}=<arg>"),
-            (false, _) => "<arg>".into(),
-        };
-    }
-    let rest = &word[1..];
-    let Some(first) = rest.chars().next().filter(char::is_ascii_alphanumeric) else {
-        return "<arg>".into();
-    };
-    if rest.len() == 1 {
-        return format!("-{first}");
-    }
-    let letters = rest.chars().all(|c| c.is_ascii_alphabetic());
-    if letters && rest.len() <= 4 && !VALUE_SHORT_OPTIONS.contains(&first) {
-        format!("-{rest}")
-    } else {
-        format!("-{first}<arg>")
+/// What follows an option that takes a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OptionValue {
+    /// A secret (a password, a token, a credential header) or content (a message, a body, inline
+    /// code): shown as `<arg>`.
+    Hidden,
+    /// A shell's own script (`bash -c '…'`): shown as a command line in turn.
+    Script,
+}
+
+/// Programs that run their `-c` value as a shell script.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh"];
+
+/// The short options of `program` whose value is hidden, and whether that value is only ever
+/// attached to the letter (`mysql -pSECRET`; a bare `-p` asks for the password instead).
+fn short_values(program: &str) -> (&'static [char], bool) {
+    match program {
+        "curl" | "wget" | "http" | "https" | "xh" => (&['u', 'U', 'H', 'b', 'd', 'F', 'E'], false),
+        "mysql" | "mysqldump" | "mysqladmin" | "mariadb" | "mariadb-dump" => (&['p'], true),
+        "sshpass" | "docker" | "podman" | "helm" | "oras" => (&['p'], false),
+        // A commit or tag message, and git's `-c name=value` (a value may be a credential).
+        "git" | "hg" | "svn" | "jj" | "sl" => (&['m', 'c'], false),
+        "gh" => (&['b'], false),
+        "python" | "python3" | "python2" | "py" | "pypy" | "pypy3" => (&['c'], false),
+        "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "osascript" => {
+            (&['e', 'E', 'p'], false)
+        }
+        "php" => (&['r'], false),
+        "pwsh" | "powershell" | "powershell.exe" | "pwsh.exe" => (&['c', 'e'], false),
+        _ => (&[], false),
     }
 }
 
-/// A bare program name, or `<program>` when the word isn't one.
-fn shown_program(word: &str) -> String {
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    if !name.is_empty()
-        && name.len() <= 64
-        && name
+/// Whether a long option's value is hidden: its name says it holds a secret, or it carries
+/// content (a message, a body, a request's data, inline code).
+fn long_hidden(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.ends_with("-stdin") || name.ends_with("-file") || name.ends_with("-env") {
+        return false;
+    }
+    crate::redact::is_sensitive_key(&name)
+        || matches!(
+            name.as_str(),
+            "user"
+                | "proxy-user"
+                | "header"
+                | "proxy-header"
+                | "auth"
+                | "pass"
+                | "pw"
+                | "sig"
+                | "signature"
+                | "key"
+                | "cert"
+                | "message"
+                | "body"
+                | "notes"
+                | "data"
+                | "data-raw"
+                | "data-binary"
+                | "data-ascii"
+                | "data-urlencode"
+                | "json"
+                | "form"
+                | "form-string"
+                | "eval"
+                | "print"
+                | "command"
+                | "encodedcommand"
+                | "script"
+        )
+}
+
+/// A word as a shell would read it back: single-quoted when it holds anything a shell treats
+/// specially.
+fn shell_quoted(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-    {
-        name.to_owned()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,~^$".contains(c));
+    if plain {
+        word.to_owned()
     } else {
-        "<program>".into()
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
-/// A command line as an act event shows it: its shape, never its values. Programs, operators,
-/// option names and a known tool's subcommand (`git commit`) are kept; every other word, option
-/// value, inline script (`python -c`), commit message (`-m`), URL, path, environment value and
-/// heredoc body becomes `<arg>` or is left out. Clipped to [`MAX_COMMAND_CHARS`].
-pub fn command_shape(command: &str) -> String {
+/// A URL with what can hide a secret removed: its credentials, query and fragment. `None` when
+/// it doesn't parse as a URL with a host.
+pub fn url_without_secrets(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw.trim()).ok()?;
+    url.host_str().filter(|h| !h.is_empty())?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// What a web fetch reached: its scheme, host and path (secrets in the path redacted). No
+/// credentials, query or fragment. `None` when the URL doesn't parse or has no host.
+pub fn url_target(raw: &str) -> Option<(String, String, String)> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())?
+        .to_ascii_lowercase();
+    let path = clip(&crate::redact::redact(url.path()), MAX_NAME_CHARS);
+    Some((url.scheme().to_owned(), host, path))
+}
+
+/// An argument word with its secrets removed: a URL's credentials, query and fragment; a bare
+/// `host/path?query`'s query; an `user:password@host` login.
+fn shown_word(text: &str) -> String {
+    if text.contains("://") {
+        return url_without_secrets(text).map_or_else(|| "<arg>".into(), |u| shell_quoted(&u));
+    }
+    let mut word = text.to_owned();
+    if let Some(q) = word.find('?') {
+        if word[..q].contains('/') {
+            word.truncate(q);
+        }
+    }
+    if let Some(at) = word.find('@') {
+        if word[..at].contains(':') && !word[..at].contains('/') {
+            return format!("<arg>@{}", shell_quoted(&word[at + 1..]));
+        }
+    }
+    shell_quoted(&word)
+}
+
+/// A command line as an act event shows it: what tracing needs, without secrets or content.
+/// Programs, options, paths, hosts and arguments are kept as written. Hidden: an environment
+/// value (`NAME=<arg>`), the value of an option that holds a secret or content (`curl -u`,
+/// `--password`, `-pSECRET`, `git -m`, `python -c`, `--data`), a URL's credentials, query and
+/// fragment, and heredoc bodies (left out). A shell's `-c` script is shown the same way. The home
+/// folder becomes `~`, the checkout `.`, and the line passes [`crate::redact::redact`]. Clipped
+/// to [`MAX_COMMAND_CHARS`].
+pub fn shown_command(command: &str, root: Option<&Path>) -> String {
+    let mut line = rendered(command, 0);
+    if let Some(root) = root.map(|r| r.to_string_lossy().into_owned()) {
+        if !root.is_empty() && root != "/" {
+            line = line.replace(&format!("{root}/"), "./").replace(&root, ".");
+        }
+    }
+    let line = crate::homes::scrub_with_homes(&line, &[]);
+    clip(&crate::redact::redact(&line), MAX_COMMAND_CHARS)
+}
+
+fn rendered(command: &str, depth: u8) -> String {
     let mut out: Vec<String> = Vec::new();
     // Where we are in the current simple command.
     let mut program: Option<String> = None;
-    let mut subcommand_open = false;
+    // What the next word is.
+    let mut next: Option<OptionValue> = None;
     let mut redirect_target = false;
-    // A prefix's option that takes a value (`sudo -u root`, `nice -n 5`).
+    let mut here_string = false;
+    // A prefix's option value (`sudo -u root`): a name, kept, and not the program.
     let mut prefix_value = false;
     for token in tokens(command) {
         match token {
@@ -417,57 +510,112 @@ pub fn command_shape(command: &str) -> String {
                 let redirect = op.contains('<') || op.contains('>');
                 if !redirect {
                     program = None;
-                    subcommand_open = false;
+                    next = None;
                 }
                 redirect_target = redirect;
+                here_string = op == "<<<";
                 if out.last().is_some_and(|l| l == ";") && op == ";" {
                     continue;
                 }
                 out.push(op);
             }
             Token::Word { text, quoted } => {
-                if std::mem::take(&mut redirect_target) || std::mem::take(&mut prefix_value) {
-                    out.push("<arg>".into());
+                if std::mem::take(&mut redirect_target) {
+                    // A here-string is content; a redirect's file is a path.
+                    out.push(if std::mem::take(&mut here_string) {
+                        "<arg>".into()
+                    } else {
+                        shown_word(&text)
+                    });
                     continue;
                 }
-                match &program {
-                    None => {
-                        if !quoted && env_assignment().is_match(&text) && text.contains('=') {
-                            let name = text.split('=').next().unwrap_or_default();
-                            out.push(format!("{name}=<arg>"));
-                        } else if !quoted && PREFIXES.contains(&text.as_str()) {
-                            out.push(text);
-                        } else if !quoted && text.starts_with('-') && !out.is_empty() {
-                            // Options of a prefix (`sudo -u root`).
-                            prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
-                            out.push(shown_option(&text));
+                match next.take() {
+                    Some(OptionValue::Hidden) => {
+                        out.push("<arg>".into());
+                        continue;
+                    }
+                    Some(OptionValue::Script) => {
+                        out.push(if depth < 2 {
+                            shell_quoted(&rendered(&text, depth + 1))
                         } else {
-                            let name = if quoted {
-                                "<program>".into()
-                            } else {
-                                shown_program(&text)
-                            };
-                            subcommand_open = SUBCOMMAND_PROGRAMS.contains(&name.as_str());
-                            program = Some(name.clone());
-                            out.push(name);
+                            "<arg>".into()
+                        });
+                        continue;
+                    }
+                    None => {}
+                }
+                let Some(prog) = program.clone() else {
+                    if std::mem::take(&mut prefix_value) {
+                        out.push(shown_word(&text));
+                    } else if !quoted && env_assignment().is_match(&text) {
+                        let name = text.split('=').next().unwrap_or_default();
+                        out.push(format!("{name}=<arg>"));
+                    } else if !quoted && PREFIXES.contains(&text.as_str()) {
+                        out.push(text);
+                    } else if !quoted && text.starts_with('-') && !out.is_empty() {
+                        // A prefix's option (`sudo -u root`): its value is a name, kept.
+                        prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
+                        out.push(shell_quoted(&text));
+                    } else {
+                        let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+                        program = Some(name.to_ascii_lowercase());
+                        out.push(shown_word(&text));
+                    }
+                    continue;
+                };
+                // An option even when part of it was quoted (`--message='fix it'`).
+                if !text.starts_with('-') || text.len() < 2 {
+                    out.push(shown_word(&text));
+                    continue;
+                }
+                let shell = SHELLS.contains(&prog.as_str());
+                if let Some(long) = text.strip_prefix("--") {
+                    match long.split_once('=') {
+                        Some((name, _)) if long_hidden(name) => out.push(format!("--{name}=<arg>")),
+                        Some((name, value)) => {
+                            out.push(format!("--{name}={}", shown_word(value)));
+                        }
+                        None => {
+                            if long_hidden(long) {
+                                next = Some(OptionValue::Hidden);
+                            }
+                            out.push(shell_quoted(&text));
                         }
                     }
-                    Some(_) if !quoted && text.starts_with('-') && text.len() > 1 => {
-                        // `git -C dir push`: the global option's value comes before the subcommand.
-                        prefix_value = subcommand_open && matches!(text.as_str(), "-C" | "-c");
-                        out.push(shown_option(&text));
+                    continue;
+                }
+                // PowerShell's long options take one dash (`-Command`).
+                let rest = &text[1..];
+                if prog.starts_with("pwsh") || prog.starts_with("powershell") {
+                    if long_hidden(rest)
+                        || matches!(rest.to_ascii_lowercase().as_str(), "c" | "e" | "ec")
+                    {
+                        next = Some(OptionValue::Hidden);
                     }
-                    Some(_) => {
-                        let sub = !quoted
-                            && subcommand_open
-                            && text.len() <= 24
-                            && text.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-                            && text
-                                .chars()
-                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-                        subcommand_open = false;
-                        out.push(if sub { text } else { "<arg>".into() });
+                    out.push(shell_quoted(&text));
+                    continue;
+                }
+                let (letters, attached_only) = if shell {
+                    (&['c'][..], false)
+                } else {
+                    short_values(&prog)
+                };
+                let hit = rest.char_indices().find(|(_, c)| letters.contains(c));
+                match hit {
+                    // The value is the rest of the word (`-pSECRET`, `-mfix`).
+                    Some((at, c)) if at + c.len_utf8() < rest.len() && !shell => {
+                        out.push(format!("-{}<arg>", &rest[..at + c.len_utf8()]));
                     }
+                    // The value is the next word (`-m msg`, `git commit -am msg`, `bash -lc …`).
+                    Some(_) if !attached_only => {
+                        next = Some(if shell {
+                            OptionValue::Script
+                        } else {
+                            OptionValue::Hidden
+                        });
+                        out.push(shell_quoted(&text));
+                    }
+                    _ => out.push(shell_quoted(&text)),
                 }
             }
         }
@@ -475,7 +623,7 @@ pub fn command_shape(command: &str) -> String {
     while out.last().is_some_and(|l| l == ";") {
         out.pop();
     }
-    clip(&out.join(" "), MAX_COMMAND_CHARS)
+    out.join(" ")
 }
 
 /// A name from a provider's stream (a tool, a server, a skill, a status) when it is an
@@ -496,28 +644,30 @@ const PREFIXES: &[&str] = &[
     "sudo", "env", "time", "nice", "nohup", "command", "exec", "builtin",
 ];
 
-/// The program a command line runs first: its first word after environment assignments and
-/// prefixes such as `sudo` or `env`, as a bare name.
-pub fn program_of(command: &str) -> Option<String> {
-    let first = command
-        .split(['\n', ';', '|', '&'])
-        .map(str::trim)
-        .find(|s| !s.is_empty())?;
-    let word = first
-        .split_whitespace()
-        .map(|w| w.trim_matches(['"', '\'', '(', ')']))
-        .find(|w| !w.is_empty() && !env_assignment().is_match(w) && !PREFIXES.contains(w))?;
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    (!name.is_empty()).then(|| clip(name, MAX_NAME_CHARS))
-}
+/// Options of `sudo`, `env`, `nice` and `time` that take the next word as their value.
+const PREFIX_VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-C", "-p", "-o", "-f", "-S", "-h"];
 
-/// The scheme and host of a URL, parsed as a browser would (credentials, port, path, query and
-/// fragment dropped). The host is for classifying the target only; act events never store it.
-/// `None` when the URL doesn't parse or has no host.
-pub fn url_parts(url: &str) -> Option<(String, String)> {
-    let parsed = url::Url::parse(url.trim()).ok()?;
-    let host = parsed.host_str().filter(|h| !h.is_empty())?;
-    Some((parsed.scheme().to_owned(), host.to_ascii_lowercase()))
+/// The program a command line runs first: its first word after environment assignments and
+/// prefixes such as `sudo -u root` or `env`, as a bare name.
+pub fn program_of(command: &str) -> Option<String> {
+    let mut prefix_value = false;
+    for token in tokens(command) {
+        let Token::Word { text, quoted } = token else {
+            continue;
+        };
+        if std::mem::take(&mut prefix_value)
+            || (!quoted && (env_assignment().is_match(&text) || PREFIXES.contains(&text.as_str())))
+        {
+            continue;
+        }
+        if !quoted && text.starts_with('-') {
+            prefix_value = PREFIX_VALUE_OPTIONS.contains(&text.as_str());
+            continue;
+        }
+        let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+        return (!name.is_empty()).then(|| clip(name, MAX_NAME_CHARS));
+    }
+    None
 }
 
 /// The first `cap` items and how many were left out.
@@ -556,35 +706,39 @@ const COMMON_FIELDS: &[&str] = &[
     "decision",
     "decidedBy",
     "workflowId",
-    "threadId",
     "turnId",
     "toolCallId",
-    "role",
     "toolActionId",
     "dropped",
+];
+
+/// What a tool call is: its kind and target (both events may carry it; a completion carries it
+/// only when no start was recorded).
+const TOOL_FIELDS: &[&str] = &[
+    "kind",
+    "toolName",
+    "inputBytes",
+    "server",
+    "tool",
+    "targetThreadId",
+    "program",
+    "command",
+    "cwd",
+    "scheme",
+    "host",
+    "path",
+    "hostClass",
+    "agentType",
+    "items",
+    "paths",
+    "more",
 ];
 
 /// The fields an act event of `event_type` may carry besides [`COMMON_FIELDS`]. `None` for a
 /// type that isn't an act event.
 pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
     Some(match event_type {
-        TOOL_STARTED => &[
-            "kind",
-            "toolName",
-            "inputBytes",
-            "server",
-            "tool",
-            "targetThreadId",
-            "program",
-            "command",
-            "cwd",
-            "scheme",
-            "hostClass",
-            "agentType",
-            "items",
-            "paths",
-            "more",
-        ],
+        TOOL_STARTED => TOOL_FIELDS,
         TOOL_COMPLETED => &[
             "toolName",
             "status",
@@ -605,31 +759,37 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         GIT_FETCHED => &["refs", "more", "truncated"],
         GIT_PUSHED => &["remote", "branch", "sha", "deleted"],
         GIT_WORKTREE_ADDED | GIT_WORKTREE_REMOVED => &["path"],
-        SESSION_STARTED => &["harnessSessionId"],
-        SESSION_ENDED => &["status", "durationMs", "toolCalls", "observationsSkipped"],
-        MCP_CONFIGURED | MCP_STATUS => &["servers", "more"],
-        PLUGINS_LOADED => &["plugins", "skills", "slashCommands", "agents", "tools"],
-        SANDBOX_CREATED => &["sandbox", "verified"],
-        SANDBOX_BYPASSED => &["honored"],
-        SANDBOX_REMOVED => &[],
-        PROCESS_STARTED => &[
-            "program",
-            "subcommand",
-            "argc",
-            "cwd",
-            "actor",
-            "coalesced",
-            "overflow",
+        SESSION_STARTED => &["harnessSessionId", "role"],
+        SESSION_ENDED => &[
+            "status",
+            "durationMs",
+            "toolCalls",
+            "observationsSkipped",
+            "sandboxRemoved",
+            "unchanged",
         ],
+        MCP_CONFIGURED | MCP_STATUS => &["servers", "more", "hash"],
+        PLUGINS_LOADED => &[
+            "plugins",
+            "skills",
+            "slashCommands",
+            "agents",
+            "tools",
+            "hash",
+        ],
+        SANDBOX_CREATED => &["sandbox", "verified", "hash"],
+        SANDBOX_BYPASSED => &["honored"],
+        PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         _ => return None,
     })
 }
 
-/// The runtime half of "act only, never content": removes from an act event's payload every
-/// field its type doesn't allow, every field holding a content key at any depth, and every field
-/// holding a string longer than [`MAX_COMMAND_CHARS`]. Returns the removed field names (sorted),
-/// which the caller records in `dropped` so nothing is lost silently.
+/// The runtime half of "act only, never content, always small": removes from an act event's
+/// payload every field its type doesn't allow, every field holding a content key at any depth, a
+/// string longer than [`MAX_COMMAND_CHARS`] or a list longer than [`MAX_ITEMS`], and then, while
+/// the payload is larger than [`MAX_EVENT_BYTES`], its largest field. Returns the removed field
+/// names (sorted), which the caller records in `dropped` so nothing is lost silently.
 pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) -> Vec<String> {
     let allowed = allowed_fields(event_type).unwrap_or(&[]);
     let mut dropped: Vec<String> = payload
@@ -638,13 +798,24 @@ pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) 
             !(COMMON_FIELDS.contains(&k.as_str()) || allowed.contains(&k.as_str()))
                 || !content_keys(v).is_empty()
                 || longest_string(v) > MAX_COMMAND_CHARS
+                || longest_list(v) > MAX_ITEMS
         })
         .map(|(k, _)| k.clone())
         .collect();
-    dropped.sort();
     for k in &dropped {
         payload.remove(k);
     }
+    while Value::Object(payload.clone()).to_string().len() + 64 > MAX_EVENT_BYTES {
+        let largest = payload
+            .iter()
+            .filter(|(k, _)| !REQUIRED_FIELDS.contains(&k.as_str()))
+            .max_by_key(|(_, v)| v.to_string().len())
+            .map(|(k, _)| k.clone());
+        let Some(k) = largest else { break };
+        payload.remove(&k);
+        dropped.push(k);
+    }
+    dropped.sort();
     dropped
 }
 
@@ -662,11 +833,7 @@ fn longest_string(v: &Value) -> usize {
 }
 
 /// Fields an act event leaves out of its stored payload because its tag carries the same value.
-const TAGGED_FIELDS: &[(&str, &str)] = &[
-    ("workflowId", TAG_WORKFLOW),
-    ("threadId", TAG_THREAD),
-    ("turnId", TAG_TURN),
-];
+const TAGGED_FIELDS: &[(&str, &str)] = &[("threadId", TAG_THREAD)];
 
 /// Defaults an act event leaves out: the value a reader restores when the field is absent.
 /// `decidedBy` and `actor` default to `"tamma"` only on Tamma's own act types.
@@ -677,11 +844,15 @@ fn own_type(event_type: &str) -> bool {
     matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
 }
 
-/// The stored form of an act event's payload, small: drops every `null` field, every id its
-/// tags already carry (`workflowId`, `threadId`, `turnId`), `decision: "auto"`, and on Tamma's
+/// The stored form of an act event's payload, small: drops every `null` field, `threadId` when
+/// its tag carries the same value, `decision: "auto"`, and on Tamma's
 /// own types `decidedBy`/`actor: "tamma"`. [`full`] gives the reader's form back. Shared by every
 /// act family, so all of them store one envelope shape.
-pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>, tags: &[(String, String)]) {
+pub fn slim(
+    event_type: &str,
+    payload: &mut serde_json::Map<String, Value>,
+    tags: &[(String, String)],
+) {
     payload.retain(|_, v| !v.is_null());
     for (field, tag) in TAGGED_FIELDS {
         let tagged = tags.iter().find(|(k, _)| k == tag).map(|(_, v)| v.as_str());
@@ -701,9 +872,9 @@ pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>, tags
     }
 }
 
-/// The reader's form of a stored act event: [`slim`] undone. Fills each of [`REQUIRED_FIELDS`]
-/// that is absent from its tag, its default, or `null`, and on Tamma's own types `decidedBy` and
-/// `actor`. An event stored before slimming, with every field written out, comes back as it is.
+/// The reader's form of a stored act event: [`slim`] undone. Fills `threadId` from its tag,
+/// `decision` with its default, each absent one of [`REQUIRED_FIELDS`] with `null`, and on
+/// Tamma's own types `decidedBy` and `actor`. An event stored before slimming, with every field written out, comes back as it is.
 pub fn full<'a>(
     event_type: &str,
     payload: &Value,
@@ -714,13 +885,18 @@ pub fn full<'a>(
     for (field, tag) in TAGGED_FIELDS {
         if !out.contains_key(*field) {
             let value = tags.iter().find(|(k, _)| k == tag).map(|(_, v)| *v);
-            out.insert((*field).into(), value.map_or(Value::Null, |v| Value::String(v.into())));
+            out.insert(
+                (*field).into(),
+                value.map_or(Value::Null, |v| Value::String(v.into())),
+            );
         }
     }
-    out.entry("decision").or_insert_with(|| Value::String(DEFAULT_DECISION.into()));
+    out.entry("decision")
+        .or_insert_with(|| Value::String(DEFAULT_DECISION.into()));
     if own_type(event_type) {
         for field in ["decidedBy", "actor"] {
-            out.entry(field).or_insert_with(|| Value::String("tamma".into()));
+            out.entry(field)
+                .or_insert_with(|| Value::String("tamma".into()));
         }
     }
     for field in REQUIRED_FIELDS {
@@ -729,14 +905,62 @@ pub fn full<'a>(
     Value::Object(out)
 }
 
-/// The required fields missing from `payload` (empty for a valid act event). Takes the reader's
-/// form: a stored event goes through [`full`] first.
-pub fn missing_fields(payload: &Value) -> Vec<&'static str> {
+fn longest_list(v: &Value) -> usize {
+    match v {
+        Value::Array(items) => items
+            .len()
+            .max(items.iter().map(longest_list).max().unwrap_or(0)),
+        Value::Object(map) => map.values().map(longest_list).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The required fields missing from an act event's payload (empty for a valid event): the ids
+/// every event carries, the gate's fields on a tool call's start and on what a call caused, and
+/// the final decision on a completion.
+/// Takes the reader's form: a stored event goes through [`full`] first.
+pub fn missing_fields(event_type: &str, payload: &Value) -> Vec<&'static str> {
+    let gate: &[&'static str] = match event_type {
+        TOOL_COMPLETED => &["decision"],
+        SESSION_STARTED | SESSION_ENDED | MCP_CONFIGURED | MCP_STATUS | PLUGINS_LOADED
+        | SANDBOX_CREATED | PROCESS_STARTED | ACTS_DROPPED => &[],
+        _ => GATE_FIELDS,
+    };
     REQUIRED_FIELDS
         .iter()
+        .chain(gate)
         .copied()
         .filter(|f| payload.get(*f).is_none())
         .collect()
+}
+
+/// The first items that fit both caps (`max_items`, and `max_bytes` of JSON), and how many were
+/// left out.
+pub fn capped_within(items: Vec<Value>, max_items: usize, max_bytes: usize) -> (Vec<Value>, usize) {
+    let total = items.len();
+    let mut used = 2;
+    let mut kept = Vec::new();
+    for item in items {
+        let size = item.to_string().len() + 1;
+        if kept.len() >= max_items || used + size > max_bytes {
+            break;
+        }
+        used += size;
+        kept.push(item);
+    }
+    let more = total - kept.len();
+    (kept, more)
+}
+
+/// A stable short fingerprint of a value (FNV-1a over its JSON): what a repeated value is
+/// referred to by instead of being stored again. Not a secret and not for security.
+pub fn fingerprint(value: &Value) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.to_string().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 #[cfg(test)]
@@ -745,71 +969,118 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn commands_keep_their_shape_and_lose_every_value() {
+    fn command_lines_keep_what_tracing_needs_and_lose_every_secret() {
         // Token-shaped values are built at run time: no secret-shaped literal in the source.
         let bearer = ["Bearer ", "sk", "-live-", "1234567890abcdef"].concat();
         let cred = ["us", "er:p", "w"].concat();
+        let root = Path::new("/w/repo");
         let cases: Vec<(String, &str)> = vec![
             (
                 format!("API_TOKEN=abc123 curl -H 'Authorization: {bearer}' /w/repo/src"),
-                "API_TOKEN=<arg> curl -H <arg> <arg>",
+                "API_TOKEN=[REDACTED] curl -H <arg> ./src",
             ),
             (
                 format!("curl -u {cred} 'https://{cred}@api.vendor.example/v1?sig=abc&key=def#f'"),
-                "curl -u <arg> <arg>",
+                "curl -u <arg> https://api.vendor.example/v1",
             ),
-            // Unquoted, `&` ends the command (as the shell reads it): still no value is kept.
+            // Unquoted, `&` ends the command (as the shell reads it).
             (
                 "curl https://h.example/v1?sig=abc&key=def".into(),
-                "curl <arg> & <program>",
+                "curl https://h.example/v1 & key=<arg>",
             ),
             (
-                "mysql --password x -px --user=root".into(),
-                "mysql --password <arg> -p<arg> --user=<arg>",
+                "mysql --password x -px --user=root -h db.internal".into(),
+                "mysql --password <arg> -p<arg> --user=<arg> -h db.internal",
             ),
+            // A heredoc's body is content: left out.
             (
                 "cat <<'EOF' > notes.txt\nthe secret plan\nEOF\necho done".into(),
-                "cat << <arg> > <arg> ; echo <arg>",
+                "cat << EOF > notes.txt ; echo done",
             ),
+            ("cat <<< 'the secret'".into(), "cat <<< <arg>"),
+            // Inline code and messages are content (store B).
             (
                 "python3 -c \"import os; print(os.environ)\"".into(),
                 "python3 -c <arg>",
             ),
             (
                 "git commit -am 'fix the leak in billing'".into(),
-                "git commit -a<arg> <arg>",
+                "git commit -am <arg>",
+            ),
+            (
+                "git commit --message='fix it' && git tag -mrelease v1".into(),
+                "git commit --message=<arg> && git tag -m<arg> v1",
+            ),
+            (
+                "mysql '--password=hunter two' -u root".into(),
+                "mysql --password=[REDACTED] -u root",
+            ),
+            // A quoted message may span lines: still one word.
+            (
+                format!("git commit -m \"$(cat <<'EOF'\nline with {bearer}\n--password=x\nEOF\n)\" && ls"),
+                "git commit -m <arg> && ls",
             ),
             (
                 "git -C /w/repo push origin main --force".into(),
-                "git -C <arg> push <arg> <arg> --force",
+                "git -C . push origin main --force",
             ),
             (
                 "ls -la src | wc -l 2>/dev/null && rm -rf target".into(),
-                "ls -la <arg> | wc -l 2> <arg> && rm -rf <arg>",
+                "ls -la src | wc -l 2> /dev/null && rm -rf target",
             ),
-            ("sudo -u root ./deploy.sh".into(), "sudo -u <arg> deploy.sh"),
+            ("sudo -u root ./deploy.sh".into(), "sudo -u root ./deploy.sh"),
             (
                 "echo $SECRET_VALUE # a comment with words".into(),
-                "echo <arg>",
+                "echo $SECRET_VALUE",
             ),
             (
                 "ssh deploy@build.vendor.io uptime".into(),
-                "ssh <arg> <arg>",
+                "ssh deploy@build.vendor.io uptime",
+            ),
+            (
+                format!("git clone https://{cred}@github.com/o/r.git && sshpass -p hunter ssh u@h"),
+                "git clone https://github.com/o/r.git && sshpass -p <arg> ssh u@h",
+            ),
+            (
+                "deploy --api-key=abc --token xyz --password-stdin --region eu".into(),
+                "deploy --api-key=[REDACTED] --token <arg> --password-stdin --region eu",
+            ),
+            (
+                "pwsh -Command \"Get-Secret prod\"".into(),
+                "pwsh -Command <arg>",
+            ),
+            // A shell's own script is a command line, shown the same way.
+            (
+                format!("bash -lc \"git commit -m 'msg' && curl -u {cred} https://x.example/a?t=1\""),
+                "bash -lc 'git commit -m <arg> && curl -u <arg> https://x.example/a'",
+            ),
+            // The existing secret redaction runs last, over everything kept.
+            (
+                "printenv | grep api_key=1234567890".into(),
+                "printenv | grep api_key=[REDACTED]",
             ),
         ];
-        for (command, shape) in &cases {
-            assert_eq!(command_shape(command), *shape, "{command}");
-        }
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(c, shown)| shown_command(c, Some(root)) != *shown)
+            .map(|(c, shown)| {
+                format!(
+                    "{c:?}\n  got  {}\n  want {shown}",
+                    shown_command(c, Some(root))
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let long = "a ".repeat(1000);
         assert_eq!(
-            command_shape(&format!("x {long}")).chars().count(),
+            shown_command(&format!("x {long}"), None).chars().count(),
             MAX_COMMAND_CHARS
         );
-        assert_eq!(command_shape("a\nb"), "a ; b");
-        // `git commit -m` keeps the option, never the message.
+        assert_eq!(shown_command("a\nb", None), "a ; b");
+        // An assignment is a whole word whose name is an identifier.
         assert_eq!(
-            command_shape("git commit -m 'hunter2'"),
-            "git commit -m <arg>"
+            shown_command("FOO=1 BAR_2=x env", None),
+            "FOO=<arg> BAR_2=<arg> env"
         );
     }
 
@@ -831,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_drops_fields_outside_the_contract() {
+    fn sanitize_drops_fields_outside_the_contract_and_keeps_events_small() {
         let mut body = serde_json::Map::new();
         for (k, v) in [
             ("actionId", json!("shell.run")),
@@ -840,11 +1111,12 @@ mod tests {
             ("output", json!("hello")),
             ("paths", json!([{"text": "x"}])),
             ("cwd", json!("a".repeat(MAX_COMMAND_CHARS + 1))),
+            ("threadId", json!("t")),
         ] {
             body.insert(k.into(), v);
         }
         let dropped = sanitize(TOOL_STARTED, &mut body);
-        assert_eq!(dropped, vec!["cwd", "output", "paths"]);
+        assert_eq!(dropped, vec!["cwd", "output", "paths", "threadId"]);
         assert_eq!(
             body.keys().collect::<Vec<_>>(),
             vec!["actionId", "command", "kind"]
@@ -860,6 +1132,47 @@ mod tests {
         other.insert("turnId".into(), json!("t"));
         other.insert("kind".into(), json!("x"));
         assert_eq!(sanitize("ACT.OTHER.THING", &mut other), vec!["kind"]);
+
+        // A list longer than the cap is dropped, at any depth.
+        let mut long = serde_json::Map::new();
+        long.insert("turnId".into(), json!("t"));
+        long.insert("paths".into(), json!(vec!["p"; MAX_ITEMS + 1]));
+        assert_eq!(sanitize(TOOL_STARTED, &mut long), vec!["paths"]);
+        // A payload over the event cap loses its largest fields until it fits; ids stay.
+        let mut big = serde_json::Map::new();
+        big.insert("turnId".into(), json!("t"));
+        big.insert("workflowId".into(), json!("w"));
+        big.insert("toolCallId".into(), Value::Null);
+        let names = |n: usize| json!({"names": vec!["n".repeat(250); n], "more": 0});
+        big.insert("plugins".into(), names(15));
+        big.insert("skills".into(), names(16));
+        big.insert("agents".into(), names(1));
+        let dropped = sanitize(PLUGINS_LOADED, &mut big);
+        assert_eq!(dropped, vec!["plugins", "skills"]);
+        assert!(Value::Object(big.clone()).to_string().len() <= MAX_EVENT_BYTES);
+        assert!(big.contains_key("agents") && big.contains_key("turnId"));
+    }
+
+    #[test]
+    fn lists_fit_both_caps_and_count_the_rest() {
+        let items: Vec<Value> = (0..10).map(|i| json!(format!("item-{i:04}"))).collect();
+        let (kept, more) = capped_within(items.clone(), 3, 10_000);
+        assert_eq!((kept.len(), more), (3, 7));
+        // Each item is 11 bytes of JSON plus a separator: 40 bytes hold three.
+        let (kept, more) = capped_within(items, 50, 40);
+        assert_eq!((kept.len(), more), (3, 7));
+        assert_eq!(fingerprint(&json!(["a"])), fingerprint(&json!(["a"])));
+        assert_ne!(fingerprint(&json!(["a"])), fingerprint(&json!(["b"])));
+        assert_eq!(fingerprint(&json!(null)).len(), 16);
+    }
+
+    #[test]
+    fn required_fields_depend_on_the_type() {
+        let ids = json!({"workflowId": "w", "turnId": "t", "toolCallId": null});
+        assert!(missing_fields(SESSION_ENDED, &ids).is_empty());
+        assert_eq!(missing_fields(TOOL_COMPLETED, &ids), vec!["decision"]);
+        assert_eq!(missing_fields(TOOL_STARTED, &ids), GATE_FIELDS.to_vec());
+        assert_eq!(missing_fields(FILES_CHANGED, &json!({})).len(), 7);
     }
 
     #[test]
@@ -874,16 +1187,38 @@ mod tests {
     }
 
     #[test]
-    fn urls_give_scheme_and_host_for_classification() {
+    fn programs_skip_prefix_option_values() {
         assert_eq!(
-            url_parts("https://user:pw@Example.com:8443/a/b?token=x#f"),
-            Some(("https".into(), "example.com".into()))
+            program_of("sudo -u root ./deploy.sh").as_deref(),
+            Some("deploy.sh")
         );
-        assert_eq!(url_parts("not a url"), None);
-        assert_eq!(url_parts("file:///etc"), None);
+        assert_eq!(program_of("'my tool' --x").as_deref(), Some("my tool"));
+    }
+
+    #[test]
+    fn urls_lose_credentials_query_and_fragment() {
+        let cred = ["us", "er:p", "w"].concat();
+        assert_eq!(
+            url_target(&format!("https://{cred}@Example.com:8443/a/b?token=x#f")),
+            Some(("https".into(), "example.com".into(), "/a/b".into()))
+        );
+        assert_eq!(
+            url_without_secrets(&format!("https://{cred}@Example.com:8443/a/b?token=x#f"))
+                .as_deref(),
+            Some("https://example.com:8443/a/b")
+        );
+        assert_eq!(url_target("not a url"), None);
+        assert_eq!(url_target("file:///etc"), None);
         // Parsed as a browser would: a `/` ends the authority, so this has no valid port and is
         // dropped whole rather than split into a guessed host and a password fragment.
-        assert_eq!(url_parts("https://user:pa/ss@evil.example/x"), None);
+        assert_eq!(
+            url_target(&format!("https://{}/ss@evil.example/x", cred)),
+            None
+        );
+        // A secret in the path is redacted like any other string.
+        let token = ["gh", "p_", &"Ab3".repeat(12)].concat();
+        let (_, _, path) = url_target(&format!("https://api.example/v1/{token}/x")).unwrap();
+        assert!(!path.contains(&token), "{path}");
     }
 
     #[test]
@@ -909,12 +1244,12 @@ mod tests {
         let mut keys = content_keys(&bad);
         keys.sort();
         assert_eq!(keys, vec!["body", "stdout"]);
-        assert!(missing_fields(&json!({})).len() == REQUIRED_FIELDS.len());
+        assert!(missing_fields(SESSION_STARTED, &json!({})).len() == REQUIRED_FIELDS.len());
         assert_eq!(Decision::Auto.as_str(), "auto");
         assert_eq!(Decision::Asked.as_str(), "asked");
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
-        assert_eq!(ALL_TYPES.len(), 27);
+        assert_eq!(ALL_TYPES.len(), 26);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }
@@ -922,12 +1257,10 @@ mod tests {
 
     #[test]
     fn a_slim_event_reads_back_whole_and_an_old_one_reads_as_it_was() {
-        let tags = vec![
-            (TAG_WORKFLOW.to_owned(), "wf-1".to_owned()),
-            (TAG_THREAD.to_owned(), "th-1".to_owned()),
-        ];
+        let tags = vec![(TAG_THREAD.to_owned(), "th-1".to_owned())];
         let pairs = || tags.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        // An own act as it was stored before slimming: every field written out.
+        // An own act as it was stored before slimming: every field written out, the thread in
+        // both the payload and the tag.
         let old = json!({
             "actionId": "git.read", "level": 1, "decision": "auto", "decidedBy": "tamma",
             "actor": "tamma", "workflowId": "wf-1", "threadId": "th-1", "turnId": null,
@@ -938,9 +1271,16 @@ mod tests {
         slim(PROCESS_STARTED, &mut slimmed, &tags);
         assert_eq!(
             Value::Object(slimmed.clone()),
-            json!({"actionId": "git.read", "level": 1, "program": "git", "argc": 1, "cwd": "~/p"})
+            json!({"actionId": "git.read", "level": 1, "workflowId": "wf-1", "program": "git",
+                "argc": 1, "cwd": "~/p"})
         );
-        assert_eq!(full(PROCESS_STARTED, &Value::Object(slimmed), pairs()), old);
+        // Read back whole: every field as it was, and an optional `null` one (`subcommand`)
+        // absent, which a reader sees as the same `null`.
+        let back = full(PROCESS_STARTED, &Value::Object(slimmed), pairs());
+        let mut expected = old.clone();
+        expected.as_object_mut().unwrap().remove("subcommand");
+        assert_eq!(back, expected);
+        assert_eq!(back["subcommand"], Value::Null);
         // A value that differs from its tag, or a non-default decision, stays.
         let mut kept = old.as_object().unwrap().clone();
         kept.insert("threadId".into(), json!("th-2"));
@@ -948,13 +1288,19 @@ mod tests {
         slim(PROCESS_STARTED, &mut kept, &tags);
         assert_eq!(kept["threadId"], "th-2");
         assert_eq!(kept["decision"], "asked");
-        // Another family's event gets no `actor` or `decidedBy` it never had.
+        // A tool call's start as a turn writes it: no `actor` or `decidedBy` it never had, its
+        // ids kept, and the thread read from its tag.
         let tool = json!({"actionId": "fs.read", "level": 1, "decidedBy": "harness",
-            "decision": "pending", "turnId": "t", "toolCallId": "c", "toolName": "Read"});
+            "decision": "pending", "workflowId": "wf-1", "turnId": "t", "toolCallId": "c",
+            "toolName": "Read"});
         let back = full(TOOL_STARTED, &tool, pairs());
         assert!(back.get("actor").is_none(), "{back}");
         assert_eq!(back["decidedBy"], "harness");
-        assert_eq!(back["workflowId"], "wf-1");
-        assert!(missing_fields(&back).is_empty(), "{back}");
+        assert_eq!(back["threadId"], "th-1");
+        assert!(missing_fields(TOOL_STARTED, &back).is_empty(), "{back}");
+        // An own act with no workflow reads back with `null` ids, which is valid.
+        let bare = full(PROCESS_STARTED, &json!({"program": "git", "argc": 1}), []);
+        assert_eq!(bare["workflowId"], Value::Null);
+        assert!(missing_fields(PROCESS_STARTED, &bare).is_empty(), "{bare}");
     }
 }

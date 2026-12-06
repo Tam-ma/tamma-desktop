@@ -188,6 +188,27 @@ pub(crate) fn event_subject(e: &tamma_core::StoredEvent) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The only fields of a stored event a remote ever receives, in an `events.resume` page.
+/// Payloads, the other tags, and the ids of commands, principals and correlations stay on the
+/// computer; so does every ACT.* and PROVIDER_RUN.* event, whose family is not remote-visible.
+pub(crate) const REMOTE_EVENT_FIELDS: [&str; 3] = ["seq", "type", "subject"];
+
+/// What a remote receives about `e`, or `None` when its family is not remote-visible: exactly
+/// the [`REMOTE_EVENT_FIELDS`].
+pub(crate) fn remote_entry(e: &tamma_core::StoredEvent) -> Option<Value> {
+    if !remote_visible(e.event_type.as_str()) {
+        return None;
+    }
+    let values = [json!(e.seq.get()), json!(e.event_type), event_subject(e)];
+    Some(Value::Object(
+        REMOTE_EVENT_FIELDS
+            .iter()
+            .map(|f| (*f).to_owned())
+            .zip(values)
+            .collect(),
+    ))
+}
+
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
 pub(crate) struct StoreExecutor(
@@ -227,12 +248,7 @@ impl StoreExecutor {
                             .expect("a cursor at or below the head is a valid sequence"),
                     ))
                     .map_err(|e| failed(e.to_string()))?;
-                let events: Vec<_> = page
-                    .events
-                    .iter()
-                    .filter(|e| remote_visible(e.event_type.as_str()))
-                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type,"subject":event_subject(e)}))
-                    .collect();
+                let events: Vec<_> = page.events.iter().filter_map(remote_entry).collect();
                 Ok(
                     json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false,"hasMore":page.has_more}),
                 )
@@ -1468,6 +1484,49 @@ mod peer_tests {
     }
 
     #[test]
+    fn a_remote_receives_only_the_allowed_fields_of_allowed_families() {
+        let stored = |event_type: &str| {
+            serde_json::from_value::<tamma_core::StoredEvent>(json!({
+                "seq": "9",
+                "event_id": "0190a5b0-0000-7000-8000-000000000003",
+                "type": event_type,
+                "schema_version": 1,
+                "recorded_at": "2026-12-03T00:00:00Z",
+                "correlation_id": "0190a5b0-0000-7000-8000-000000000004",
+                "principal_id": "someone",
+                "payload": {"command": "curl https://host.example/a", "path": "src/a.rs"},
+                "tags": [{"key": "threadId", "value": "t-1"}, {"key": "secret", "value": "s"}],
+            }))
+            .unwrap()
+        };
+        let entry = remote_entry(&stored("THREAD.MESSAGE.APPENDED")).unwrap();
+        let fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut allowed = REMOTE_EVENT_FIELDS.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(fields, allowed);
+        assert_eq!(
+            entry,
+            json!({"seq": 9, "type": "THREAD.MESSAGE.APPENDED",
+                   "subject": {"kind": "thread", "id": "t-1"}})
+        );
+        // What an agent did, and how a provider ran, never leaves the computer.
+        for local in [
+            "ACT.TOOL.STARTED",
+            "ACT.TOOL.COMPLETED",
+            "ACT.WEB.FETCHED",
+            "ACT.SESSION.STARTED",
+            "PROVIDER_RUN.TURN.STREAMED",
+        ] {
+            assert_eq!(remote_entry(&stored(local)), None, "{local}");
+        }
+    }
+
+    #[test]
     fn only_remote_visible_event_families_reach_a_remote() {
         for kept in [
             "PROJECT.REGISTER.COMPLETED",
@@ -1489,6 +1548,9 @@ mod peer_tests {
             "TERMINAL.LEASE.GRANTED",
             "REPO_HYGIENE.SCAN.COMPLETED",
             "PROVIDER.TURN.COMPLETED",
+            "PROVIDER_RUN.TURN.STREAMED",
+            "ACT.TOOL.STARTED",
+            "ACT.GIT.COMMITTED",
             "SOMETHING.NEW",
             "THREADS",
             "",

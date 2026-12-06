@@ -53,12 +53,11 @@ fn a_checkpoint_commit_by_tamma_is_recorded_as_git_commit_without_its_message() 
     for e in seen.iter() {
         let text = e.payload.to_string();
         assert!(act::content_keys(&e.payload).is_empty(), "{text}");
-        let full = act::full(
-            e.event_type,
-            &e.payload,
-            e.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        let full = act::full(e.event_type, &e.payload, []);
+        assert!(
+            act::missing_fields(e.event_type, &full).is_empty(),
+            "{text}"
         );
-        assert!(act::missing_fields(&full).is_empty(), "{text}");
         for leaked in ["confidential", "secret", "a.txt", "--porcelain"] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }

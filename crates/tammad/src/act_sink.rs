@@ -43,9 +43,5 @@ fn append(store: &Store, batch: Vec<OwnEvent>) -> Result<(), String> {
 }
 
 fn new_event(e: OwnEvent) -> Result<NewEvent, tamma_core::CoreError> {
-    let mut event = NewEvent::new(EventType::parse(e.event_type)?, e.payload);
-    for (k, v) in &e.tags {
-        event = event.with_tag(k, v)?;
-    }
-    Ok(event)
+    Ok(NewEvent::new(EventType::parse(e.event_type)?, e.payload))
 }

@@ -37,7 +37,7 @@
 //! [`record`] never blocks on the store either (at most [`URGENT_WAIT`] for queue room): a caller
 //! holding a lock the store needs can't deadlock against it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,12 +73,12 @@ pub const FLUSH_WAIT: Duration = Duration::from_secs(10);
 /// How often the writer flushes the counts of coalesced storms whose window has ended.
 const TICK: Duration = Duration::from_secs(5);
 
-/// One act event ready for the store: its type, payload and tags.
+/// One act event ready for the store: its type and payload. It has no tags: Tamma's own acts
+/// happen outside any run, so there is no thread to tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnEvent {
     pub event_type: &'static str,
     pub payload: Value,
-    pub tags: Vec<(String, String)>,
 }
 
 /// What a sink does with a batch of events: append them to the event store. An `Err` means the
@@ -176,8 +176,6 @@ fn shared() -> &'static Shared {
 thread_local! {
     /// Set on the writer thread: whatever the sink does there is never recorded.
     static ON_WRITER: Cell<bool> = const { Cell::new(false) };
-    /// The run this thread is working for ([`scope`]).
-    static SCOPE: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Installs the sink every own act goes to, and the level lookup. Replaces an earlier one. The
@@ -257,8 +255,8 @@ pub fn flush() -> bool {
     let installed = lock(&s.installed).clone();
     if let Some(installed) = &installed {
         let waiting = lock(&s.limiter).drain();
-        for ((act, scope), n) in waiting {
-            enqueue(s, installed, act, &scope, n);
+        for (act, n) in waiting {
+            enqueue(s, installed, act, n);
         }
     }
     let Some(tx) = s.tx.get() else {
@@ -283,37 +281,6 @@ pub fn flush() -> bool {
         .is_ok()
 }
 
-/// The run a thread works for: its acts carry these ids and tags until the guard drops.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Scope {
-    pub workflow_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub project_id: Option<String>,
-}
-
-/// Attributes the acts this thread records to `scope` until the guard drops (scopes nest).
-#[must_use = "the scope ends when the guard drops"]
-pub fn scope(scope: Scope) -> ScopeGuard {
-    SCOPE.with(|s| s.borrow_mut().push(scope));
-    ScopeGuard {
-        _not_send: std::marker::PhantomData,
-    }
-}
-
-/// Ends a [`scope`] when dropped.
-#[derive(Debug)]
-pub struct ScopeGuard {
-    _not_send: std::marker::PhantomData<*const ()>,
-}
-
-impl Drop for ScopeGuard {
-    fn drop(&mut self) {
-        SCOPE.with(|s| {
-            s.borrow_mut().pop();
-        });
-    }
-}
-
 /// Records one of Tamma's own acts. Never fails, and never blocks except an urgent act's short
 /// wait for queue room: an act on the writer thread is skipped (see the module docs), and one
 /// that can't be recorded (no sink, a full queue) is counted and reported later in an
@@ -332,9 +299,6 @@ pub fn record(act: OwnAct) {
         s.drops.no_sink.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let scope = SCOPE
-        .with(|sc| sc.borrow().last().cloned())
-        .unwrap_or_default();
     let coalesce = coalescable(&act, installed.levels);
     let now = Instant::now();
     let mut out = Vec::new();
@@ -342,13 +306,13 @@ pub fn record(act: OwnAct) {
         let mut limiter = lock(&s.limiter);
         out.extend(limiter.take_expired(now));
         if !coalesce {
-            out.push(((act, scope), 0));
-        } else if let Some(pending) = limiter.admit(act, &scope, now) {
+            out.push((act, 0));
+        } else if let Some(pending) = limiter.admit(act, now) {
             out.push((pending, 0));
         }
     }
-    for ((act, scope), coalesced) in out {
-        enqueue(s, &installed, act, &scope, coalesced);
+    for (act, coalesced) in out {
+        enqueue(s, &installed, act, coalesced);
     }
 }
 
@@ -358,13 +322,13 @@ fn coalescable(act: &OwnAct, levels: Levels) -> bool {
     act.fold || levels(act.action_id).is_some_and(|l| l <= COALESCE_MAX_LEVEL)
 }
 
-fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coalesced: u64) {
+fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, coalesced: u64) {
     // One wait budget for a burst: once an urgent act has waited [`URGENT_WAIT`] in vain, the
     // next ones don't wait until the queue takes an event again.
     let wait = (installed.levels)(act.action_id).is_some_and(|l| l >= URGENT_LEVEL)
         && !s.stalled.load(Ordering::Relaxed);
     let deadline = Instant::now() + URGENT_WAIT;
-    let mut msg = Msg::Event(finish(act, scope, installed.levels, coalesced));
+    let mut msg = Msg::Event(finish(act, installed.levels, coalesced));
     s.queued.fetch_add(1, Ordering::Relaxed);
     loop {
         match installed.tx.try_send(msg) {
@@ -391,7 +355,7 @@ fn enqueue(s: &Shared, installed: &Installed, act: OwnAct, scope: &Scope, coales
 /// The event as the store keeps it: the act's fields plus the ones every act event carries,
 /// less any field its type doesn't allow ([`act::sanitize`]; their names go in `dropped`), in
 /// the slim stored form ([`act::slim`]).
-fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEvent {
+fn finish(act: OwnAct, levels: Levels, coalesced: u64) -> OwnEvent {
     let OwnAct {
         event_type,
         action_id,
@@ -403,11 +367,8 @@ fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEven
     body.insert("decision".into(), json!(act::Decision::Auto.as_str()));
     body.insert("decidedBy".into(), json!("tamma"));
     body.insert("actor".into(), json!("tamma"));
-    body.insert("workflowId".into(), json!(scope.workflow_id));
-    body.insert(
-        "threadId".into(),
-        json!(scope.thread_id.as_ref().or(scope.workflow_id.as_ref())),
-    );
+    // Outside any run: no workflow, turn or tool call, and no thread to tag.
+    body.insert("workflowId".into(), Value::Null);
     body.insert("turnId".into(), Value::Null);
     body.insert("toolCallId".into(), Value::Null);
     if coalesced > 0 {
@@ -417,23 +378,11 @@ fn finish(act: OwnAct, scope: &Scope, levels: Levels, coalesced: u64) -> OwnEven
     if !removed.is_empty() {
         body.insert("dropped".into(), json!(removed));
     }
-    let mut tags = Vec::new();
-    if let Some(w) = &scope.workflow_id {
-        tags.push((act::TAG_WORKFLOW.to_owned(), w.clone()));
-    }
-    if let Some(t) = scope.thread_id.as_ref().or(scope.workflow_id.as_ref()) {
-        tags.push((act::TAG_THREAD.to_owned(), t.clone()));
-    }
-    if let Some(p) = &scope.project_id {
-        tags.push((act::TAG_PROJECT.to_owned(), p.clone()));
-    }
-    // Stored small: the ids the tags carry, nulls and defaults are left out ([`act::full`]
-    // restores them).
-    act::slim(event_type, &mut body, &tags);
+    // Stored small: nulls and defaults are left out ([`act::full`] restores them).
+    act::slim(event_type, &mut body, &[]);
     OwnEvent {
         event_type,
         payload: Value::Object(body),
-        tags,
     }
 }
 
@@ -491,16 +440,13 @@ fn writer(rx: &Receiver<Msg>) {
 /// carry them, and first an [`act::ACTS_DROPPED`] event when acts were dropped since the last.
 fn write(s: &Shared, installed: &Installed, mut batch: Vec<OwnEvent>) {
     let expired = lock(&s.limiter).take_expired(Instant::now());
-    for ((act, scope), n) in expired {
-        batch.push(finish(act, &scope, installed.levels, n));
+    for (act, n) in expired {
+        batch.push(finish(act, installed.levels, n));
     }
     let drops = s.drops.take();
     let acts = batch.len() as u64;
     if drops.iter().any(|&n| n > 0) {
-        batch.insert(
-            0,
-            finish(dropped_act(drops), &Scope::default(), installed.levels, 0),
-        );
+        batch.insert(0, finish(dropped_act(drops), installed.levels, 0));
     }
     if batch.is_empty() {
         return;
@@ -542,19 +488,15 @@ struct Bucket {
     sent: u32,
     suppressed: u64,
     /// The latest suppressed act: written with the count when the window ends.
-    sample: Option<(OwnAct, Scope)>,
+    sample: Option<OwnAct>,
 }
 
 impl Limiter {
-    /// Lets `act` through (returning it) or folds it into its key's count. The key is the act's
-    /// own plus the run it belongs to, so one run's storm never hides another run's acts. Past
-    /// [`MAX_KEYS`] keys a new key isn't tracked: its acts go through one by one.
-    fn admit(&mut self, mut act: OwnAct, scope: &Scope, now: Instant) -> Option<(OwnAct, Scope)> {
-        if let Some(w) = &scope.workflow_id {
-            act.key = format!("{} {w}", act.key);
-        }
+    /// Lets `act` through (returning it) or folds it into its key's count. Past [`MAX_KEYS`]
+    /// keys a new key isn't tracked: its acts go through one by one.
+    fn admit(&mut self, act: OwnAct, now: Instant) -> Option<OwnAct> {
         if !self.keys.contains_key(&act.key) && self.keys.len() >= MAX_KEYS {
-            return Some((act, scope.clone()));
+            return Some(act);
         }
         let bucket = self.keys.entry(act.key.clone()).or_insert(Bucket {
             window_start: now,
@@ -565,17 +507,17 @@ impl Limiter {
         });
         if bucket.sent < BURST {
             bucket.sent += 1;
-            Some((act, scope.clone()))
+            Some(act)
         } else {
             bucket.suppressed += 1;
-            bucket.sample = Some((act, scope.clone()));
+            bucket.sample = Some(act);
             None
         }
     }
 
     /// Ends every window that has run out. A storm comes back with its count and goes on in a
     /// window twice as long, with no burst; a quiet key is forgotten.
-    fn take_expired(&mut self, now: Instant) -> Vec<((OwnAct, Scope), u64)> {
+    fn take_expired(&mut self, now: Instant) -> Vec<(OwnAct, u64)> {
         let mut out = Vec::new();
         self.keys.retain(|_, b| {
             if now.duration_since(b.window_start) < b.window {
@@ -598,7 +540,7 @@ impl Limiter {
 impl Limiter {
     /// Takes every count still waiting for its window to end (shutdown, [`flush`]). The windows
     /// go on: a storm stays a storm.
-    fn drain(&mut self) -> Vec<((OwnAct, Scope), u64)> {
+    fn drain(&mut self) -> Vec<(OwnAct, u64)> {
         self.keys
             .values_mut()
             .filter_map(|b| {
@@ -659,11 +601,7 @@ mod tests {
 
     /// The reader's form of a stored event ([`act::full`]).
     fn full(e: &OwnEvent) -> Value {
-        act::full(
-            e.event_type,
-            &e.payload,
-            e.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        )
+        act::full(e.event_type, &e.payload, [])
     }
 
     fn mine(seen: &Mutex<Vec<OwnEvent>>) -> Vec<OwnEvent> {
@@ -687,40 +625,45 @@ mod tests {
     fn an_act_reaches_the_sink_with_the_fields_every_act_event_carries() {
         let _l = test_lock();
         let (_g, seen) = collect();
-        {
-            let _s = scope(Scope {
-                workflow_id: Some("wf-1".into()),
-                thread_id: None,
-                project_id: Some("p-1".into()),
-            });
-            record(act("b"));
-        }
+        record(act("b"));
         flush();
         let seen = mine(&seen);
         assert_eq!(seen.len(), 1);
         let e = &seen[0];
         assert_eq!(e.event_type, "ACT.PROCESS.STARTED");
         let full = full(e);
-        assert!(act::missing_fields(&full).is_empty(), "{full}");
+        assert!(
+            act::missing_fields(e.event_type, &full).is_empty(),
+            "{full}"
+        );
         assert!(act::content_keys(&e.payload).is_empty(), "{}", e.payload);
         assert_eq!(full["actionId"], "git.read");
         assert_eq!(full["level"], 1);
         assert_eq!(full["decidedBy"], "tamma");
-        assert_eq!(full["workflowId"], "wf-1");
-        assert_eq!(full["threadId"], "wf-1");
+        assert_eq!(full["actor"], "tamma");
+        assert_eq!(full["workflowId"], Value::Null);
         assert_eq!(full["turnId"], Value::Null);
-        assert!(e.tags.contains(&("projectId".into(), "p-1".into())));
-        // Stored small: the ids live in the tags, and nulls and defaults are left out.
-        for left_out in ["workflowId", "threadId", "turnId", "toolCallId", "decision", "decidedBy", "actor"] {
-            assert!(e.payload.get(left_out).is_none(), "{left_out}: {}", e.payload);
+        // Stored small: nulls and defaults are left out.
+        for left_out in [
+            "workflowId",
+            "threadId",
+            "turnId",
+            "toolCallId",
+            "decision",
+            "decidedBy",
+            "actor",
+        ] {
+            assert!(
+                e.payload.get(left_out).is_none(),
+                "{left_out}: {}",
+                e.payload
+            );
         }
     }
 
     /// Lets `n` acts on `key` through the limiter; returns how many passed.
     fn admit_n(l: &mut Limiter, key: &str, n: usize, now: Instant) -> usize {
-        (0..n)
-            .filter(|_| l.admit(act(key), &Scope::default(), now).is_some())
-            .count()
+        (0..n).filter(|_| l.admit(act(key), now).is_some()).count()
     }
 
     #[test]
@@ -766,23 +709,6 @@ mod tests {
             admit_n(&mut l, "poller", 2, now);
         }
         assert_eq!(l.keys["poller"].window, MAX_WINDOW);
-    }
-
-    #[test]
-    fn one_runs_storm_never_hides_another_runs_acts() {
-        let mut l = Limiter::default();
-        let now = Instant::now();
-        let run = |w: &str| Scope {
-            workflow_id: Some(w.into()),
-            ..Scope::default()
-        };
-        let passed = |l: &mut Limiter, w: &str| {
-            (0..BURST + 5)
-                .filter(|_| l.admit(act("k"), &run(w), now).is_some())
-                .count()
-        };
-        assert_eq!(passed(&mut l, "wf-a"), BURST as usize);
-        assert_eq!(passed(&mut l, "wf-b"), BURST as usize);
     }
 
     #[test]
@@ -988,7 +914,10 @@ mod tests {
                 .sum::<u64>()
         );
         assert_eq!(r["actionId"], "plumbing.events");
-        assert!(act::missing_fields(&act::full(act::ACTS_DROPPED, r, [])).is_empty(), "{r}");
+        assert!(
+            act::missing_fields(act::ACTS_DROPPED, &act::full(act::ACTS_DROPPED, r, [])).is_empty(),
+            "{r}"
+        );
         assert!(r.get("dropped").is_none(), "every field is allowed: {r}");
         // Reported once: the next act brings no second report.
         record(act("after"));
@@ -1028,19 +957,20 @@ mod tests {
         };
         let s = shared();
         let before = s.drops.queue_full.load(Ordering::Relaxed);
-        enqueue(s, &installed, act("q"), &Scope::default(), 0);
-        enqueue(s, &installed, act("q"), &Scope::default(), 0);
+        enqueue(s, &installed, act("q"), 0);
+        enqueue(s, &installed, act("q"), 0);
         assert_eq!(s.drops.queue_full.load(Ordering::Relaxed) - before, 1);
         s.drops.take();
         // The one that fit never reaches a writer: not this test's to leave queued.
         s.queued.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Bytes a benchmark-like run may add to the event store through Tamma's own process acts
-    /// (178 events of about 375 bytes, mostly the fields every act event carries: only the git
-    /// reads are coalesced). Raise it only on purpose: growth here is growth in every run's
-    /// history.
-    const RUN_BUDGET_BYTES: usize = 68 * 1024;
+    /// Bytes of type and payload a benchmark-like run may add to the event store through
+    /// Tamma's own process acts: 150 events of about 130 bytes, stored slim ([`act::slim`]),
+    /// with the git reads, `git add` and the marked check runs folded into counts. The store's
+    /// own row (seq, ids, time; about 130 bytes an event) comes on top. Raise it only on
+    /// purpose: growth here is growth in every run's history.
+    const RUN_BUDGET_BYTES: usize = 21 * 1024;
 
     /// One workflow run over 30 minutes, as a benchmark task drives Tamma: hundreds of git
     /// reads in its worktree, a few writes, test and install runs, and one-off helpers.
@@ -1069,12 +999,10 @@ mod tests {
             ));
         }
         for _ in 0..30 {
-            plan.push(started(
-                "cargo",
-                &s(&["test", "-q"]),
-                Some(&wt),
-                Some("test.run"),
-            ));
+            // The workflow's checks mark their runs foldable, as `ports.rs` does.
+            let mut check = started("cargo", &s(&["test", "-q"]), Some(&wt), Some("test.run"));
+            check.fold = true;
+            plan.push(check);
         }
         for _ in 0..10 {
             plan.push(started(
@@ -1092,11 +1020,6 @@ mod tests {
                 None,
             ));
         }
-        let scope = Scope {
-            workflow_id: Some("wf-0123456789abcdef".into()),
-            thread_id: None,
-            project_id: Some("p-0123456789abcdef".into()),
-        };
         // The shipped matrix's levels for the ids above.
         let levels: Levels = |id| match id {
             "git.read" => Some(1),
@@ -1112,23 +1035,19 @@ mod tests {
             let now = t0 + step * i as u32;
             written.extend(l.take_expired(now));
             if coalescable(&a, levels) {
-                written.extend(l.admit(a, &scope, now).map(|p| (p, 0)));
+                written.extend(l.admit(a, now).map(|p| (p, 0)));
             } else {
-                written.push(((a, scope.clone()), 0));
+                written.push((a, 0));
             }
         }
         written.extend(l.take_expired(t0 + MAX_WINDOW * 2));
         let events: Vec<OwnEvent> = written
             .into_iter()
-            .map(|((a, sc), n)| finish(a, &sc, levels, n))
+            .map(|(a, n)| finish(a, levels, n))
             .collect();
         let bytes: usize = events
             .iter()
-            .map(|e| {
-                e.event_type.len()
-                    + serde_json::to_vec(&e.payload).unwrap().len()
-                    + e.tags.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            })
+            .map(|e| e.event_type.len() + serde_json::to_vec(&e.payload).unwrap().len())
             .sum();
         println!("{} events, {bytes} bytes", events.len());
         assert!(
@@ -1153,10 +1072,10 @@ mod tests {
         };
         let s = shared();
         let before = s.drops.queue_full.load(Ordering::Relaxed);
-        enqueue(s, &installed, act("fits"), &Scope::default(), 0);
+        enqueue(s, &installed, act("fits"), 0);
         let started = Instant::now();
         for _ in 0..20 {
-            enqueue(s, &installed, act("urgent"), &Scope::default(), 0);
+            enqueue(s, &installed, act("urgent"), 0);
         }
         let took = started.elapsed();
         assert!(took >= URGENT_WAIT, "the first one waits: {took:?}");

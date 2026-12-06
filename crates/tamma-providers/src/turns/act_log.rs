@@ -11,8 +11,9 @@
 //! through [`decision_meta`]); the decision is the gate's answer for that call, or `auto` with
 //! `decidedBy: harness` when the provider ran it without asking Tamma.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
@@ -24,7 +25,7 @@ use crate::driver::{ApprovalRequest, McpServerSpec};
 use crate::events::ProviderEvent;
 
 /// Tool calls remembered while open. A call started past this still gets both events; its
-/// completion just carries no tool name or duration (see [`LiveTurn::act_tool_completed`]).
+/// completion is recorded as one with no start (see [`LiveTurn::act_tool_completed`]).
 pub(super) const MAX_OPEN: usize = 256;
 /// Gate answers remembered for calls that haven't completed yet; the oldest is forgotten first
 /// (each is removed when its call completes, so only abandoned ones age out).
@@ -33,6 +34,51 @@ pub(super) const MAX_DECISIONS: usize = 256;
 /// with the next read (`observed: false` on its `ACT.TOOL.COMPLETED`, and the turn's
 /// `ACT.SESSION.ENDED` counts them in `observationsSkipped`); the turn's last read always runs.
 pub(super) const MAX_OBSERVATIONS: u32 = 400;
+
+/// Threads whose last configuration is remembered (oldest forgotten first).
+const MAX_SEEN: usize = 4096;
+/// The bytes each of `ACT.PLUGINS.LOADED`'s four name lists may take.
+const PLUGIN_LIST_BYTES: usize = 900;
+
+/// The configuration (MCP servers, their status, plugins, sandbox) each thread's turns last
+/// recorded, by fingerprint. A turn whose configuration is unchanged refers to the earlier event
+/// by that fingerprint (`unchanged` on `ACT.SESSION.ENDED`) instead of storing it again.
+#[derive(Default)]
+pub(super) struct SeenConfigs {
+    last: HashMap<(String, &'static str), String>,
+    order: VecDeque<(String, &'static str)>,
+}
+
+pub(super) type SharedSeen = Arc<Mutex<SeenConfigs>>;
+
+impl SeenConfigs {
+    /// Remembers `hash` as `thread`'s last `kind`; whether it already was.
+    fn same(&mut self, thread: &str, kind: &'static str, hash: &str) -> bool {
+        let key = (thread.to_owned(), kind);
+        match self.last.insert(key.clone(), hash.to_owned()) {
+            Some(old) => old == hash,
+            None => {
+                self.order.push_back(key);
+                while self.order.len() > MAX_SEEN {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.last.remove(&oldest);
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Which of the gate's fields an act event carries.
+enum GateFields<'a> {
+    /// A tool call's start, and what a call caused: action id, level, decision, who decided.
+    Full(&'a str, u8, Decision, &'a str),
+    /// A completion whose start was recorded: only the final decision.
+    Decision(Decision),
+    /// A fact about the turn itself: none.
+    None,
+}
 
 /// Tools that only read: no checkout read follows them (compared lower case).
 const READ_ONLY_TOOLS: &[&str] = &[
@@ -57,7 +103,6 @@ const READ_ONLY_TOOLS: &[&str] = &[
 
 /// What a tool call is about, before it runs.
 struct OpenCall {
-    tool_name: Option<String>,
     started: Instant,
     action_id: String,
     level: u8,
@@ -85,6 +130,8 @@ pub(super) struct ActState {
     observations: u32,
     observations_skipped: u32,
     sandbox_created: bool,
+    /// Configuration events left out because unchanged: their key and fingerprint.
+    unchanged: BTreeMap<&'static str, String>,
 }
 
 /// The key a request's gate answer is remembered under: the tool call's id when the harness
@@ -129,7 +176,7 @@ fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> 
             if let Some(program) = act::program_of(&command) {
                 m.insert("program".into(), json!(act::name_of(&program)));
             }
-            m.insert("command".into(), json!(act::command_shape(&command)));
+            m.insert("command".into(), json!(act::shown_command(&command, root)));
         }
         let cwd = input
             .get("cwd")
@@ -142,10 +189,12 @@ fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> 
         };
     } else if let Some(url) = input.get("url").and_then(Value::as_str) {
         m.insert("kind".into(), json!("web_fetch"));
-        // No stored event names a host: only the scheme and the gate's class of the target.
-        if let Some((scheme, host)) = act::url_parts(url) {
+        // Where it went (scheme, host, path), never its credentials, query or fragment.
+        if let Some((scheme, host, path)) = act::url_target(url) {
             let (class, ..) = tamma_decide::matrix::local_hosts::classify_host(&host);
             m.insert("scheme".into(), json!(scheme));
+            m.insert("host".into(), json!(act::clip(&host, act::MAX_NAME_CHARS)));
+            m.insert("path".into(), json!(path));
             m.insert("hostClass".into(), json!(class.as_fact_str()));
         }
     } else if lower.contains("search") && lower.contains("web") {
@@ -176,9 +225,13 @@ fn act_of(name: &str, input: &Value, root: Option<&Path>) -> Map<String, Value> 
         m.insert("kind".into(), json!(kind));
         if !paths.is_empty() {
             paths.dedup();
-            let (shown, more) = act::capped(
-                paths.iter().map(|p| act::shown_path(p, root)).collect(),
+            let (shown, more) = act::capped_within(
+                paths
+                    .iter()
+                    .map(|p| json!(act::shown_path(p, root)))
+                    .collect(),
                 act::MAX_PATHS,
+                act::MAX_LIST_BYTES,
             );
             m.insert("paths".into(), json!(shown));
             if more > 0 {
@@ -255,50 +308,65 @@ impl LiveTurn {
         self.sub_thread_id.as_deref().unwrap_or(&self.workflow_id)
     }
 
-    /// Appends one act event with the ids and tags every act event carries.
+    /// Appends one act event with the ids every act event carries and its thread tag.
     fn act_emit(
         &self,
         event_type: &'static str,
         tool_call_id: Option<&str>,
-        gate: (&str, u8, Decision, &str),
+        gate: GateFields<'_>,
         mut body: Map<String, Value>,
     ) {
-        let (action_id, level, decision, decided_by) = gate;
-        body.insert("actionId".into(), json!(action_id));
-        body.insert("level".into(), json!(level));
-        body.insert("decision".into(), json!(decision.as_str()));
-        body.insert("decidedBy".into(), json!(decided_by));
+        match gate {
+            GateFields::Full(action_id, level, decision, decided_by) => {
+                body.insert("actionId".into(), json!(action_id));
+                body.insert("level".into(), json!(level));
+                body.insert("decision".into(), json!(decision.as_str()));
+                body.insert("decidedBy".into(), json!(decided_by));
+            }
+            GateFields::Decision(decision) => {
+                body.insert("decision".into(), json!(decision.as_str()));
+            }
+            GateFields::None => {}
+        }
         body.insert("workflowId".into(), json!(self.workflow_id));
-        body.insert("threadId".into(), json!(self.act_thread()));
         body.insert("turnId".into(), json!(self.turn_id));
         body.insert("toolCallId".into(), json!(tool_call_id));
-        if let Some(role) = &self.role {
-            body.insert("role".into(), json!(act::name_of(role)));
-        }
-        // The runtime check: a field outside the type's contract, holding content, or too
-        // long is removed and named in `dropped`.
+        // The runtime check: a field outside the type's contract, holding content, too long,
+        // or making the event too big is removed and named in `dropped`.
         let dropped = act::sanitize(event_type, &mut body);
         if !dropped.is_empty() {
             body.insert("dropped".into(), json!(dropped));
         }
-        let mut event = ProviderEvent::new(event_type, Value::Object(body))
-            .tag(act::TAG_WORKFLOW, &self.workflow_id)
-            .tag(act::TAG_THREAD, self.act_thread())
-            .tag(act::TAG_TURN, &self.turn_id);
-        if let Some(pid) = self.project_id.as_deref() {
-            event = event.tag(act::TAG_PROJECT, pid);
-        }
+        let event = ProviderEvent::new(event_type, Value::Object(body))
+            .tag(act::TAG_THREAD, self.act_thread());
         (self.store)(event);
     }
 
     /// Facts about the turn itself (session, MCP, sandbox): Tamma's own, no gate.
     fn act_fact(&self, event_type: &'static str, body: Map<String, Value>) {
-        self.act_emit(
-            event_type,
-            None,
-            ("model.turn", 1, Decision::Auto, "tamma"),
-            body,
-        );
+        self.act_emit(event_type, None, GateFields::None, body);
+    }
+
+    /// A configuration fact (`key` names it in `unchanged`): recorded with its fingerprint when
+    /// it differs from what this thread's turns last recorded, else only referred to.
+    fn act_config(
+        &self,
+        event_type: &'static str,
+        key: &'static str,
+        mut body: Map<String, Value>,
+    ) {
+        let hash = act::fingerprint(&Value::Object(body.clone()));
+        let same = self
+            .act_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .same(self.act_thread(), event_type, &hash);
+        if same {
+            self.lock().act.unchanged.insert(key, hash);
+            return;
+        }
+        body.insert("hash".into(), json!(hash));
+        self.act_fact(event_type, body);
     }
 
     fn act_classify(&self, req: &ApprovalRequest) -> (String, u8) {
@@ -325,7 +393,7 @@ impl LiveTurn {
         if servers.is_empty() {
             return;
         }
-        let (list, more) = act::capped(
+        let (list, more) = act::capped_within(
             servers
                 .iter()
                 .map(|s| {
@@ -336,11 +404,12 @@ impl LiveTurn {
                 })
                 .collect(),
             act::MAX_ITEMS,
+            act::MAX_LIST_BYTES,
         );
         let mut body = Map::new();
         body.insert("servers".into(), json!(list));
         body.insert("more".into(), json!(more));
-        self.act_fact(act::MCP_CONFIGURED, body);
+        self.act_config(act::MCP_CONFIGURED, "mcpConfigured", body);
     }
 
     /// The provider's session for this turn started.
@@ -351,6 +420,9 @@ impl LiveTurn {
             "harnessSessionId".into(),
             json!(act::name_of(native_session_id)),
         );
+        if let Some(role) = &self.role {
+            body.insert("role".into(), json!(act::name_of(role)));
+        }
         self.act_fact(act::SESSION_STARTED, body);
     }
 
@@ -358,7 +430,7 @@ impl LiveTurn {
     /// plugins, skills, slash commands and sub-agents by name.
     pub(super) fn act_inventory(&self, inventory: &crate::driver::SessionInventory) {
         if !inventory.mcp_servers.is_empty() {
-            let (servers, more) = act::capped(
+            let (servers, more) = act::capped_within(
                 inventory
                     .mcp_servers
                     .iter()
@@ -367,19 +439,21 @@ impl LiveTurn {
                     })
                     .collect(),
                 act::MAX_ITEMS,
+                act::MAX_LIST_BYTES,
             );
             let mut body = Map::new();
             body.insert("servers".into(), json!(servers));
             body.insert("more".into(), json!(more));
-            self.act_fact(act::MCP_STATUS, body);
+            self.act_config(act::MCP_STATUS, "mcpStatus", body);
         }
         let named = |items: &[String]| {
-            let (list, more) = act::capped(
+            let (list, more) = act::capped_within(
                 items
                     .iter()
-                    .filter_map(|s| act::name_of(s))
+                    .filter_map(|s| act::name_of(s).map(Value::String))
                     .collect::<Vec<_>>(),
                 act::MAX_ITEMS,
+                PLUGIN_LIST_BYTES,
             );
             json!({"names": list, "more": more})
         };
@@ -390,7 +464,7 @@ impl LiveTurn {
             body.insert("slashCommands".into(), named(&inventory.slash_commands));
             body.insert("agents".into(), named(&inventory.agents));
             body.insert("tools".into(), json!(inventory.tools));
-            self.act_fact(act::PLUGINS_LOADED, body);
+            self.act_config(act::PLUGINS_LOADED, "pluginsLoaded", body);
         }
     }
 
@@ -409,7 +483,7 @@ impl LiveTurn {
         let mut body = Map::new();
         body.insert("sandbox".into(), profile);
         body.insert("verified".into(), json!(self.sandbox.is_verified()));
-        self.act_fact(act::SANDBOX_CREATED, body);
+        self.act_config(act::SANDBOX_CREATED, "sandboxCreated", body);
     }
 
     /// The gate's answer for a request (from [`LiveTurn::approval`] and the operator's answer).
@@ -481,7 +555,6 @@ impl LiveTurn {
                 st.act.open.insert(
                     call_id.to_owned(),
                     OpenCall {
-                        tool_name,
                         started: Instant::now(),
                         action_id: aid.clone(),
                         level: lvl,
@@ -494,7 +567,7 @@ impl LiveTurn {
         self.act_emit(
             act::TOOL_STARTED,
             Some(call_id),
-            (&aid, lvl, decision, by),
+            GateFields::Full(&aid, lvl, decision, by),
             body,
         );
     }
@@ -535,10 +608,10 @@ impl LiveTurn {
             None => (open_action.0, open_action.1, Decision::Auto, "harness"),
         };
         let mut body = Map::new();
-        body.insert(
-            "toolName".into(),
-            json!(open.as_ref().and_then(|o| o.tool_name.clone())),
-        );
+        if open.is_none() {
+            // No start was recorded: this event is the only one naming the call.
+            body.insert("toolName".into(), Value::Null);
+        }
         body.insert(
             "status".into(),
             json!(match (decision, is_error) {
@@ -560,12 +633,12 @@ impl LiveTurn {
             json!(self.sandbox.is_verified() && !sandbox_off),
         );
         body.insert("observed".into(), json!(observe));
-        self.act_emit(
-            act::TOOL_COMPLETED,
-            Some(call_id),
-            (&action_id, level, decision, by),
-            body,
-        );
+        let fields = if open.is_some() {
+            GateFields::Decision(decision)
+        } else {
+            GateFields::Full(&action_id, level, decision, by)
+        };
+        self.act_emit(act::TOOL_COMPLETED, Some(call_id), fields, body);
         if sandbox_off {
             let mut body = Map::new();
             // Tamma never turns its sandbox off for one command: an allowed request runs with
@@ -574,7 +647,7 @@ impl LiveTurn {
             self.act_emit(
                 act::SANDBOX_BYPASSED,
                 Some(call_id),
-                ("shell.run.unsandboxed", level, decision, by),
+                GateFields::Full("shell.run.unsandboxed", level, decision, by),
                 body,
             );
         }
@@ -595,17 +668,10 @@ impl LiveTurn {
             )
         };
         for (call_id, call) in open {
-            let (aid, lvl, decision, by) = match gates.remove(&call_id) {
-                Some(g) => (g.action_id, g.level, g.decision, "tamma"),
-                None => (
-                    call.action_id.clone(),
-                    call.level,
-                    Decision::Auto,
-                    "harness",
-                ),
-            };
+            let decision = gates
+                .remove(&call_id)
+                .map_or(Decision::Auto, |g| g.decision);
             let mut body = Map::new();
-            body.insert("toolName".into(), json!(call.tool_name));
             body.insert("status".into(), json!("cut_off"));
             body.insert(
                 "durationMs".into(),
@@ -618,17 +684,18 @@ impl LiveTurn {
             self.act_emit(
                 act::TOOL_COMPLETED,
                 Some(&call_id),
-                (&aid, lvl, decision, by),
+                GateFields::Decision(decision),
                 body,
             );
         }
         self.act_observe(None, ("model.turn", 1, Decision::Auto, "tamma"));
-        let (calls, sandbox, skipped) = {
-            let st = self.lock();
+        let (calls, sandbox, skipped, unchanged) = {
+            let mut st = self.lock();
             (
                 st.act.calls,
                 st.act.sandbox_created,
                 st.act.observations_skipped,
+                std::mem::take(&mut st.act.unchanged),
             )
         };
         let mut body = Map::new();
@@ -639,10 +706,13 @@ impl LiveTurn {
         );
         body.insert("toolCalls".into(), json!(calls));
         body.insert("observationsSkipped".into(), json!(skipped));
-        self.act_fact(act::SESSION_ENDED, body);
         if sandbox {
-            self.act_fact(act::SANDBOX_REMOVED, Map::new());
+            body.insert("sandboxRemoved".into(), json!(true));
         }
+        if !unchanged.is_empty() {
+            body.insert("unchanged".into(), json!(unchanged));
+        }
+        self.act_fact(act::SESSION_ENDED, body);
     }
 
     fn act_capture(&self, before: Option<&RepoSnapshot>) -> Option<RepoSnapshot> {
@@ -672,7 +742,7 @@ impl LiveTurn {
             self.act_emit(
                 act::FILES_CHANGED,
                 tool_call_id,
-                ("fs.write", level, decision, by),
+                GateFields::Full("fs.write", level, decision, by),
                 body,
             );
             return;
@@ -693,7 +763,7 @@ impl LiveTurn {
             self.act_emit(
                 event_type,
                 tool_call_id,
-                (action_id, level, decision, by),
+                GateFields::Full(action_id, level, decision, by),
                 body,
             );
         }
@@ -714,7 +784,7 @@ fn change_event(
                 .iter()
                 .all(|f| f.kind == tamma_git::observe::FileKind::Deleted);
             let total = files.len();
-            let (list, more) = act::capped(
+            let (list, more) = act::capped_within(
                 files
                     .into_iter()
                     .map(|f| {
@@ -726,6 +796,7 @@ fn change_event(
                     })
                     .collect(),
                 act::MAX_PATHS,
+                act::MAX_LIST_BYTES,
             );
             m.insert("files".into(), json!(list));
             m.insert("count".into(), json!(total));
@@ -814,13 +885,14 @@ fn change_event(
             (act::GIT_STASHED, Some("git.stash"))
         }
         RepoChange::Fetched { refs } => {
-            let (list, more) = act::capped(
+            let (list, more) = act::capped_within(
                 refs.into_iter()
                     .map(|r| {
                         json!({"remote": name(&r.remote), "branch": name(&r.branch), "from": r.from, "sha": r.to})
                     })
                     .collect(),
                 act::MAX_ITEMS,
+                act::MAX_LIST_BYTES,
             );
             m.insert("refs".into(), json!(list));
             m.insert("more".into(), json!(more));

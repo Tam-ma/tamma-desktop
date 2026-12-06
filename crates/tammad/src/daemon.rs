@@ -479,9 +479,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             .await
             .map_err(|e| StartError::Lock(std::io::Error::other(e.to_string())))??
     };
-    // From here on, every program Tamma starts is an act event in the store. A failed start
-    // drops the guard, which writes out what was recorded before the store goes.
-    let act_sink = config
+    // From here on, every program Tamma starts is an act event in the store. A start that fails
+    // early drops the guard, which writes out what was recorded; a late one closes it before the
+    // store shuts down (`cleanup_failed_start`).
+    let mut act_sink = config
         .record_own_acts
         .then(|| crate::act_sink::install(store.clone()));
     let reconcile = store.reconcile_report();
@@ -809,7 +810,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let listener = match Listener::bind(&root) {
         Ok(l) => l,
         Err(e) => {
-            cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+            cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
             return Err(StartError::Bind(e));
         }
     };
@@ -823,7 +824,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     };
     if let Err(e) = lock.publish(&info) {
         listener.cleanup();
-        cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+        cleanup_failed_start(state, &shutdown, act_sink.take(), config.drain_timeout).await;
         return Err(StartError::Publish(e));
     }
     // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
@@ -886,6 +887,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
 async fn cleanup_failed_start(
     state: Arc<ServerState>,
     shutdown: &CancellationToken,
+    act_sink: Option<tamma_core::act_own::SinkGuard>,
     drain_timeout: Duration,
 ) {
     shutdown.cancel();
@@ -913,8 +915,21 @@ async fn cleanup_failed_start(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
+    close_act_sink(act_sink).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+}
+
+/// Writes out every act recorded so far, coalesced counts included, and closes the sink: called
+/// before the store shuts down, so nothing still queued is lost to a closed store.
+async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
+    let closed = tokio::task::spawn_blocking(move || act_sink.map(|g| g.close())).await;
+    if let Ok(Some(Err(lost))) = closed {
+        tracing::warn!(
+            lost,
+            "act events still queued when the store closed were lost"
+        );
+    }
 }
 
 /// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
@@ -1859,14 +1874,7 @@ async fn serve(
     if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
         let _ = tokio::task::spawn_blocking(move || s.flush()).await;
     }
-    // Every act recorded so far, coalesced counts included, reaches the store before it closes.
-    let closed = tokio::task::spawn_blocking(move || act_sink.map(|g| g.close())).await;
-    if let Ok(Some(Err(lost))) = closed {
-        tracing::warn!(
-            lost,
-            "act events still queued when the store closed were lost"
-        );
-    }
+    close_act_sink(act_sink).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();

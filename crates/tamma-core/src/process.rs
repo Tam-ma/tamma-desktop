@@ -278,10 +278,10 @@ fn elevated(name: &str, args: &[String]) -> bool {
         name.as_str(),
         "sudo" | "su" | "doas" | "pkexec" | "runas" | "gsudo"
     ) || (name == "osascript"
-            && args.iter().any(|a| {
-                a.to_ascii_lowercase()
-                    .contains("with administrator privileges")
-            }))
+        && args.iter().any(|a| {
+            a.to_ascii_lowercase()
+                .contains("with administrator privileges")
+        }))
 }
 
 /// The program's bare name (`/usr/bin/git` → `git`, `git.exe` → `git`), or `[REDACTED]` when
@@ -594,17 +594,108 @@ const GIT_INFO_OPTIONS: &[&str] = &[
 /// The action id a git run performs, from the shipped matrix. Flags are matched by prefix, by
 /// git's own abbreviations (`--del` is `--delete`) and in clusters (`-fu` is `-f -u`). A form it
 /// doesn't fully know never maps below `shell.run.local`: an option outside [`KNOWN_LONG`] /
-/// [`KNOWN_SHORT`] lifts any lower id to it.
+/// [`KNOWN_SHORT`] after the subcommand, or a global option before it that isn't
+/// [`known_global`], lifts any lower id to it. Every argument is looked at, past a `--` too: a
+/// `--` may be an option's value (`commit -m -- --amend`), so the risky reading wins.
 fn git_action(args: &[String]) -> &'static str {
     let id = classify_git(args);
-    let after = git_subcommand_at(args).map_or(&[][..], |at| &args[at + 1..]);
-    let low = LOW_GIT_IDS.iter().any(|(low, _)| *low == id);
-    if low && after.iter().take_while(|a| *a != "--").any(|a| !known_option(a)) {
+    if !LOW_GIT_IDS.iter().any(|(low, _)| *low == id) {
+        return id;
+    }
+    let Some(at) = git_subcommand_at(args) else {
+        return id;
+    };
+    let sub = args[at].as_str();
+    if !known_globals(&args[..at]) || args[at + 1..].iter().any(|a| !known_option(a, sub)) {
         "shell.run.local"
     } else {
         id
     }
 }
+
+/// Whether every global option before git's subcommand is one that runs nothing else: a folder
+/// (`-C`, `--git-dir`, `--work-tree`), no pager, and `-c` settings [`known_config`] knows.
+fn known_globals(globals: &[String]) -> bool {
+    let mut i = 0;
+    while i < globals.len() {
+        let a = globals[i].as_str();
+        let value = globals.get(i + 1).map(String::as_str);
+        let (known, used) = match a {
+            "-c" => (value.is_some_and(known_config), 2),
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => (value.is_some(), 2),
+            _ if a.starts_with("--git-dir=")
+                || a.starts_with("--work-tree=")
+                || a.starts_with("--namespace=") =>
+            {
+                (true, 1)
+            }
+            "--no-pager"
+            | "-P"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks"
+            | "--bare"
+            | "--no-lazy-fetch"
+            | "--no-advice" => (true, 1),
+            _ => (false, 1),
+        };
+        if !known {
+            return false;
+        }
+        i += used;
+    }
+    true
+}
+
+/// A `-c key=value` setting that can't make git run a program it wouldn't run anyway: one that
+/// turns something off (an empty value, `false`, `never`, `0`, or the null device), one of
+/// [`KNOWN_CONFIG`] set to anything, or the pager Tamma's runner pins (`core.pager=cat`). Keys
+/// are matched without case, as git does.
+fn known_config(setting: &str) -> bool {
+    let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
+    let key = key.to_ascii_lowercase();
+    matches!(value, "" | "false" | "never" | "0" | "/dev/null" | "NUL")
+        || KNOWN_CONFIG.contains(&key.as_str())
+        || (key == "core.pager" && value == "cat")
+}
+
+/// Settings that never name a program, whatever their value. `core.hooksPath` names a folder of
+/// hooks, which git runs from `.git/hooks` anyway when it isn't set (Tamma points it at an
+/// empty folder).
+const KNOWN_CONFIG: &[&str] = &[
+    "advice.detachedhead",
+    "color.ui",
+    "core.excludesfile",
+    "core.hookspath",
+    "core.quotepath",
+    "core.usereplacerefs",
+    "gc.auto",
+    "init.defaultbranch",
+    "log.showsignature",
+    "maintenance.auto",
+    "protocol.file.allow",
+    "protocol.git.allow",
+    "protocol.http.allow",
+    "protocol.https.allow",
+    "protocol.ssh.allow",
+    "user.email",
+    "user.name",
+];
+
+/// The subcommands where `-u`, `-c` and `--template` name a program, a setting or hooks to copy
+/// (`clone -u <upload-pack>`, `clone -c core.sshCommand=…`, `init --template=<hooks>`).
+const PROGRAM_OPTION_SUBS: &[&str] = &[
+    "clone",
+    "fetch",
+    "pull",
+    "ls-remote",
+    "init",
+    "submodule",
+    "lfs",
+];
 
 /// The ids `git_action` gives that sit below `shell.run.local` (40), with their levels in the
 /// shipped matrix (a test checks them). Only these are lifted when an option is unknown.
@@ -626,32 +717,125 @@ const LOW_GIT_IDS: &[(&str, u8)] = &[
 /// Long options known not to change what a git run does beyond what [`classify_git`] reads
 /// (display, selection, and the forms it classifies). Matched on the name before any `=`.
 const KNOWN_LONG: &[&str] = &[
-    "abbrev", "absolute-git-dir", "all", "allow-empty", "author", "bare", "batch",
-    "batch-check", "branches", "cached", "contains", "count", "date", "decorate", "depth",
-    "detach", "diff-filter", "end-of-options", "exact", "exclude", "exclude-standard",
-    "file", "first-parent", "format", "full-tree", "get", "get-all", "get-regexp", "git-common-dir",
-    "git-dir", "git-path", "graph", "heads", "ignore-missing", "ignore-submodules", "ignore-unmatch", "ignored", "initial-branch",
-    "is-ancestor", "is-inside-work-tree", "left-right", "list", "local", "lock", "max-count",
-    "merged", "merges", "missing", "name-only", "name-status", "no-abbrev", "no-checkout",
-    "no-color", "no-commit-id", "no-edit", "no-ext-diff", "no-merged", "no-merges",
-    "no-progress", "no-relative", "no-renames", "no-tags", "no-textconv", "no-track",
-    "no-verify", "not", "null", "numstat", "oneline", "orphan", "others", "path-format",
-    "pathspec-file-nul", "pathspec-from-file", "points-at", "porcelain", "pretty", "progress", "quiet", "raw", "reason", "refs",
-    "recurse-submodules", "remotes", "reverse", "root", "short", "shortstat", "show-current", "show-origin",
-    "show-scope", "show-toplevel", "since", "sort", "stat", "stdin", "symref", "tags", "template",
-    "topo-order", "track", "unified", "unmerged", "until", "untracked-files", "verify",
+    "abbrev",
+    "absolute-git-dir",
+    "all",
+    "allow-empty",
+    "author",
+    "bare",
+    "batch",
+    "batch-check",
+    "branches",
+    "cached",
+    "contains",
+    "count",
+    "date",
+    "decorate",
+    "depth",
+    "detach",
+    "diff-filter",
+    "end-of-options",
+    "exact",
+    "exclude",
+    "exclude-standard",
+    "file",
+    "first-parent",
+    "format",
+    "full-tree",
+    "get",
+    "get-all",
+    "get-regexp",
+    "git-common-dir",
+    "git-dir",
+    "git-path",
+    "graph",
+    "heads",
+    "ignore-missing",
+    "ignore-submodules",
+    "ignore-unmatch",
+    "ignored",
+    "init",
+    "initial-branch",
+    "is-ancestor",
+    "is-inside-work-tree",
+    "left-right",
+    "list",
+    "local",
+    "lock",
+    "max-count",
+    "merged",
+    "merges",
+    "missing",
+    "name-only",
+    "name-status",
+    "no-abbrev",
+    "no-checkout",
+    "no-color",
+    "no-commit-id",
+    "no-edit",
+    "no-ext-diff",
+    "no-merged",
+    "no-merges",
+    "no-progress",
+    "no-relative",
+    "no-renames",
+    "no-tags",
+    "no-textconv",
+    "no-track",
+    "no-verify",
+    "not",
+    "null",
+    "numstat",
+    "oneline",
+    "orphan",
+    "others",
+    "path-format",
+    "pathspec-file-nul",
+    "pathspec-from-file",
+    "points-at",
+    "porcelain",
+    "pretty",
+    "progress",
+    "quiet",
+    "raw",
+    "reason",
+    "refs",
+    "recurse-submodules",
+    "remotes",
+    "reverse",
+    "root",
+    "short",
+    "shortstat",
+    "show-current",
+    "show-origin",
+    "show-scope",
+    "show-toplevel",
+    "since",
+    "sort",
+    "stat",
+    "stdin",
+    "symref",
+    "tags",
+    "topo-order",
+    "track",
+    "unified",
+    "unmerged",
+    "until",
+    "untracked-files",
+    "verify",
     "verbose",
 ];
 
 /// Short options known in the same way (each letter of a cluster must be one).
 /// `-d`, `-D`, `-f`, `-B`, `-C`, `-c` are here because [`classify_git`] reads them where they
-/// matter.
-const KNOWN_SHORT: &str = "zqpnsvamuAbltxeirSUFdfDBCc";
+/// matter. `-u` and `-c` aren't known on [`PROGRAM_OPTION_SUBS`].
+const KNOWN_SHORT: &str = "zqpnsvamuAbltxeirSUFdfDBCcw";
 
-/// An option [`git_action`] knows: a known long name, a cluster of known letters, or a count
-/// (`-1`, `-U3`).
-fn known_option(arg: &str) -> bool {
-    if !arg.starts_with('-') || arg == "-" {
+/// An option [`git_action`] knows after the subcommand `sub`: `--`, a known long name, a
+/// cluster of known letters, or a count (`-1`, `-U3`). `--template=` with no folder copies no
+/// hooks, so it is known too.
+fn known_option(arg: &str, sub: &str) -> bool {
+    if !arg.starts_with('-') || arg == "-" || arg == "--" || arg == "--template=" {
         return true;
     }
     if let Some(long) = arg.strip_prefix("--") {
@@ -659,9 +843,12 @@ fn known_option(arg: &str) -> bool {
         return KNOWN_LONG.contains(&name);
     }
     let short = &arg[1..];
+    let program_option = PROGRAM_OPTION_SUBS.contains(&sub);
     short.chars().all(|c| c.is_ascii_digit())
         || (short.starts_with('U') && short[1..].chars().all(|c| c.is_ascii_digit()))
-        || short.chars().all(|c| KNOWN_SHORT.contains(c))
+        || short
+            .chars()
+            .all(|c| KNOWN_SHORT.contains(c) && !(program_option && matches!(c, 'u' | 'c')))
 }
 
 /// [`git_action`] before unknown options lift it.
@@ -797,7 +984,7 @@ fn classify_git(args: &[String]) -> &'static str {
         "rm" if opts.long("--cached") => "fs.write",
         "rm" => "fs.delete",
         "submodule" if matches!(first, Some("update" | "sync" | "add")) => "git.fetch",
-        "submodule" if matches!(first, Some("status" | "summary" | "foreach") | None) => "git.read",
+        "submodule" if matches!(first, Some("status" | "summary") | None) => "git.read",
         "lfs" if matches!(first, Some("push")) => "git.push",
         "lfs" if matches!(first, Some("fetch" | "pull" | "clone")) => "git.fetch",
         "lfs" if matches!(first, Some("ls-files" | "status" | "env" | "version")) => "git.read",
@@ -865,17 +1052,19 @@ impl Opts<'_> {
 
     /// A long option, alone, with its value, in a longer form (`--force`, `--force=…`,
     /// `--force-with-lease=main`), or abbreviated as git allows (`--del` for `--delete`). An
-    /// abbreviation git would find ambiguous counts too: the risky reading wins.
+    /// abbreviation git would find ambiguous counts too, and so does one past a `--` (which may
+    /// be an option's value): the risky reading wins.
     fn long(&self, name: &str) -> bool {
-        self.0.iter().take_while(|a| *a != "--").any(|a| {
+        self.0.iter().any(|a| {
             let given = a.split('=').next().unwrap_or(a);
-            a.starts_with(name) || (given.len() > 3 && given.starts_with("--") && name.starts_with(given))
+            a.starts_with(name)
+                || (given.len() > 3 && given.starts_with("--") && name.starts_with(given))
         })
     }
 
-    /// A short option, alone or in a cluster (`-f`, `-fu`).
+    /// A short option, alone or in a cluster (`-f`, `-fu`), past a `--` too.
     fn short(&self, flag: char) -> bool {
-        self.0.iter().take_while(|a| *a != "--").any(|a| {
+        self.0.iter().any(|a| {
             a.len() > 1
                 && a.starts_with('-')
                 && !a.starts_with("--")
@@ -900,6 +1089,12 @@ mod tests {
 
     #[test]
     fn git_subcommands_map_to_their_action_ids() {
+        assert_eq!(
+            id(&["-c", "core.quotePath=off", "status", "-z"]),
+            "git.read"
+        );
+        // A pager is a program: a setting that names one lifts the id, except the runner's own.
+        assert_eq!(id(&["-c", "core.pager=less", "status"]), "shell.run.local");
         assert_eq!(id(&["-c", "core.pager=cat", "status", "-z"]), "git.read");
         assert_eq!(id(&["--no-pager", "commit", "-m", "x"]), "git.commit");
         assert_eq!(id(&["commit", "--amend"]), "git.commit.amend");
@@ -1086,8 +1281,14 @@ mod tests {
 
     #[test]
     fn deleting_a_symbolic_ref_is_an_unmerged_delete() {
-        assert_eq!(id(&["symbolic-ref", "-d", "HEAD"]), "git.branch.delete.local.unmerged");
-        assert_eq!(id(&["symbolic-ref", "--delete", "HEAD"]), "git.branch.delete.local.unmerged");
+        assert_eq!(
+            id(&["symbolic-ref", "-d", "HEAD"]),
+            "git.branch.delete.local.unmerged"
+        );
+        assert_eq!(
+            id(&["symbolic-ref", "--delete", "HEAD"]),
+            "git.branch.delete.local.unmerged"
+        );
         assert_eq!(id(&["symbolic-ref", "HEAD"]), "git.read");
     }
 
@@ -1108,7 +1309,10 @@ mod tests {
 
     #[test]
     fn abbreviated_long_options_count_as_the_option() {
-        assert_eq!(id(&["push", "--del", "origin", "b"]), "git.branch.delete.remote");
+        assert_eq!(
+            id(&["push", "--del", "origin", "b"]),
+            "git.branch.delete.remote"
+        );
         assert_eq!(id(&["push", "--mir", "origin"]), "git.branch.delete.remote");
         assert_eq!(id(&["push", "--forc", "origin", "b"]), "git.push.force.own");
         assert_eq!(id(&["reset", "--ha", "HEAD"]), "git.reset.hard");
@@ -1119,7 +1323,10 @@ mod tests {
     #[test]
     fn checking_out_paths_from_a_commit_is_a_restore() {
         assert_eq!(id(&["checkout", "HEAD~1", "src/a.rs"]), "git.restore.file");
-        assert_eq!(id(&["checkout", "main", "--", "src/a.rs"]), "git.restore.file");
+        assert_eq!(
+            id(&["checkout", "main", "--", "src/a.rs"]),
+            "git.restore.file"
+        );
         assert_eq!(id(&["checkout", "main"]), "git.branch.create");
     }
 
@@ -1127,34 +1334,208 @@ mod tests {
     fn an_unknown_option_never_leaves_an_id_below_shell_run_local() {
         assert_eq!(id(&["status", "--frobnicate"]), "shell.run.local");
         assert_eq!(id(&["diff", "--output=/tmp/x"]), "shell.run.local");
-        assert_eq!(id(&["branch", "--set-upstream-to=o/b", "b"]), "shell.run.local");
+        assert_eq!(
+            id(&["branch", "--set-upstream-to=o/b", "b"]),
+            "shell.run.local"
+        );
         assert_eq!(id(&["commit", "--fixup=abc"]), "shell.run.local");
         assert_eq!(id(&["add", "-N", "a"]), "shell.run.local");
         // An unknown option on an id already at or above 40 keeps that id.
         assert_eq!(id(&["push", "--frobnicate", "o", "b"]), "git.push");
-        // An option after `--` is a path, not an option.
-        assert_eq!(id(&["diff", "--", "--weird-file"]), "git.read");
+        // A `--` may be an option's value, so what follows it is still read as options: the
+        // risky reading wins (a path that looks like an unknown option lifts the id).
+        assert_eq!(id(&["diff", "--", "--weird-file"]), "shell.run.local");
+        assert_eq!(id(&["commit", "-m", "--", "--amend"]), "git.commit.amend");
+        assert_eq!(
+            id(&["push", "-o", "--", "--force", "o", "b"]),
+            "git.push.force.own"
+        );
+    }
+
+    /// Options that make git run a program, take a setting or copy hooks never leave a low id.
+    #[test]
+    fn options_that_run_a_program_lift_a_low_id() {
+        for form in [
+            &["clone", "-u", "/tmp/x", "/src", "/dst"][..],
+            &["clone", "--upload-pack=/tmp/x", "/src", "/dst"],
+            &["clone", "-c", "core.sshCommand=/tmp/x", "/src", "/dst"],
+            &["fetch", "--upload-pack=/tmp/x", "origin"],
+            &["ls-remote", "-u", "/tmp/x", "origin"],
+            &["init", "--template=/tmp/hooks"],
+            &["submodule", "foreach", "true"],
+            // Global settings before the subcommand.
+            &["-c", "core.fsmonitor=/tmp/x", "status"],
+            &["-c", "core.pager=/tmp/x", "log"],
+            &["-c", "alias.st=!/tmp/x", "st"],
+            &["-c", "protocol.ext.allow=always", "fetch", "origin"],
+            &["--config-env=core.sshCommand=X", "fetch", "origin"],
+            &["--exec-path=/tmp", "status"],
+            &["-p", "log"],
+        ] {
+            assert_eq!(id(form), "shell.run.local", "{form:?}");
+        }
+        // Settings that turn something off, or never name a program, keep the id.
+        assert_eq!(id(&["-c", "core.fsmonitor=false", "status"]), "git.read");
+        assert_eq!(
+            id(&["-c", "core.hooksPath=/dev/null", "-C", "/p", "status"]),
+            "git.read"
+        );
+        assert_eq!(
+            id(&["-c", "core.quotePath=false", "--no-pager", "diff"]),
+            "git.read"
+        );
+        assert_eq!(
+            id(&["-c", "init.templateDir=", "init", "--quiet", "--template="]),
+            "git.init"
+        );
+        // Elsewhere `-u` and `-c` are ordinary flags.
+        assert_eq!(id(&["status", "-u"]), "git.read");
     }
 
     /// The forms Tamma's own runner and checkout reads use stay at their ids.
     #[test]
     fn tammas_own_git_forms_keep_their_ids() {
         for (form, want) in [
-            (&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"][..], "git.read"),
-            (&["for-each-ref", "--format=%(refname)", "refs/heads"], "git.read"),
-            (&["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD"], "git.read"),
-            (&["log", "--format=%H", "-z", "--max-count=50", "--stdin"], "git.read"),
+            (
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                    "--no-renames",
+                ][..],
+                "git.read",
+            ),
+            (
+                &["for-each-ref", "--format=%(refname)", "refs/heads"],
+                "git.read",
+            ),
+            (
+                &[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                ],
+                "git.read",
+            ),
+            (
+                &["log", "--format=%H", "-z", "--max-count=50", "--stdin"],
+                "git.read",
+            ),
             (&["rev-parse", "--verify", "-q", "HEAD"], "git.read"),
-            (&["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"], "git.read"),
+            (
+                &[
+                    "rev-parse",
+                    "--show-toplevel",
+                    "--path-format=absolute",
+                    "--git-common-dir",
+                ],
+                "git.read",
+            ),
             (&["cat-file", "--batch-check"], "git.read"),
-            (&["ls-files", "--others", "--exclude-standard", "-z"], "git.read"),
+            (
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                "git.read",
+            ),
             (&["merge-base", "--is-ancestor", "a", "b"], "git.read"),
-            (&["commit", "-q", "--no-verify", "--allow-empty", "-m", "checkpoint"], "git.commit"),
+            (
+                &[
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "--allow-empty",
+                    "-m",
+                    "checkpoint",
+                ],
+                "git.commit",
+            ),
             (&["add", "-A", "--", "."], "fs.write"),
-            (&["worktree", "add", "--detach", "/p", "HEAD"], "worktree.create"),
+            (
+                &["worktree", "add", "--detach", "/p", "HEAD"],
+                "worktree.create",
+            ),
             (&["fetch", "--no-tags", "-q", "origin"], "git.fetch"),
+            (
+                &[
+                    "--no-pager",
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "diff",
+                    "--cached",
+                    "--name-only",
+                    "-z",
+                ],
+                "git.read",
+            ),
+            (
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "init.templateDir=",
+                    "init",
+                    "--quiet",
+                    "--template=",
+                ],
+                "git.init",
+            ),
         ] {
             assert_eq!(id(form), want, "{form:?}");
+        }
+        // The runner's and the repo guard's settings in front of any of them change nothing.
+        let guard = [
+            "--no-pager",
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "advice.detachedHead=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.hooksPath=/state/hooks-empty",
+            "-c",
+            "log.showSignature=false",
+            "--git-dir=/p/.git",
+            "--work-tree=/p",
+            "--no-replace-objects",
+            "-c",
+            "core.useReplaceRefs=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.alternateRefsCommand=",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ];
+        for (form, want) in [
+            (&["status", "--porcelain=v2"][..], "git.read"),
+            (&["commit", "-q", "-m", "checkpoint"], "git.commit"),
+            (&["fetch", "--no-tags", "origin"], "git.fetch"),
+        ] {
+            let form: Vec<&str> = guard.iter().chain(form).copied().collect();
+            assert_eq!(id(&form), want, "{form:?}");
         }
     }
 

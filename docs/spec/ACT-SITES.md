@@ -20,7 +20,8 @@ the gap list below can only shrink without someone choosing to grow it.
 
 What the scan matches: `Command::new`, `CommandBuilder::new`, `.spawn_command(` (spawn);
 `fs::write/create_dir*/remove_*/rename/copy/hard_link/set_permissions`,
-`File::create`, `OpenOptions::new`, `symlink`, atomic writes (fs_write); `reqwest`, TCP/Unix
+`File::create`, `OpenOptions::new` (unless the same function opens it in no write mode),
+`symlink`, atomic writes (fs_write); `reqwest`, TCP/Unix
 socket connect and bind, WebSocket connect, named pipes (network); `Connection::open`,
 `execute`, `execute_batch` (durable_state). "Event today" lists the event types written in
 the same function, and the ones written elsewhere in the same file in brackets.
@@ -57,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 375 | 369 |
+| fs_write | 360 | 354 |
 | network | 101 | 101 |
 | durable_state | 573 | 215 |
-| **all** | **1052** | **685** |
+| **all** | **1037** | **670** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -71,7 +72,6 @@ acts **Tamma itself** performs outside a turn.
 | `drivers/acp.rs` | `antigravity_launch_env`: 1 fs_write; `private_dir`: 2 fs_write | none |
 | `drivers/agy_updates.rs` | `fetch_text`: 2 network; `read_updater`: 3 network; `redirect_allowed`: 2 network | none |
 | `drivers/antigravity_errors.rs` | `open`: 1 durable_state | none |
-| `drivers/antigravity_layout.rs` | `private_to_owner`: 1 fs_write; `read_from`: 1 fs_write | none |
 | `drivers/antigravity_login.rs` | `login_response`: 1 network; `owned_dir`: 1 fs_write; `parse_authorization_url`: 1 network; `sign_in`: 1 fs_write; `single`: 1 network; `windows_copy`: 3 fs_write | none |
 | `drivers/antigravity_skills.rs` | `copy_tree`: 2 fs_write; `remove_any`: 2 fs_write; `remove_previous_copies`: 1 fs_write; `share_one`: 8 fs_write; `write_manifest`: 1 fs_write | none |
 | `drivers/http_api.rs` | `<module>`: 1 network; `auth_headers`: 1 network; `client`: 3 network; `is_loopback_url`: 1 network; `plan`: 1 network; `read_error_body`: 1 network; `transport_error`: 1 network; `validate_base_url`: 1 network | none |
@@ -82,7 +82,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `sandbox.rs` | `drop`: 6 fs_write; `inspect_failure_marker`: 1 fs_write; `inspect_seen_marker_identity`: 1 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 10 fs_write; `terminate_active_pgids_in`: 6 fs_write; `verify_seen_marker_file`: 1 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+| `sandbox.rs` | `drop`: 6 fs_write; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 10 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
@@ -121,9 +121,8 @@ acts **Tamma itself** performs outside a turn.
 | `checkpoint.rs` | `copy_index`: 2 fs_write; `snapshot_with_git`: 2 fs_write | none |
 | `deps.rs` | `copy_tree_isolated_inner`: 5 fs_write; `create_contained_path_no_follow`: 1 fs_write; `create_link`: 3 fs_write; `remove_dir_tree_no_follow`: 4 fs_write; `remove_worktree_dep_entry_non_unix`: 3 fs_write | none |
 | `hygiene.rs` | `apply`: 3 fs_write | none |
-| `init.rs` | `take`: 2 fs_write; `undo`: 1 fs_write | none |
+| `init.rs` | `take`: 1 fs_write; `undo`: 1 fs_write | none |
 | `lib.rs` | `empty_hooks_dir`: 1 fs_write; `open_with`: 2 fs_write; `secure_dir`: 1 fs_write | none |
-| `observe.rs` | `open_no_follow`: 1 fs_write | none |
 | `registry.rs` | `save`: 3 fs_write | none |
 | `restore.rs` | `remove_inside`: 2 fs_write; `restore`: 2 fs_write | none |
 | `secret_hook.rs` | `install_for`: 1 fs_write; `remove`: 1 fs_write; `replace`: 4 fs_write; `save`: 4 fs_write; `write_new`: 1 fs_write | none |
@@ -168,7 +167,7 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.RUN.NOT_DONE] |
-| `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `open_regular`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
+| `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |
 | `done_gates.rs` | `hold`: 2 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE |
@@ -315,9 +314,8 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `paths.rs` | `open`: 2 fs_write; `secure_dir`: 1 fs_write | none |
-| `private_dir.rs` | `ensure_real_root`: 1 fs_write; `open_regular_nofollow`: 1 fs_write; `remove_private_dir`: 1 fs_write | none |
+| `private_dir.rs` | `ensure_real_root`: 1 fs_write; `remove_private_dir`: 1 fs_write | none |
 | `spawn_retry.rs` | `write_executable`: 2 fs_write | none |
-| `tool_path.rs` | `read_alias`: 1 fs_write | none |
 | `unattended.rs` | `create_private`: 2 fs_write; `init_with`: 5 fs_write; `remove_if_present`: 1 fs_write; `restrict_dir`: 1 fs_write; `seal`: 1 fs_write; `write_atomic`: 3 fs_write | none |
 
 ## Terminals
@@ -357,14 +355,13 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `cli_install.rs` | `file_fingerprint`: 1 fs_write; `install_windows_user_path`: 2 fs_write; `publish_unix_install`: 7 fs_write | none |
+| `cli_install.rs` | `install_windows_user_path`: 2 fs_write; `publish_unix_install`: 7 fs_write | none |
 | `daemon_client.rs` | `dial`: 2 network | none [LAWH.DECISION.SEQ_CONFLICT, ORC.MESSAGE.SUBMITTED, PROVIDER.QUOTA.RECOVERED] |
 | `daemon_link.rs` | `owned_instance`: 1 fs_write; `spawn_tammad_bin`: 1 fs_write | none [ORC.FOCUS.REQUESTED, PROJECT.COMPLETION.FLAGGED] |
 | `daemon_op_cases.rs` | `run_beside_sidecar`: 2 fs_write; `run_in_fixture`: 2 fs_write | none |
 | `ipc.rs` | `set_close_behavior`: 2 fs_write | none |
-| `native_consent.rs` | `read_attestation`: 1 fs_write | none |
-| `project_create.rs` | `hold`: 1 fs_write; `remove`: 1 fs_write; `reserve`: 3 fs_write; `save_root`: 3 fs_write | none |
-| `single_instance.rs` | `connect`: 2 network; `drop`: 1 fs_write; `owner_pid`: 1 fs_write; `serve`: 1 network; `try_own`: 4 fs_write, 2 network | none |
+| `project_create.rs` | `remove`: 1 fs_write; `reserve`: 3 fs_write; `save_root`: 3 fs_write | none |
+| `single_instance.rs` | `connect`: 2 network; `drop`: 1 fs_write; `serve`: 1 network; `try_own`: 4 fs_write, 2 network | none |
 | `taskbar_identity.rs` | `refresh_icons`: 2 fs_write | none |
 
 ## Other crates
@@ -375,5 +372,4 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `lib.rs` | `open_read_only`: 2 durable_state; `read_database_inner`: 2 durable_state | none |
 | `env_floor/store.rs` | `save_labels`: 4 fs_write | none |
-| `key.rs` | `read_key_file_with_metadata`: 1 fs_write | none |
 | `main.rs` | `write`: 1 fs_write | none |
