@@ -1400,6 +1400,7 @@ export const en = {
   "runTiming.toolApprovals": "{count} tool approvals",
   "runTiming.cards": "{count} questions, cards and gates",
   "runTiming.pauses": "{count} pauses until resumed",
+  "runTiming.personOverlap": "Waits can overlap, so these can add up to more than the time waiting on you.",
   "runTiming.phases": "Phases and steps",
   "runTiming.delays": "Delays and blockers",
   "runTiming.turns": "Turns and models",

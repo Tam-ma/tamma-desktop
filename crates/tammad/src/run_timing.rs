@@ -279,8 +279,9 @@ pub struct Turn {
     /// or the record's `model` when its source says it is the one asked for (`selected`).
     /// Never filled from the actual model.
     pub requested_model: Option<String>,
-    /// The model the tool reported running: the provider run's `actualModel`, or the record's
-    /// `model` when its source is `reported`. `None` (unknown) otherwise; never a guess.
+    /// The model the tool reported running: the record's `model` when its `model_source` is
+    /// `reported`. `None` (unknown) otherwise, a record without a source included; never a
+    /// guess (the provider run's `actualModel` is the same resolved model, whatever its source).
     pub actual_model: Option<String>,
     /// The turn record's `model_source` (`reported`, `selected`, `account_default`, `catalog`,
     /// `unresolved`), when it has one.
@@ -306,7 +307,7 @@ pub struct Tokens {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Answer {
-    /// `tool_approval`, `question`, `card`, `gate` or `acceptance`.
+    /// `tool_approval`, `question`, `card`, `gate`, `acceptance` or `paused`.
     pub kind: &'static str,
     pub subject: String,
     pub phase: String,
@@ -490,7 +491,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         if let Some((_, status)) = END_TYPES.iter().find(|(ty, _)| *ty == e.ty) {
             ends.push((e, status));
         } else if e.ty == "WORKFLOW.RUN.RESUMED" {
-            if let Some((end, status)) = ends.pop() {
+            // The same end the run would have ended at: the first since the last resume.
+            if let Some((end, status)) = ends.first().copied() {
                 let status = end.s("status").unwrap_or(status).to_owned();
                 let by = answerer(e.s("resumed_by").unwrap_or("unknown"));
                 pauses.push((end.ms, e.ms, status, by));
@@ -966,11 +968,11 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                         .then(|| str_at(e.p, "model"))
                         .flatten()
                 }),
-            actual_model: finish.and_then(|f| str_at(f.p, "actualModel")).or_else(|| {
-                (model_source.as_deref() == Some("reported"))
-                    .then(|| str_at(e.p, "model"))
-                    .flatten()
-            }),
+            // Only what the tool reported: the provider run's `actualModel` copies the same
+            // resolved model, so it is no better than the record's source.
+            actual_model: (model_source.as_deref() == Some("reported"))
+                .then(|| str_at(e.p, "model"))
+                .flatten(),
             model_source,
             resumed: if traced {
                 Some(e.p.get("resumed").and_then(Value::as_bool) == Some(true))

@@ -171,6 +171,11 @@ pub fn human(v: &Value) -> String {
             String::new(),
         ]);
     }
+    rows.push(vec![
+        "  (waits can overlap: these may add up to more)".into(),
+        String::new(),
+        String::new(),
+    ]);
     rows.push(row("repair rounds and retries", 3));
     rows.push(row("Tamma's own steps", 4));
     rows.push(row("unexplained", 5));
@@ -488,12 +493,19 @@ mod tests {
 
     #[test]
     fn an_unreported_model_shows_as_unknown_never_as_the_request() {
+        // As the daemon sends them for each model source: only `reported` has an actual model.
         let v = json!({"turns": [
             {"index": 1, "requested_model": "opus", "actual_model": null,
              "model_source": "account_default"},
             {"index": 2, "requested_model": null, "actual_model": null},
             {"index": 3, "requested_model": null, "actual_model": "model-real",
              "model_source": "reported"},
+            {"index": 4, "requested_model": "model-asked", "actual_model": null,
+             "model_source": "selected"},
+            {"index": 5, "requested_model": null, "actual_model": null,
+             "model_source": "catalog"},
+            {"index": 6, "requested_model": null, "actual_model": null,
+             "model_source": "unresolved"},
         ]});
         let out = human(&v);
         let row = |i: &str| out.lines().find(|l| l.starts_with(i)).unwrap().to_owned();
@@ -501,6 +513,9 @@ mod tests {
         assert!(row("2 ").contains("unknown"));
         assert!(row("3 ").contains("model-real"));
         assert!(!row("3 ").contains("unknown"));
+        assert!(row("4 ").contains("model-asked") && row("4 ").contains("unknown (selected)"));
+        assert!(row("5 ").contains("unknown (catalog)"));
+        assert!(row("6 ").contains("unknown (unresolved)"));
     }
 
     #[test]

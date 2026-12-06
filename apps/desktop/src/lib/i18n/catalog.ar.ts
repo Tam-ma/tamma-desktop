@@ -1401,6 +1401,7 @@ export const ar: Record<MessageKey, string> = {
   "runTiming.toolApprovals": "{count} موافقات على أدوات",
   "runTiming.cards": "{count} أسئلة وبطاقات وبوابات",
   "runTiming.pauses": "{count} توقّفات حتى الاستئناف",
+  "runTiming.personOverlap": "قد تتداخل فترات الانتظار، لذا قد يزيد مجموعها على وقت انتظار ردّك.",
   "runTiming.phases": "المراحل والخطوات",
   "runTiming.delays": "التأخيرات والعوائق",
   "runTiming.turns": "الدورات والنماذج",

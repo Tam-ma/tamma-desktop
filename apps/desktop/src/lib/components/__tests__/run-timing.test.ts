@@ -207,6 +207,37 @@ describe("how the time went", () => {
     expect(unknown.textContent!.trim()).toBe("غير معروف");
   });
 
+  it("shows an actual model only when it was reported, for every model source", async () => {
+    const sources: [string | null, string | null, string | null][] = [
+      ["reported", null, "model-real"],
+      ["selected", "model-asked", null],
+      ["account_default", null, null],
+      ["catalog", null, null],
+      ["unresolved", null, null],
+      [null, null, null],
+    ];
+    const turns = sources.map(([source, requested, actual], i) => ({
+      ...timing.turns[0],
+      index: i + 1,
+      turn_id: `s${i}`,
+      requested_model: requested,
+      actual_model: actual,
+      model_source: source,
+    }));
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...timing, turns } as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("How the time went"));
+    const table = await screen.findByTestId("run-timing-turns");
+    sources.forEach(([source, requested, actual], i) => {
+      const row = table.querySelector(`[data-turn="${i + 1}"]`) as HTMLElement;
+      const shown = within(row).getByTestId("run-timing-actual");
+      expect(shown.textContent!.trim()).toBe(actual ?? "unknown");
+      expect(shown.getAttribute("title")).toBe(source);
+      expect(within(row).getByTestId("run-timing-requested").textContent!.trim()).toBe(requested ?? "–");
+    });
+    expect(screen.getByTestId("run-timing-person-overlap").textContent).toContain("Waits can overlap");
+  });
+
   it("says so when the timing can't be read", async () => {
     vi.spyOn(daemon, "request").mockRejectedValue(new Error("down"));
     render(RunTimingPanel, { props: { runId: "wf-42" } });

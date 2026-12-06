@@ -140,6 +140,16 @@ fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = store_with(dir.path(), fixture, other_project());
+        // A turn still running when the run ended, recorded after the end.
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let late = NewEvent::new(
+            EventType::parse("COST.TURN.RECORDED").unwrap(),
+            json!({"agent_id": wf, "turn_id": "late", "at_ms": now, "duration_ms": 60_000,
+                   "role": "implementer", "model": "m", "model_source": "reported"}),
+        )
+        .with_tag("projectId", "default")
+        .unwrap();
+        store.append(AppendRequest::events(vec![late])).unwrap();
         let v = call(&store, wf).unwrap();
         // The model over every stored event gives the same turns, waits and buckets.
         let mut every = Vec::new();
@@ -157,6 +167,7 @@ fn the_read_keeps_to_the_run_s_project_and_matches_a_read_of_everything() {
             assert_eq!(v[key], full[key], "{wf} {key}");
         }
         let turns = v["turns"].as_array().unwrap();
+        assert!(turns.iter().any(|t| t["turn_id"] == "late"), "{wf}");
         assert!(!turns
             .iter()
             .any(|t| t["turn_id"].as_str().unwrap().starts_with('x')));

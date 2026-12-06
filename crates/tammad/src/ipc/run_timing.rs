@@ -22,6 +22,9 @@ use crate::run_timing::{build, END_TYPES, TYPES};
 
 pub(crate) const METHOD: &str = "workflow.timing";
 
+/// Most turn records read after a run's end (a turn still running when it ended).
+const TAIL_TURN_RECORDS: usize = 128;
+
 /// Longest workflow id accepted.
 const MAX_ID_CHARS: usize = 200;
 
@@ -141,6 +144,18 @@ pub(crate) fn call(store: &Store, workflow_id: &str) -> Result<Value, RpcError> 
         Ok(out)
     };
     events.extend(window(before(first), through)?);
+    // A turn still running when the run ended is recorded after the end: the project's turn
+    // records just after it, up to a fixed number.
+    if let (Some(end), Some(p)) = (through, &project) {
+        let mut q = EventQuery::after(end);
+        q.filter = EventFilter {
+            types: types(&["COST.TURN.RECORDED"]),
+            tags: vec![Tag::new("projectId", p)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?],
+        };
+        q.limit = TAIL_TURN_RECORDS;
+        events.extend(store.read_page(&q).map_err(internal)?.events);
+    }
     // The chat message that started the run comes before its first event.
     let message_id = events
         .iter()

@@ -362,7 +362,8 @@ fn a_fallback_names_the_accounts_passed_over() {
     assert_eq!(x.fell_back, Some(true));
     assert_eq!(x.fallback_reason.as_deref(), Some("first: quota_exhausted"));
     assert_eq!(x.requested_model.as_deref(), Some("m"));
-    assert_eq!(x.actual_model.as_deref(), Some("m-1"));
+    // The record names no model source: the actual model is unknown, `actualModel` or not.
+    assert_eq!(x.actual_model, None);
     assert_eq!(x.work_role.as_deref(), Some("lead"));
 }
 
@@ -1130,7 +1131,8 @@ fn the_actual_model_comes_only_from_a_reported_source() {
         assert_eq!(x.requested_model.as_deref(), requested, "{source:?}");
         assert_eq!(x.actual_model.as_deref(), actual, "{source:?}");
     }
-    // The provider run's own report wins, and the request is never copied from it.
+    // The provider run's `actualModel` is the same resolved model whatever its source: an
+    // unresolved turn stays unknown even with one, and the request is never copied from it.
     let events = vec![
         at(
             1,
@@ -1156,8 +1158,9 @@ fn the_actual_model_comes_only_from_a_reported_source() {
         ),
     ];
     let t = build("wf-x", &events).unwrap();
-    assert_eq!(t.turns[0].actual_model.as_deref(), Some("model-real"));
+    assert_eq!(t.turns[0].actual_model, None);
     assert_eq!(t.turns[0].requested_model, None);
+    assert_eq!(t.turns[0].model_source.as_deref(), Some("unresolved"));
 }
 
 #[test]
@@ -1299,11 +1302,12 @@ fn each_turn_s_tools_come_from_its_act_events_or_else_its_stream_and_an_open_cal
             json!({"workflow_id": "wf-x"}),
             WFX,
         ),
-        // Turn A: act events and its stream (the same call): counted once, 5 s.
+        // Turn A: act events (5 s) and its stream of the same call, which says 7 s: the act
+        // events time it, the stream is not added.
         act(2, 5_000, "ACT.TOOL.STARTED", "A", "c1"),
         streamed(3, 5_000, "A", "tool_call_started", "c1"),
         act(4, 10_000, "ACT.TOOL.COMPLETED", "A", "c1"),
-        streamed(5, 10_000, "A", "tool_call_completed", "c1"),
+        streamed(5, 12_000, "A", "tool_call_completed", "c1"),
         // Turn B: its stream only, 4 s, and a call that never completed.
         streamed(6, 30_000, "B", "tool_call_started", "c1"),
         streamed(7, 34_000, "B", "tool_call_completed", "c1"),
@@ -1468,4 +1472,150 @@ fn random_event_soups_always_add_up() {
         assert_adds_up(&t);
         assert!(t.buckets.unexplained_ms >= 0);
     }
+}
+
+#[test]
+fn without_streamed_asks_audits_pair_on_request_id_across_action_ids() {
+    let audit = |seq, ms, escalate: bool, action: &str, decider: &str| {
+        at(
+            seq,
+            "DECISION.AUDIT.MADE",
+            ms,
+            json!({"runId": "wf-x", "decisionKind": "tool_approval", "actionId": action,
+                   "requestId": "r1", "escalate": escalate, "decider": decider,
+                   "choice": "allow_once", "reason": "always_human"}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // Asked as one action, answered under another: the request id pairs them.
+        audit(2, 10_000, true, "shell.run.unsandboxed", "rules"),
+        audit(3, 40_000, false, "fs.read.outside", "local-uid:501"),
+        at(
+            4,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(t.person.tool_approvals, 1);
+    assert_eq!(t.person.tool_approval_ms, 30_000);
+    let d = t.delays.iter().find(|d| d.kind == "tool_approval").unwrap();
+    assert_eq!(d.cause, "shell.run.unsandboxed: always_human");
+    assert!(!t.notes.iter().any(|n| n.code == "unpaired_wait"));
+}
+
+#[test]
+fn a_streamed_ask_takes_its_name_from_the_audit_made_with_it_only() {
+    let streamed = |seq, ms, kind: &str, id: &str| {
+        at(
+            seq,
+            "PROVIDER_RUN.TURN.STREAMED",
+            ms,
+            json!({"workflowId": "wf-x", "turnId": "L1",
+                   "event": {"type": kind, "request_id": id, "tool_name": "Bash",
+                             "cause": "operator"}}),
+            WFX,
+        )
+    };
+    let escalated = |seq, ms, action: &str| {
+        at(
+            seq,
+            "DECISION.AUDIT.MADE",
+            ms,
+            json!({"runId": "wf-x", "decisionKind": "tool_approval", "actionId": action,
+                   "escalate": true, "reason": "asked"}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // Within the window (1 s): named by its audit.
+        streamed(2, 10_000, "approval_requested", "a"),
+        escalated(3, 11_000, "fs.write"),
+        streamed(4, 20_000, "approval_resolved", "a"),
+        // Outside it (3 s): named by the tool alone.
+        streamed(5, 30_000, "approval_requested", "b"),
+        escalated(6, 33_000, "shell.run"),
+        streamed(7, 40_000, "approval_resolved", "b"),
+        at(
+            8,
+            "WORKFLOW.RUN.COMPLETED",
+            60_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let causes: Vec<&str> = t
+        .delays
+        .iter()
+        .filter(|d| d.kind == "tool_approval")
+        .map(|d| d.cause.as_str())
+        .collect();
+    assert_eq!(causes, ["fs.write: asked", "Bash: asked"]);
+    assert_eq!(t.person.tool_approval_ms, 20_000);
+}
+
+#[test]
+fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
+    let mut events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        at(
+            2,
+            "DEVRUN.RUN.STARTED",
+            0,
+            json!({"runId": "d1", "workId": "wf-x"}),
+            WFX,
+        ),
+    ];
+    let steps = MAX_STEPS as u64 + 25;
+    for i in 0..steps {
+        events.push(at(
+            3 + i,
+            "DEVRUN.RUN.STEPPED",
+            1_000 + i as i64 * 1_000 + (i % 7) as i64 * 100,
+            json!({"runId": "d1", "stage": format!("s{i}")}),
+            WFX,
+        ));
+    }
+    events.push(at(
+        3 + steps,
+        "WORKFLOW.RUN.COMPLETED",
+        (steps as i64 + 2) * 1_000,
+        json!({"workflow_id": "wf-x", "status": "completed"}),
+        WFX,
+    ));
+    let t = build("wf-x", &events).unwrap();
+    let phase = &t.phases[0];
+    assert_eq!(phase.steps.len(), MAX_STEPS);
+    // The before_steps span is one more step than the markers.
+    assert_eq!(t.truncated.steps as usize, steps as usize + 1 - MAX_STEPS);
+    assert!(phase
+        .steps
+        .windows(2)
+        .all(|w| w[0].started_at_ms <= w[1].started_at_ms));
+    assert!(t.notes.iter().any(|n| n.code == "truncated"));
+    assert_eq!(t.buckets.total(), t.wall_ms);
 }

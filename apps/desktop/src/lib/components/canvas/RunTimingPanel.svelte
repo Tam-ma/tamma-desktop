@@ -102,6 +102,9 @@
                   <td></td>
                 </tr>
               {/if}
+              <tr class="text-2xs text-faint" data-testid="run-timing-person-overlap">
+                <td colspan="3" class="ps-3">{t("runTiming.personOverlap")}</td>
+              </tr>
             {/if}
           {/each}
         </tbody>
