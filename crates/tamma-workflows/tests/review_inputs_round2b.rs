@@ -170,7 +170,7 @@ fn solo_plan_review(
             issues:vec![json!({"id":format!("invoice-currency-{n}"),"severity":"major","category":"correctness","description":"The invoice currency is unclear.","proposedAction":"Specify the currency."})]});
     }
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: json!({"decision":choice,"reason":reason}).to_string(),
         tool_calls: vec![],
         provider_instance_id: None,

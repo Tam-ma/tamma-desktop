@@ -198,7 +198,7 @@ impl ChatModel for CompletionChat {
             .map(|i| self.fail_task_index != Some(i))
             .collect();
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({
                 "landing_goal": self.landing_goal,
                 "sources": groups,
@@ -945,7 +945,7 @@ impl ChatModel for RawChat {
     fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
         match &self.reply {
             Ok(text) => Ok(ChatReply {
-                model: None,
+                models: Default::default(),
                 text: text.clone(),
                 tool_calls: vec![],
                 provider_instance_id: Some("tamma-chat".into()),
@@ -1430,7 +1430,7 @@ impl ChatModel for SteerCheckChat {
             .collect();
         let task_count = ev["plan_tasks"].as_array().map_or(0, Vec::len);
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({
                 "landing_goal": "local_merge",
                 "sources": groups,

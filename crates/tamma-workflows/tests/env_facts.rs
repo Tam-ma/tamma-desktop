@@ -358,7 +358,7 @@ fn review_settlement_prompts_do_not_receive_environment_facts() {
             tool_calls: Vec::new(),
             provider_instance_id: Some("scripted-chat".into()),
             output_tokens: 0,
-            model: Some("test-model".into()),
+            models: tamma_workflows::ports::TurnModels::new(None, Some("test-model"), None),
         });
     }
 

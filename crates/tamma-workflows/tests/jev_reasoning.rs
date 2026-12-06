@@ -111,7 +111,7 @@ fn ask(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value) -> Valu
 
 fn ask_in(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value, chat: Value) -> Value {
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "jev.decide".into(),
@@ -121,7 +121,7 @@ fn ask_in(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value, chat
         output_tokens: 1,
     });
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Done.".into(),
         tool_calls: vec![],
         provider_instance_id: None,

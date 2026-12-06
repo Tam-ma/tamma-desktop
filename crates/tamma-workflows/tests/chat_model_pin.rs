@@ -135,7 +135,8 @@ fn a_strict_pin_never_falls_back_to_another_account() {
     let (_, chat) = self::chat();
     let reply = chat.reply(&req).unwrap();
     assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
-    assert_eq!(reply.model.as_deref(), Some("m"));
+    assert_eq!(reply.models.resolved.as_deref(), Some("m"));
+    assert_eq!(reply.models.reported, None);
 }
 
 #[test]

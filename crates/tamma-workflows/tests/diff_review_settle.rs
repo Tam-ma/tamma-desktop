@@ -280,7 +280,8 @@ fn chat_reply(h: &Harness, body: Value, route: Option<(&str, &str)>) {
         text: body.to_string(),
         tool_calls: Vec::new(),
         provider_instance_id: route.map(|(id, _)| id.to_owned()),
-        model: route.map(|(_, m)| m.to_owned()),
+        // The route a reply went to is the model asked for (resolved).
+        models: tamma_workflows::ports::TurnModels::new(None, route.map(|(_, m)| m), None),
         output_tokens: 16,
     });
 }
@@ -1727,7 +1728,7 @@ fn non_landed_completion_remediation_resets_settle_rounds() {
                     .collect();
                 let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
                 return Ok(ChatReply {
-                    model: None,
+                    models: Default::default(),
                     text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                         .to_string(),
                     tool_calls: vec![],

@@ -115,7 +115,7 @@ struct PlainChat;
 impl ChatModel for PlainChat {
     fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
-            model: None,
+            models: Default::default(),
             text: "Acknowledged.".into(),
             tool_calls: vec![],
             provider_instance_id: None,

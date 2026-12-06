@@ -25,7 +25,7 @@ describe("stored event consumers", () => {
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3", answers });
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P1" });
     append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" }, "other");
-    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", actualModel: "actual", model: "fallback",
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", actualModel: "actual", modelSource: "reported", model: "fallback",
       why_this_model: "Available", usage: { input_tokens: 5, output_tokens: 2, reasoning_tokens: 3,
         cached_input_tokens: 4, cache_write_input_tokens: 1, cost_usd: 0.001 } });
     expect(state.usage.at(-1)).toMatchObject({ provider: "local", account: "local:test", model: "actual", input: 5,
@@ -61,6 +61,15 @@ describe("stored event consumers", () => {
       resolvedModel: "reported", modelSource: "reported", usage: {} });
     expect(state.usage.at(-1)).toMatchObject({ model: "reported" });
     expect(state.decisionEvaluations[0]?.outcome).toEqual({ selectedModel: "selected", actualModel: "reported" });
+  });
+
+  it("shows the model that ran as unknown for an event from before modelSource", () => {
+    const { state, append } = timeline();
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" });
+    // Older events filled actualModel from the selection or account default too.
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", model: "requested", actualModel: "maybe-ran", usage: {} });
+    expect(state.usage.at(-1)).toMatchObject({ model: "maybe-ran" });
+    expect(state.decisionEvaluations[0]?.outcome).toEqual({});
   });
 
   it("renders a proposed change only once and retains the valid entries in its diff", () => {

@@ -20,7 +20,7 @@ use tamma_workflows::ports::{ChatReply, ToolCall};
 
 fn reply(text: &str, calls: Vec<ToolCall>) -> ChatReply {
     ChatReply {
-        model: None,
+        models: Default::default(),
         text: text.into(),
         tool_calls: calls,
         provider_instance_id: Some("scripted".into()),

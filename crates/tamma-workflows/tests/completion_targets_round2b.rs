@@ -147,7 +147,7 @@ impl tamma_workflows::ports::ChatModel for PlanCheck {
                 .unwrap();
         }
         Ok(tamma_workflows::ports::ChatReply {
-            model: None,
+            models: Default::default(),
             text: json!({"landing_goal":"local_merge", "sources":groups,"tasks":tasks}).to_string(),
             tool_calls: vec![],
             provider_instance_id: Some("plan-reader".into()),

@@ -841,12 +841,12 @@ fn an_answered_issue_comes_back_only_with_a_reason() {
 // the reviewer vote in that order. A strict majority decides unless there is a red flag; a
 // red flag, a tie or too few valid votes hands the decision to the Orchestrator.
 
-/// A chat reply. `answered_by` overrides who answered (account, model); otherwise the scripted
-/// chat says the pinned account and model answered, or `scripted` / `scripted-chat` for the
-/// Orchestrator.
+/// A chat reply. `answered_by` overrides who answered (account, and the model its provider
+/// reported); otherwise the scripted chat says the reply went to the pinned account and model,
+/// or `scripted` / `scripted-chat` for the Orchestrator.
 fn chat_reply(h: &Harness, text: Value, answered_by: Option<(&str, &str)>) {
     h.chat.push(tamma_workflows::ports::ChatReply {
-        model: answered_by.map(|(_, m)| m.to_owned()),
+        models: tamma_workflows::ports::TurnModels::new(None, None, answered_by.map(|(_, m)| m)),
         text: text.to_string(),
         tool_calls: Vec::new(),
         provider_instance_id: answered_by.map(|(i, _)| i.to_owned()),

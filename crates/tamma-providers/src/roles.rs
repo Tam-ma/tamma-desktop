@@ -546,7 +546,8 @@ fn same_model(a: &str, b: &str) -> bool {
     a.is_empty() || b.is_empty() || a == b || a.contains(&b) || b.contains(&a)
 }
 
-/// An author of the work under review: the account and the model it actually used.
+/// An author of the work under review: the account and the model compared (one kind for all
+/// authors and the reviewer; see [`check_independence`]).
 #[derive(Debug, Clone)]
 pub struct Author<'a> {
     pub account: &'a ProviderInstance,
@@ -626,6 +627,66 @@ pub fn classify(
         return ReviewerIndependence::FreshSession;
     }
     class_of(account, model, &authors.known)
+}
+
+/// Which kind of model ([`crate::model_kinds`]) a review's independence was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependenceBasis {
+    /// The reviewer and every author reported the model that ran.
+    Reported,
+    /// Some side reported nothing: the models Tamma asked the tools for.
+    Resolved,
+}
+
+/// A finished review's independence and what it was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndependenceCheck {
+    pub independence: ReviewerIndependence,
+    pub basis: IndependenceBasis,
+    /// The reported models show less independence than the resolved ones claimed: the
+    /// reviewer ran on an author's model after all. A failure to surface, never hidden behind
+    /// the resolved value.
+    pub failed: bool,
+}
+
+/// How independent a finished review was. Compares reported models when the reviewer and
+/// every author reported one, else resolved models. `author_*` are parallel to
+/// `author_accounts`; an empty entry is not known.
+pub fn check_independence(
+    registry: &Registry,
+    account: &ProviderInstance,
+    resolved: &str,
+    reported: Option<&str>,
+    author_accounts: &[String],
+    author_resolved: &[String],
+    author_reported: &[String],
+) -> IndependenceCheck {
+    let on = |model: &str, models: &[String]| {
+        classify(
+            account,
+            model,
+            &Authors::resolve(registry, author_accounts, models),
+        )
+    };
+    let on_resolved = on(resolved, author_resolved);
+    let authors_reported = (0..author_accounts.len())
+        .all(|i| author_reported.get(i).is_some_and(|m| !m.trim().is_empty()));
+    match reported.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(model) if authors_reported => {
+            let on_reported = on(model, author_reported);
+            IndependenceCheck {
+                independence: on_reported,
+                basis: IndependenceBasis::Reported,
+                failed: on_reported > on_resolved,
+            }
+        }
+        _ => IndependenceCheck {
+            independence: on_resolved,
+            basis: IndependenceBasis::Resolved,
+            failed: false,
+        },
+    }
 }
 
 /// The reviewer order for a ranking: a different provider first, then a different model from

@@ -1027,7 +1027,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     // Dial 0 < tracker.read (level 3) so the first call asks for approval.
     dial(&wf, 0);
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),
@@ -1051,7 +1051,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
 
     dial(&wf, 100);
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),
@@ -1640,7 +1640,7 @@ fn providers_models_uses_the_callers_project_and_defaults_to_live_discovery() {
     assert_eq!(out["result"]["refreshed"], true);
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "providers.models".into(),
@@ -1759,7 +1759,7 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
         "Third message in proj-a",
     ] {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: format!("Reply to: {msg}"),
             tool_calls: Vec::new(),
             provider_instance_id: Some("scripted".into()),
@@ -1789,7 +1789,7 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
         .unwrap();
     }
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Reply in proj-b".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),

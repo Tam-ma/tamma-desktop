@@ -96,6 +96,7 @@ fn request() -> AgentRequest {
         cwd: None,
         review_authors: Vec::new(),
         review_author_models: Vec::new(),
+        review_author_reported_models: Vec::new(),
         sub_thread_id: "wf-1:plan".into(),
         op_id: "plan-op".into(),
         workflow_id: "wf-1".into(),
@@ -264,6 +265,12 @@ fn a_review_turn_says_whether_its_model_is_one_tamma_suggests() {
     req.workflow_id = "wf-2".into();
     req.sub_thread_id = "wf-2:plan:review:1".into();
     let output = r.agent.run(&req).unwrap();
-    assert_eq!(output.model.as_deref(), Some("gpt-6.2-sol"), "{output:?}");
+    assert_eq!(
+        output.models.resolved.as_deref(),
+        Some("gpt-6.2-sol"),
+        "{output:?}"
+    );
+    // The scripted tool reports nothing: the model that ran is unknown, not the resolved one.
+    assert_eq!(output.models.reported, None, "{output:?}");
     assert_eq!(output.reviewer_model_listed, Some(true), "{output:?}");
 }

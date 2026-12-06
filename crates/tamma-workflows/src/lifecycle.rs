@@ -36,7 +36,7 @@ use crate::documents::{
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::ports::{AgentInput, AgentOutput, AgentRequest, Subject};
+use crate::ports::{AgentInput, AgentOutput, AgentRequest, Subject, TurnModels};
 use crate::service::{new_id, Workflows};
 use crate::tasks::{consume_bookmark, create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
@@ -88,8 +88,11 @@ pub(crate) struct StageCtx {
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` used (same order).
+    /// The model Tamma asked each of `review_authors`' tools for (same order; resolved).
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported).
+    pub review_author_reported_models: Vec<String>,
     /// The person chose "Review it myself": their accept / reject replaces the AI review.
     pub user_reviews: bool,
     pub workflow_id: String,
@@ -429,10 +432,19 @@ fn review_title(output: &AgentOutput) -> String {
         Some(name) => format!("Review by {name}"),
         None => "Review".to_owned(),
     };
-    match (output.reviewer_model_listed, output.model.as_deref()) {
+    // "On" a model only when the provider reported it: only that is the model that ran.
+    let by = match (
+        output.reviewer_model_listed,
+        output.models.reported.as_deref(),
+    ) {
         (Some(false), Some(model)) => format!("{by} on {model}, not a model Tamma suggests"),
         (Some(false), None) => format!("{by}, not on a model Tamma suggests"),
         _ => by,
+    };
+    if output.reviewer_independence_failed {
+        format!("{by}, which ran on the author's model")
+    } else {
+        by
     }
 }
 
@@ -445,8 +457,12 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "provider_instance_id": output.provider_instance_id,
         "native_thread_id": output.native_thread_id,
         "output_tokens": output.output_tokens,
-        "model": output.model,
+        "model_requested": output.models.requested,
+        "model_resolved": output.models.resolved,
+        "model_reported": output.models.reported,
         "reviewer_independence": output.reviewer_independence,
+        "reviewer_independence_basis": output.reviewer_independence_basis,
+        "reviewer_independence_failed": output.reviewer_independence_failed,
         "reviewer_model_listed": output.reviewer_model_listed,
     });
     conn.execute(
@@ -687,11 +703,13 @@ pub(crate) fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin>
     let instance_id = output["provider_instance_id"]
         .as_str()
         .filter(|s| !s.is_empty())?;
-    // A vote is pinned to an account and model: without a recorded model, no route.
-    let model = output["model"].as_str().filter(|s| !s.is_empty())?;
+    // A vote is pinned to an account and model (the reported one, else the one asked for):
+    // without a recorded model, no route. A turn stored before the kinds of model were named
+    // has none.
+    let model = TurnModels::read(output).route()?.to_owned();
     Some(tamma_providers::hub::ModelPin {
         instance_id: instance_id.to_owned(),
-        model: model.to_owned(),
+        model,
     })
 }
 
@@ -728,16 +746,17 @@ pub(crate) fn diff_reviewer_route(
 struct SettleTurn {
     text: String,
     instance_id: Option<String>,
-    model: Option<String>,
+    models: TurnModels,
 }
 
 impl SettleTurn {
-    /// Answered on exactly `pin`'s account and model.
+    /// Answered on exactly `pin`'s account and model: the reported model when the provider
+    /// reported one, else the one Tamma asked for.
     fn answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> bool {
         self.instance_id
             .as_deref()
             .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id))
-            && self.model.as_deref() == Some(pin.model.as_str())
+            && self.models.route() == Some(pin.model.as_str())
     }
 }
 
@@ -1451,8 +1470,10 @@ impl Workflows {
             native_thread_id: None,
             account_label: None,
             output_tokens: 0,
-            model: None,
+            models: Default::default(),
             reviewer_independence: None,
+            reviewer_independence_basis: None,
+            reviewer_independence_failed: false,
             reviewer_model_listed: None,
         }))
     }
@@ -1486,6 +1507,7 @@ impl Workflows {
             cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
             review_author_models: ctx.review_author_models.clone(),
+            review_author_reported_models: ctx.review_author_reported_models.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
             workflow_id: ctx.workflow_id.clone(),
@@ -1821,13 +1843,19 @@ impl Workflows {
             return Ok(None);
         }
         let doc = self.read(|c| require_document(c, &doc_id))?;
+        // The author's account and its turn's models (unknown for a turn stored before the
+        // kinds of model were named).
         let author: Option<(Option<String>, Option<String>)> = self.read(|conn| {
             Ok(conn.query_row(
-            "SELECT provider, json_extract(output, '$.model') FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
+            "SELECT provider, output FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
             [&doc_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
         })?;
-        let (review_author, review_author_model) = author.unwrap_or_default();
+        let (review_author, author_output) = author.unwrap_or_default();
+        let author_models = author_output
+            .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+            .map(|o| TurnModels::read(&o))
+            .unwrap_or_default();
         let subject = Subject {
             kind: "document".into(),
             id: doc_id.clone(),
@@ -1934,7 +1962,11 @@ impl Workflows {
                 review_authors: review_author.iter().cloned().collect(),
                 review_author_models: review_author
                     .iter()
-                    .map(|_| review_author_model.clone().unwrap_or_default())
+                    .map(|_| author_models.resolved.clone().unwrap_or_default())
+                    .collect(),
+                review_author_reported_models: review_author
+                    .iter()
+                    .map(|_| author_models.reported.clone().unwrap_or_default())
                     .collect(),
                 sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
                 op_id: op_id.clone(),
@@ -2088,8 +2120,12 @@ impl Workflows {
                 "role": role,
                 "account_id": out["provider_instance_id"],
                 "provider": out["provider"],
-                "model": out["model"],
+                "model_requested": out["model_requested"],
+                "model_resolved": out["model_resolved"],
+                "model_reported": out["model_reported"],
                 "reviewer_independence": out["reviewer_independence"],
+                "reviewer_independence_basis": out["reviewer_independence_basis"],
+                "reviewer_independence_failed": out["reviewer_independence_failed"],
                 "reviewer_model_listed": out["reviewer_model_listed"],
             }));
             match body {
@@ -2280,6 +2316,23 @@ impl Workflows {
                 .max_by_key(|c| ["cross_provider", "cross_model", "fresh_session"].iter().position(|x| x == c))
             {
                 review_event["reviewer_independence"] = json!(weakest);
+            }
+            // Which kind of model the checks compared: `resolved` when any reviewer's check
+            // did, else `reported` (metadata only).
+            if let Some(basis) = reviewer_routes
+                .iter()
+                .filter_map(|r| r["reviewer_independence_basis"].as_str())
+                .max_by_key(|b| *b == "resolved")
+            {
+                review_event["reviewer_independence_basis"] = json!(basis);
+            }
+            // A reviewer the reported models show ran on an author's model: an independence
+            // failure, surfaced on the review.
+            if reviewer_routes
+                .iter()
+                .any(|r| r["reviewer_independence_failed"] == true)
+            {
+                review_event["reviewer_independence_failed"] = json!(true);
             }
             // False when any reviewer ran on a model Tamma does not suggest (metadata only).
             if let Some(listed) = reviewer_routes
@@ -2638,7 +2691,7 @@ impl Workflows {
             return Ok(Some(SettleTurn {
                 text: out["text"].as_str().unwrap_or_default().to_owned(),
                 instance_id: out["instance_id"].as_str().map(str::to_owned),
-                model: out["model"].as_str().map(str::to_owned),
+                models: TurnModels::read(&out),
             }));
         }
         let now = self.now();
@@ -2684,7 +2737,9 @@ impl Workflows {
                     serde_json::to_string(&json!({
                         "text": reply.text,
                         "instance_id": reply.provider_instance_id,
-                        "model": reply.model,
+                        "model_requested": reply.models.requested,
+                        "model_resolved": reply.models.resolved,
+                        "model_reported": reply.models.reported,
                     }))?,
                     reply.provider_instance_id,
                     now
@@ -2695,7 +2750,7 @@ impl Workflows {
         Ok(Some(SettleTurn {
             text: reply.text,
             instance_id: reply.provider_instance_id,
-            model: reply.model,
+            models: reply.models,
         }))
     }
 
@@ -2747,7 +2802,7 @@ impl Workflows {
                 Some(t) => {
                     let mut vote = settle::read_vote(slot, &t.text, input.options, &open);
                     // Who answered: seats of one account and model are one voter.
-                    vote.identity = t.instance_id.zip(t.model);
+                    vote.identity = t.instance_id.zip(t.models.route().map(str::to_owned));
                     vote
                 }
             });
@@ -3859,6 +3914,7 @@ mod tests {
 
     #[test]
     fn a_review_title_names_a_model_tamma_does_not_suggest() {
+        // `model` is the reported model: only that is named as the model the review ran on.
         let out = |provider: Option<&str>, model: Option<&str>, listed: Option<bool>| AgentOutput {
             provider: provider.map(str::to_owned),
             body: None,
@@ -3867,8 +3923,10 @@ mod tests {
             native_thread_id: None,
             account_label: None,
             output_tokens: 0,
-            model: model.map(str::to_owned),
+            models: TurnModels::new(None, Some("resolved-model"), model),
             reviewer_independence: None,
+            reviewer_independence_basis: None,
+            reviewer_independence_failed: false,
             reviewer_model_listed: listed,
         };
         assert_eq!(
@@ -3887,6 +3945,15 @@ mod tests {
         assert_eq!(
             review_title(&out(Some("codex"), None, Some(false))),
             "Review by Codex, not on a model Tamma suggests"
+        );
+        // An independence failure the reported models showed is in the title.
+        let failed = AgentOutput {
+            reviewer_independence_failed: true,
+            ..out(Some("claude"), Some("claude-opus-4-1"), Some(true))
+        };
+        assert_eq!(
+            review_title(&failed),
+            "Review by Claude, which ran on the author's model"
         );
     }
 
@@ -3975,7 +4042,7 @@ mod tests {
                    "issues": [{"id": "A", "severity": "major", "category": "correctness",
                                "description": "d", "proposedAction": "p"}]})
         };
-        let out = |instance: &str, body: Value| json!({"provider_instance_id": instance, "model": "m", "body": body});
+        let out = |instance: &str, body: Value| json!({"provider_instance_id": instance, "model_resolved": "m", "body": body});
         op(
             "run:produce:a",
             "produce",
@@ -4112,14 +4179,14 @@ mod tests {
             "run-1",
             "done",
             None,
-            json!({"provider_instance_id": "bad", "model": "m", "body": {"not": "valid"}}),
+            json!({"provider_instance_id": "bad", "model_resolved": "m", "body": {"not": "valid"}}),
         );
         insert(
             "op-good",
             "run-1",
             "done",
             Some("doc-1"),
-            json!({"provider_instance_id": "rev-good", "model": "rev-m", "body": valid_body(subject.clone())}),
+            json!({"provider_instance_id": "rev-good", "model_resolved": "rev-m", "body": valid_body(subject.clone())}),
         );
         let pin = diff_reviewer_route(&conn, "run-1", "doc-1", &subject)
             .unwrap()
@@ -4153,7 +4220,7 @@ mod tests {
             "run-3",
             "dispatched",
             Some("doc-3"),
-            json!({"provider_instance_id": "rev-disp", "model": "m", "body": valid_body(subject.clone())}),
+            json!({"provider_instance_id": "rev-disp", "model_resolved": "m", "body": valid_body(subject.clone())}),
         );
         assert!(diff_reviewer_route(&conn, "run-3", "doc-3", &subject)
             .unwrap()

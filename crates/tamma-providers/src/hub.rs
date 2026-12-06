@@ -149,8 +149,8 @@ pub struct Suspension {
 pub struct WorkflowRoute {
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The models `review_authors` used (same order), so a later switch back still knows
-    /// which reviewer is independent.
+    /// The models Tamma asked `review_authors`' tools for (same order; their resolved models),
+    /// so a later switch back still knows which reviewer is independent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_author_models: Vec<String>,
     /// The current entry was chosen for one turn only ([`TurnSpec::start_at`]): the next
@@ -505,10 +505,16 @@ pub struct TurnSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` actually used (same order; missing = the account's
-    /// default). Decides whether a same-provider reviewer is a different model.
+    /// The model Tamma asked each of `review_authors`' tools for (same order; missing = the
+    /// account's default): their resolved models. Decides whether a same-provider reviewer is a
+    /// different model when a side reported nothing.
     #[serde(default)]
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported). When every author and the reviewer reported one, independence is judged on
+    /// these instead ([`crate::roles::check_independence`]).
+    #[serde(default)]
+    pub review_author_reported_models: Vec<String>,
     /// Start this one turn at this entry of the role's ranking (a review panel member's
     /// model family, or a person's live switch). Ignored when the entry is not in the ranking
     /// or cannot run; never saved, so the next turn follows the ranking again.
@@ -1608,14 +1614,14 @@ fn suspension(
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, and the account
-/// and model that actually did it (and its place in the ranking). Metadata only.
+/// Run history for one completed turn: the role, the work role it belongs to, the account
+/// that did it (and its place in the ranking) and its models by kind. Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
     inst: &ProviderInstance,
-    actual_model: &str,
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    models: &crate::model_kinds::TurnModels,
+    review: Option<crate::roles::IndependenceCheck>,
     reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
     let role = crate::turn_usage::canonical_role(spec.role.as_deref());
@@ -1628,10 +1634,14 @@ fn role_resolved_event(
             "workRole": crate::roles::work_role_of(&role).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
-            "model": actual_model,
+            "requestedModel": models.requested,
+            "resolvedModel": models.resolved,
+            "actualModel": models.reported,
             "rankPosition": d.selection.position,
             "fellBack": d.selection.position > 0,
-            "reviewer_independence": reviewer_independence,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
             "reviewer_model_listed": reviewer_model_listed,
         }),
     )
@@ -2147,20 +2157,29 @@ impl HubState {
         Ok(chain)
     }
 
-    /// How independent the selected reviewer is from the authors (`None` for other turns).
-    fn reviewer_independence(
+    /// How independent the reviewer on `account_id` is from the turn's authors, judged on
+    /// `resolved` or, when it and every author reported one, on `reported` (`None` for other
+    /// turns).
+    fn review_check(
         &self,
-        selection: &Selection,
-        review_authors: &[String],
-        review_author_models: &[String],
-    ) -> Option<crate::roles::ReviewerIndependence> {
-        if review_authors.is_empty() {
+        account_id: &str,
+        resolved: &str,
+        reported: Option<&str>,
+        spec: &TurnSpec,
+    ) -> Option<crate::roles::IndependenceCheck> {
+        if spec.review_authors.is_empty() {
             return None;
         }
-        let account = self.registry.get(&selection.instance_id)?;
-        let authors =
-            crate::roles::Authors::resolve(&self.registry, review_authors, review_author_models);
-        Some(crate::roles::classify(account, &selection.model, &authors))
+        let account = self.registry.get(account_id)?;
+        Some(crate::roles::check_independence(
+            &self.registry,
+            account,
+            resolved,
+            reported,
+            &spec.review_authors,
+            &spec.review_author_models,
+            &spec.review_author_reported_models,
+        ))
     }
 
     /// For a review: whether the selected reviewer runs a model Tamma suggests
@@ -2993,8 +3012,9 @@ struct Dispatch {
     prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
-    /// For a review: how independent the selected reviewer is from the authors.
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    /// For a review: how independent the selected reviewer is from the authors, judged on the
+    /// models Tamma is about to ask for (nothing is reported yet).
+    review_check: Option<crate::roles::IndependenceCheck>,
     /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
@@ -6718,11 +6738,10 @@ impl ProviderHub {
                         other.clone()
                     }
                 };
-                let reviewer_independence = inner.state.reviewer_independence(
-                    &selection,
-                    &spec.review_authors,
-                    &spec.review_author_models,
-                );
+                let review_check =
+                    inner
+                        .state
+                        .review_check(&selection.instance_id, &selection.model, None, &spec);
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -6996,7 +7015,7 @@ impl ProviderHub {
                     prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
-                    reviewer_independence,
+                    review_check,
                     sandbox_candidate,
                 }
             };
@@ -7479,29 +7498,63 @@ impl ProviderHub {
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        // `actualModel` is only what the tool reported; the requested model is `model`. The
-        // record's model, which may come from the selection, the account default, the catalog
-        // or a placeholder, is `resolvedModel`, with `modelSource` saying which.
-        if record.model_source == crate::turn_usage::ModelSource::Reported {
-            completed.payload["actualModel"] = json!(record.model);
+        // The three kinds of model, never filled from one another (`crate::model_kinds`).
+        // `model` (kept for older readers) and `requestedModel` are what routing chose;
+        // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
+        // how it was known (absent when nothing was: a placeholder is not a model);
+        // `actualModel` is present only when the tool reported the model it ran. `modelSource`
+        // is the source of the usage record's model (the reported model, else the resolved
+        // one or a placeholder).
+        let (resolved, resolved_source) = crate::turn_usage::resolve_model(
+            None,
+            &d.selection.model,
+            inst.default_model.as_deref(),
+            &inst.models,
+            &inst.driver.display_provider(),
+        );
+        let resolved =
+            (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
+        let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
+            .then(|| record.model.clone());
+        let models = crate::model_kinds::TurnModels::new(
+            Some(&d.selection.model),
+            resolved.as_deref(),
+            reported.as_deref(),
+        );
+        if let Some(m) = &models.requested {
+            completed.payload["requestedModel"] = json!(m);
         }
-        completed.payload["resolvedModel"] = json!(record.model);
+        if let Some(m) = &models.resolved {
+            completed.payload["resolvedModel"] = json!(m);
+        }
+        completed.payload["resolvedModelSource"] = json!(resolved_source);
+        if let Some(m) = &models.reported {
+            completed.payload["actualModel"] = json!(m);
+        }
         completed.payload["modelSource"] = json!(record.model_source);
-        // Judged on the model that actually ran (a driver may resolve or change it).
-        let ran = Selection {
-            model: record.model.clone(),
-            ..d.selection.clone()
-        };
-        let reviewer_independence = inner
+        let review = inner
             .state
-            .reviewer_independence(&ran, &spec.review_authors, &spec.review_author_models)
-            .or(d.reviewer_independence);
-        if let Some(independence) = reviewer_independence {
-            completed.payload["reviewer_independence"] = json!(independence);
+            .review_check(
+                inst.instance_id.as_str(),
+                models.resolved.as_deref().unwrap_or_default(),
+                models.reported.as_deref(),
+                spec,
+            )
+            .or(d.review_check);
+        if let Some(review) = review {
+            completed.payload["reviewer_independence"] = json!(review.independence);
+            completed.payload["reviewer_independence_basis"] = json!(review.basis);
+            completed.payload["reviewer_independence_failed"] = json!(review.failed);
         }
-        let reviewer_model_listed = inner
-            .state
-            .reviewer_model_listed(&ran, &spec.review_authors);
+        // Whether the reviewer's model is one Tamma suggests: the reported model, else the
+        // resolved one.
+        let reviewer_model_listed = inner.state.reviewer_model_listed(
+            &Selection {
+                model: models.route().unwrap_or_default().to_owned(),
+                ..d.selection.clone()
+            },
+            &spec.review_authors,
+        );
         if let Some(listed) = reviewer_model_listed {
             completed.payload["reviewer_model_listed"] = json!(listed);
         }
@@ -7510,11 +7563,10 @@ impl ProviderHub {
             spec,
             d,
             &inst,
-            &record.model,
-            reviewer_independence,
+            &models,
+            review,
             reviewer_model_listed,
         ));
-        let record_model = record.model.clone();
         let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
             .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
         if let Some(run) = &record.run_id {
@@ -7559,8 +7611,12 @@ impl ProviderHub {
             "ordinal": ordinal,
             "usage": outcome.usage,
             "handoff": d.request.handoff,
-            "model_used": record_model,
-            "reviewer_independence": reviewer_independence,
+            "model_requested": models.requested,
+            "model_resolved": models.resolved,
+            "model_reported": models.reported,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
             "reviewer_model_listed": reviewer_model_listed,
         }))
     }

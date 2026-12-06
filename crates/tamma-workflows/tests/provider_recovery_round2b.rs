@@ -80,7 +80,8 @@ fn cancellation_targets_the_running_workflow_or_coding_step_and_leaves_a_debug_s
                 reply.provider_instance_id.as_deref(),
                 Some("invoice-editor")
             );
-            assert_eq!(reply.model.as_deref(), Some("m"));
+            assert_eq!(reply.models.resolved.as_deref(), Some("m"));
+            assert_eq!(reply.models.reported, None);
             assert_eq!(saved["turns"][0]["status"], "completed");
         } else {
             assert!(result.is_err(), "{result:?}");

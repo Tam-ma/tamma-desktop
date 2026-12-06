@@ -57,11 +57,74 @@ fn a_plan_review_never_asks_who_should_review() {
     // No route said whether its model is one Tamma suggests: nothing is claimed either way.
     assert!(last.get("reviewer_model_listed").is_none(), "{last}");
     assert_eq!(last["reviewer_routes"][0]["role"], "reviewer");
-    assert_eq!(last["reviewer_routes"][0]["model"], "scripted-model");
+    // The scripted hub asked for its route's model and nothing was reported.
+    assert_eq!(
+        last["reviewer_routes"][0]["model_resolved"],
+        "scripted-model"
+    );
+    assert!(
+        last["reviewer_routes"][0]["model_reported"].is_null(),
+        "{last}"
+    );
+    assert!(last["reviewer_routes"][0].get("model").is_none(), "{last}");
     assert_eq!(
         last["reviewer_routes"][0]["reviewer_independence"],
         "fresh_session"
     );
+}
+
+/// The author's provider reported its model: the reviewer is told it beside the resolved one,
+/// and the review records which kind its independence check used and that the reported
+/// models showed a failure.
+#[test]
+fn a_review_records_its_basis_and_a_reported_independence_failure() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.set_reported_model(Some("claude-opus-4-1"));
+    h.agent.set_reviewer_independence(Some("fresh_session"));
+    h.agent.set_review_check(Some("reported"), true);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let s = start(&wf);
+    assert_ne!(s["status"], "failed", "{s}");
+    let review = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::Review)
+        .expect("an AI review ran");
+    assert_eq!(review.review_author_models, ["scripted-model"]);
+    assert_eq!(review.review_author_reported_models, ["claude-opus-4-1"]);
+    let last = h.events_of("DOCUMENT.REVIEW.RECORDED").pop().unwrap();
+    assert_eq!(last["reviewer_independence"], "fresh_session", "{last}");
+    assert_eq!(last["reviewer_independence_basis"], "reported", "{last}");
+    assert_eq!(last["reviewer_independence_failed"], true, "{last}");
+    let route = &last["reviewer_routes"][0];
+    assert_eq!(route["model_reported"], "claude-opus-4-1", "{last}");
+    assert_eq!(route["reviewer_independence_failed"], true, "{last}");
+}
+
+/// Resolved models on either side: the review says so, and claims no failure.
+#[test]
+fn a_review_on_resolved_models_records_that_basis() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.set_reviewer_independence(Some("cross_model"));
+    h.agent.set_review_check(Some("resolved"), false);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let s = start(&wf);
+    assert_ne!(s["status"], "failed", "{s}");
+    let review = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::Review)
+        .expect("an AI review ran");
+    assert_eq!(review.review_author_reported_models, [""]);
+    let last = h.events_of("DOCUMENT.REVIEW.RECORDED").pop().unwrap();
+    assert_eq!(last["reviewer_independence_basis"], "resolved", "{last}");
+    assert!(last.get("reviewer_independence_failed").is_none(), "{last}");
 }
 
 #[test]
@@ -119,6 +182,8 @@ fn a_review_on_a_model_tamma_does_not_suggest_says_so() {
         .set_route(K::Review, "opencode", "ollama/qwen2.5:7b");
     h.agent.set_reviewer_independence(Some("cross_provider"));
     h.agent.set_reviewer_model_listed(Some(false));
+    // The title names the model only as the provider reported it.
+    h.agent.set_reported_model(Some("ollama/qwen2.5:7b"));
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let s = start(&wf);
