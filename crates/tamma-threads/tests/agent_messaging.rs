@@ -198,7 +198,7 @@ fn an_agent_token_identifies_its_thread_and_project_only() {
     let (a, token, join) = h.agent();
     let (thread, project) = h.t.agent_identity(&token).unwrap();
     assert_eq!(thread, a);
-    assert_eq!(project.as_deref(), Some("p"));
+    assert_eq!(project, "p");
     assert!(h.t.agent_identity("tamma_agent_not-a-real-token").is_err());
     h.end(join);
 }
@@ -664,6 +664,36 @@ fn queued_work_retains_its_saved_role_after_that_role_leaves_the_catalog() {
     let saved = ok(&h.t, "thread.get", json!({"thread_id":id}));
     assert_eq!(saved["thread"]["role_id"], "archived-editor");
     assert_eq!(saved["attempts"][0]["state"], "completed");
+}
+
+#[test]
+fn an_agent_token_with_a_blank_stored_thread_or_project_has_no_identity() {
+    let h = Harness::new("human");
+    let (_, token, join) = h.agent();
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    let set = |column: &str, value: &str| {
+        db.execute(&format!("UPDATE agent_tokens SET {column}=?1"), [value])
+            .unwrap();
+    };
+
+    // A blank project is unbound: the built-in tools never run against project "".
+    set("project_id", "");
+    let err = h.t.agent_identity(&token).unwrap_err();
+    assert_eq!(err.stable_code(), Some("THREAD.SCOPE_MISMATCH"));
+    assert_eq!(err.message, "agent token is not bound to a project");
+    set("project_id", "p");
+
+    // A blank thread is an invalid token.
+    let thread: String = db
+        .query_row("SELECT thread_id FROM agent_tokens", [], |r| r.get(0))
+        .unwrap();
+    set("thread_id", "");
+    let err = h.t.agent_identity(&token).unwrap_err();
+    assert_eq!(err.stable_code(), Some("AGENT_TOKEN_INVALID"));
+    set("thread_id", &thread);
+
+    assert_eq!(h.t.agent_identity(&token).unwrap().1, "p");
+    h.end(join);
 }
 
 #[test]
