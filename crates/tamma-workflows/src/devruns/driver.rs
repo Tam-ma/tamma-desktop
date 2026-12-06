@@ -1936,8 +1936,20 @@ impl Workflows {
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
     ) -> Result<()> {
+        // The guarded test files (a run recorded before they were kept is loaded with its red
+        // files as them).
         let red_hash = |facts: &Facts| {
-            (!facts.red_files.is_empty()).then(|| trusted::red_tests_sha256(root, &facts.red_files))
+            let files = &facts.guarded_test_files;
+            (!files.is_empty()).then(|| trusted::red_tests_sha256(root, files))
+        };
+        // After Tamma's own lint run rewrote the guarded tests, a step that left them as the
+        // linter did reports verify's hash (`Facts::lint_red_hash`).
+        let step_hash = |facts: &Facts| {
+            let now = red_hash(facts);
+            match &facts.lint_red_hash {
+                Some((linted, before)) if now.as_ref() == Some(linted) => before.clone(),
+                _ => now,
+            }
         };
         match stage {
             coding::RED => {
@@ -1953,11 +1965,21 @@ impl Workflows {
                     .collect();
                 let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
                 facts.red_files = if tests.is_empty() { changed } else { tests };
+                // Guard every test file git tracks too: helpers and fixtures an earlier commit
+                // added, and in a revision that adds no tests, the existing ones.
+                let mut guarded = facts.red_files.clone();
+                guarded.extend(
+                    git.map(|g| trusted::tracked_test_files(g, root))
+                        .unwrap_or_default(),
+                );
+                guarded.sort();
+                guarded.dedup();
+                facts.guarded_test_files = guarded;
+                facts.lint_red_hash = None;
                 if facts.test_command.is_none() {
+                    // Tamma's own hash of the red files, never one the agent reported.
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    if c.red_tests_sha256.is_none() {
-                        c.red_tests_sha256 = red_hash(facts);
-                    }
+                    c.red_tests_sha256 = red_hash(facts);
                     facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                     return Ok(());
                 }
@@ -2063,6 +2085,11 @@ impl Workflows {
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
                 facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+                // Every step after red is checked against the red tests it was given, whether
+                // or not the tests could run: an unset hash would read as an edit.
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.red_tests_sha256 = step_hash(facts);
+                let checked_hash = c.red_tests_sha256.clone();
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;
                     receipt.tests_passed = None;
@@ -2089,10 +2116,6 @@ impl Workflows {
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = run.is_some().then_some(passed);
                 receipt.tests_passed = Some(passed);
-                let c = receipt.coding.get_or_insert_with(Default::default);
-                if stage != coding::VERIFY && stage != coding::SELF_REVIEW {
-                    c.red_tests_sha256 = red_hash(facts);
-                }
                 match stage {
                     coding::GREEN => {
                         stages::set_check(receipt, facts, stage, "red_tests_pass", passed, &output)
@@ -2102,7 +2125,14 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        let before_lint = red_hash(facts);
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
+                        // A fixing lint command (`eslint --fix`, prettier) may rewrite the
+                        // guarded tests; that is Tamma's run, not the agent's edit.
+                        let linted = red_hash(facts);
+                        if linted != before_lint {
+                            facts.lint_red_hash = linted.map(|l| (l, checked_hash.clone()));
+                        }
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {
                             facts.lint_passed = None;
