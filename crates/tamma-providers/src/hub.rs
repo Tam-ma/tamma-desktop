@@ -7687,6 +7687,11 @@ impl ProviderHub {
         if let Some(s) = scope {
             crate::cost::validate_scope(s)?;
         }
+        Ok(self.budget_report(scope))
+    }
+
+    /// The budget report for a scope already validated (or for every scope with `None`).
+    pub fn budget_report(&self, scope: Option<&str>) -> Value {
         let inner = self.lock();
         let now = self.now();
         let (day, month) = crate::clock::period_keys(now);
@@ -7722,14 +7727,14 @@ impl ProviderHub {
                 })
             })
             .collect();
-        Ok(json!({
+        json!({
             "currency": "USD",
             "totals": totals,
             "budgets": budgets,
             "reservations": c.reservations.values().collect::<Vec<_>>(),
             "price_book_version": c.price_book.version,
             "note": "imputed_subscription_value_usd is informational and never counts against cash budgets",
-        }))
+        })
     }
 
     /// `provider.budget.set`.
