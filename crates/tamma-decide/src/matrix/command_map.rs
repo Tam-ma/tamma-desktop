@@ -124,6 +124,8 @@ pub enum ArgKind {
     PositiveInt,
     /// Strictly bounded non-negative ASCII decimal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`), e.g. `read -t`.
     NonNegDecimal,
+    /// A `date` output format: `+` and then text. Any other `date` operand sets the clock.
+    DateFormat,
     /// Exact literal token equality.
     Literal { value: String },
     /// Exact literal match against a small allowlisted set.
@@ -754,6 +756,7 @@ impl FormValidationHost for LexicalHost {
                 is_non_neg_int(value) && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
             ArgKind::NonNegDecimal => is_non_neg_decimal(value),
+            ArgKind::DateFormat => is_date_format(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
@@ -1131,6 +1134,14 @@ pub fn awk_var_assign_name_ok(value: &str) -> Option<(&str, &str)> {
 /// Strictly bounded non-negative ASCII integer (`^[0-9]{1,12}$`).
 pub fn is_non_neg_int(value: &str) -> bool {
     !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A `date` output format (`+%s`, `+%Y-%m-%d %H:%M`): `+` then printable text with no control
+/// character. Without the `+` the word is a time to set the clock to.
+pub fn is_date_format(value: &str) -> bool {
+    value
+        .strip_prefix('+')
+        .is_some_and(|f| !f.chars().any(char::is_control))
 }
 
 /// Strictly bounded non-negative ASCII decimal literal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`).

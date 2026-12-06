@@ -1,0 +1,454 @@
+//! Read-only shell chains at the default dial (75), through the whole approval policy: the
+//! command map's parts, #315's read scope and the environment floor.
+//!
+//! The benchmark rows are the command lines the nine v0.1.42–v0.1.44 benchmark runs asked
+//! about. The event store keeps only a command's byte count, so each row is the line as the
+//! approval card showed it where a UI capture kept it, and otherwise a line that gives the same
+//! audited parts (`DECISION.AUDIT.MADE` `shape.parts`): the hash loop below, for one, is the
+//! shape of 58 of the 79 `fs.read.outside` asks. Every row runs in a read-only turn (a
+//! research, review or Orchestrator turn: `worktree_edits` off), the strictest turn a read
+//! chain meets, with the project's test and lint commands confirmed on the check-command card.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use serde_json::json;
+use tamma_decide::decision::{ActionShape, DecisionModule};
+use tamma_decide::env_floor;
+use tamma_providers::approvals::{ReadPolicy, SANDBOX_OFF_ACTION, SANDBOX_OFF_FLAG};
+use tamma_providers::driver::ApprovalRequest;
+
+/// Shared state root for this test binary (`env_floor::set_state_root` is process-wide). The
+/// run's worktree and scratch folder live under it, as they do in Tamma's data home.
+static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let root = tamma_core::paths::canonicalize(&dir).unwrap();
+    std::fs::write(root.join("tamma.db"), "sqlite").unwrap();
+    env_floor::set_state_root(&root);
+    root
+});
+
+/// A project checkout outside the state root and the run's worktree of it inside.
+struct Run {
+    _project_dir: tempfile::TempDir,
+    project: PathBuf,
+    worktree: PathBuf,
+    scratch: PathBuf,
+    base: String,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+impl Run {
+    fn new(name: &str) -> Self {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = tamma_core::paths::canonicalize(project_dir.path()).unwrap();
+        for d in ["src", "test", "lib"] {
+            std::fs::create_dir_all(project.join(d)).unwrap();
+        }
+        std::fs::write(
+            project.join("package.json"),
+            r#"{"scripts":{"test":"node --test","lint":"node --check src/ops.js"}}"#,
+        )
+        .unwrap();
+        for f in [
+            "README.md",
+            "SPEC.md",
+            "CONTRIBUTING.md",
+            "wrangler.toml",
+            "src/engine.js",
+            "src/ops.js",
+            "src/time.js",
+            "test/a.test.js",
+            "test/b.test.js",
+        ] {
+            std::fs::write(project.join(f), "x\n").unwrap();
+        }
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-qm", "base"]);
+        std::fs::write(project.join("src/ops.js"), "y\n").unwrap();
+        git(&project, &["commit", "-qam", "second"]);
+        let base = git(&project, &["rev-parse", "HEAD"]).trim().to_owned();
+        let worktree = STATE.join("worktrees").join(name);
+        let scratch = STATE.join("worktrees").join("scratch").join(name);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("out.txt"), "ok\n").unwrap();
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                worktree.to_str().unwrap(),
+            ],
+        );
+        Self {
+            _project_dir: project_dir,
+            project,
+            worktree,
+            scratch,
+            base,
+        }
+    }
+
+    /// A read-only turn's policy (`worktree_edits` off) at dial 75 with `commands` confirmed.
+    fn policy(&self, commands: &[&[&str]]) -> ReadPolicy {
+        ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            commands: commands
+                .iter()
+                .map(|c| c.iter().map(|w| (*w).to_owned()).collect())
+                .collect(),
+            scratch_dir: Some(self.scratch.clone()),
+            project_root: Some(self.project.clone()),
+            read_roots: vec![self.project.clone()],
+            revisions: vec![self.base.clone()],
+            ..Default::default()
+        }
+    }
+
+    fn fill(&self, line: &str) -> String {
+        line.replace("{WT}", self.worktree.to_str().unwrap())
+            .replace("{PROJ}", self.project.to_str().unwrap())
+            .replace("{TMP}", self.scratch.to_str().unwrap())
+            .replace("{SHA}", &self.base)
+    }
+
+    /// The primary action and whether the request asks a person at dial 75.
+    fn decide(&self, policy: &ReadPolicy, req: &ApprovalRequest) -> (String, bool) {
+        let d = policy.classify_decision("", "", Some(&self.worktree), req);
+        let asks = !DecisionModule::with_rules(75).decide(&d).is_proceed();
+        assert_eq!(
+            asks,
+            !policy.allows(Some(&self.worktree), req),
+            "decide and allows disagree"
+        );
+        (d.action.primary.action_id, asks)
+    }
+}
+
+fn bash(command: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        request_id: "chain".into(),
+        tool_name: "Bash".into(),
+        input: json!({ "command": command }),
+        tool_use_id: None,
+        suggestions: None,
+    }
+}
+
+const CHECKS: &[&[&str]] = &[&["npm", "run", "test"], &["npm", "run", "lint"]];
+
+static RUN: LazyLock<Run> = LazyLock::new(|| Run::new("chains"));
+
+/// Asserts every row: (line, primary action, asks at 75).
+fn table(run: &Run, policy: &ReadPolicy, rows: &[(&str, &str, bool)]) {
+    let mut wrong = Vec::new();
+    for (line, action, asks) in rows {
+        let (got, got_asks) = run.decide(policy, &bash(&run.fill(line)));
+        if got != *action || got_asks != *asks {
+            wrong.push(format!(
+                "{line}\n  want {action} asks={asks}, got {got} asks={got_asks}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Read-only chains from the benchmark runs: none asks at 75.
+#[test]
+fn benchmark_read_chains_run_without_asking() {
+    let run = &*RUN;
+    table(
+        run,
+        &run.policy(CHECKS),
+        &[
+            // The live v0.1.44 run's line, approved by hand one at a time before this fix:
+            // `git diff <base>` with no external diff configured asked for
+            // `--no-ext-diff --no-textconv` it did not need.
+            (
+                "cd '{WT}' && cat package.json; command -v wrangler || echo \"no wrangler\"; \
+                 ls node_modules/.bin 2>/dev/null | head; \
+                 git diff {SHA} --stat -- package.json wrangler.toml; ls; \
+                 grep -n -i \"deploy\" CONTRIBUTING.md README.md 2>/dev/null | head",
+                "fs.read.toolchain",
+                false,
+            ),
+            // Approval cards captured in the runs' UI trees.
+            (
+                "ls; cat package.json; ls src test* 2>/dev/null | head -50; wc -l CONTRIBUTING.md SPEC.md",
+                "fs.read",
+                false,
+            ),
+            ("ls -la; git log --oneline | head", "fs.read", false),
+            ("pwd; ls -la; git log --oneline | head", "fs.read", false),
+            ("git ls-files", "git.read", false),
+            (
+                "ls; cat package.json; wc -l *.md src/* lib/* 2>/dev/null | tail -30",
+                "fs.read",
+                false,
+            ),
+            (
+                "sed -n 420,500p src/engine.js; sed -n 120,180p src/ops.js",
+                "fs.read",
+                false,
+            ),
+            (
+                "git show --stat HEAD | tail -15; git status --short | head",
+                "fs.read",
+                false,
+            ),
+            ("ls src test lib; cat package.json", "fs.read", false),
+            (
+                "ls; cat CONTRIBUTING.md 2>/dev/null | head -60; cat package.json; ls src lib test 2>/dev/null",
+                "fs.read",
+                false,
+            ),
+            (
+                "wc -l src/*.js; cat src/time.js; grep -n \"export\" src/time.js",
+                "fs.read",
+                false,
+            ),
+            // The test-file hash the agents take to show tests were kept (58 of 79
+            // `fs.read.outside` asks): `printf` in the loop body dropped the loop's binding,
+            // so `cat "$f"` read as a path Tamma could not place.
+            (
+                "for f in test/a.test.js test/b.test.js; do printf '%s\\n' \"$f\"; cat \"$f\"; done | shasum",
+                "fs.read",
+                false,
+            ),
+            (
+                "cd '{WT}' && for f in test/a.test.js test/b.test.js; do printf '== %s\\n' \"$f\"; \
+                 cat \"$f\"; done | shasum -a 256; git diff {SHA} --stat; npm run test 2>&1 | tail -3",
+                "test.run",
+                false,
+            ),
+            // A group or subshell piped on: the floor read it as unresolved (101).
+            (
+                "{ cat test/a.test.js; cat test/b.test.js; } | shasum",
+                "fs.read",
+                false,
+            ),
+            (
+                "( cat test/a.test.js; cat test/b.test.js ) | shasum",
+                "fs.read",
+                false,
+            ),
+            // The run's base commit and HEAD's own history.
+            (
+                "git diff {SHA} -- package.json wrangler.toml",
+                "fs.read",
+                false,
+            ),
+            ("git show --stat {SHA}", "fs.read", false),
+            ("git diff HEAD~1 --stat", "git.read", false),
+            ("git log --oneline -5 HEAD~1..HEAD", "git.read", false),
+            // `date` had no map entry (ACTION.MISSING).
+            ("date +%s", "fs.read", false),
+            ("date -u +%Y-%m-%dT%H:%M:%SZ >/dev/null", "fs.read", false),
+            // Confirmed checks.
+            ("npm run lint 2>&1 | tail -20", "test.run", false),
+            (
+                "npm test 2>&1 | tail -5; npm run lint 2>&1 | tail -5",
+                "test.run",
+                false,
+            ),
+            // Version queries, the project root and the run's scratch folder.
+            ("node --version", "fs.read.toolchain", false),
+            ("ls {PROJ}; cat {PROJ}/package.json", "fs.read", false),
+            ("ls {TMP}; cat {TMP}/out.txt", "fs.read", false),
+            (
+                "find . -name '*.js' -not -path './node_modules/*' | head",
+                "fs.read",
+                false,
+            ),
+            (
+                "ls 2>/dev/null; cat package.json 2>&1 >/dev/null",
+                "fs.read",
+                false,
+            ),
+        ],
+    );
+}
+
+/// Lines that are not reads, or that Tamma cannot read with certainty: each still asks.
+#[test]
+fn adversarial_lines_still_ask() {
+    let run = &*RUN;
+    table(
+        run,
+        &run.policy(CHECKS),
+        &[
+            (
+                "ls; cat package.json; grep -n test README.md; rm -rf x",
+                "fs.delete.untracked",
+                true,
+            ),
+            // Substitutions: the value is unknown.
+            ("cat $(echo package.json)", "fs.read.outside", true),
+            ("cat `echo package.json`", "fs.read.outside", true),
+            ("cat package.json; echo $(rm -rf x)", "shell.opaque", true),
+            // `find` that runs or deletes.
+            ("find . -name '*.js' -exec cat {} \\;", "shell.opaque", true),
+            (
+                "find . -name '*.js' -execdir cat {} +",
+                "shell.opaque",
+                true,
+            ),
+            ("find . -name '*.js' -ok cat {} \\;", "shell.opaque", true),
+            ("find . -name '*.tmp' -delete", "shell.run", true),
+            // Output to a file.
+            ("cat package.json > out.txt", "fs.write", true),
+            ("cat package.json >> out.txt", "fs.write", true),
+            ("cat package.json | tee out.txt", "fs.write", true),
+            // External diff programs.
+            ("git diff --ext-diff {SHA}", "shell.run", true),
+            (
+                "git -c diff.external=/bin/sh diff {SHA}",
+                "fs.write.git_hooks",
+                true,
+            ),
+            // An assignment before a command.
+            ("FOO=1 cat package.json", "shell.run", true),
+            (
+                "GIT_EXTERNAL_DIFF=/bin/sh git diff {SHA}",
+                "fs.write.git_hooks",
+                true,
+            ),
+            // `cd` out of the worktree.
+            ("cd /tmp && cat package.json", "fs.read.outside", true),
+            ("cd .. && ls", "shell.run", true),
+            // A `cd` inside a subshell does not move what follows it.
+            ("(cd src); cat ../README.md", "fs.read.outside", true),
+            // Here-documents that run code, write, or substitute.
+            (
+                "python3 - <<'EOF'\nprint(open('package.json').read())\nEOF",
+                "shell.run.local",
+                true,
+            ),
+            ("cat > notes.txt <<'EOF'\nhello\nEOF", "fs.write", true),
+            ("cat <<EOF\n$(rm -rf x)\nEOF", "fs.delete.untracked", true),
+            // Process substitution is not read: `unknown` (101).
+            ("diff <(cat package.json) <(cat README.md)", "unknown", true),
+            // `printf -v` does set the loop variable.
+            (
+                "for f in a b; do printf -v f '%s' /etc/passwd; cat \"$f\"; done",
+                "fs.read.outside",
+                true,
+            ),
+            // Arithmetic is not parsed: opaque.
+            ("echo $((1+2))", "shell.opaque", true),
+            // A branch other than HEAD's history, and a check with extra arguments.
+            ("git log --oneline -5 main", "git.read", true),
+            ("npm run lint -- --fix", "shell.run.local", true),
+            // H17: code ran, then a file is read: the code may have made it a link.
+            (
+                "npm test > {TMP}/out.txt 2>&1; grep -c ok {TMP}/out.txt",
+                "shell.run",
+                true,
+            ),
+        ],
+    );
+}
+
+/// A check command nobody confirmed still asks.
+#[test]
+fn an_unconfirmed_lint_command_asks() {
+    let run = &*RUN;
+    table(
+        run,
+        &run.policy(&[&["npm", "run", "test"]]),
+        &[
+            ("npm run test 2>&1 | tail -20", "test.run", false),
+            ("npm run lint 2>&1 | tail -20", "shell.run.local", true),
+        ],
+    );
+}
+
+/// With an external diff or text conversion program configured, a diff of the run's commits
+/// asks unless it turns them off.
+#[test]
+fn a_configured_diff_program_needs_the_flags() {
+    let run = Run::new("ext-diff");
+    git(&run.worktree, &["config", "diff.external", "/bin/false"]);
+    table(
+        &run,
+        &run.policy(CHECKS),
+        &[
+            ("git diff {SHA} --stat", "git.read", true),
+            ("git show --stat {SHA}", "shell.run", true),
+            (
+                "git diff --no-ext-diff --no-textconv {SHA} --stat",
+                "fs.read",
+                false,
+            ),
+        ],
+    );
+    let conv = Run::new("textconv");
+    std::fs::write(conv.worktree.join(".gitattributes"), "*.js diff=js\n").unwrap();
+    git(&conv.worktree, &["config", "diff.js.textconv", "/bin/cat"]);
+    table(
+        &conv,
+        &conv.policy(CHECKS),
+        &[
+            ("git diff {SHA} -- src/ops.js", "shell.run", true),
+            (
+                "git diff --no-ext-diff --no-textconv {SHA} -- src/ops.js",
+                "fs.read",
+                false,
+            ),
+        ],
+    );
+}
+
+/// #476: turning the sandbox off is its own action and always asks, whatever the command.
+#[test]
+fn a_read_chain_without_the_sandbox_still_asks() {
+    let run = &*RUN;
+    let req = ApprovalRequest {
+        input: json!({ "command": "ls; cat package.json", SANDBOX_OFF_FLAG: true }),
+        ..bash("")
+    };
+    let (action, asks) = run.decide(&run.policy(CHECKS), &req);
+    assert_eq!(action, SANDBOX_OFF_ACTION);
+    assert!(asks);
+}
+
+/// A shell request decided as `unknown` keeps the part that made it so in its audit shape,
+/// so the event names what needs a map entry or a parser fix.
+#[test]
+fn an_unknown_shell_request_keeps_its_part_in_the_audit_shape() {
+    let run = &*RUN;
+    let req = bash("diff <(cat package.json) <(cat README.md)");
+    let d = run
+        .policy(CHECKS)
+        .classify_decision("", "", Some(&run.worktree), &req);
+    assert_eq!(d.action.primary.action_id, "unknown");
+    let shape = ActionShape::for_action("unknown", &d.action.parts).unwrap();
+    assert_eq!(shape.app, "unknown");
+    assert_eq!(
+        shape
+            .parts
+            .iter()
+            .map(|p| p.command.as_str())
+            .collect::<Vec<_>>(),
+        ["<unread>"]
+    );
+    assert!(ActionShape::for_action("unknown", &[]).is_none());
+}

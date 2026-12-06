@@ -3944,10 +3944,11 @@ impl<'a> Readable<'a> {
         readable(root, self.roots, cwd, arg)
     }
 
-    /// `HEAD` or one of the run's commits, spelled exactly as a full id (a short id or a
-    /// name could be a ref someone made).
+    /// `HEAD`, an ancestor of it by `~`/`^` steps (`HEAD~1`, `HEAD^2`: history a plain
+    /// `git log` already reads), or one of the run's commits, spelled exactly as a full id (a
+    /// short id or a name could be a ref someone made).
     fn commit(&self, arg: &str) -> bool {
-        arg == "HEAD"
+        head_relative(arg)
             || ((40..=64).contains(&arg.len())
                 && arg.bytes().all(|b| b.is_ascii_hexdigit())
                 && self.revisions.iter().any(|k| k.eq_ignore_ascii_case(arg)))
@@ -3960,10 +3961,12 @@ impl<'a> Readable<'a> {
             .is_some_and(|(a, b)| self.commit(a) && self.commit(b))
     }
 
-    /// `git show`, `git diff` or `git log` that reads only the run's commits: the options
-    /// that turn off external diff and text conversion programs, a few read-only display
-    /// options, then the run's commits (for `log`, exactly one range of them), then paths
-    /// inside the root after `--`. Any other option, commit spelling or path is out.
+    /// `git show`, `git diff` or `git log` that reads only the run's commits: a few read-only
+    /// display options, then the run's commits (for `log`, exactly one range of them), then
+    /// paths inside the root after `--`. When git here would start an external diff or text
+    /// conversion program, the options that turn those off are needed too; with none
+    /// configured there is nothing for them to turn off. Any other option, commit spelling or
+    /// path is out.
     fn git_read(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
         let (before, paths) = match args.iter().position(|a| *a == "--") {
             Some(at) => (&args[..at], &args[at + 1..]),
@@ -3977,7 +3980,10 @@ impl<'a> Readable<'a> {
             match *a {
                 "--no-ext-diff" => no_ext = true,
                 "--no-textconv" => no_conv = true,
-                "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short" => {}
+                "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short"
+                | "--numstat" | "--shortstat" | "--no-color" | "-p" | "--patch" => {}
+                a if a.strip_prefix('-').is_some_and(decimal)
+                    || a.strip_prefix("--max-count=").is_some_and(decimal) => {}
                 "--cached" | "--staged" if sub == "diff" => {}
                 a if self.commit(a) => commits += 1,
                 a if self.range(a) => ranges += 1,
@@ -3989,14 +3995,25 @@ impl<'a> Readable<'a> {
             "show" => ranges == 0 && commits <= 1,
             _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
         };
-        no_ext
-            && no_conv
+        let programs = self.git_programs(cwd);
+        (!programs.diff || (no_ext && no_conv))
             && commits_ok
             && paths
                 .iter()
                 .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
-            && !self.git_programs(cwd).other
+            && !programs.other
     }
+}
+
+/// `HEAD` followed only by `~N` / `^N` steps (`HEAD`, `HEAD~`, `HEAD~3`, `HEAD^2~1`).
+fn head_relative(arg: &str) -> bool {
+    let Some(mut rest) = arg.strip_prefix("HEAD") else {
+        return false;
+    };
+    while let Some(step) = rest.strip_prefix(['~', '^']) {
+        rest = step.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    rest.is_empty()
 }
 
 fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf> {
@@ -6008,8 +6025,8 @@ mod tests {
             ("npm test 2>&1 | grep -f patterns", none),
             ("npm test 2>&1 | grep -E", none),
             (r#"npm test && rm "README.md""#, edit),
-            // #315's floor asks about a subshell at every dial.
-            (r#"npm test; (rm README.md)"#, none),
+            // A subshell of plain parts is read as those parts: the same as the line above.
+            (r#"npm test; (rm README.md)"#, edit),
             (r#"FOO=1 npm test"#, none),
             (r#"npm test -- --update-snapshots"#, none),
             // Scripts nobody confirmed run code the agent picks: they ask (H6).

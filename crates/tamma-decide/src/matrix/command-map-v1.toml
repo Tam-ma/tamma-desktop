@@ -98,6 +98,21 @@ options = [
 examples = { match = ["pwd"] }
 
 [[form]]
+id = "date.read"
+command = "date"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-u", "-R", "--utc", "--universal", "--rfc-email"], arity = "flag" },
+  { names = ["-I", "--iso-8601"], arity = "optional_attached", value_kind = { kind = "literal_one_of", values = ["date", "hours", "minutes", "seconds", "ns"] } },
+]
+positionals = { any = [{ kind = { kind = "date_format" }, repeat = { type = "optional" } }] }
+examples = { match = ["date", "date -u", "date +%s", "date -u +%Y-%m-%dT%H:%M:%SZ", "date -Iseconds"], not_match = ["date 0101000026", "date -s 2026-01-01", "date --set=2026-01-01", "date -f dates.txt", "date -r package.json"] }
+
+[[form]]
 id = "stat.read"
 command = "stat"
 action_id = "fs.read"

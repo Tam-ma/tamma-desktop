@@ -1820,8 +1820,39 @@ impl State {
             }
             return;
         }
-        // Every name these may set stops holding a known value (an option word or a printf
-        // format unbinds nothing that was bound).
+        // `printf` sets a variable only through `-v NAME` (`-vNAME`), its one option, given
+        // first. A first word that is not plain text may be `-v`: nothing bound is kept. Its
+        // format and arguments are text it prints, never names, so `printf '%s\n' "$f"` in a
+        // loop body keeps `f` bound for the next command.
+        if base == "printf" {
+            let rest = &words[idx + 1..];
+            let Some(first) = rest.first() else {
+                return;
+            };
+            let Some(first) = literal(first) else {
+                self.forget_all();
+                return;
+            };
+            let name = match first.strip_prefix("-v") {
+                Some("") => match rest.get(1).map(|w| literal(w)) {
+                    Some(Some(n)) => n,
+                    Some(None) => {
+                        self.forget_all();
+                        return;
+                    }
+                    None => return,
+                },
+                Some(n) => n.to_owned(),
+                None => return,
+            };
+            // `printf -v 'a[1]'` sets an element of `a`, which `$a` may read.
+            let name = name.split('[').next().unwrap_or_default();
+            self.overrides(name);
+            self.vars.remove(name);
+            return;
+        }
+        // Every name these may set stops holding a known value (an option word unbinds
+        // nothing that was bound).
         for w in &words[idx + 1..] {
             let Some(l) = literal(w) else {
                 self.forget_all();

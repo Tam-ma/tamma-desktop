@@ -5496,6 +5496,26 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// The command as the part-by-part pass reads it, for a check that reads plain commands only:
+/// its parts joined back with their operators (`for` loops run once per listed word, `( … )`
+/// and `{ …; }` brackets removed, data heredoc bodies dropped, known substitutions replaced).
+/// `None` when the text cannot be split into parts, or when a part changes folder (`cd`,
+/// `pushd`, `popd`): with the brackets gone, a `cd` inside a subshell would look as if it
+/// moved the commands after it.
+pub fn shell_flat_text(command: &str) -> Option<String> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let flat = super::normalize::flatten(command, None, None)?;
+    let moves = flat.parts.iter().any(|p| {
+        parse_segment_redirects(&p.text)
+            .argv
+            .iter()
+            .any(|w| matches!(w.rsplit('/').next(), Some("cd" | "pushd" | "popd")))
+    });
+    (!moves).then(|| flat.joined())
+}
+
 /// Result of stripping transparent and elevating shell wrappers from one command argv using the
 /// shipped v2 matrix rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12091,6 +12111,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
             ArgKind::NonNegDecimal => super::command_map::is_non_neg_decimal(value),
+            ArgKind::DateFormat => super::command_map::is_date_format(value),
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
