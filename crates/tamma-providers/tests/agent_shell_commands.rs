@@ -172,8 +172,9 @@ fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {
         .args([
             "-p",
             &format!(
-                "Use the Bash tool exactly once to run: echo {marker} && pwd . Then reply with \
-                 ONLY the exact tool output, or ERROR:<text> if the tool failed."
+                "Use the Bash tool exactly once to run this command, exactly as written between \
+                 the backticks: `echo {marker} && pwd`\nThen reply with ONLY the exact tool \
+                 output, or ERROR:<text> if the tool failed."
             ),
             "--allowedTools",
             "Bash",
