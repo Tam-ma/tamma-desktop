@@ -16,7 +16,7 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
-| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or the engine could not take the command apart at all (`actionId: "unknown"`, level 101, as seq 902 was) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person |
+| 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
 | 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model maps it, the engine decides, else the person |
 | 4 | `above_dial` | any other ask above the dial | the person |
@@ -114,7 +114,7 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   map has, and name every path, dotted file name and URL host in the call (`unmapped`
   otherwise). The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
-  `Read`; a host as a fetch. Every one within the dial and allowed in the step: it runs
+  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$…` expansion or `$(…)`/backtick substitution (`$((…))` arithmetic aside), a backslash or a quote inside a word, or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`. Every one within the dial and allowed in the step: it runs
   (`allowed`). Any action above the dial or always-ask, or any target the rules would not run
   (outside the project, a secret, a write in a read-only step): the person (`escalated`). So text
   in the command (an injected allow, or a list) cannot widen anything past what the engine
@@ -142,8 +142,9 @@ When the engine allows an unclear ask from the model's list, the audit has
 engine's reason (the actions and levels, "each within the dial 75"), `routing.rule: "unclear"`,
 `routing.answer: "judged"`, and `routing.judge`: `{ outcome, model, reason, actions, delayMs }`.
 `actions` is the model's list as the engine classed it: `{ part, action, level, targets }`, each
-target `{ kind: "path" | "host", action, level, allowed }`. The paths and hosts themselves are not
-recorded, as the rest of the audit records none. `reason` is always the engine's words, never the
+target `{ kind: "path" | "host", target, action, level, allowed }`: the path or host as the model
+wrote it, with secrets redacted as commands are (the event store is local and records everything
+but secrets), beside the engine's classification. `reason` is always the engine's words, never the
 model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
 `escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `too_large`,
 `withheld`), so a card the person answers says why the engine did not clear it.

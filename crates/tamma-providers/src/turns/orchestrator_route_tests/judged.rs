@@ -11,14 +11,14 @@ use std::sync::mpsc;
 
 /// Write then read: `out.txt` is written by the redirect, then read (`shell.run`, 85).
 const WRITE_THEN_READ: &str = "npm run test > out.txt 2>&1; echo done; grep x out.txt";
-/// A structural disqualifier: `$(…)` names the files `cat` reads (`fs.read.outside`, 90).
-const DISQUALIFIED: &str = "cat $(ls src)";
+/// A structural disqualifier: `nohup` in front of a known program (`shell.run`, 85).
+const DISQUALIFIED: &str = "nohup cat src/a.txt";
 /// A program the command map does not know (`ACTION.MISSING`, 85).
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 
 /// The model's list for a one-part ask: it reads `out.txt`, within the dial.
 const ALLOW: &str =
-    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt"]}]}]}"#;
+    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt"]}]}]}"#;
 
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
 struct FakeJudge {
@@ -155,7 +155,7 @@ fn a_policy_escalation_never_calls_the_judge() {
     let (judge, _release) = FakeJudge::held(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
-        // Always-human (101): the ask-the-person tool, and a script run from a file it wrote.
+        // Always-human (101): the ask-the-person tool.
         (
             ApprovalRequest {
                 request_id: "ask-person".into(),
@@ -165,10 +165,6 @@ fn a_policy_escalation_never_calls_the_judge() {
                 suggestions: None,
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             },
-            "always_ask",
-        ),
-        (
-            bash("opaque", "echo 'echo hi' > run.sh; sh run.sh"),
             "always_ask",
         ),
         // Turning the sandbox off, on a command that is otherwise unclear.
@@ -197,7 +193,7 @@ fn a_policy_escalation_never_calls_the_judge() {
                 input: json!({"command": DISQUALIFIED, "additionalPermissions": {"fs": ["/"]}}),
                 ..bash("more", DISQUALIFIED)
             },
-            "always_ask",
+            "above_dial",
         ),
     ];
     for (i, (req, rule)) in cases.into_iter().enumerate() {
@@ -221,7 +217,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
         (bash("wtr", WRITE_THEN_READ), "shell.run", 85),
-        (bash("dq", DISQUALIFIED), "fs.read.outside", 90),
+        (bash("dq", DISQUALIFIED), "shell.run", 85),
         (bash("missing", UNKNOWN_PROGRAM), "shell.run", 85),
         (
             ApprovalRequest {
@@ -556,4 +552,33 @@ fn an_unknown_tool_is_decided_by_the_levels_of_the_actions_named_for_it() {
         assert_eq!(a["routing"]["rule"], "unclear", "{a}");
         assert_eq!(a["routing"]["judge"]["outcome"], outcome, "{a}");
     }
+}
+
+/// An opaque shell structure is mapped from its text like a command the engine could not read;
+/// one whose outcome hangs on a value the model cannot see goes to the person, unasked. A
+/// judged call is never remembered.
+#[test]
+fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
+    let run = Run::new();
+    let judge = FakeJudge::new(ALLOW);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    for i in 0..2 {
+        let req = bash(&format!("xargs-{i}"), "printf 'src/a.txt' | xargs cat");
+        let (_, decision, a) = ask_in(&run, &format!("wf-opaque-{i}"), "implement", true, &req);
+        assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
+        assert_eq!(a["actionId"], "shell.opaque", "{a}");
+        assert_eq!(a["decider"], "llm_judged", "{a}");
+        assert_eq!(judge.calls(), i + 1, "a judged call was remembered");
+    }
+    let req = bash("hidden", "bash -c $X");
+    let (_, decision, a) = ask_in(&run, "wf-opaque-hidden", "implement", true, &req);
+    assert!(!decision.is_allow(), "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unmapped", "{a}");
+    assert_eq!(
+        judge.calls(),
+        2,
+        "the model was shown a value it cannot see"
+    );
 }

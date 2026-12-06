@@ -348,13 +348,13 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                 let Some(call) = path_call(entry.verb.as_slice(), path) else {
                     return Mapped::new(JudgeOutcome::Unmapped, "a path the engine cannot read");
                 };
-                targets.push(classify_target(ask, "path", &call));
+                targets.push(classify_target(ask, "path", path, &call));
             }
             for host in &named.hosts {
                 let Some(call) = host_call(host) else {
                     return Mapped::new(JudgeOutcome::Unmapped, "a host the engine cannot read");
                 };
-                targets.push(classify_target(ask, "host", &call));
+                targets.push(classify_target(ask, "host", host, &call));
                 let name = host
                     .trim()
                     .split(':')
@@ -363,7 +363,7 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                     .to_ascii_lowercase();
                 if host_only.contains(&name) {
                     let read = synthetic("Read", serde_json::json!({"file_path": name}));
-                    targets.push(classify_target(ask, "path", &read));
+                    targets.push(classify_target(ask, "path", &name, &read));
                 }
             }
             actions.push(JudgedAction {
@@ -456,16 +456,22 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Vec<Target> {
         }
     }
     fn words(s: &str, out: &mut Vec<Target>) {
-        // `$(…)` names its words in the call itself; any other `$` and a backtick do not.
+        // A substitution or expansion is a value the model cannot see; `$((…))` arithmetic is
+        // not. A backslash, or a quote inside a word (`c''d`), hides what the word is.
         let expands = s.contains('`')
+            || s.contains('\\')
             || s.char_indices()
-                .any(|(i, c)| c == '$' && !s[i + 1..].starts_with('('));
-        if expands {
+                .any(|(i, c)| c == '$' && !s[i + 1..].starts_with("(("));
+        let quoted_inside = s.split_whitespace().any(|raw| {
+            let edge = |c: char| ";|&<>()'\"".contains(c);
+            raw.trim_matches(edge).contains(['\'', '"'])
+        });
+        if expands || quoted_inside {
             out.push(Target::Unresolvable);
         }
         let split = |c: char| c.is_whitespace() || ";|&<>()'\"`$=,{}[]".contains(c);
         for w in s.split(split).filter(|w| !w.is_empty()) {
-            if matches!(w, "cd" | "pushd" | "popd") {
+            if changes_folder(w) {
                 out.push(Target::Unresolvable);
                 continue;
             }
@@ -491,6 +497,25 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Vec<Target> {
     let mut out = Vec::new();
     walk(input, shell, &mut out);
     out
+}
+
+/// Whether word `w` moves the folder relative paths after it resolve against: `cd`, `pushd`,
+/// `popd`, or a program's own folder flag (`-C dir`, `--chdir`, `--directory`, `--work-tree`,
+/// `--git-dir`).
+fn changes_folder(w: &str) -> bool {
+    matches!(w, "cd" | "pushd" | "popd" | "-C")
+        || ["--chdir", "--directory", "--work-tree", "--git-dir"]
+            .iter()
+            .any(|flag| w.starts_with(flag))
+        || w.strip_prefix("-C")
+            .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
+}
+
+/// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]): the model
+/// could not map a value it cannot see, so it is not asked.
+fn cannot_place(ask: &Ask<'_>) -> bool {
+    let shell = crate::orchestrator_route::is_shell(ask.req);
+    targets_in(&ask.req.input, shell).contains(&Target::Unresolvable)
 }
 
 /// The call the engine classifies for `path` under an action with `verbs`: a delete as `rm`,
@@ -554,10 +579,18 @@ fn synthetic(tool: &str, input: serde_json::Value) -> ApprovalRequest {
 }
 
 /// The engine's own decision on one target's call at the turn's dial and step.
-fn classify_target(ask: &Ask<'_>, kind: &str, call: &ApprovalRequest) -> JudgedTarget {
+fn classify_target(
+    ask: &Ask<'_>,
+    kind: &str,
+    target: &str,
+    call: &ApprovalRequest,
+) -> JudgedTarget {
     let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, call);
     JudgedTarget {
         kind: kind.to_owned(),
+        target: tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(
+            target.trim(),
+        )),
         allowed: audit.outcome == DecisionOutcome::Proceed
             && audit.choice == Some(ChoiceId::allow_once()),
         action: audit.action_id,
@@ -604,6 +637,10 @@ pub fn run(
         Ok(prompt) => prompt,
         Err(outcome) => return record(outcome, None, None),
     };
+    if cannot_place(ask) {
+        let why = "the call has a word the engine cannot place".to_owned();
+        return record(JudgeOutcome::Unmapped, None, Some(why));
+    }
     let request = JudgeRequest {
         project_id: project_id.to_owned(),
         key: judge_key(),

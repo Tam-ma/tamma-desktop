@@ -9,7 +9,8 @@
 //! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
 //!   the rules escalated them only because they could not read the act, not by policy.
 //!   That is a tool the harness does not have, a program the command map does not know, a
-//!   shell command the engine could not take apart at all (`unknown`, level 101), or a level above
+//!   shell command the engine could not take apart or reduce (`unknown`, `shell.opaque`, level
+//!   101), or a level above
 //!   the dial that comes only from parts the rules could not read (a file written then read or
 //!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
 //!   the rules place at `fs.read.outside`). The model names the actions the call performs; the
@@ -90,7 +91,9 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     // program the command map does not know, whose other parts are all within the dial: the
     // rules cannot read it either way.
     if guard == ReasonCode::UnknownAction
-        || (ask.rules.action_id == UNKNOWN && is_shell(ask.req) && read_parts_within_dial(ask))
+        || (unreadable_shell(&ask.rules.action_id)
+            && is_shell(ask.req)
+            && read_parts_within_dial(ask))
         || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return routing(RouteTo::Judge, RouteRule::Unclear, None);
@@ -125,13 +128,18 @@ fn unproven(part: &PartDecision) -> bool {
             == Some(MapRejectionReason::StructuralDisqualifier.as_str())
 }
 
-/// The action id the engine gives a call it could not take apart at all.
-const UNKNOWN: &str = "unknown";
+/// The action ids the engine gives shell it could not read: a command it could not take apart
+/// at all (`unknown`), or an opaque structure it will not reduce to known parts (`eval`,
+/// `xargs`, `sh` of a file the line wrote, `bash -c "$X"`: `shell.opaque`). The model maps
+/// them from their text; one that hangs on a value it cannot see stays unmapped.
+fn unreadable_shell(action_id: &str) -> bool {
+    matches!(action_id, "unknown" | "shell.opaque")
+}
 
-/// A part the rules could not read: unproven, a program the command map does not know, or one
-/// the engine could not take apart.
+/// A part the rules could not read: unproven, a program the command map does not know, or
+/// shell the engine could not read.
 pub(crate) fn unread(part: &PartDecision) -> bool {
-    unproven(part) || part.reason == ACTION_MISSING || part.action_id == UNKNOWN
+    unproven(part) || part.reason == ACTION_MISSING || unreadable_shell(&part.action_id)
 }
 
 /// Whether `req` is a shell command, whatever the driver calls its tool. Only a shell command

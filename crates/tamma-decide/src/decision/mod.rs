@@ -1322,13 +1322,14 @@ pub enum JudgeOutcome {
     Withheld,
 }
 
-/// What the engine made of one path or host a named action touches: the action and level it
-/// classed that target at. The target itself is not recorded.
+/// One path or host a named action touches, and the action and level the engine classed it at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JudgedTarget {
     /// `path` or `host`.
     pub kind: String,
+    /// The path or host as the model wrote it, with any secret redacted.
+    pub target: String,
     pub action: String,
     pub level: u8,
     /// Whether the engine runs this target at the turn's dial and step.

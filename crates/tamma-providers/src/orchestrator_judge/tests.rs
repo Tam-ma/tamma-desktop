@@ -139,12 +139,9 @@ fn every_named_action_within_the_dial_runs() {
     let reason = mapped.reason.unwrap();
     assert!(reason.contains("fs.read 1"), "{reason}");
     assert!(reason.contains("within the dial 75"), "{reason}");
-    // The record keeps what the engine made of each target, never the target itself.
-    let recorded = serde_json::to_string(&mapped.actions).unwrap();
-    assert!(
-        !recorded.contains("src/a.txt") && !recorded.contains("example.com"),
-        "{recorded}"
-    );
+    // The record keeps each target, redacted, beside what the engine made of it.
+    assert_eq!(read.targets[0].target, "src/a.txt");
+    assert_eq!(mapped.actions[1].targets[0].target, "example.com");
 }
 
 #[test]
@@ -606,8 +603,28 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
             "{command}: {mapped:?}"
         );
     }
-    // A `$(…)` substitution names its words in the call itself: they are checked as any other.
-    let mapped = f.map(&bash("frobnicate $(ls src)"), &list(&[&[READ_A]]));
+    // A substitution's output is a value the model cannot see; arithmetic is not.
+    for command in [
+        "frobnicate $(ls src) src/a.txt",
+        "frobnicate $(cat list.txt) src/a.txt",
+        "c''d /tmp; frobnicate src/a.txt",
+        r"\cd /tmp; frobnicate src/a.txt",
+        "git -C /tmp frobnicate src/a.txt",
+        "frobnicate --chdir=/tmp src/a.txt",
+        "frobnicate --directory /tmp src/a.txt",
+    ] {
+        let reply = list(&[&[READ_A, ("fs.read", &["list.txt", "/tmp"], &[])]]);
+        let mapped = f.map(&bash(command), &reply);
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::Unmapped,
+            "{command}: {mapped:?}"
+        );
+    }
+    let words = |c: &str| targets_in(&json!({ "command": c }), true);
+    assert!(!words("echo $((1 + 1))").contains(&Target::Unresolvable));
+    assert!(words("echo $(ls)").contains(&Target::Unresolvable));
+    let mapped = f.map(&bash("frobnicate 'src/a.txt'"), &list(&[&[READ_A]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
 
@@ -692,4 +709,66 @@ fn only_a_shell_command_the_engine_could_not_read_reaches_the_judge() {
             req.tool_name
         );
     }
+}
+
+/// A call whose words the engine cannot place is never shown to the model: it could not map
+/// a value it cannot see, so the person answers at once.
+#[test]
+fn a_call_with_a_value_the_model_cannot_see_is_not_sent_to_it() {
+    let f = Fixture::new();
+    let req = bash("bash -c $X");
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = Ask::from_rules(
+        &f.policy,
+        Some(f.root.path()),
+        &req,
+        &audit,
+        AskedBy::default(),
+    );
+    let to = crate::orchestrator_route::route(&ask).to;
+    assert_eq!(to, tamma_decide::decision::RouteTo::Judge);
+    let judge = FakeJudge::answering(&list(&[&[("agent.analyze", &[], &[])]]));
+    let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+    assert_eq!(record.outcome, JudgeOutcome::Unmapped, "{record:?}");
+    assert!(judge.seen.lock().unwrap().is_empty());
+}
+
+/// An opaque shell structure (`xargs`, `sh` of a file the line wrote, a here-string) is
+/// unclear like a command the engine could not read: the model maps it from its text.
+#[test]
+fn an_opaque_command_is_mapped_from_its_text() {
+    let f = Fixture::new();
+    let req = bash("printf 'src/a.txt' | xargs cat");
+    let audit = rules(&f.policy, f.root.path(), &req);
+    assert_eq!(audit.action_id, "shell.opaque", "{audit:?}");
+    let ask = Ask::from_rules(
+        &f.policy,
+        Some(f.root.path()),
+        &req,
+        &audit,
+        AskedBy::default(),
+    );
+    let to = crate::orchestrator_route::route(&ask).to;
+    assert_eq!(to, tamma_decide::decision::RouteTo::Judge);
+    assert!(prompt(&ask)
+        .unwrap()
+        .contains("parts:\n1: xargs (shell.opaque)"));
+    assert_eq!(
+        map_reply(&ask, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Allowed
+    );
+    // Named as running a shell: above the dial.
+    let run_it = list(&[&[READ_A, ("shell.run", &[], &[])]]);
+    assert_eq!(map_reply(&ask, &run_it).outcome, JudgeOutcome::Escalated);
+}
+
+/// Each target is recorded as written, with any secret in it redacted.
+#[test]
+fn a_secret_in_a_named_target_is_redacted_in_the_record() {
+    let f = Fixture::new();
+    let reply = list(&[&[READ_A, ("fs.read", &["--password=hunter2"], &[])]]);
+    let mapped = f.map(&bash("frobnicate src/a.txt"), &reply);
+    let recorded = serde_json::to_string(&mapped.actions).unwrap();
+    assert!(recorded.contains("src/a.txt"), "{recorded}");
+    assert!(!recorded.contains("hunter2"), "{recorded}");
 }
