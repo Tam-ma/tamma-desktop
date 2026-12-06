@@ -454,12 +454,21 @@ export interface RepoHygieneState {
   workflowId: string | null;
 }
 
+/**
+ * What started a run (`origin` on every `WORKFLOW.*` run event): a schedule, Tamma's
+ * repository check when a project was added or opened, an agent's commit or push, Tamma for
+ * the person's request (`orchestrator`), or any other caller (`direct`).
+ */
+export type RunOrigin = "schedule" | "project_added" | "project_opened" | "agent" | "orchestrator" | "direct";
+
 export interface WorkflowRunState {
   workflowId: string;
   projectId: string;
   definitionId: string | null;
   issueId: string | null;
   source?: "local" | "tamma_ai";
+  /** Absent for events from before runs named their origin. */
+  origin?: RunOrigin;
   status: WorkflowRunStatus;
   currentStageId: string | null;
   stages: Record<string, WorkflowStageState>;

@@ -93,6 +93,8 @@ pub(crate) struct StageCtx {
     /// The person chose "Review it myself": their accept / reject replaces the AI review.
     pub user_reviews: bool,
     pub workflow_id: String,
+    /// What started the run ([`crate::engine::run_origin`]), on every lifecycle event.
+    pub origin: &'static str,
     pub issue_id: String,
     pub project_id: String,
     pub repo_id: Option<String>,
@@ -1122,6 +1124,7 @@ fn lifecycle_event(
 ) -> Result<()> {
     let mut payload = json!({
         "workflow_id": ctx.workflow_id,
+        "origin": ctx.origin,
         "status": status,
         "stage_id": run.stage_id,
         "run_id": run.run_id,
