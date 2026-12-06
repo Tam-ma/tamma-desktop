@@ -1241,6 +1241,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
             "observationsSkipped",
             "sandboxRemoved",
             "unchanged",
+            "checkout",
         ],
         MCP_CONFIGURED | MCP_STATUS => &["servers", "more", "hash"],
         PLUGINS_LOADED => &[
