@@ -468,8 +468,17 @@ mod tests {
                 debug: Some(debug.clone()),
                 coding: Some(coding.clone()),
                 turn_stopped: i % 2 == 0,
+                // A missing program's name and reason stay on this computer.
+                missing_tool: Some(tamma_workflows::devruns::receipt::MissingTool {
+                    tool: "wrangler".into(),
+                    why: "offline".into(),
+                }),
             };
             let wire = wire_receipt(&r);
+            assert!(serde_json::to_value(&wire)
+                .unwrap()
+                .get("missing_tool")
+                .is_none());
             assert_eq!(wire.documents.len(), kinds.len());
             assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
             assert_eq!(
@@ -707,8 +716,17 @@ mod tests {
             origin: "chat".into(),
         };
         let run = coding
-            .start("coding-project", &ctx, &StartSpec { labels: vec![] }, 0)
+            .start("coding-project", &ctx, &StartSpec::default(), 0)
             .unwrap();
+        // The server's policy keeps its own answers about missing programs: none are handed
+        // over, and the run's token is left as it is.
+        let token = run.token.clone();
+        assert_eq!(coding.answered_tools(&token), Default::default());
+        let answered = tamma_workflows::devruns::missing_tool::Answered {
+            asked: vec!["wrangler".into()],
+            skipped: vec!["wrangler".into()],
+        };
+        assert_eq!(coding.add_answered_tools(&token, &answered).unwrap(), token);
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             coding.block(async { std::panic::panic_any(37_u32) })
         }))
@@ -820,12 +838,7 @@ mod tests {
                 origin: "chat".into(),
             };
             let run = backend
-                .start(
-                    &format!("run-{choice}"),
-                    &ctx,
-                    &StartSpec { labels: vec![] },
-                    0,
-                )
+                .start(&format!("run-{choice}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
             let mut receipt = StepReceipt::succeeded();
             receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
