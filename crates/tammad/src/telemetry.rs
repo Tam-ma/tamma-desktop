@@ -167,6 +167,7 @@ pub struct HealthEngine {
 pub struct HealthInputs<'a> {
     pub store: &'a Store,
     pub native: Option<&'a tamma_computer_use::NativeRuntime>,
+    pub context: Option<&'a tamma_context::ContextHandle>,
 }
 
 impl HealthEngine {
@@ -230,6 +231,13 @@ impl HealthEngine {
                     healable: false,
                 });
             }
+        }
+        if let Some(warning) = inputs.context.and_then(|c| c.warning()) {
+            findings.push(Finding {
+                code: "CONTEXT_STORE_UNAVAILABLE",
+                detail: format!("context store did not open: {warning}"),
+                healable: false,
+            });
         }
         if deep && !inputs.store.quick_check().map_err(|e| e.to_string())? {
             findings.push(Finding {

@@ -1593,6 +1593,206 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-context/src/perms.rs",
+      "function": "private_options",
+      "kind": "fs_write",
+      "site": "let mut opts = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/perms.rs",
+      "function": "tighten",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/perms.rs",
+      "function": "write_atomic",
+      "kind": "fs_write",
+      "site": "pub(crate) fn write_atomic(tmp: &Path, dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/perms.rs",
+      "function": "write_atomic",
+      "kind": "fs_write",
+      "site": "std::fs::rename(tmp, dir.join(name))?;"
+    },
+    {
+      "count": 5,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "delete_from",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "drop_segment_rows",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "index_frames",
+      "kind": "durable_state",
+      "site": "let added = tx.execute("
+    },
+    {
+      "count": 5,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "index_frames",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "keep_named",
+      "kind": "fs_write",
+      "site": "perms::write_atomic(&tmp, &qdir, name, bytes)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "keep_named",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(old)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "open",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "open_index",
+      "kind": "durable_state",
+      "site": "conn.execute_batch(SCHEMA)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "open_index",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open(&path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "put_blob",
+      "kind": "fs_write",
+      "site": "perms::write_atomic(&tmp, &dir, &format!(\"{hash}.zst\"), &packed)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "quarantine",
+      "kind": "fs_write",
+      "site": "perms::write_atomic(&tmp, &live_dir, &format!(\"{}.seg\", pad(first)), &rebuilt)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "quarantine",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(seg)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "recount",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "recover",
+      "kind": "durable_state",
+      "site": "self.conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "recover",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_dir_all(&tmp) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "recover_segment",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&zst)?;"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "recover_segment",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(seg)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "seal",
+      "kind": "durable_state",
+      "site": "self.conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "seal",
+      "kind": "fs_write",
+      "site": "perms::write_atomic(&tmp, &sealed_dir, &name, &packed)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "seal",
+      "kind": "fs_write",
+      "site": "std::fs::remove_file(&seg)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-core/src/paths.rs",
       "function": "open",
       "kind": "fs_write",
