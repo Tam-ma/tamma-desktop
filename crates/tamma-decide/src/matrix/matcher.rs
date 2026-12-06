@@ -637,6 +637,10 @@ pub struct PartDecision {
 pub struct PartArgs {
     pub options: Vec<String>,
     pub arg_kinds: Vec<String>,
+    /// A variable, wrapper or folder change stood in front of the program (`FOO=1 ls`,
+    /// `env PATH=/tmp ls`, `nohup ls`, `sudo ls`, `env -C dir ls`). Its value is not in the shape
+    /// and can change what runs, so such a part is never remembered.
+    pub prefixed: bool,
 }
 
 impl Classification {
@@ -6194,6 +6198,11 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         args: PartArgs {
             options: shape.options,
             arg_kinds: shape.arg_kinds,
+            prefixed: !stripped.env_assignments.is_empty()
+                || stripped.saw_nohup
+                || stripped.stripped_wrapper
+                || stripped.elevated
+                || stripped.chdir_override.is_some(),
         },
     }
 }

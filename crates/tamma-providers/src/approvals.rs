@@ -5350,6 +5350,169 @@ mod tests {
         assert_eq!(read.shape, read.action_id);
     }
 
+    /// Review of #581: keys of real classified commands, at dial 0 (everything asks).
+    fn review_keys(
+        cmds: &[&str],
+    ) -> Vec<(
+        String,
+        Result<
+            tamma_decide::approval_memory::ShapeKey,
+            tamma_decide::approval_memory::NotRememberable,
+        >,
+    )> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        std::fs::write(dir.path().join("a.tar"), "").unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        cmds.iter()
+            .map(|c| {
+                let r = ApprovalRequest {
+                    request_id: "id".into(),
+                    tool_name: "Bash".into(),
+                    input: json!({ "command": c }),
+                    tool_use_id: None,
+                    suggestions: None,
+                    tool_set: None,
+                };
+                ((*c).to_owned(), policy.memory_key_of(Some(dir.path()), &r))
+            })
+            .collect()
+    }
+
+    /// F1: a variable in front of a command is not in the key, and the prefix drops the raise
+    /// (`make` alone is `raised_by: no_sandbox`). Remembering `FOO=1 ls` answers `PATH=/tmp ls`,
+    /// which runs /tmp/ls; `NODE_OPTIONS=--require=…` preloads code.
+    #[test]
+    fn review581_an_env_prefix_never_answers_another_prefix() {
+        for (a, b) in [
+            ("FOO=1 ls", "PATH=/tmp ls"),
+            ("FOO=1 cat a", "PATH=/tmp cat a"),
+            ("FOO=1 npm test", "PATH=/tmp npm test"),
+            ("FOO=1 make", "LD_PRELOAD=/tmp/x.so make"),
+            ("env FOO=1 make", "env PATH=/tmp make"),
+            // The same collapse lets a harmless-looking prefixed read stand for a protected one.
+            ("FOO=1 cat a", "cat .git/config"),
+        ] {
+            let k = review_keys(&[a, b]);
+            let widens = matches!((&k[0].1, &k[1].1), (Ok(x), Ok(y)) if x.key == y.key);
+            assert!(
+                !widens,
+                "remembering `{a}` would answer `{b}` ({:?})",
+                k[0].1.as_ref().map(|k| &k.shape)
+            );
+        }
+    }
+
+    /// F2: the PR says anything outside the project is never remembered. A script or ref that
+    /// is outside is a positional value, and a part that falls back to `shell.run` has no
+    /// `*.outside` action, so the guard never sees it: `node /tmp/a.js` is remembered as
+    /// `node <1 arg>` and answers `node ~/b.js` (while `node a.js` inside is not rememberable).
+    #[test]
+    fn review581_an_outside_path_argument_is_never_remembered() {
+        for c in [
+            "node /tmp/a.js",
+            "node ../b.js",
+            "python3 ../a.py",
+            "perl /tmp/x.pl",
+            "git checkout ../x",
+            "git diff /etc/passwd",
+        ] {
+            let k = review_keys(&[c]);
+            assert!(
+                k[0].1.is_err(),
+                "`{c}` names a path outside the project but has key {:?}",
+                k[0].1
+            );
+        }
+    }
+
+    /// A variable or wrapper the map reads past (`LC_ALL=C`, `timeout 5`, `env`, `nice`) keeps
+    /// the plain command's action, but its value is not in the shape: such a part is never
+    /// remembered, while the plain command is.
+    #[test]
+    fn a_prefixed_command_is_never_remembered_but_the_plain_one_is() {
+        use tamma_decide::approval_memory::NotRememberable;
+        for (plain, prefixed) in [
+            ("ls", "LC_ALL=C ls"),
+            ("ls", "timeout 5 ls"),
+            ("ls", "env ls"),
+            ("ls", "nice ls"),
+            ("git status", "NO_COLOR=1 git status"),
+            ("git status", "timeout 10 git status"),
+        ] {
+            let k = review_keys(&[plain, prefixed]);
+            assert!(k[0].1.is_ok(), "`{plain}`: {:?}", k[0].1);
+            assert_eq!(
+                k[1].1.as_ref().err(),
+                Some(&NotRememberable::Prefixed),
+                "`{prefixed}`"
+            );
+        }
+    }
+
+    /// Every command the environment floor raises for a labelled qa, dev or staging target is
+    /// never remembered. Today the raise always rides on a part memory already refuses (ssh is
+    /// opaque, kubectl and the database clients are ACTION.MISSING); if the command map ever
+    /// learns one of them, this fails and the floor needs its own guard again.
+    #[test]
+    fn a_command_the_environment_floor_raises_is_never_remembered() {
+        let state = tamma_decide::env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .expect("tests run with a state root");
+        std::fs::create_dir_all(&state).unwrap();
+        let labels: tamma_decide::env_floor::EnvLabels =
+            serde_json::from_value(json!({"targets": [
+                {"kind": "ssh", "name": "review581-qa", "environment": "qa"},
+                {"kind": "kube", "name": "review581-qa", "environment": "qa"},
+                {"kind": "kube", "name": "review581-dev", "environment": "dev"},
+                {"kind": "db", "name": "review581-qa", "environment": "staging"},
+            ]}))
+            .unwrap();
+        tamma_decide::env_floor::save_labels(
+            &state.join(tamma_decide::env_floor::LABELS_FILE),
+            &labels,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ReadPolicy {
+            dial: 0,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        for c in [
+            "ssh review581-qa ls",
+            "kubectl --context review581-qa exec -it p -- sh",
+            "kubectl --context review581-dev apply -f a.yaml",
+            "psql -h review581-qa -c 'update t set a=1'",
+            "mysql -h review581-qa",
+            "redis-cli -h review581-qa set a b",
+        ] {
+            let r = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({ "command": c }),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            let d = policy.classify_decision("p", "r", Some(dir.path()), &r);
+            assert!(
+                d.action
+                    .additional
+                    .iter()
+                    .any(|e| e.action_id.starts_with("effect:env.")),
+                "`{c}` has no floor entry: {:?}",
+                d.action.additional
+            );
+            let key = policy.memory_key_of(Some(dir.path()), &r);
+            assert!(key.is_err(), "`{c}` is rememberable: {key:?}");
+        }
+    }
+
     /// A generic Windows shell is never split into parts: it asks. `Bash` is POSIX everywhere.
     #[test]
     fn generic_windows_shell_asks() {

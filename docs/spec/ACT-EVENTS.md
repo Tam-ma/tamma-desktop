@@ -529,7 +529,11 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 - an unknown, opaque or `ACTION.MISSING` action;
 - a request outside the project;
 - a request that reaches a host;
-- an option the shape can't read.
+- an option the shape can't read;
+- a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
+- a part no command-map entry reads (a `map.*` reason).
+
+The key holds the action's level and each part's level, so an action whose level rises no longer matches an entry made before.
 
 Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
 

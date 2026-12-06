@@ -7,16 +7,19 @@
 //!
 //! * [`shape_key`] is the one place a request becomes a key. It reads only what the decision
 //!   request already carries without values: each shell part's program, subcommand, option
-//!   names, argument kinds and action, the deciding action, where the command runs
-//!   ([`CwdClass`]) and whether the turn may change files. Two commands that differ only in
-//!   their arguments' values share a key; that is why the guard below matters.
-//! * The same function is the guard. A request whose shape cannot be trusted is never
-//!   remembered and never answered from memory: anything that always asks (level 101), an
-//!   unknown or opaque command (`unknown`, `shell.opaque`, `ACTION.MISSING`), an unknown tool or
-//!   MCP tool (`tool:unknown`, `mcp.unclassified`), anything the environment floor, the
-//!   project's scope, the spend limit or the network block list added an entry for, any part
-//!   with a `raised_by`, and anything policy forces before a person (sandbox off, a changed
-//!   project check).
+//!   names, argument kinds, action and level, the deciding action and its level, where the
+//!   command runs ([`CwdClass`]) and whether the turn may change files. Two commands that
+//!   differ only in their arguments' values share a key; that is why the guard below matters.
+//!   An action whose level later rises gets another key, so an old allow never answers it.
+//! * The same function guards the shape. A request whose shape can't stand for the next one
+//!   is never remembered and never answered from memory: an opaque part or placeholder
+//!   command, any part with a `raised_by`, anything outside the project or reaching a host, an
+//!   option the map could not read, a variable or wrapper in front of a program, and a part no
+//!   command-map entry reads (`map.*`). What always asks (level 101), what Tamma does not know
+//!   (`unknown`, `ACTION.MISSING`, `tool:unknown`, `mcp.unclassified`), what policy forces
+//!   before a person, and what the environment floor, the spend limit or the network block
+//!   list raised reach the gate as the rules' own escalation reasons or as one of those parts,
+//!   and [`escalation_is_rememberable`] refuses the reasons first.
 //! * [`answer_from_memory_or_route`] is the one lookup. The tool-approval gate uses it with the
 //!   person as the answerer, and the Orchestrator uses it when it answers. A person's ask is
 //!   only ever answered from the person's own decisions; the Orchestrator reads the person's
@@ -39,15 +42,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::decision::{DecisionKind, DecisionRequest, ReasonCode, ALWAYS_HUMAN};
-use crate::matrix::{ACTION_MISSING, SHELL_OPAQUE};
+use crate::decision::{DecisionKind, DecisionRequest, ReasonCode};
+use crate::matrix::SHELL_OPAQUE;
 
 /// Bumped whenever what goes into a key changes, so old entries stop matching.
-pub const KEY_VERSION: u8 = 1;
-
-/// Actions whose shape says nothing about what the request does.
-pub const NEVER_REMEMBERED: &[&str] =
-    &["unknown", SHELL_OPAQUE, "tool:unknown", "mcp.unclassified"];
+pub const KEY_VERSION: u8 = 2;
 
 /// Where a request runs, relative to the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,9 +84,6 @@ pub enum NotRememberable {
     Opaque,
     /// A program or subcommand the command map does not know (`ACTION.MISSING`).
     ActionMissing,
-    /// The environment floor, a change outside the project, the spend limit or the network
-    /// block list added an entry.
-    Raised,
     /// A part was raised above its program's usual action (`raised_by`).
     RaisedBy,
     /// A part changes folder: where the later parts run is not in the shape.
@@ -104,6 +100,12 @@ pub enum NotRememberable {
     /// An option the shape could not read (`<other>`: a bundle such as `-rf`, or a value
     /// attached to it). `rm -rv x` and `rm -rf x` would share a shape, so neither is remembered.
     UnreadOption,
+    /// A variable, wrapper or folder change in front of the program (`FOO=1 ls`, `env …`,
+    /// `nohup …`): its value is not in the shape, and `PATH=/tmp ls` runs another `ls`.
+    Prefixed,
+    /// A part no command-map entry reads (`shell.run` with a `map.*` reason): only its program
+    /// and argument count are known, so `node /tmp/a.js` can't be told from `node a.js`.
+    Unmapped,
 }
 
 impl NotRememberable {
@@ -114,13 +116,14 @@ impl NotRememberable {
             Self::UnknownAction => "unknown_action",
             Self::Opaque => "opaque",
             Self::ActionMissing => "action_missing",
-            Self::Raised => "raised",
             Self::RaisedBy => "raised_by",
             Self::ChangesDirectory => "changes_directory",
             Self::Network => "network",
             Self::GuardNeedsPerson => "guard_needs_person",
             Self::OutsideProject => "outside_project",
             Self::UnreadOption => "unread_option",
+            Self::Prefixed => "prefixed",
+            Self::Unmapped => "unmapped",
         }
     }
 }
@@ -156,6 +159,9 @@ pub fn escalation_is_rememberable(
         _ => Err(NotRememberable::GuardNeedsPerson),
     }
 }
+
+/// The reason prefix of a part no command-map entry reads (`map.unlisted_option`, …).
+const UNMAPPED_REASON: &str = "map.";
 
 /// What the command map writes for an option it could not read safely.
 const UNREAD_OPTION: &str = "<other>";
@@ -194,17 +200,6 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
     if req.kind != DecisionKind::ToolApproval {
         return Err(NotRememberable::NotToolApproval);
     }
-    for e in req.action.all_entries() {
-        if e.action_id == SHELL_OPAQUE {
-            return Err(NotRememberable::Opaque);
-        }
-        if NEVER_REMEMBERED.contains(&e.action_id.as_str()) {
-            return Err(NotRememberable::UnknownAction);
-        }
-    }
-    if !req.action.additional.is_empty() {
-        return Err(NotRememberable::Raised);
-    }
     if cwd == CwdClass::Outside
         || req
             .action
@@ -240,17 +235,14 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
         if p.raised_by.is_some() {
             return Err(NotRememberable::RaisedBy);
         }
-        if p.level >= ALWAYS_HUMAN {
-            return Err(NotRememberable::AlwaysAsk);
-        }
-        if p.reason == ACTION_MISSING {
-            return Err(NotRememberable::ActionMissing);
-        }
         if p.reason == SHELL_OPAQUE || p.action_id == SHELL_OPAQUE || p.command.starts_with('<') {
             return Err(NotRememberable::Opaque);
         }
-        if NEVER_REMEMBERED.contains(&p.action_id.as_str()) {
-            return Err(NotRememberable::UnknownAction);
+        if p.args.prefixed {
+            return Err(NotRememberable::Prefixed);
+        }
+        if p.reason.starts_with(UNMAPPED_REASON) {
+            return Err(NotRememberable::Unmapped);
         }
         if matches!(p.command.as_str(), "cd" | "pushd" | "popd") {
             return Err(NotRememberable::ChangesDirectory);
@@ -269,12 +261,14 @@ pub fn shape_key(req: &DecisionRequest, cwd: CwdClass) -> Result<ShapeKey, NotRe
                 p.args.options,
                 p.args.arg_kinds,
                 p.action_id,
+                p.level,
             ])
         })
         .collect();
     let canonical = serde_json::json!({
         "v": KEY_VERSION,
         "action": primary.action_id,
+        "level": primary.level,
         "cwd": cwd.as_str(),
         "read_only_turn": read_only_turn,
         "parts": parts,

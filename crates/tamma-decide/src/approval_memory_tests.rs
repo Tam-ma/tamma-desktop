@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::decision::{
     AbstractContext, ActionCategory, ActionEntry, ActionRef, ChoiceSet, DecisionReason,
-    LocalContext, ReasonCode,
+    LocalContext, ReasonCode, ALWAYS_HUMAN,
 };
 use crate::matrix::{PartArgs, PartDecision};
 
@@ -25,6 +25,7 @@ fn part(
         args: PartArgs {
             options: options.iter().map(|s| (*s).to_owned()).collect(),
             arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
+            prefixed: false,
         },
     }
 }
@@ -83,7 +84,7 @@ fn the_same_shape_has_the_same_key_and_no_values() {
     let a = ok(&shell());
     let b = ok(&shell());
     assert_eq!(a, b);
-    assert!(a.key.starts_with("v1:"));
+    assert!(a.key.starts_with("v2:"));
     assert_eq!(a.shape, "npm run <1 arg> · tail -n <1 arg>");
     assert_eq!(a.action_id, "shell.run.local");
 }
@@ -140,32 +141,24 @@ fn an_always_ask_action_is_never_remembered() {
     let mut req = shell();
     req.action.primary.level = Some(ALWAYS_HUMAN);
     assert_eq!(refused_because(&req), NotRememberable::AlwaysAsk);
-    let mut part = shell();
-    part.action.parts[0].level = ALWAYS_HUMAN;
-    assert_eq!(refused_because(&part), NotRememberable::AlwaysAsk);
 }
 
 #[test]
 fn unknown_tools_and_actions_are_never_remembered() {
-    for id in ["unknown", "tool:unknown", "mcp.unclassified"] {
-        let req = request(ActionEntry::known(id, "x", 85), Vec::new());
-        assert_eq!(
-            refused_because(&req),
-            NotRememberable::UnknownAction,
-            "{id}"
-        );
+    // As the gate builds them: an unknown tool has no level; an unclassified MCP tool and a
+    // shell part whose folder or target is unknown sit at 101.
+    let req = request(ActionEntry::unknown("tool:unknown", "Run tool"), Vec::new());
+    assert_eq!(refused_because(&req), NotRememberable::UnknownAction);
+    for id in ["mcp.unclassified", "unknown"] {
+        let req = request(ActionEntry::known(id, "x", ALWAYS_HUMAN), Vec::new());
+        assert_eq!(refused_because(&req), NotRememberable::AlwaysAsk, "{id}");
     }
     let req = request(ActionEntry::unknown("fs.write", "x"), Vec::new());
     assert_eq!(refused_because(&req), NotRememberable::UnknownAction);
-    let mut part = shell();
-    part.action.parts[0].action_id = "unknown".into();
-    assert_eq!(refused_because(&part), NotRememberable::UnknownAction);
 }
 
 #[test]
 fn opaque_shell_is_never_remembered() {
-    let req = request(ActionEntry::known(SHELL_OPAQUE, "x", 95), npm_run_tail());
-    assert_eq!(refused_because(&req), NotRememberable::Opaque);
     let mut part = shell();
     part.action.parts[1].reason = SHELL_OPAQUE.into();
     assert_eq!(refused_because(&part), NotRememberable::Opaque);
@@ -178,24 +171,6 @@ fn opaque_shell_is_never_remembered() {
             "{placeholder}"
         );
     }
-}
-
-#[test]
-fn action_missing_is_never_remembered() {
-    let mut req = shell();
-    req.action.parts[0].reason = ACTION_MISSING.into();
-    assert_eq!(refused_because(&req), NotRememberable::ActionMissing);
-}
-
-#[test]
-fn an_env_floor_raise_is_never_remembered() {
-    let mut req = shell();
-    req.action.additional.push(ActionEntry::known(
-        "env.staging.write",
-        "Change staging",
-        90,
-    ));
-    assert_eq!(refused_because(&req), NotRememberable::Raised);
 }
 
 #[test]
@@ -229,6 +204,28 @@ fn forced_refused_and_out_of_scope_entries_are_never_remembered() {
     let mut scope = shell();
     scope.action.primary = scope.action.primary.clone().with_out_of_scope(true);
     assert_eq!(refused_because(&scope), NotRememberable::GuardNeedsPerson);
+}
+
+/// `FOO=1 ls` and `PATH=/tmp ls` read as the same `ls`: the variable's value is not in the
+/// shape, and it can change what runs.
+#[test]
+fn a_variable_or_wrapper_in_front_is_never_remembered() {
+    ok(&shell());
+    let mut req = shell();
+    req.action.parts[0].args.prefixed = true;
+    assert_eq!(refused_because(&req), NotRememberable::Prefixed);
+}
+
+/// A part no map entry reads keys only on its program and argument count, so `node /tmp/a.js`
+/// would answer `node a.js`.
+#[test]
+fn a_part_no_map_entry_reads_is_never_remembered() {
+    ok(&shell());
+    for reason in ["map.unlisted_option", "map.positional_kind_failed"] {
+        let mut req = shell();
+        req.action.parts[0].reason = reason.into();
+        assert_eq!(refused_because(&req), NotRememberable::Unmapped, "{reason}");
+    }
 }
 
 #[test]
@@ -506,4 +503,32 @@ fn no_key_or_no_memory_always_routes() {
             source_request_id: None,
         })
         .is_none());
+}
+
+/// F4 (review of #581): the key holds the action but not its level. A decision made when the
+/// action sat at 85 still answers it after a release or a resolver puts it at 95; there is no
+/// level in the stored row to compare either.
+#[test]
+fn review581_an_action_whose_level_rose_has_another_key() {
+    let mut risen = shell();
+    risen.action.primary.level = Some(95);
+    for p in &mut risen.action.parts {
+        p.level = 95;
+    }
+    assert_ne!(ok(&risen).key, ok(&shell()).key);
+}
+
+/// Each level is in the key on its own: a tool's action (no parts) and one shell part.
+#[test]
+fn the_action_level_and_each_part_level_are_in_the_key() {
+    let edit = |level| {
+        request(
+            ActionEntry::known("fs.write.ci", "Change CI", level),
+            Vec::new(),
+        )
+    };
+    assert_ne!(ok(&edit(85)).key, ok(&edit(95)).key);
+    let mut part_rose = shell();
+    part_rose.action.parts[1].level = 30;
+    assert_ne!(ok(&part_rose).key, ok(&shell()).key);
 }
