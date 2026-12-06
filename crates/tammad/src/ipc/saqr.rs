@@ -325,8 +325,8 @@ impl StoreExecutor {
                     p,
                 )
                 .map_err(|e| failed(e.message))?;
-                if method == "task.inbox" {
-                    without_local_commands(&mut out);
+                if matches!(method, "task.inbox" | "task.respond") {
+                    without_local_task_details(&mut out);
                 } else if method == "orc.chat" {
                     without_local_proposals(&mut out);
                 }
@@ -364,13 +364,25 @@ impl StoreExecutor {
     }
 }
 
-/// A paired computer's inbox never carries a command this computer would run: a test command
-/// card's suggestions stay on this computer (it is answered here).
-fn without_local_commands(inbox: &mut Value) {
-    for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
+/// What a paired computer's inbox, and the task a `task.respond` reply returns, leave out: a test
+/// command card's suggested commands (the card is answered here), and a not-done run's open work
+/// (plan task names, the requests in their words and the acceptance criteria's wording, which stay
+/// on this computer like the run's other evidence). The ids and closed codes remain.
+fn without_local_task_details(reply: &mut Value) {
+    let strip = |task: &mut Value| {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
             subject.remove("candidates");
+            subject.remove("open");
         }
+    };
+    reply
+        .get_mut("tasks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .for_each(strip);
+    if let Some(task) = reply.get_mut("task") {
+        strip(task);
     }
 }
 
@@ -1503,9 +1515,42 @@ mod tests {
             {"kind": "test_command", "subject": {"kind": "test_command", "candidates": [["npm", "test"]]}},
             {"kind": "acceptance", "subject": {"kind": "document"}}
         ]});
-        super::without_local_commands(&mut inbox);
+        super::without_local_task_details(&mut inbox);
         assert!(!inbox.to_string().contains("npm"), "{inbox}");
         assert_eq!(inbox["tasks"][0]["subject"]["kind"], "test_command");
+    }
+
+    fn not_done_task() -> serde_json::Value {
+        serde_json::json!({"kind": "escalation", "subject": {
+            "kind": "not_done",
+            "failed_checks": ["tasks", "acceptance"],
+            "open": {"tasks": ["P2 Backoff"], "acceptance": ["AC-2: Admins receive the file by mail"]},
+        }})
+    }
+
+    #[test]
+    fn a_paired_computers_inbox_and_answer_carry_no_open_work_of_a_run_that_is_not_done() {
+        let mut inbox = serde_json::json!({"tasks": [not_done_task()]});
+        super::without_local_task_details(&mut inbox);
+        let mut answered = serde_json::json!({"task": not_done_task(), "resumed": true});
+        super::without_local_task_details(&mut answered);
+        for (reply, subject) in [
+            (&inbox, &inbox["tasks"][0]["subject"]),
+            (&answered, &answered["task"]["subject"]),
+        ] {
+            let text = reply.to_string();
+            assert!(
+                !text.contains("Admins receive") && !text.contains("Backoff"),
+                "{text}"
+            );
+            assert_eq!(subject["kind"], "not_done");
+            assert_eq!(
+                subject["failed_checks"],
+                serde_json::json!(["tasks", "acceptance"])
+            );
+        }
+        assert_eq!(answered["resumed"], true);
+        assert!(answered.get("tasks").is_none(), "{answered}");
     }
 
     #[test]

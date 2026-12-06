@@ -166,7 +166,7 @@ describe("the not-done card names its open work", () => {
     expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("Not done: Plan tasks · Your requests");
   });
 
-  it("names a failing check with nothing to list, and keeps open work through a refresh without it", async () => {
+  it("names a failing check with nothing to list", async () => {
     publish();
     await loadInbox({ ...SUBJECT, failed_checks: ["tests_on_base", "tasks"], open: { tasks: ["P1 Move booking"] } });
     expect(card().notDoneOpen).toEqual([
@@ -177,6 +177,17 @@ describe("the not-done card names its open work", () => {
     const checks = screen.getAllByTestId("decision-not-done-check");
     expect(checks[0]).toHaveTextContent("Tests on the merged code");
     expect(within(checks[0]!).queryByRole("list")).toBeNull();
+  });
+
+  it("keeps the open work when the card's event arrives again, and takes the inbox's latest on a refresh", async () => {
+    publish();
+    await loadInbox({ ...SUBJECT, open: OPEN });
+    // The event never carries the open work; arriving again, it leaves the inbox's list alone.
+    publish();
+    expect(card().notDoneOpen?.map((w) => w.items)).toEqual([["P2 Backoff", ""], ["validate perPage"], ["AC-2: Admins receive the file by mail"]]);
+    // A later inbox read (after a repair round) replaces it.
+    await loadInbox({ ...SUBJECT, failed_checks: ["acceptance"], open: { acceptance: ["AC-2: Admins receive the file by mail"] } });
+    expect(card().notDoneOpen).toEqual([{ check: "acceptance", items: ["AC-2: Admins receive the file by mail"] }]);
   });
 });
 

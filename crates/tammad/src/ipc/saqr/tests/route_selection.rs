@@ -616,3 +616,92 @@ fn a_missing_relay_pairing_key_reaches_the_sender_as_a_repair_request() {
         matches!(saqr_failure(&diagnostic),PeerWire::NeedsUser(code) if code==tamma_saqr::codes::DEVICE_REPAIR_REQUIRED)
     );
 }
+
+/// A not-done run's open work (plan task names, the requests in their words, the acceptance
+/// criteria's wording) stays on this computer: a paired computer's `inbox.list` reads the
+/// question's ids and closed codes only.
+#[tokio::test]
+async fn a_paired_computers_inbox_carries_no_open_work_of_a_run_that_is_not_done() {
+    use super::super::{ServerState, StoreExecutor};
+    use std::sync::{Arc, OnceLock};
+    use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
+    use tamma_workflows::{Workflows, WorkflowsConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+    let mut state = ServerState::new(
+        store.clone(),
+        root.clone(),
+        tokio_util::sync::CancellationToken::new(),
+        std::time::Duration::from_secs(1),
+    );
+    state.workflows = Some(Arc::new(
+        Workflows::open(
+            WorkflowsConfig::new(dir.path().join("workflows"), state.agent_pids.clone()),
+            tamma_workflows::null_sink(),
+        )
+        .unwrap(),
+    ));
+    let subject = json!({
+        "kind": "not_done",
+        "failed_checks": ["tasks", "acceptance"],
+        "needs_confirmation": false,
+        "confirm_completion": false,
+        "open": {"tasks": ["P2 Backoff"], "acceptance": ["AC-2: Admins receive the file by mail"]},
+    });
+    let db = rusqlite::Connection::open(dir.path().join("workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+            subject_revision, attempt, request, response_schema, opened_at)
+         VALUES ('bm-nd', 'wf-nd', 1, 'user_escalation', 'not_done', 'check', 1, '{}',
+            'not-done/v1', '2026-12-05T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO tasks (task_id, bookmark_id, kind, workflow_id, issue_id, project_id, title,
+            summary, subject, action_key, reason, severity, revision, state, created_at, updated_at)
+         VALUES ('task-nd', 'bm-nd', 'escalation', 'wf-nd', '', 'shop', 'Not done: tasks, acceptance',
+            'Not done: tasks, acceptance.', ?1, 'platform-task:workflow.control',
+            'Not done: tasks, acceptance', 'always_escalate', 1, 'pending',
+            '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+        [subject.to_string()],
+    )
+    .unwrap();
+    let state = Arc::new(state);
+    // This computer's own inbox still names the open work.
+    let local = state
+        .workflows
+        .as_ref()
+        .unwrap()
+        .task_inbox(json!({}))
+        .unwrap();
+    assert_eq!(local["tasks"][0]["subject"]["open"], subject["open"]);
+
+    let cell = Arc::new(OnceLock::new());
+    cell.set(Arc::downgrade(&state)).unwrap();
+    let executor = StoreExecutor(store.clone(), cell);
+    let inbox = executor
+        .execute(&RemoteCommand {
+            device_id: "fixture-device".into(),
+            device_label: "Fixture computer".into(),
+            command_id: tamma_core::CommandId::generate().to_string(),
+            method: "inbox.list".into(),
+            params: json!({}),
+            origin: Origin::Held,
+            generation: 1,
+        })
+        .unwrap();
+    let task = &inbox["tasks"][0];
+    assert_eq!(task["task_id"], "task-nd", "{inbox}");
+    assert_eq!(
+        task["subject"]["failed_checks"],
+        json!(["tasks", "acceptance"])
+    );
+    assert!(task["subject"].get("open").is_none(), "{inbox}");
+    let text = inbox.to_string();
+    assert!(
+        !text.contains("Admins receive") && !text.contains("Backoff"),
+        "{text}"
+    );
+}
