@@ -6174,6 +6174,7 @@ impl Workflows {
     /// tasks are then verified against the plan that step saves. A playbook without one (such
     /// as `bugfix-fast`) has no plan to verify.
     pub fn expect_cloud_plan(&self, wf: &WorkflowRow, stage_id: &str) -> Result<()> {
+        self.cfg.faults.hit("cloud_plan.expect")?;
         self.save_stage_state(
             &wf.workflow_id,
             "cloud_plan_expected",
