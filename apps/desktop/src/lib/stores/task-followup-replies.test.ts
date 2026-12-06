@@ -11,7 +11,10 @@ it.each([false, true])("publishes a confirmed escalation and settles its parent 
     const op = args.op;
     if (op.op === "task_inbox") return { tasks: existing ? [first, followup] : [first] };
     if (op.op !== "task_respond" || op.task_id !== first.task_id || op.expected_revision !== 3 || op.response !== "escalate" || op.reason !== "More context needed") throw new Error("Unexpected task answer");
-    return { escalation_task: { ...followup, revision: 2 } };
+    return {
+      task: { ...first, state: "resolved", revision: 4, response: { decision: "escalate", reason: "More context needed" } },
+      escalation_task: { ...followup, revision: 2 },
+    };
   });
   await store.refreshTasks();
   expect(await store.answerDecision(first.task_id, "escalate", { notes: " More context needed " })).toMatchObject({ state: "committed", settled: true });
@@ -21,7 +24,8 @@ it.each([false, true])("publishes a confirmed escalation and settles its parent 
 
 it("keeps the first confirmed task answer when an older pending reply comes back", async () => {
   const store = new DaemonStore();
-  vi.spyOn(store, "request").mockResolvedValueOnce({ tasks: [first] }).mockResolvedValueOnce({})
+  vi.spyOn(store, "request").mockResolvedValueOnce({ tasks: [first] })
+    .mockResolvedValueOnce({ task: { ...first, state: "resolved", revision: 4, response: { decision: "accept" } } })
     .mockResolvedValueOnce({ tasks: [{...first, revision: 4}, null] });
   await store.refreshTasks();
   await store.answerDecision(first.task_id, "accept");

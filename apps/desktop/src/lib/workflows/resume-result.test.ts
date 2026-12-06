@@ -17,7 +17,9 @@ it.each([
   ["DAEMON.CLOSED", "unknown"], ["DAEMON.TIMEOUT", "unknown"], ["DAEMON.IO", "unknown"],
   ["TASK.INVALID_OPTION", "denied"], ["DAEMON.CONFLICT", "conflict"],
 ])("retains the open decision and retry identity on %s", async (code, state) => {
-  const request = vi.spyOn(daemon, "request").mockRejectedValueOnce(new TransportError(code, "Try again")).mockResolvedValue({});
+  const request = vi.spyOn(daemon, "request").mockRejectedValueOnce(new TransportError(code, "Try again"))
+    .mockResolvedValue({ task: { task_id: target.decisionId, project_id: "p", kind: "escalation", state: "resolved", revision: 3,
+      response: { decision: "request_revision", feedback: target.notes } } });
   expect(await resumeEscalatedRun(target)).toEqual({ supported: true, state, code, reason: "Try again" });
   expect(daemon.pendingDecisions.map(d => d.id)).toEqual([target.decisionId]);
   expect(await resumeEscalatedRun(target)).toMatchObject({ supported: true, state: "committed", settled: true });
