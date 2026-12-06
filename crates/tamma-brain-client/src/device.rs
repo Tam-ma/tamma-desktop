@@ -196,8 +196,7 @@ impl DeviceIdentity {
             public_key: b64e(signing.verifying_key().as_bytes()),
             created_at: created_at.clone(),
         };
-        let body = serde_json::to_vec_pretty(&record)
-            .map_err(|e| BrainClientError::Local(e.to_string()))?;
+        let body = serde_json::to_vec_pretty(&record).expect("a DeviceRecord holds only strings");
         Ok((
             DeviceIdentity {
                 device_id,
@@ -607,7 +606,7 @@ impl SessionStore {
             email: s.email.as_deref(),
         };
         let body = Zeroizing::new(
-            serde_json::to_vec(&out).map_err(|e| BrainClientError::Local(e.to_string()))?,
+            serde_json::to_vec(&out).expect("a stored session holds only strings and scalars"),
         );
         write_private(&self.path, &body)
     }
