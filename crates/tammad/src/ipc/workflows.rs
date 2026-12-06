@@ -81,6 +81,7 @@ pub(super) fn call(
         "orc.chat" => wf.orc_chat(raw, principal),
         "orc.steer_mirror" => wf.orc_steer_mirror(raw),
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
+        "orc.dismiss_start" => wf.orc_dismiss_start(raw),
         "orc.tools" => wf.orc_tools(),
         "orc.status" => wf.orc_status(raw),
         "orc.peer.send" => wf.orc_peer_send(raw, principal),
