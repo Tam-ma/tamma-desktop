@@ -677,6 +677,7 @@ impl ScriptedDriver {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
+                tool_set: None,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
@@ -703,6 +704,7 @@ impl ScriptedDriver {
                 call_id,
                 output: out,
                 is_error,
+                exit_code: None,
             });
         }
         if exec.cancel.is_cancelled() {
