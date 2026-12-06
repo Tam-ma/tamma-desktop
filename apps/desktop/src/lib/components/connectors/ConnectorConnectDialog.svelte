@@ -6,6 +6,7 @@
   Step 2: show "Signed in as …", discover repos/projects to sync, and run "Sync now".
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { Dialog } from "bits-ui";
   import { untrack } from "svelte";
   import {
@@ -428,13 +429,12 @@
             {#if item.hostEditable}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">{item.hostLabel ?? "Server URL"}</span>
-                <input data-testid="connector-host-input"
+                <input {...plainText} data-testid="connector-host-input"
                   type="text"
                   class="field h-8 font-mono text-xs"
                   placeholder={item.hostPlaceholder}
                   bind:value={host}
                   autocomplete="off"
-                  spellcheck="false"
                 />
               </label>
             {/if}
@@ -442,13 +442,12 @@
             {#if item.needsUsername}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">Email</span>
-                <input data-testid="connector-username-input"
+                <input {...plainText} data-testid="connector-username-input"
                   type="email"
                   class="field h-8 text-xs"
                   placeholder="you@company.com"
                   bind:value={username}
                   autocomplete="off"
-                  spellcheck="false"
                 />
               </label>
             {/if}
@@ -467,14 +466,13 @@
                   </button>
                 {/if}
               </div>
-              <input data-testid="connector-secret-input"
+              <input {...plainText} data-testid="connector-secret-input"
                 id="connector-secret-input"
                 type="password"
                 class="field h-8 font-mono text-xs"
                 placeholder={item.tokenPlaceholder}
                 bind:value={secret}
                 autocomplete="off"
-                spellcheck="false"
               />
             </div>
 
@@ -552,13 +550,12 @@
               {#if item.kind !== "linear"}
                 <label class="flex flex-col gap-1">
                   <span class="text-2xs text-muted">Or enter a {item.kind === "jira" ? "Jira project key" : "repository"} manually</span>
-                  <input data-testid="connector-custom-resource"
+                  <input {...plainText} data-testid="connector-custom-resource"
                     type="text"
                     class="field h-8 font-mono text-xs"
                     placeholder={item.manualResourceHint}
                     bind:value={customResource}
                     autocomplete="off"
-                    spellcheck="false"
                   />
                 </label>
               {/if}

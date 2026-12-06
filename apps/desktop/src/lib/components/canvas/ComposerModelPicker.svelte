@@ -10,6 +10,7 @@
   and travels with the next message through `daemon.sendOrc`.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { DropdownMenu, Popover } from "bits-ui";
   import { tick } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -152,7 +153,7 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content side="top" align="start" sideOffset={8} class="z-50 w-80 pop-surface p-1 text-xs" data-testid="model-picker">
-      <input data-testid="model-picker-search"
+      <input {...plainText} data-testid="model-picker-search"
         bind:this={search}
         type="text"
         role="combobox"

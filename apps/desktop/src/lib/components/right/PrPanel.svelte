@@ -6,6 +6,7 @@
   confirmation, sent as `confirmed: true`.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { isStale, normalizeChecks, normalizePr, normalizeStack, postable, rollup, type CheckView, type PrView, type ReviewComment, type StackLayer } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -168,9 +169,9 @@
 
     <h4 class="eyebrow mt-3 mb-1">Review comments</h4>
     <form class="grid grid-cols-[1fr_4rem] gap-1.5" onsubmit={addComment} aria-label="Add review comment">
-      <input class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
-      <input class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
-      <textarea class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
+      <input {...plainText} class="field font-mono text-xs" placeholder="path/to/file.ts" bind:value={path} aria-label="Comment file path" />
+      <input {...plainText} class="field text-xs" placeholder="line" inputmode="numeric" bind:value={line} aria-label="Comment line" />
+      <textarea {...plainText} class="field col-span-2 min-h-14 text-xs" placeholder="Comment" bind:value={body} aria-label="Comment body"></textarea>
       <button type="submit" class="btn btn-sm col-span-2 justify-center" disabled={!headSha}>Add comment on {headSha ? headSha.slice(0, 7) : "…"}</button>
     </form>
     {#if comments.length}
@@ -182,7 +183,7 @@
           </li>
         {/each}
       </ul>
-      <textarea class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
+      <textarea {...plainText} class="field mt-2 min-h-12 text-xs" placeholder="Review summary (optional)" bind:value={summary} aria-label="Review summary"></textarea>
       <label class="mt-1.5 flex items-center gap-2 text-xs text-muted"><input type="checkbox" bind:checked={confirm} /> Post {ready.length} comment{ready.length === 1 ? "" : "s"} to the forge as me</label>
       <button type="button" class="btn btn-sm btn-primary mt-1.5" disabled={!confirm || posting || ready.length === 0} onclick={() => void post()}>{posting ? "Posting…" : "Post review"}</button>
     {/if}
