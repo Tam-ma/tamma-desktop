@@ -75,6 +75,13 @@ untrusted:
   `git status` output is capped at 8 MiB and `git for-each-ref` at 4 MiB. Only the new part of a
   reflog is read, at most its last 1 MiB. A read that is cut or fails records the marker below,
   never a silent nothing.
+- The turn's first read, before any tool runs, is what later reads compare with. When it finds
+  no checkout at the turn's folder (or the turn has none), `ACT.SESSION.ENDED` carries
+  `checkout: "none"` and calls record no file or git act. When the folder is in a checkout that
+  git can't read (or refuses), it carries `checkout: "unreadable"`; each later call reads again,
+  and every call before a read works records the unread marker. The first read that works
+  becomes the one later reads compare with, so its own call's changes stay unknown and it
+  records the marker too.
 - A turn reads its checkout after at most 400 tool calls. Later calls record `observed: false`,
   and `ACT.SESSION.ENDED` counts them in `observationsSkipped`. The turn's end still reads once.
 
@@ -282,7 +289,7 @@ committed in the same tool call are named by the commit instead. Which event car
 |---|---|---|
 | the read after a tool call found changes | that call's `ACT.TOOL.COMPLETED`, as `changed` | `files`; `more` (how many were left out) only when some were; `truncated` only when `git status` output was larger than 8 MiB. The total is `files` plus `more`, and the action is `fs.delete` when every file is deleted, else `fs.write`, so neither is stored. |
 | the turn's end found changes (a call cut off, or a change after the last call) | `ACT.FILES.CHANGED`, with no `toolCallId` | `files`, `count` (the total), `more`, `truncated`; `actionId` `fs.write` or `fs.delete` as above |
-| the checkout couldn't be read after a call (a refused or changed git folder, a timeout, a failed command) | `ACT.FILES.CHANGED` for that call | `files: []`, no `count` (unknown), `more: 0`, `truncated: true` |
+| the checkout couldn't be read after a call (a refused or changed git folder, a timeout, a failed command), or no read yet to compare with, because the turn's first read failed | `ACT.FILES.CHANGED` for that call | `files: []`, no `count` (unknown), `more: 0`, `truncated: true` |
 
 `tamma_core::act_events::changed_files` reads either form the same: the files, the total, whether
 it was cut, and the action. A completion that changed nothing carries no `changed`. Events
@@ -332,7 +339,7 @@ These carry `toolCallId: null` and no gate fields.
 | type | fields |
 |---|---|
 | `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role` |
-| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below) |
+| `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below), `checkout` when the turn's first read had nothing to compare with: `none` (no checkout at the turn's folder) or `unreadable` (git couldn't read it; see "Who emits them") |
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
