@@ -617,7 +617,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.scratch"
 level    = 35
-about    = "Clear scratch and temporary folders that belong to finished runs or ended threads."
+about    = "Clear scratch and temporary folders that belong to finished runs."
 examples = ["Settings → Storage → Scratch and temporary files → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
@@ -641,7 +641,7 @@ where    = ["tamma"]
 [[action]]
 id       = "storage.clear.worktree"
 level    = 35
-about    = "Remove a finished run's worktree checkout. One with uncommitted changes is refused; its branch and checkpoints are always kept."
+about    = "Remove a finished run's worktree checkout. One with uncommitted changes, or with a commit no branch or checkpoint holds, is refused; its branch and checkpoints are always kept."
 examples = ["Settings → Storage → Worktrees → Clear"]
 match    = []
 judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target

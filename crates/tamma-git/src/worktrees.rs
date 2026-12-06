@@ -828,7 +828,8 @@ impl Workspace {
     /// Removes only a clean checkout, to free its space: the run branch is always kept (with
     /// every commit on it, whatever `head` was recorded), and every checkpoint of the worktree
     /// (its pinned refs and its record) is kept, so undo and resume still work. Dirty checkouts
-    /// are refused.
+    /// are refused, and so is one whose commit no ref holds (a commit made on a detached HEAD),
+    /// which removing the checkout would leave unreachable.
     pub fn remove_checkout_only(&self, worktree_id: &str) -> Result<RemoveOutcome> {
         self.remove_inner(
             worktree_id,
@@ -1085,6 +1086,36 @@ impl Workspace {
         })
     }
 
+    /// Refuses when no ref (a branch, tag, remote branch or checkpoint pin) contains the
+    /// checkout's HEAD: removing only the checkout would leave that commit unreachable.
+    fn ensure_head_is_held(&self, rec: &WorktreeRecord) -> Result<()> {
+        let head = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .run()?
+            .text();
+        let holders = self
+            .git
+            .cmd(&rec.repo_common_dir)
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+            ])
+            .arg(&head)
+            .run()?
+            .text();
+        if holders.is_empty() {
+            return Err(GitError::Conflict(format!(
+                "The checkout's commit {head} is on no branch or checkpoint. Checkout kept at {}.",
+                rec.worktree_path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn remove_inner(
         &self,
         worktree_id: &str,
@@ -1181,6 +1212,9 @@ impl Workspace {
                 return Err(GitError::Dirty {
                     path: rec.worktree_path.clone(),
                 });
+            }
+            if keep_branch {
+                self.ensure_head_is_held(&rec)?;
             }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);

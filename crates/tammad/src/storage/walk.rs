@@ -117,18 +117,41 @@ pub(crate) fn usage_all(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Usage,
 type Below<'a> = (Vec<&'a std::ffi::OsStr>, &'a std::ffi::OsStr);
 
 fn parts_below<'a>(root: &Path, path: &'a Path) -> std::io::Result<Below<'a>> {
-    let parts: Option<Vec<_>> = path.strip_prefix(root).ok().and_then(|rest| {
-        rest.components()
-            .map(|c| match c {
-                std::path::Component::Normal(p) => Some(p),
-                _ => None,
-            })
-            .collect()
+    let parts: Option<Vec<_>> = rest_below(root, path).and_then(|rest| {
+        rest.map(|c| match c {
+            std::path::Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect()
     });
     match parts.as_deref().and_then(<[_]>::split_last) {
         Some((name, above)) => Ok((above.to_vec(), name)),
         None => Err(refused(path, "not inside Tamma's folder")),
     }
+}
+
+/// What follows `root` in `path`, compared the way the system names folders. The state root is
+/// canonical, which on Windows is the `\\?\C:\…` form, while paths other stores hand back
+/// (a worktree's setup log) may use the plain `C:\…` form: both are simplified first. Windows
+/// names also match whatever their case.
+fn rest_below<'a>(root: &Path, path: &'a Path) -> Option<std::path::Components<'a>> {
+    let mut rest = tamma_core::paths::simplified(path).components();
+    for want in tamma_core::paths::simplified(root).components() {
+        if !same_name(want.as_os_str(), rest.next()?.as_os_str()) {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+#[cfg(unix)]
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b
+}
+
+#[cfg(windows)]
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 fn refused(path: &Path, why: &str) -> std::io::Error {
@@ -165,31 +188,63 @@ pub(crate) fn check_inside(root: &Path, path: &Path, whole: bool) -> std::io::Re
     Ok(())
 }
 
+/// A removal that failed part way: what it freed before the failure, and the first failure.
+#[derive(Debug)]
+pub(crate) struct Partial {
+    pub freed: Usage,
+    pub error: std::io::Error,
+}
+
+/// Measures `path`, runs `remove`, and reports what went: everything on success, and on a
+/// failure what is no longer there.
+fn removing(path: &Path, remove: impl FnOnce() -> std::io::Result<()>) -> Result<Usage, Partial> {
+    let before = usage(path, &AtomicBool::new(false)).unwrap_or_default();
+    remove().map(|()| before).map_err(|error| {
+        let after = usage(path, &AtomicBool::new(false)).unwrap_or_default();
+        Partial {
+            freed: Usage {
+                bytes: before.bytes.saturating_sub(after.bytes),
+                files: before.files.saturating_sub(after.files),
+            },
+            error,
+        }
+    })
+}
+
+fn refused_whole(error: std::io::Error) -> Partial {
+    Partial {
+        freed: Usage::default(),
+        error,
+    }
+}
+
 /// Removes `path` (a file or a folder under `root`) and returns what it took. Never follows a
-/// symlink: a link is removed as a link, and a link among the folders above it refuses.
-pub(crate) fn remove(root: &Path, path: &Path) -> std::io::Result<Usage> {
-    check_inside(root, path, false)?;
-    let size = usage(path, &AtomicBool::new(false)).unwrap_or_default();
-    at::remove(root, path)?;
-    Ok(size)
+/// symlink: a link is removed as a link, and a link among the folders above it refuses. A
+/// failure inside a folder doesn't stop the rest of it.
+pub(crate) fn remove(root: &Path, path: &Path) -> Result<Usage, Partial> {
+    check_inside(root, path, false).map_err(refused_whole)?;
+    removing(path, || at::remove(root, path))
 }
 
 /// Removes everything inside `dir` (a real folder under `root`, kept itself) and returns what
 /// it took.
-pub(crate) fn empty(root: &Path, dir: &Path) -> std::io::Result<Usage> {
-    check_inside(root, dir, true)?;
-    let size = usage(dir, &AtomicBool::new(false)).unwrap_or_default();
-    at::empty(root, dir)?;
-    Ok(size)
+pub(crate) fn empty(root: &Path, dir: &Path) -> Result<Usage, Partial> {
+    check_inside(root, dir, true).map_err(refused_whole)?;
+    removing(dir, || at::empty(root, dir))
 }
 
 /// Empties a file under `root` in place (its writer keeps appending) and returns what it took.
 /// The file itself must not be a link either.
-pub(crate) fn truncate(root: &Path, path: &Path) -> std::io::Result<Usage> {
-    check_inside(root, path, false)?;
-    let size = usage(path, &AtomicBool::new(false)).unwrap_or_default();
-    at::truncate(root, path)?;
-    Ok(size)
+pub(crate) fn truncate(root: &Path, path: &Path) -> Result<Usage, Partial> {
+    check_inside(root, path, false).map_err(refused_whole)?;
+    removing(path, || at::truncate(root, path))
+}
+
+/// Keeps the first failure of several.
+fn first_error(first: &mut Option<std::io::Error>, result: std::io::Result<()>) {
+    if let Err(e) = result {
+        first.get_or_insert(e);
+    }
 }
 
 /// Removal through held folder handles: `root` is opened once, each folder below it is opened
@@ -237,13 +292,17 @@ mod at {
             Err(Errno::NOENT) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+        let flags = if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
             empty_fd(&rfs::openat(dir, name, DIR, Mode::empty())?)?;
-            rfs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+            AtFlags::REMOVEDIR
         } else {
-            rfs::unlinkat(dir, name, AtFlags::empty())?;
+            AtFlags::empty()
+        };
+        match rfs::unlinkat(dir, name, flags) {
+            // Gone already (removed by someone else meanwhile): nothing left to do.
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
         }
-        Ok(())
     }
 
     fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
@@ -254,11 +313,17 @@ mod at {
                 names.push(name);
             }
         }
+        // One entry that can't go doesn't keep the others: the first failure is returned once
+        // every entry has been tried.
+        let mut first = None;
         for name in names {
             use std::os::unix::ffi::OsStrExt;
-            remove_in(dir, OsStr::from_bytes(name.as_bytes()))?;
+            super::first_error(
+                &mut first,
+                remove_in(dir, OsStr::from_bytes(name.as_bytes())),
+            );
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     pub(super) fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
@@ -374,33 +439,37 @@ mod at {
         };
         let attrs = meta.file_attributes();
         let folder = attrs & DIRECTORY != 0;
-        if is_link(attrs) {
-            return if folder {
-                std::fs::remove_dir(path)
-            } else {
-                std::fs::remove_file(path)
-            };
+        let gone = if is_link(attrs) && folder {
+            std::fs::remove_dir(path)
+        } else if !folder {
+            std::fs::remove_file(path)
+        } else {
+            {
+                let Some(_held) = hold(path, false)? else {
+                    return Ok(());
+                };
+                empty_held(path)?;
+            }
+            std::fs::remove_dir(path)
+        };
+        match gone {
+            // Gone already (removed by someone else meanwhile): nothing left to do.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
         }
-        if !folder {
-            return std::fs::remove_file(path);
-        }
-        {
-            let Some(_held) = hold(path, false)? else {
-                return Ok(());
-            };
-            empty_held(path)?;
-        }
-        std::fs::remove_dir(path)
     }
 
+    /// Removes everything in the held folder `dir`. One entry that can't go doesn't keep the
+    /// others: the first failure is returned once every entry has been tried.
     fn empty_held(dir: &Path) -> std::io::Result<()> {
         let names: Vec<_> = std::fs::read_dir(dir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<_>>()?;
+        let mut first = None;
         for path in names {
-            remove_entry(&path)?;
+            super::first_error(&mut first, remove_entry(&path));
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     pub(super) fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
@@ -474,6 +543,44 @@ mod win {
                 (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
             )
         })
+    }
+}
+
+/// Whether a path lies inside the root, however the two are spelled.
+#[cfg(test)]
+mod inside_tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::parts_below;
+
+    fn below<'a>(root: &str, path: &'a str) -> Option<(Vec<&'a OsStr>, &'a OsStr)> {
+        parts_below(Path::new(root), Path::new(path)).ok()
+    }
+
+    #[test]
+    fn spellings_of_the_same_folder_match() {
+        let want = Some((vec![OsStr::new("logs")], OsStr::new("old")));
+        assert_eq!(below("/r/state", "/r/state/logs/old"), want);
+        // A trailing separator, doubled separators and `.` steps name the same folders.
+        assert_eq!(below("/r/state/", "/r//state/./logs/old"), want);
+        // The root itself, a sibling sharing its prefix, and a step back up are not inside.
+        assert_eq!(below("/r/state", "/r/state"), None);
+        assert_eq!(below("/r/state", "/r/stateful/x"), None);
+        assert_eq!(below("/r/state", "/r/state/../x"), None);
+    }
+
+    /// Windows: the canonical `\\?\` form against the plain one, either way round, and names
+    /// that differ only in case.
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_the_same_folder_match() {
+        let want = Some((vec![OsStr::new("logs")], OsStr::new("old")));
+        assert_eq!(below(r"\\?\C:\r\state", r"C:\r\state\logs\old"), want);
+        assert_eq!(below(r"C:\r\state", r"\\?\C:\r\state\logs\old"), want);
+        assert_eq!(below(r"C:\R\State", r"c:\r\state\logs\old"), want);
+        assert_eq!(below(r"C:\r\state", "C:/r/state/logs/old"), want);
+        assert_eq!(below(r"C:\r\state", r"D:\r\state\logs\old"), None);
     }
 }
 
@@ -563,14 +670,21 @@ mod windows_tests {
 
     use super::{at, check_inside};
 
+    /// `cmd` reads a `/` as the start of a switch, so both paths go in with `\\` only.
     fn junction(link: &Path, target: &Path) {
+        let backslashed = |p: &Path| p.display().to_string().replace('/', "\\");
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(backslashed(link))
+            .arg(backslashed(target))
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
+        // A junction, not a copy: it reads as a link.
+        assert!(std::fs::symlink_metadata(link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -604,7 +718,7 @@ mod windows_tests {
         kept(&outside);
 
         // A junction inside a folder being removed goes as itself; what it points at stays.
-        junction(&root.join("real/inner"), &outside);
+        junction(&root.join("real").join("inner"), &outside);
         at::remove(&root, &root.join("real")).unwrap();
         assert!(std::fs::symlink_metadata(root.join("real")).is_err());
         kept(&outside);

@@ -28,12 +28,12 @@ use tamma_store::Store;
 
 use super::walk::{self, Cancelled, Usage};
 use super::{
-    not_clearable, ClearError, ClearPlan, Clearing, Freed, Held, Row, Section, SectionReport,
-    SectionStatus,
+    not_clearable, ClearError, ClearPlan, Clearing, Freed, Gates, Held, Row, Section,
+    SectionReport, SectionStatus,
 };
 
-/// The finished runs (see `Workflows::finished_run_ids`) or ended threads. One not listed
-/// counts as still going.
+/// The finished runs (see `Workflows::finished_run_ids`). One not listed counts as still
+/// going.
 pub(crate) type FinishedRuns = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 /// Whether any provider, agent or runner process Tamma started is alive.
 pub(crate) type AgentsBusy = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -45,7 +45,6 @@ pub(crate) struct Locations {
     pub store: Store,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub finished: FinishedRuns,
-    pub ended_threads: FinishedRuns,
     pub agents_busy: AgentsBusy,
 }
 
@@ -373,18 +372,22 @@ impl Clearing for Worktrees {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
-        // Checked again with no run able to start or resume: the run must still be finished.
-        let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
-        let mut freed = Freed::default();
-        let usage = walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
-        // Only the checkout goes: a checkout with uncommitted changes is refused, and the run
-        // branch and every checkpoint are kept, so no commit and no undo point is lost.
-        match ws.remove_checkout_only(&rec.worktree_id) {
-            Ok(_) => freed.removed(usage.bytes),
-            Err(e) => freed.failed(e.to_string()),
-        }
-        Ok(freed)
+    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
+        gates.hold(|held| {
+            // Checked again with no run able to start or resume: the run must still be finished.
+            let (ws, rec) = self.finished(&plan.row, held.finished_runs)?;
+            let mut freed = Freed::default();
+            let usage =
+                walk::usage(&rec.worktree_path, &AtomicBool::new(false)).unwrap_or_default();
+            // Only the checkout goes. One with uncommitted changes, or whose commit no branch or
+            // checkpoint holds, is refused; the run branch and every checkpoint are kept, so no
+            // commit and no undo point is lost.
+            match ws.remove_checkout_only(&rec.worktree_id) {
+                Ok(_) => freed.removed(usage.bytes),
+                Err(e) => freed.failed(e.to_string()),
+            }
+            Ok(freed)
+        })
     }
 }
 
@@ -424,8 +427,6 @@ impl Worktrees {
 enum Rule {
     /// This run: once it is finished.
     Run(String),
-    /// This thread: once it has ended.
-    Thread(String),
     /// Any provider or agent process: while none runs.
     AgentsIdle,
     /// Nothing still writes it (an old log generation): always.
@@ -442,18 +443,12 @@ struct Entry {
     rule: Rule,
 }
 
-/// What may go right now (outside the gates, for a preview) or while held (for the clear).
-struct Now<'a> {
-    finished_runs: &'a HashSet<String>,
-    ended_threads: &'a HashSet<String>,
-    agents_idle: bool,
-}
-
 impl Rule {
-    fn may_go(&self, now: &Now<'_>) -> bool {
+    /// Whether the entry may go now: read outside the gates for a preview, and inside them
+    /// (per item) for the clear.
+    fn may_go(&self, now: &Held<'_>) -> bool {
         match self {
             Rule::Run(id) => now.finished_runs.contains(id),
-            Rule::Thread(id) => now.ended_threads.contains(id),
             Rule::AgentsIdle => now.agents_idle,
             Rule::Always | Rule::Truncate => true,
             Rule::Kept => false,
@@ -488,9 +483,12 @@ struct Folders {
     action: &'static str,
     loc: Arc<Locations>,
     rows: Vec<FolderRow>,
-    /// Rows shown for their size only: nothing records who owns their entries.
-    kept: Vec<FolderRow>,
+    /// Rows shown for their size only, each with the note that says why it is kept.
+    kept: Vec<(FolderRow, &'static str)>,
 }
+
+/// Kept: no record says who owns these entries or when they are done with.
+const OWNER_UNKNOWN: &str = "owner_unknown";
 
 /// Every child of `dir`, each under `rule`.
 fn all_in(dir: PathBuf, rule: Rule) -> Vec<Entry> {
@@ -588,31 +586,33 @@ impl Folders {
                         .collect()
                 },
             ),
-            // `R/threads/scratch/<thread>`: a scratch child thread's working folder.
-            Folders::row(
-                "thread_scratch",
-                "thread_scratch",
-                loc.at(&["threads", "scratch"]),
-                |l| {
-                    children(&l.at(&["threads", "scratch"]))
-                        .into_iter()
-                        .map(|path| Entry {
-                            rule: Rule::Thread(name_of(&path)),
-                            path,
-                        })
-                        .collect()
-                },
-            ),
         ];
-        // A branch stack's restack scratch and a worktree being made: nothing records which
-        // operation owns an entry or when it ends, so they are only measured.
         let kept = vec![
-            Folders::kept_row(
-                "connector_temp",
-                "connector_temp",
-                loc.at(&["connectors", "tmp"]),
+            // `R/threads/scratch/<thread>`: a scratch child thread's working folder. The threads
+            // service removes an empty one when the thread ends and keeps one with files in it
+            // on purpose (`preserved_dirty`): what is left is the thread's own output.
+            (
+                Folders::kept_row(
+                    "thread_scratch",
+                    "thread_scratch",
+                    loc.at(&["threads", "scratch"]),
+                ),
+                "thread_output",
             ),
-            Folders::kept_row("worktree_temp", "worktree_temp", wt.join(".tmp")),
+            // A branch stack's restack scratch and a worktree being made: nothing records which
+            // operation owns an entry or when it ends, so they are only measured.
+            (
+                Folders::kept_row(
+                    "connector_temp",
+                    "connector_temp",
+                    loc.at(&["connectors", "tmp"]),
+                ),
+                OWNER_UNKNOWN,
+            ),
+            (
+                Folders::kept_row("worktree_temp", "worktree_temp", wt.join(".tmp")),
+                OWNER_UNKNOWN,
+            ),
         ];
         Folders {
             id: "scratch",
@@ -630,20 +630,23 @@ impl Folders {
             loc.at(&["sandbox", "launchers"]),
             |l| all_in(l.at(&["sandbox", "launchers"]), Rule::AgentsIdle),
         )];
-        let kept = vec![Folders::row(
-            "self_tests",
-            "sandbox_self_tests",
-            loc.at(&["sandbox"]),
-            |l| {
-                children(&l.at(&["sandbox"]))
-                    .into_iter()
-                    .filter(|p| name_of(p).starts_with("self-test-"))
-                    .map(|path| Entry {
-                        path,
-                        rule: Rule::Kept,
-                    })
-                    .collect()
-            },
+        let kept = vec![(
+            Folders::row(
+                "self_tests",
+                "sandbox_self_tests",
+                loc.at(&["sandbox"]),
+                |l| {
+                    children(&l.at(&["sandbox"]))
+                        .into_iter()
+                        .filter(|p| name_of(p).starts_with("self-test-"))
+                        .map(|path| Entry {
+                            path,
+                            rule: Rule::Kept,
+                        })
+                        .collect()
+                },
+            ),
+            OWNER_UNKNOWN,
         )];
         Folders {
             id: "sandbox",
@@ -690,10 +693,13 @@ impl Folders {
             ),
         ];
         // Xcode build logs: nothing records which build is still writing one.
-        let kept = vec![Folders::kept_row(
-            "xcode_logs",
-            "xcode_logs",
-            loc.at(&["native", "xcode-logs"]),
+        let kept = vec![(
+            Folders::kept_row(
+                "xcode_logs",
+                "xcode_logs",
+                loc.at(&["native", "xcode-logs"]),
+            ),
+            OWNER_UNKNOWN,
         )];
         Folders {
             id: "logs",
@@ -721,7 +727,7 @@ impl Folders {
     }
 
     fn find(&self, row: &str) -> Result<&FolderRow, ClearError> {
-        if self.kept.iter().any(|r| r.id == row) {
+        if self.kept.iter().any(|(r, _)| r.id == row) {
             return Err(not_clearable(self.id, row));
         }
         self.rows
@@ -738,18 +744,17 @@ impl Section for Folders {
 
     fn measure(&self, cancel: &AtomicBool) -> Result<SectionReport, Cancelled> {
         let mut rows = Vec::with_capacity(self.rows.len() + self.kept.len());
-        for (r, clearable) in self
+        for (r, kept) in self
             .rows
             .iter()
-            .map(|r| (r, true))
-            .chain(self.kept.iter().map(|r| (r, false)))
+            .map(|r| (r, None))
+            .chain(self.kept.iter().map(|(r, why)| (r, Some(*why))))
         {
             let paths: Vec<PathBuf> = (r.entries)(&self.loc).into_iter().map(|e| e.path).collect();
             let row = Row::new(r.id, r.kind, usage_of(&paths, cancel)?).at(&r.shown);
-            rows.push(if clearable {
-                row.clearable(self.action)
-            } else {
-                row.noted("owner_unknown")
+            rows.push(match kept {
+                None => row.clearable(self.action),
+                Some(why) => row.noted(why),
             });
         }
         Ok(SectionReport::measured(self.id, rows))
@@ -763,10 +768,9 @@ impl Section for Folders {
 impl Clearing for Folders {
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError> {
         let r = self.find(row)?;
-        let (runs, threads) = ((self.loc.finished)(), (self.loc.ended_threads)());
-        let now = Now {
+        let runs = (self.loc.finished)();
+        let now = Held {
             finished_runs: &runs,
-            ended_threads: &threads,
             agents_idle: !(self.loc.agents_busy)(),
         };
         let paths: Vec<PathBuf> = (r.entries)(&self.loc)
@@ -787,28 +791,29 @@ impl Clearing for Folders {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
+    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
         let r = self.find(&plan.row)?;
-        let now = Now {
-            finished_runs: held.finished_runs,
-            ended_threads: held.ended_threads,
-            agents_idle: held.agents_idle,
-        };
         let mut freed = Freed::default();
-        // Only what the preview listed, and only while its owner still lets it go.
+        // Only what the preview listed, each entry checked again and removed with its owner
+        // held: a run can't come back, nor an agent start, while its entry goes.
         let previewed: HashSet<&str> = plan.paths.iter().map(String::as_str).collect();
         for e in (r.entries)(&self.loc) {
             let shown = e.path.display().to_string();
-            if !previewed.contains(shown.as_str()) || !e.rule.may_go(&now) {
+            if !previewed.contains(shown.as_str()) {
                 continue;
             }
-            let gone = match e.rule {
-                Rule::Truncate => walk::truncate(&self.loc.root, &e.path),
-                _ => walk::remove(&self.loc.root, &e.path),
-            };
+            let gone = gates.hold(|held| {
+                e.rule.may_go(held).then(|| match e.rule {
+                    Rule::Truncate => walk::truncate(&self.loc.root, &e.path),
+                    _ => walk::remove(&self.loc.root, &e.path),
+                })
+            });
             match gone {
-                Ok(usage) => freed.removed(usage.bytes),
-                Err(err) => freed.failed(format!("{shown}: {err}")),
+                None => {}
+                Some(Ok(usage)) => freed.removed(usage.bytes),
+                Some(Err(part)) => {
+                    freed.partly(part.freed.bytes, format!("{shown}: {}", part.error))
+                }
             }
         }
         Ok(freed)
@@ -921,20 +926,24 @@ impl Clearing for ProviderTools {
         })
     }
 
-    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError> {
-        // Checked again with launches held: an agent may have started since the preview.
-        if !held.agents_idle {
-            return Err(agents_running());
-        }
+    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError> {
         let mut freed = Freed::default();
-        for dir in &plan.paths {
+        for (i, dir) in plan.paths.iter().enumerate() {
+            // Checked again with launches held, per folder: an agent may have started since the
+            // preview, or while an earlier folder was being emptied.
             // The folders stay (the tool expects them); only what is inside goes.
-            match walk::empty(&self.0.root, Path::new(dir)) {
-                Ok(gone) => {
-                    freed.bytes = freed.bytes.saturating_add(gone.bytes);
-                    freed.items = freed.items.saturating_add(gone.files);
+            let gone = gates.hold(|held| {
+                held.agents_idle
+                    .then(|| walk::empty(&self.0.root, Path::new(dir)))
+            });
+            match gone {
+                None if i == 0 => return Err(agents_running()),
+                None => freed.failed(format!("{dir}: an agent started; kept")),
+                Some(Ok(usage)) => {
+                    freed.bytes = freed.bytes.saturating_add(usage.bytes);
+                    freed.items = freed.items.saturating_add(usage.files);
                 }
-                Err(e) => freed.failed(format!("{dir}: {e}")),
+                Some(Err(part)) => freed.partly(part.freed.bytes, format!("{dir}: {}", part.error)),
             }
         }
         Ok(freed)

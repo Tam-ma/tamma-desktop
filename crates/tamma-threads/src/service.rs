@@ -448,29 +448,6 @@ impl Threads {
         })
     }
 
-    /// Runs `f` with the threads that have ended (completed, failed or cancelled) while
-    /// holding this service's database, so no thread changes state until `f` returns. An ended
-    /// thread never runs again, so its scratch folder may go. Empty when the threads can't be
-    /// read. Keep `f` short, and never call back into this service from it.
-    pub fn with_ended_threads<T>(
-        &self,
-        f: impl FnOnce(&std::collections::HashSet<String>) -> T,
-    ) -> T {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let read = || -> rusqlite::Result<std::collections::HashSet<String>> {
-            let mut stmt = conn.prepare("SELECT thread_id, work_state FROM threads")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            Ok(rows
-                .flatten()
-                .filter(|(_, state)| crate::tree::is_terminal(state))
-                .map(|(id, _)| id)
-                .collect())
-        };
-        let ended = read().unwrap_or_default();
-        f(&ended)
-    }
-
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn)

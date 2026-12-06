@@ -201,6 +201,12 @@ impl Freed {
         self.failed += 1;
         self.errors.push(why);
     }
+
+    /// An item that failed after part of it was removed.
+    pub(crate) fn partly(&mut self, bytes: u64, why: String) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.failed(why);
+    }
 }
 
 /// Why a clear was refused.
@@ -257,17 +263,16 @@ pub(crate) trait Clearing: Send + Sync {
     /// What clearing `row` would remove now.
     fn plan(&self, row: &str) -> Result<ClearPlan, ClearError>;
 
-    /// Removes the items `plan` (this section's preview) listed that may still go under `held`,
-    /// going on past any that fail.
-    fn clear(&self, plan: &ClearPlan, held: &Held<'_>) -> Result<Freed, ClearError>;
+    /// Removes the items `plan` (this section's preview) listed. Each item is checked again and
+    /// removed inside [`Gates::hold`], and the clear goes on past any that fail.
+    fn clear(&self, plan: &ClearPlan, gates: &Gates) -> Result<Freed, ClearError>;
 }
 
-/// What may go, read while [`Gates`] hold everything still: no run, thread or agent can start
-/// until the clear returns.
+/// What may go, read while [`Gates`] hold it still: no run can start, resume or finish, and no
+/// agent can launch, until the item being cleared is gone.
 #[derive(Debug)]
 pub(crate) struct Held<'a> {
     pub finished_runs: &'a HashSet<String>,
-    pub ended_threads: &'a HashSet<String>,
     /// No provider or agent process runs, and none started within [`LAUNCH_SETTLE`].
     pub agents_idle: bool,
 }
@@ -275,13 +280,11 @@ pub(crate) struct Held<'a> {
 /// Runs a closure with a set read under a lock that keeps the set from changing.
 pub(crate) type HoldFn = Arc<dyn Fn(&mut dyn FnMut(&HashSet<String>)) + Send + Sync>;
 
-/// The barriers a clear runs inside: the workflows database (no run starts, resumes or
-/// finishes), the threads database (no thread changes state) and the launch hold (no agent
-/// starts).
+/// The barriers each item of a clear is removed inside: the workflows database (no run
+/// starts, resumes or finishes) and the launch hold (no agent starts).
 #[derive(Clone)]
 pub(crate) struct Gates {
     pub hold_runs: HoldFn,
-    pub hold_threads: HoldFn,
     pub agents: tamma_core::agent_pids::AgentPidRegistry,
     pub launch_settle: Duration,
 }
@@ -293,12 +296,10 @@ impl std::fmt::Debug for Gates {
 }
 
 impl Default for Gates {
-    /// Nothing finished and nothing ended; agents from a registry of its own.
+    /// Nothing finished; agents from a registry of its own.
     fn default() -> Self {
-        let none: HoldFn = Arc::new(|f| f(&HashSet::new()));
         Gates {
-            hold_runs: none.clone(),
-            hold_threads: none,
+            hold_runs: Arc::new(|f| f(&HashSet::new())),
             agents: tamma_core::agent_pids::AgentPidRegistry::new(),
             launch_settle: LAUNCH_SETTLE,
         }
@@ -306,23 +307,22 @@ impl Default for Gates {
 }
 
 impl Gates {
-    /// Runs `clear` inside every barrier, in a fixed order (runs, threads, launches).
-    fn hold(
-        &self,
-        clear: impl Fn(&Held<'_>) -> Result<Freed, ClearError>,
-    ) -> Result<Freed, ClearError> {
-        let mut out = Err(ClearError::Failed("the clear did not run".into()));
+    /// Runs `f` (the check and removal of one item) with runs held and launches paused, so
+    /// what `f` checks stays true until it returns. Held one item at a time, so the workflows
+    /// service and agent launches wait only as long as one item takes.
+    pub(crate) fn hold<T>(&self, f: impl FnOnce(&Held<'_>) -> T) -> T {
+        let mut f = Some(f);
+        let mut out = None;
         (self.hold_runs)(&mut |runs| {
-            (self.hold_threads)(&mut |threads| {
-                let launches = self.agents.hold_launches();
-                out = clear(&Held {
+            let launches = self.agents.hold_launches();
+            out = f.take().map(|f| {
+                f(&Held {
                     finished_runs: runs,
-                    ended_threads: threads,
                     agents_idle: launches.idle(self.launch_settle),
-                });
+                })
             });
         });
-        out
+        out.expect("a hold runs its closure once")
     }
 }
 
@@ -352,12 +352,26 @@ struct Cache {
 }
 
 /// The registry of sections, the cached report and the open previews.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Storage {
     sections: Mutex<Vec<Arc<dyn Section>>>,
     cache: Mutex<Cache>,
     gates: Gates,
     previews: Mutex<HashMap<String, (ClearPlan, Instant)>>,
+    /// How long a preview may be confirmed ([`PREVIEW_TTL`]).
+    preview_ttl: Duration,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Storage {
+            sections: Mutex::default(),
+            cache: Mutex::default(),
+            gates: Gates::default(),
+            previews: Mutex::default(),
+            preview_ttl: PREVIEW_TTL,
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -368,18 +382,13 @@ impl Storage {
     /// The shipped sections over the daemon's own state root, store, workspace and workflows.
     pub(crate) fn for_state(state: &crate::ipc::router::ServerState) -> Arc<Self> {
         let workflows = state.workflows.clone();
-        let threads = state.threads.clone();
         let agent_pids = state.agent_pids.clone();
-        let (w, t) = (workflows.clone(), threads.clone());
-        // Without the workflows or threads database nothing is known to be finished: nothing
-        // a run or thread owns can be cleared.
+        let w = workflows.clone();
+        // Without the workflows database nothing is known to be finished: nothing a run owns
+        // can be cleared.
         let gates = Gates {
             hold_runs: Arc::new(move |f| match &w {
                 Some(w) => w.with_finished_runs(|runs| f(runs)),
-                None => f(&HashSet::new()),
-            }),
-            hold_threads: Arc::new(move |f| match &t {
-                Some(t) => t.with_ended_threads(|ended| f(ended)),
                 None => f(&HashSet::new()),
             }),
             agents: agent_pids.clone(),
@@ -393,12 +402,6 @@ impl Storage {
                 workflows
                     .as_ref()
                     .map(|w| w.finished_run_ids())
-                    .unwrap_or_default()
-            }),
-            ended_threads: Arc::new(move || {
-                threads
-                    .as_ref()
-                    .map(|t| t.with_ended_threads(Clone::clone))
                     .unwrap_or_default()
             }),
             agents_busy: Arc::new(move || !agent_pids.snapshot().is_empty()),
@@ -527,7 +530,7 @@ impl Storage {
             .plan(row)?;
         plan.token = uuid::Uuid::new_v4().simple().to_string();
         let mut previews = lock(&self.previews);
-        previews.retain(|_, (_, at)| at.elapsed() < PREVIEW_TTL);
+        previews.retain(|_, (_, at)| at.elapsed() < self.preview_ttl);
         if previews.len() >= PREVIEWS_KEPT {
             let oldest = previews
                 .iter()
@@ -583,7 +586,9 @@ impl Storage {
     ) -> Result<&'static str, ClearError> {
         match lock(&self.previews).get(token) {
             Some((plan, at))
-                if at.elapsed() < PREVIEW_TTL && plan.section == section && plan.row == row =>
+                if at.elapsed() < self.preview_ttl
+                    && plan.section == section
+                    && plan.row == row =>
             {
                 Ok(plan.action)
             }
@@ -602,7 +607,9 @@ impl Storage {
             let mut previews = lock(&self.previews);
             let plan = match previews.get(token) {
                 Some((plan, at))
-                    if at.elapsed() < PREVIEW_TTL && plan.section == section && plan.row == row =>
+                    if at.elapsed() < self.preview_ttl
+                        && plan.section == section
+                        && plan.row == row =>
                 {
                     plan.clone()
                 }
@@ -617,7 +624,7 @@ impl Storage {
             .as_deref()
             .and_then(|s| s.clearing())
             .ok_or_else(|| not_clearable(section, row))?;
-        let freed = self.gates.hold(|held| clearing.clear(&preview, held))?;
+        let freed = clearing.clear(&preview, &self.gates)?;
         Ok((preview, freed))
     }
 }

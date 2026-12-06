@@ -373,6 +373,55 @@ mod tests {
         assert_eq!(cleared(&state)[0]["by"], "policy");
     }
 
+    /// The daemon's own storage reads finished runs from its workflows database and agents
+    /// from its own registry, with the real launch settle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemons_storage_follows_its_own_runs_and_agents() {
+        let mut f = fx();
+        f.state.workflows = Some(workflows(&f.state, 20));
+        let root = f.state.state_root.path().to_path_buf();
+        let write = |rel: &[&str]| {
+            let p = rel.iter().fold(root.clone(), |p, s| p.join(s));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let run_tmp = write(&["workflows", "runs", "wf-unknown", "tmp", "t"]);
+        let cache = write(&["providers", "acct", "xdg", "cache", "c"]);
+        let state = Arc::new(f.state);
+        let storage = crate::storage::Storage::for_state(&state);
+
+        // A run the workflows database doesn't list as finished keeps its files.
+        let plan = storage.plan("scratch", "run_temp").unwrap();
+        assert!(plan.paths.is_empty(), "{:?}", plan.paths);
+        assert!(run_tmp.exists());
+
+        // An agent the daemon launched keeps the tool caches...
+        let agent = state.agent_pids.register(4_000_004);
+        assert_eq!(
+            storage
+                .plan("provider_tools", "cache:acct")
+                .unwrap_err()
+                .code(),
+            "STORAGE.ACTIVE"
+        );
+        drop(agent);
+        // ...and so does one that launched moments ago, at the clear itself.
+        let plan = storage.plan("provider_tools", "cache:acct").unwrap();
+        let err = storage
+            .clear_and_record(
+                &state.store,
+                "provider_tools",
+                "cache:acct",
+                &plan.token,
+                "person",
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "STORAGE.ACTIVE");
+        assert!(cache.exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agents_never_clear_and_nobody_forges_the_event() {
         let f = fx();

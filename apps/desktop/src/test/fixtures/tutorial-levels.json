@@ -55,7 +55,7 @@
       "locked": false
     },
     {
-      "about": "Clear scratch and temporary folders that belong to finished runs or ended threads.",
+      "about": "Clear scratch and temporary folders that belong to finished runs.",
       "id": "storage.clear.scratch",
       "level": 35,
       "locked": false
@@ -67,7 +67,7 @@
       "locked": false
     },
     {
-      "about": "Remove a finished run's worktree checkout. One with uncommitted changes is refused; its branch and checkpoints are always kept.",
+      "about": "Remove a finished run's worktree checkout. One with uncommitted changes, or with a commit no branch or checkpoint holds, is refused; its branch and checkpoints are always kept.",
       "id": "storage.clear.worktree",
       "level": 35,
       "locked": false

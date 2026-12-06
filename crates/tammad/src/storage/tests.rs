@@ -24,7 +24,6 @@ struct Fixture {
     root: PathBuf,
     store: Store,
     finished: Ids,
-    ended: Ids,
     agents: AgentPidRegistry,
     workspace: Option<Arc<tamma_git::Workspace>>,
 }
@@ -45,21 +44,19 @@ impl Fixture {
             _dir: dir,
             store,
             finished: Arc::default(),
-            ended: Arc::default(),
             agents: AgentPidRegistry::new(),
             workspace: None,
         }
     }
 
     fn locations(&self) -> Locations {
-        let (finished, ended) = (self.finished.clone(), self.ended.clone());
+        let finished = self.finished.clone();
         let agents = self.agents.clone();
         Locations {
             root: self.root.clone(),
             store: self.store.clone(),
             workspace: self.workspace.clone(),
             finished: Arc::new(move || finished.lock().unwrap().clone()),
-            ended_threads: Arc::new(move || ended.lock().unwrap().clone()),
             agents_busy: Arc::new(move || !agents.snapshot().is_empty()),
         }
     }
@@ -70,12 +67,15 @@ impl Fixture {
     }
 
     fn storage_settling(&self, launch_settle: Duration) -> Arc<Storage> {
-        let storage = Arc::new(Storage::with_gates(Gates {
+        self.storage_with(Gates {
             hold_runs: hold(&self.finished),
-            hold_threads: hold(&self.ended),
             agents: self.agents.clone(),
             launch_settle,
-        }));
+        })
+    }
+
+    fn storage_with(&self, gates: Gates) -> Arc<Storage> {
+        let storage = Arc::new(Storage::with_gates(gates));
         for s in shipped_sections(&self.locations()) {
             storage.register(s);
         }
@@ -96,10 +96,6 @@ impl Fixture {
 
     fn finish(&self, run: &str) {
         self.finished.lock().unwrap().insert(run.to_owned());
-    }
-
-    fn end_thread(&self, thread: &str) {
-        self.ended.lock().unwrap().insert(thread.to_owned());
     }
 
     fn cleared_events(&self) -> Vec<Value> {
@@ -188,6 +184,9 @@ fn sizes_of_a_state_root_with_known_files() {
     assert_eq!(connector.note, Some("owner_unknown"));
     assert!(connector.clear_action.is_none());
     assert_eq!(row(&report, "evidence", "run_evidence").bytes, c);
+    let threads = row(&report, "scratch", "thread_scratch");
+    assert_eq!(threads.note, Some("thread_output"));
+    assert!(threads.clear_action.is_none());
     assert_eq!(row(&report, "sandbox", "launchers").bytes, c);
     assert_eq!(row(&report, "provider_tools", "cache:acct").bytes, 2 * c);
     assert_eq!(row(&report, "provider_tools", "account:acct").bytes, c);
@@ -489,7 +488,6 @@ fn assert_kept(keep: &[&Path]) {
 fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
     let fx = Fixture::new();
     fx.finish("run-done");
-    fx.end_thread("th-done");
     let live_log = fx.write("logs/tammad.jsonl", 1);
     let old_log = fx.write("logs/tammad.jsonl.1", 1);
     // No worktree record says whose these are, so they stay.
@@ -502,9 +500,8 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
     let snap_done = fx.write("workflows/design-snapshots/run-done.0a1b/s", 1);
     let snap_live = fx.write("workflows/design-snapshots/run-live.0a1b/s", 1);
     let snap_odd = fx.write("workflows/design-snapshots/unnamed/s", 1);
-    // A thread's scratch goes once the thread has ended, however long it was idle.
-    let thread_done = fx.write("threads/scratch/th-done/x", 1);
-    let thread_live = fx.write("threads/scratch/th-live/x", 1);
+    // What is left of a thread's scratch is its own output, kept on purpose.
+    let thread_scratch = fx.write("threads/scratch/th-done/x", 1);
     let xcode = fx.write("native/xcode-logs/build.log", 1);
     let connector = fx.write("connectors/tmp/c", 1);
     let wt_tmp = fx.write("worktrees/.tmp/partial", 1);
@@ -528,8 +525,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
         snap_done.clone(),
         snap_live.clone(),
         snap_odd.clone(),
-        thread_done.clone(),
-        thread_live.clone(),
+        thread_scratch.clone(),
         xcode.clone(),
         connector.clone(),
         wt_tmp.clone(),
@@ -547,7 +543,6 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
         ("logs", "setup_logs", vec![]),
         ("scratch", "run_temp", vec![&tmp_done]),
         ("scratch", "design_snapshots", vec![&snap_done]),
-        ("scratch", "thread_scratch", vec![&thread_done]),
         ("scratch", "worktree_scratch", vec![]),
         ("evidence", "run_evidence", vec![&ev_done]),
     ];
@@ -571,8 +566,10 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
             assert_eq!(p.exists(), should_exist, "{sec}/{r}: {}", p.display());
         }
     }
-    // Rows whose owner no record names are measured but never cleared.
+    // Rows whose owner no record names, and threads' kept output, are measured but never
+    // cleared.
     for (sec, r) in [
+        ("scratch", "thread_scratch"),
         ("logs", "xcode_logs"),
         ("scratch", "connector_temp"),
         ("scratch", "worktree_temp"),
@@ -670,7 +667,7 @@ fn each_clear_removes_only_what_its_owner_lets_go_and_records_it() {
         &ev_live,
         &snap_live,
         &snap_odd,
-        &thread_live,
+        &thread_scratch,
         &setup_log,
         &wt_scratch,
         &xcode,
@@ -719,6 +716,8 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
     fx.finish("run-b");
     let a = fx.write("workflows/runs/run-a/evidence/e", 1);
     let b = fx.write("workflows/runs/run-b/evidence/locked/e", 1);
+    // Next to what can't go, in the same folder: removed all the same.
+    let beside = fx.write("workflows/runs/run-b/evidence/other", 1);
     let locked = fx.path("workflows/runs/run-b/evidence/locked");
     let lock =
         |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -731,7 +730,9 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
     assert_eq!(out["items_removed"], 1);
     assert_eq!(out["items_failed"], 1);
     assert_eq!(out["errors"].as_array().unwrap().len(), 1);
-    assert!(!a.exists());
+    // What went from the folder that failed counts as freed.
+    assert_eq!(out["bytes_freed"], 2 * CHUNK as u64);
+    assert!(!a.exists() && !beside.exists());
     assert!(b.exists());
 
     // When nothing could go, the clear fails, and the event still says what happened.
@@ -764,6 +765,99 @@ fn a_clear_that_partly_fails_still_records_what_it_freed() {
             "no paths or reasons in events: {e}"
         );
     }
+}
+
+#[test]
+fn an_expired_preview_confirms_nothing() {
+    let fx = Fixture::new();
+    let old = fx.write("logs/tammad.jsonl.1", 1);
+    let storage = Arc::new(Storage {
+        preview_ttl: Duration::ZERO,
+        ..Storage::with_gates(Gates::default())
+    });
+    for s in shipped_sections(&fx.locations()) {
+        storage.register(s);
+    }
+    let plan = storage.plan("logs", "old_logs").unwrap();
+    assert_eq!(
+        storage
+            .previewed_action("logs", "old_logs", &plan.token)
+            .unwrap_err()
+            .code(),
+        "STORAGE.PREVIEW_EXPIRED"
+    );
+    let err = storage
+        .clear_and_record(&fx.store, "logs", "old_logs", &plan.token, "person", |_| {})
+        .unwrap_err();
+    assert_eq!(err.code(), "STORAGE.PREVIEW_EXPIRED");
+    assert!(old.exists());
+    assert!(fx.cleared_events().is_empty());
+}
+
+/// Gates that run `change` on the `n`th hold (counting from 0): something changes between
+/// two items of one clear.
+fn changing_on(fx: &Fixture, n: u64, change: impl Fn() + Send + Sync + 'static) -> Gates {
+    let calls = AtomicU64::new(0);
+    let finished = fx.finished.clone();
+    Gates {
+        hold_runs: Arc::new(move |f: &mut dyn FnMut(&HashSet<String>)| {
+            if calls.fetch_add(1, Ordering::SeqCst) == n {
+                change();
+            }
+            f(&finished.lock().unwrap())
+        }),
+        agents: fx.agents.clone(),
+        launch_settle: Duration::ZERO,
+    }
+}
+
+#[test]
+fn each_item_is_checked_again_as_it_goes() {
+    let fx = Fixture::new();
+    fx.finish("run-a");
+    fx.finish("run-b");
+    let a = fx.write("workflows/runs/run-a/evidence/e", 1);
+    let b = fx.write("workflows/runs/run-b/evidence/e", 1);
+    // Run b is resumed while run a's evidence goes (the second hold sees it running).
+    let finished = fx.finished.clone();
+    let storage = fx.storage_with(changing_on(&fx, 1, move || {
+        finished.lock().unwrap().remove("run-b");
+    }));
+    let out = clear(&storage, &fx.store, "evidence", "run_evidence", "person").unwrap();
+    assert_eq!(
+        (out["items_removed"].as_u64(), out["items_failed"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert!(!a.exists());
+    assert!(b.exists(), "a resumed run keeps its evidence");
+
+    // An agent starts while the first cache folder is emptied: the second is kept.
+    let cache = fx.write("providers/acct/xdg/cache/c", 1);
+    let tmp = fx.write("providers/acct/tmp/t", 1);
+    let started: Arc<Mutex<Vec<tamma_core::agent_pids::AgentPidGuard>>> = Arc::default();
+    let (agents, keep) = (fx.agents.clone(), started.clone());
+    let storage = fx.storage_with(changing_on(&fx, 1, move || {
+        keep.lock().unwrap().push(agents.register(4_000_003));
+    }));
+    let out = clear(
+        &storage,
+        &fx.store,
+        "provider_tools",
+        "cache:acct",
+        "person",
+    )
+    .unwrap();
+    assert_eq!(
+        (out["items_removed"].as_u64(), out["items_failed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert!(out["errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("an agent started"));
+    assert!(!cache.exists());
+    assert!(tmp.exists());
+    drop(started);
 }
 
 /// An agent writes inside its tool's cache and its run's temp folder, so it could swap a folder
@@ -1070,6 +1164,57 @@ fn clearing_a_worktree_keeps_its_branch_and_checkpoints() {
     assert!(tip.success(), "the run branch `{branch}` must survive");
     assert_eq!(tip.text(), commit);
     assert_eq!(ws.checkpoints(&rec.worktree_id).len(), 1);
+}
+
+/// A commit made on a detached HEAD is held by no branch or checkpoint: removing the checkout
+/// would lose it, so the clear refuses until something holds it.
+#[test]
+fn a_commit_only_the_checkout_holds_keeps_the_checkout() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    let rec = worktree(&fx, &repo, "wf-detached");
+    let ws = fx.workspace.clone().unwrap();
+    let git = ws.git();
+    let at = &rec.worktree_path;
+    git.cmd(at)
+        .args(["switch", "-q", "--detach"])
+        .run()
+        .unwrap();
+    std::fs::write(at.join("loose.txt"), "only here\n").unwrap();
+    git.cmd(at).args(["add", "-A"]).run().unwrap();
+    git.cmd(at)
+        .args(["commit", "-q", "--no-verify", "-m", "loose"])
+        .run()
+        .unwrap();
+    let commit = git
+        .cmd(at)
+        .args(["rev-parse", "HEAD"])
+        .run()
+        .unwrap()
+        .text();
+    fx.finish("wf-detached");
+    let storage = fx.storage();
+    let id = format!("worktree:{}", rec.worktree_id);
+
+    let err = clear(&storage, &fx.store, "worktrees", &id, "person").unwrap_err();
+    assert_eq!(err.code(), "STORAGE.CLEAR_FAILED");
+    assert!(
+        err.message().contains("on no branch or checkpoint"),
+        "{err:?}"
+    );
+    assert!(at.join("loose.txt").exists());
+
+    // Once a branch holds the commit, the checkout may go, and the commit stays.
+    git.cmd(at).args(["branch", "keep-loose"]).run().unwrap();
+    clear(&storage, &fx.store, "worktrees", &id, "person").unwrap();
+    assert!(!at.exists());
+    let kept = git
+        .cmd(&repo)
+        .args(["rev-parse", "--verify", "keep-loose"])
+        .run()
+        .unwrap()
+        .text();
+    assert_eq!(kept, commit);
 }
 
 #[test]

@@ -1103,6 +1103,25 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn finished_runs_are_read_with_the_database_held() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-done", "completed");
+        insert_workflow(&wf, "wf-failed", "failed");
+        insert_workflow(&wf, "wf-live", "waiting");
+        let seen = wf.with_finished_runs(|runs| {
+            // No run can start, resume or finish while the caller looks.
+            assert!(wf.conn.try_lock().is_err());
+            runs.clone()
+        });
+        let want: std::collections::HashSet<String> =
+            ["wf-done".to_owned(), "wf-failed".to_owned()].into();
+        assert_eq!(seen, want);
+        assert_eq!(wf.finished_run_ids(), want);
+        // Released afterwards.
+        assert!(wf.conn.try_lock().is_ok());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_dev_run(
         wf: &Workflows,
