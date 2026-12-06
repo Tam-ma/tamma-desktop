@@ -822,7 +822,23 @@ impl Workspace {
     /// Removes a managed worktree. Dirty checkouts are refused unless `force`; unregistered
     /// paths (foreign content) are never deleted.
     pub fn remove(&self, worktree_id: &str, opts: &RemoveOptions) -> Result<RemoveOutcome> {
-        self.remove_inner(worktree_id, opts, None, None, false)
+        self.remove_inner(worktree_id, opts, None, None, false, false)
+    }
+
+    /// Removes only a clean checkout, to free its space: the run branch is always kept (with
+    /// every commit on it, whatever `head` was recorded), and every checkpoint of the worktree
+    /// (its pinned refs and its record) is kept, so undo and resume still work. Dirty checkouts
+    /// are refused, and so is one whose commit no ref holds (a commit made on a detached HEAD),
+    /// which removing the checkout would leave unreachable.
+    pub fn remove_checkout_only(&self, worktree_id: &str) -> Result<RemoveOutcome> {
+        self.remove_inner(
+            worktree_id,
+            &RemoveOptions::default(),
+            None,
+            None,
+            true,
+            true,
+        )
     }
 
     /// Older runs left their checkpoint commit checked out after local integration.
@@ -881,6 +897,7 @@ impl Workspace {
             Some((Some(base), head)),
             None,
             false,
+            false,
         )
     }
 
@@ -892,6 +909,7 @@ impl Workspace {
             &RemoveOptions::default(),
             Some((None, head)),
             None,
+            false,
             false,
         )
     }
@@ -924,7 +942,7 @@ impl Workspace {
             force: true,
             expected_generation: Some(cp.generation),
         };
-        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch)
+        self.remove_inner(&cp.worktree_id, &opts, None, Some(cp), keep_branch, false)
     }
 
     /// Whether the run branch has a remote-tracking ref, i.e. it was pushed.
@@ -1068,6 +1086,38 @@ impl Workspace {
         })
     }
 
+    /// Refuses when no ref (a branch, tag, remote branch or checkpoint pin) contains the
+    /// checkout's HEAD: removing only the checkout would leave that commit unreachable.
+    fn ensure_head_is_held(&self, rec: &WorktreeRecord) -> Result<()> {
+        // Two read-only queries (`rev-parse`, `for-each-ref`): they change nothing, so they
+        // record no act event and are listed as such in docs/spec/act-sites.v1.json.
+        let head = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .run()?
+            .text();
+        let holders = self
+            .git
+            .cmd(&rec.repo_common_dir)
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+            ])
+            .arg(&head)
+            .run()?
+            .text();
+        if holders.is_empty() {
+            return Err(GitError::Conflict(format!(
+                "The checkout's commit {head} is on no branch or checkpoint. Checkout kept at {}.",
+                rec.worktree_path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn remove_inner(
         &self,
         worktree_id: &str,
@@ -1075,6 +1125,7 @@ impl Workspace {
         merged: Option<(Option<&str>, &str)>,
         failure: Option<&crate::TurnCheckpoint>,
         keep_branch: bool,
+        keep_checkpoints: bool,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -1164,6 +1215,9 @@ impl Workspace {
                     path: rec.worktree_path.clone(),
                 });
             }
+            if keep_branch {
+                self.ensure_head_is_held(&rec)?;
+            }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
             // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
@@ -1228,7 +1282,7 @@ impl Workspace {
         }
 
         let retain = |cp: &crate::TurnCheckpoint| {
-            (merged.is_some() || failure.is_some()) && cp.after.is_some()
+            keep_checkpoints || ((merged.is_some() || failure.is_some()) && cp.after.is_some())
         };
         let pins: Vec<String> = self.read(|m| {
             m.checkpoints
