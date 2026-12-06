@@ -1,4 +1,5 @@
 //! Exercise the token and decision payloads consumed by the next workflow step.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 
 use tamma_workflows::decision::{planned_action_from_catalog, DecisionKind};

@@ -1,4 +1,5 @@
 //! Provider discovery returns the resource IDs and labels consumed by the sync picker.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use serde_json::{json, Value};
 use std::sync::Arc;

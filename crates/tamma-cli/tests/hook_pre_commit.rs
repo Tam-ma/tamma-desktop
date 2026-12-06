@@ -1,5 +1,6 @@
 //! Tamma's pre-commit hook end to end: a real `git commit` runs the installed hook, which runs
 //! this crate's `tamma` binary. On Windows the hook runs through Git for Windows' `sh`.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

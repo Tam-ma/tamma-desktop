@@ -6,6 +6,7 @@
 //!   change rather than its first task.
 //! * #87 — at autonomy dial 75 a read-only shell pipeline runs without an approval card, while a
 //!   pipeline that redirects to a file or removes one still raises the card.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

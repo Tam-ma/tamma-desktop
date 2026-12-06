@@ -1,5 +1,5 @@
 //! Repo observation: every git act and file change is read from the repository itself.
-
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;

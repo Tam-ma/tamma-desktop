@@ -139,13 +139,34 @@ pub fn launcher_arg(url: &Url) -> String {
 
 /// Launch the validated target with direct argv (no shell interpolation).
 pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), ExternalError> {
-    open_with(target, link, open::that_detached, || {
-        std::process::Command::new("open")
+    open_with(target, link, open_recorded, || {
+        tamma_core::process::Cmd::new("open")
             .args(["-a", "Simulator"])
             .spawn()
             .map(|_| ())
     })
     .await
+}
+
+/// Hands `url` to the OS launcher, first recording the act (the launcher's name and one
+/// argument, never the URL; `human.channel`: the person asked for it).
+fn open_recorded(url: String) -> std::io::Result<()> {
+    let launcher = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    tamma_core::act_own::record(tamma_core::process::started(
+        launcher,
+        std::slice::from_ref(&url),
+        None,
+        Some("human.channel"),
+    ));
+    #[allow(clippy::disallowed_methods)] // Recorded just above.
+    let opened = open::that_detached(url);
+    opened
 }
 
 pub(crate) async fn open_with(

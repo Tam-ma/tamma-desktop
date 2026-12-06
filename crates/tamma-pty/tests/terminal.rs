@@ -1,4 +1,5 @@
 //! D2-4 acceptance fixtures on native Unix PTYs.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

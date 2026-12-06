@@ -17,6 +17,7 @@
 //! Secret hygiene: private keys and envelope secrets exist in memory and, at rest, only wrapped
 //! under a local root key (`saqr.key`, mode 0600). Key types redact their `Debug` output and no
 //! log line, event payload or error message carries key material.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod allowlist;
 pub mod backup;

@@ -17,6 +17,7 @@
 //! registry names, so they are found only if the registry is read.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_types)]
 
 mod start_menu;
 

@@ -8,6 +8,7 @@
 //!
 //! Covers: live delivery, held delivery for an offline computer (and the later retry), and a
 //! relay rejection reaching the sender at once with plain-English copy.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -10,6 +10,7 @@
 //!   ([`blob`]).
 //! * Resource telemetry, explicit WAL checkpoints and append-throughput counters for the
 //!   daemon's self-healing engine ([`telemetry`]).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod append;
 pub mod blob;
