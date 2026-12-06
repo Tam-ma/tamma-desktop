@@ -339,13 +339,10 @@ and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`
 `reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
 `fs.delete`; `branch -df` and `symbolic-ref -d` are `git.branch.delete.local.unmerged`;
 `checkout <commit> <path>` and `checkout -f -b` are `git.restore.file`. Moving HEAD to an
-existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout <ref>`,
-`checkout -`, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
-`git.branch.create`. A one-word `checkout <word>` is a ref when nothing by that name is in the
-folder git runs in (the act's `cwd`, moved by `-C`), and `git.restore.file` when something is,
-when the word has glob or pathspec magic (`:`, `*`, `?`, `[`, `\`), or when where it resolves
-isn't known: no folder, or a work tree set by `--work-tree`, `--git-dir`, `GIT_WORK_TREE` or
-`GIT_DIR`. `switch -C`/`--force-create` is `git.reset.hard`;
+existing branch or commit (`switch <ref>`, `switch --detach <commit>`, `checkout -` with no
+path, `checkout --detach <commit>`) is `git.switch.ref` (level 20); `-b`/`-c` are
+`git.branch.create`. A one-word `checkout <word>` is `git.restore.file`: the word may be a ref or
+a path, and nothing on disk tells them apart (a tracked file deleted from the folder is restored). `switch -C`/`--force-create` is `git.reset.hard`;
 `update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
 `git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
 refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
