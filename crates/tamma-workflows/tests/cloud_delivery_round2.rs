@@ -326,7 +326,7 @@ fn chat_selects_a_cloud_playbook_and_preserves_the_persons_request_for_the_plann
             args["playbook"] = json!(playbook);
         }
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: "Starting work.".into(),
             tool_calls: vec![ToolCall {
                 tool: "workflow.start".into(),
