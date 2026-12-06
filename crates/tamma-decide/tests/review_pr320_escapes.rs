@@ -1431,8 +1431,6 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         "perl -F -e \"\nprint\"",
         "perl -i -pe \"\ns/a/b/\" src/a.txt",
         "python3 -m -c \"\nprint(1)\"",
-        "node -e \"\nconst a=1\nconsole.log(a)\"",
-        "node -e \"\nconsole.log(1)\n\"",
         "'\nnode' -e x",
         "sed -n \"\n1p\nw /tmp/x\" a",
         "X=\"\nconsole.log(1)\"; node -e \"$X\"",
@@ -1451,6 +1449,87 @@ fn a_leading_line_break_is_read_only_in_inline_code() {
         &ctx.clone().with_sandbox_verified(true),
         &["node -e \"\nconsole.log(1)\""],
     );
+}
+
+/// gridcalc-sort v0.1.46, event 783: a Claude `Bash` call ran a program of several lines through
+/// `node --input-type=module -e "…"`, after `D="$TMPDIR/gc-verify";`. The line breaks inside the
+/// program left the command unread, so it was decided as `unknown` (101) with no shape. It is
+/// inline code like the same program on one line: `shell.run.local`, raised to 85 without a
+/// sandbox, and it follows the dial in a verified one.
+#[test]
+fn inline_code_on_several_lines_reads_as_one_line() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    let program = [
+        "import { sortRows, deleteRows } from './src/ops.js';",
+        "import { displaySheet, toSheetFile } from './src/engine.js';",
+        "import { writeFileSync } from 'node:fs';",
+        "const list = { A1:'Item', B1:'Price', A2:'pen', B2:'3', C2:'=B2*2' };",
+        "const sorted = sortRows(list, 'B', 'desc');",
+        "writeFileSync('$D/sorted.json', JSON.stringify(toSheetFile(sorted)));",
+        "console.log(displaySheet(sorted));",
+    ];
+    let several = format!(
+        "D=\"$TMPDIR/gc-verify\"; node --input-type=module -e \"\n{}\n\"",
+        program.join("\n")
+    );
+    let one = format!(
+        "D=\"$TMPDIR/gc-verify\"; node --input-type=module -e \"{}\"",
+        program.join(" ")
+    );
+    let twins = [
+        (several.clone(), one.clone()),
+        (
+            "node -e \"\nconst a=1\nconsole.log(a)\"".to_owned(),
+            "node -e \"const a=1 console.log(a)\"".to_owned(),
+        ),
+        (
+            "node -e \"\nconsole.log(1)\n\"".to_owned(),
+            "node -e \"console.log(1)\"".to_owned(),
+        ),
+        (
+            "python3 -c \"import sys\r\nprint(sys.argv)\"".to_owned(),
+            "python3 -c \"import sys print(sys.argv)\"".to_owned(),
+        ),
+        (
+            "perl -ne \"chomp;\nprint\" src/a.txt".to_owned(),
+            "perl -ne \"chomp; print\" src/a.txt".to_owned(),
+        ),
+    ];
+    for (cmd, plain) in &twins {
+        let cls = run.bash(cmd);
+        let without = run.bash(plain);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("shell.run.local", 85),
+            "{cmd:?}: {:?}",
+            cls.part_decisions
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            (without.action_id.as_str(), without.level),
+            "{cmd:?} vs {plain:?}"
+        );
+    }
+    runs(
+        &run,
+        &ctx.clone().with_sandbox_verified(true),
+        &[several.as_str()],
+    );
+    // A line break the program does not own still fails closed: a lone carriage return, code
+    // that starts with `-` once the line breaks go, or a value with a line break.
+    for cmd in [
+        "node -e \"a\rb\nc\"",
+        "node -e \"\n-a\nb\"",
+        "X=\"a\nb\"; node -e \"$X\"",
+    ] {
+        let cls = run.bash(cmd);
+        assert_eq!(
+            cls.level, 101,
+            "{cmd:?}: {} {:?}",
+            cls.action_id, cls.part_decisions
+        );
+    }
 }
 
 /// `node FILE --check` runs FILE (`--check` is the script's argument), like `node.script`.

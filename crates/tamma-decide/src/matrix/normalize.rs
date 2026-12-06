@@ -1699,20 +1699,21 @@ impl State {
         }
         // A line break inside a word fails closed: in a sed, awk or perl program it ends a
         // command or a comment, and behind a wrapper (`env`, `command`, `time`, `nice`, `exec`,
-        // `timeout`) the program is not the first word. The one exception is text that is never
-        // a program: what `echo`/`printf` print and a `git commit -m` message, with the command
-        // itself the first word. There a line break reads as a space.
+        // `timeout`) the program is not the first word. Two exceptions, each with the command
+        // itself the first word: text that is never a program (what `echo`/`printf` print and a
+        // `git commit -m` message), and the program text of inline code. There a line break
+        // reads as a space.
         for (n, w) in words.iter().enumerate() {
             if n > 0 {
                 text.push(' ');
             }
             self.newline_value = false;
             let e = self.expand(w);
-            // Inline code that starts with line breaks (`node -e "<LF>code"`) reads as it would
-            // without them: they are blank lines of the program. Only there (see
+            // Inline code on several lines (`node -e "<LF>import …<LF>run()<LF>"`) reads as the
+            // same code on one line: the line breaks are the program's own. Only there (see
             // `inline_code_word`); any other line break still fails closed below.
             if !self.newline_value && inline_code_word(&words, n) {
-                if let Some(t) = literal(&e).and_then(|l| strip_leading_newlines(&l)) {
+                if let Some(t) = literal(&e).and_then(|l| inline_code_on_one_line(&l)) {
                     text.push_str(&canonical(&quote(&t))?);
                     continue;
                 }
@@ -1893,17 +1894,18 @@ fn interpreter_plain_flag(interpreter: &str, w: &str) -> bool {
     }
 }
 
-/// The text without its leading `\n` and `\r\n` line breaks, when it had at least one, keeps
-/// something not starting with `-`, and has no other line break or carriage return. A lone
-/// `\r` is never stripped.
-fn strip_leading_newlines(l: &str) -> Option<String> {
-    let mut t = l;
-    while let Some(r) = t.strip_prefix("\r\n").or_else(|| t.strip_prefix('\n')) {
-        t = r;
+/// Inline code with line breaks, as the same code on one line: leading and trailing `\n` and
+/// `\r\n` go, and each one between becomes a space, so no two words ever join. The decision
+/// never reads the program itself (inline code asks as `shell.run` until a verified sandbox), so
+/// its own line breaks change nothing but this text. `None` when the text has no line break,
+/// keeps nothing, starts with `-` (it could read as an option) or has a `\r` standing alone.
+fn inline_code_on_one_line(l: &str) -> Option<String> {
+    let lf = l.replace("\r\n", "\n");
+    if lf.contains('\r') || !lf.contains('\n') {
+        return None;
     }
-    // Code that then starts with `-` could read as an option: left unread.
-    (t.len() != l.len() && !t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']))
-        .then(|| t.to_owned())
+    let t = lf.trim_matches('\n');
+    (!t.is_empty() && !t.starts_with('-')).then(|| t.replace('\n', " "))
 }
 
 /// Whether `words[n]` is text a command only prints or stores, never runs or reads as a
@@ -2832,14 +2834,16 @@ mod tests {
     #[test]
     fn literal_words_take_one_quoting() {
         assert_eq!(f(r#"grep -n "a\|b" src"#).unwrap(), r"grep -n 'a\|b' src");
-        // Code with a line break is not flattened; printed text and a commit message are.
-        assert_eq!(f("node -e 'a\nb'"), None);
-        // Line breaks only at the start read as if absent; any later one still fails closed.
+        // Inline code on several lines reads as one line: line breaks at either end go, and
+        // each one between is a space. A line break in any other program still fails closed.
+        assert_eq!(f("node -e 'a\nb'").unwrap(), "node -e 'a b'");
         assert_eq!(f("node -e \"\nconst s=1\"").unwrap(), "node -e 'const s=1'");
         assert_eq!(f("node -e '\r\n\nx'").unwrap(), "node -e x");
-        assert_eq!(f("node -e '\na\nb'"), None);
-        assert_eq!(f("node -e '\na\n'"), None);
+        assert_eq!(f("node -e '\na\r\nb'").unwrap(), "node -e 'a b'");
+        assert_eq!(f("node -e '\na\n'").unwrap(), "node -e a");
+        assert_eq!(f("node -e '\na\rb'"), None);
         assert_eq!(f("node -e '\n'"), None);
+        assert_eq!(f("node -e '\n-a\nb'"), None);
         assert_eq!(f("'\nnode' -e x"), None);
         // Only the program text of inline code: elsewhere a leading line break hides an option.
         assert_eq!(f("rg -e x \"\n--\" --pre=sh p"), None);
