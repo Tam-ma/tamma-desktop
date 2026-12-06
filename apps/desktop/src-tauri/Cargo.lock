@@ -5330,6 +5330,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-sandbox",
+ "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
  "time",
