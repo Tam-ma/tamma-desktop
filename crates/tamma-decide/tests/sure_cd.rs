@@ -105,6 +105,16 @@ fn a_negated_cd_does_not_rebind() {
             "{line}"
         );
     }
+    // A `cd` with a substitution or heredoc on it is never `cd <literal folder>`, so it is never
+    // sure, negated or not.
+    for line in [
+        "f=/etc/passwd; ! cd build$(x=1) && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; ! cd build \"$(x=1)\" && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; ! cd build <<EOF && f=README.md; cat \"$f\"\n$(x=1)\nEOF",
+    ] {
+        let (action, level) = repo.classify(line);
+        assert!(level >= 85, "{line}: {action} {level}");
+    }
     let line = format!("! cd '{}' && f=README.md; cat \"$f\"", repo.root.display());
     let (action, level) = repo.classify(&line);
     assert!(level >= 85, "{line}: {action} {level}");
