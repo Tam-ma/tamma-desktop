@@ -1,11 +1,14 @@
 //! A command line as a handoff record keeps it: default deny. A copy of #532's
-//! `tamma_core::act_events::shown_command` as of 950134173, so a command an attempt ran reads
-//! the same in the handoff record as in its act events; #547 keeps one copy once both are on
-//! main. Stricter here, not in #532 yet (each marked where it is): a word holding a backslash is
-//! never parsed as a URL, a word with more than one `@` or an scp-style `host:path` is never
-//! shown, a number given as an option is shown only as `head`'s or `tail`'s count (at most 4
-//! digits), and a heredoc ends only at a line that is exactly its delimiter (`<<-`: after
-//! leading tabs).
+//! `tamma_core::act_events::shown_command` as of 950134173, with its later ae565496d (a `:`
+//! before the `@` hides the word), so a command an attempt ran reads the same in the handoff
+//! record as in its act events; #547 keeps one copy once both are on main. Stricter here, not in
+//! #532 yet (each marked "Not in #532's copy yet" where it is):
+//! - a word holding a backslash is never parsed as a URL;
+//! - an scp-style `host:path` shows neither part (#532 shows the host);
+//! - a number given as an option is shown only as `head`'s or `tail`'s count, at most 4 digits;
+//! - an operator keeps its fd number (`3<<EOF`, `10<<EOF`, `0<<<x` are a heredoc or here-string);
+//! - a heredoc delimiter holding `$` (`<<$'EOF'`) has no end, like one holding `\`;
+//! - only a space or a tab separates words, and a control character becomes a space first.
 //!
 //! Shown: each program, operators and redirections, option names, an environment variable's
 //! name, URLs without their credentials, path, query and fragment, and the few argument
@@ -15,9 +18,14 @@
 //! backslash stays in its word (it may be a Windows path's separator: `C:\Users\<name>`), and a
 //! word holding one is never shown.
 
-use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
+use tamma_core::redact::{redact, redact_personal};
 
-use crate::record_text::clip_chars;
+use crate::record_text::{clip_chars, spaced_controls};
+
+/// An operator without the fd number before it (`3<<` → `<<`).
+fn without_fd(op: &str) -> &str {
+    op.trim_start_matches(|c: char| c.is_ascii_digit())
+}
 
 /// A shell token: a word (quotes removed), or an operator.
 #[derive(Debug, PartialEq)]
@@ -53,8 +61,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 if std::mem::take(&mut self.want_delim) {
                     // A delimiter holding a backslash ends at a line the shell decides by
                     // whether the backslash was quoted (`<<\EOF` vs `<<"E\OF"`): it can't be
-                    // told here, so the body runs to the end of the input (fail closed).
-                    let delim = if text.contains('\\') {
+                    // told here, so the body runs to the end of the input (fail closed). Not in
+                    // #532's copy yet: the same for a `$`, since `<<$'EOF'` reads as `$EOF` here
+                    // but ends at `EOF` in the shell.
+                    let delim = if text.contains(['\\', '$']) {
                         UNMATCHED_DELIMITER.into()
                     } else {
                         text.clone()
@@ -160,8 +170,8 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
-                        // Not in #532's copy yet: the line must be the delimiter exactly, as
-                        // the shell compares it; `<<-` drops only leading tabs.
+                        // The line must be the delimiter exactly, as the shell compares it;
+                        // `<<-` drops only leading tabs.
                         let line = if tabs {
                             line.trim_start_matches('\t')
                         } else {
@@ -174,7 +184,10 @@ fn tokens(command: &str) -> Vec<Token> {
                 }
                 i = pos - 1;
             }
-            c if c.is_whitespace() => w.flush(),
+            // Not in #532's copy yet: only a space or a tab separates words, as in the shell.
+            // Any other blank (a no-break space) stays in its word, so a heredoc delimiter
+            // followed by one isn't cut short.
+            ' ' | '\t' => w.flush(),
             // A command substitution (`$(…)`, `<(…)`, `>(…)`, backticks) or a parameter
             // expansion (`${…}`) is one word, kept with its delimiters so that it is never shown.
             '`' => {
@@ -208,16 +221,22 @@ fn tokens(command: &str) -> Vec<Token> {
                     String::new()
                 };
                 op.push(c);
+                // Not in #532's copy yet: the operator's length leaves out a fd number, so
+                // `10<<EOF` and `3<<-EOF` keep their whole operator.
                 while let Some(n) = chars.get(i + 1) {
-                    if matches!(n, '|' | '&' | '<' | '>' | '-') && op.len() < 3 && op != ";" {
+                    if matches!(n, '|' | '&' | '<' | '>' | '-')
+                        && without_fd(&op).len() < 3
+                        && op != ";"
+                    {
                         op.push(*n);
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                w.want_delim = op.starts_with("<<") && op != "<<<";
-                w.delim_tabs = op == "<<-";
+                let bare = without_fd(&op);
+                w.want_delim = bare.starts_with("<<") && bare != "<<<";
+                w.delim_tabs = bare == "<<-";
                 w.out.push(Token::Op(op));
             }
             c => {
@@ -250,7 +269,10 @@ fn expansion_end(chars: &[char], at: usize) -> usize {
             depth -= 1;
             if depth == 0 {
                 let content: String = chars[start..end].iter().collect();
-                if content.split_whitespace().any(|word| word == "case") {
+                if content
+                    .split(|c: char| !c.is_ascii_alphabetic())
+                    .any(|word| word == "case")
+                {
                     return last;
                 }
                 return end;
@@ -443,14 +465,16 @@ fn shown_word(text: &str) -> String {
     }
     // A password may hold `@`, so a word with more than one is never shown; with one, only
     // its host. An scp-style path (`host:path`) shows neither part.
-    let Some((_, host)) = text.split_once('@') else {
+    let Some((login, host)) = text.split_once('@') else {
         return if text.contains(':') {
             "<arg>".into()
         } else {
             text.to_owned()
         };
     };
-    if host.contains('@') {
+    // As in #532's ae565496d: a `:` before the `@` is `user:password@host`, or a path holding
+    // `@`; either way it can't be split safely.
+    if host.contains('@') || login.contains(':') {
         return "<arg>".into();
     }
     match host.split_once(':') {
@@ -540,7 +564,7 @@ fn rendered(command: &str) -> String {
                     cmd = Simple::default();
                 }
                 redirect_target = redirect;
-                here_string = op == "<<<";
+                here_string = without_fd(&op) == "<<<";
                 if !(out.last().is_some_and(|l| l == ";") && op == ";") {
                     out.push(op);
                 }
@@ -805,7 +829,9 @@ fn prefix_takes_value(prefix: &str, option: &str) -> bool {
 /// A command line as a handoff record keeps it (see the module docs): control characters
 /// stripped, home folders as `~`, the line through the shared scrubs, at most `max` characters.
 pub(crate) fn shown_command(command: &str, max: usize) -> String {
-    let line = rendered(&strip_control_and_bidi(command.trim()));
+    // A control or BiDi character becomes a space before the line is read, so it never joins
+    // two words into one (`echo\x0bSECRET`).
+    let line = rendered(&spaced_controls(command.trim()));
     let line = tamma_core::homes::scrub_with_homes(&line, &[]);
     clip_chars(&redact_personal(&redact(&line)), max)
 }
@@ -894,7 +920,7 @@ mod tests {
                 format!("python app.py --prompt 'write a poem' {pw}"),
                 "python app.py --prompt <arg> <arg>",
             ),
-            (format!("ssh '{cred}@h.example'"), "ssh <arg>@h.example"),
+            (format!("ssh '{cred}@h.example'"), "ssh <arg>"),
             // Every other program: option names only.
             (
                 format!("redis-cli -h cache.internal -a {pw} GET k"),
@@ -1075,8 +1101,7 @@ mod tests {
             ),
             // Logins, another user's home and scp-style paths are hidden.
             (format!("ls ~{name}/x ~/y ~"), "ls <arg> ~/y ~"),
-            // A password may hold `@`: a word with more than one is never shown (stricter than
-            // #532, which shows the host after the last one).
+            // A password may hold `@`: a word with more than one is never shown.
             (
                 format!("ls zq:p@{pw}@host.example zq:p@{pw}@host.example:{name}/r.git"),
                 "ls <arg> <arg>",
@@ -1100,7 +1125,7 @@ mod tests {
                 "cargo test -p tamma-core <arg> && make build",
             ),
             ("head -20 src/a.rs".into(), "head -20 src/a.rs"),
-            // A longer number is no count (stricter than #532: none of it is shown).
+            // A longer number is no count, and none of it is shown (stricter than #532).
             (format!("head -{} src/a.rs", "1234567"), "head -<arg> <arg>"),
             ("cargo build -p ../x".into(), "cargo build -p <arg>"),
             // Only in this copy so far: one row per form, so one failure hides no other.
@@ -1148,6 +1173,24 @@ mod tests {
                 format!("cat <<-EOF\n  EOF\n{pw}\n\t\tEOF\nls src"),
                 "cat <<- EOF ; ls src",
             ),
+            // A `:` before the `@` is a login with its password, or a path holding `@`.
+            (format!("ls u:p@{pw}"), "ls <arg>"),
+            (format!("ssh u:{pw}@h.example"), "ssh <arg>"),
+            (format!("git clone u:{pw}@h.example:r"), "git clone <arg>"),
+            // A heredoc or here-string after a fd number.
+            (format!("x 3<<EOF\n{pw}\nEOF\nls src"), "x 3<< EOF ; ls src"),
+            (format!("exec 3<<EOF\n{pw}\nEOF"), "exec 3<< EOF"),
+            (format!("cat 0<<-EOF\n\t{pw}\n\tEOF\nls src"), "cat 0<<- EOF ; ls src"),
+            (format!("cat >f 1<<EOF\n{pw}\nEOF"), "cat > f 1<< EOF"),
+            (format!("cat 0<<<{pw}"), "cat 0<<< <arg>"),
+            (format!("cat 10<<EOF\n{pw}\nEOF"), "cat 10<< EOF"),
+            // A backslash delimiter: a line spelled like it doesn't end the body.
+            (format!("cat <<\\EOF\n\\EOF\n{pw}"), "cat << <arg>"),
+            // A delimiter holding `$`, or followed by a no-break space, has no earlier end.
+            (format!("cat <<$'EOF'\n$EOF\n{pw}\nEOF"), "cat << <arg>"),
+            (format!("cat <<EOF\u{a0}\nEOF\n{pw}"), "cat << <arg>"),
+            // A control character is a space, never a join.
+            (format!("echo\u{b}{pw}"), "echo <arg>"),
             // A number given as an option is shown only as `head`'s or `tail`'s count.
             (format!("cargo run -- -{pin}"), "cargo run -- -<arg>"),
             (format!("tool -{pin}"), "tool -<arg>"),

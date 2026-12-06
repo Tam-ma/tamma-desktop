@@ -24,7 +24,7 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use tamma_core::redact::{redact, redact_personal, strip_control_and_bidi};
+use tamma_core::redact::{redact, redact_personal};
 
 /// What a hidden value is shown as.
 pub(crate) const HIDDEN: &str = "<hidden>";
@@ -44,16 +44,19 @@ const DATA_WORDS: &[&str] = &["data", "form"];
 fn url_userinfo() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Up to the authority's last `@`: a password may hold one.
-        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/]+@").expect("constant regex compiles")
+        // `scheme://` (any text before it), a bare `//`, or JSON's `\/\/`, then up to the
+        // authority's last `@`: a password may hold one.
+        Regex::new(r"(?i)([a-z][a-z0-9+.\-]*:)?(//|\\/\\/)[^\s/]+@")
+            .expect("constant regex compiles")
     })
 }
 
-/// `NAME=value` at the start of a word or of one of its path parts (`a/NAME=value`).
+/// `NAME=value` at the start of a word or of one of its path parts (`a/NAME=value`): the value
+/// runs to the end of the shell word, quotes and escapes included (`FOO="a/b c"`, `FOO=a\ b`).
 fn assignment() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(^|[/:])([A-Za-z_][A-Za-z0-9_]*)=[^/\s]+").expect("constant regex compiles")
+        Regex::new(r"(^|[/:])([A-Za-z_][A-Za-z0-9_]*)=.+").expect("constant regex compiles")
     })
 }
 
@@ -84,7 +87,10 @@ fn heredoc(line: &str) -> Option<(String, bool)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let caps = RE
         .get_or_init(|| {
-            Regex::new(r"(?:^|[^<])<<(-?)[ \t]*([^\s<>|;&()]+)").expect("constant regex compiles")
+            // The delimiter ends at a space, a tab or an operator, as in the shell; any other
+            // blank (a no-break space) is part of it.
+            Regex::new(r"(?:^|[^<])<<(-?)[ \t]*([^ \t\n<>|;&()]+)")
+                .expect("constant regex compiles")
         })
         .captures(line)?;
     let tabs = !caps[1].is_empty();
@@ -175,13 +181,26 @@ fn words(line: &str) -> Vec<String> {
 /// Hides the credentials a command line carries (see the module docs). Words are joined back
 /// with one space; line breaks are kept.
 fn scrub_command_line(text: &str) -> String {
-    let text = url_userinfo().replace_all(text, format!("${{1}}{HIDDEN}@"));
+    let text = url_userinfo().replace_all(text, format!("${{1}}${{2}}{HIDDEN}@"));
     let all: Vec<&str> = text.split('\n').collect();
     let mut lines = Vec::new();
     let mut at = 0;
     while at < all.len() {
-        let line = all[at];
+        // One command line as the shell reads it: a line ending in a continuation (`\`) or in
+        // `|`, `&&` or `||` goes on into the next, so an option and its value, or a pipe and
+        // what it feeds, are read together.
+        let mut joined = all[at].to_owned();
         at += 1;
+        // A line that opens a heredoc is followed by its body, never by more of the command.
+        while at < all.len() && continues(&joined) && heredoc(&joined).is_none() {
+            if joined.ends_with('\\') {
+                joined.pop();
+            }
+            joined.push(' ');
+            joined.push_str(all[at]);
+            at += 1;
+        }
+        let line = joined.as_str();
         let mut hide_next = false;
         let mut words_out = Vec::new();
         for word in words(line) {
@@ -255,6 +274,29 @@ fn scrub_command_line(text: &str) -> String {
     lines.join("\n")
 }
 
+/// `text` with each control character (other than a line break or a tab) and each BiDi
+/// control replaced by a space: removing one would join two words into one (`--password\x0bx`
+/// would become a single option name), and the scrubs read words.
+pub(crate) fn spaced_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if bidi || c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether a line goes on into the next: it ends in an unescaped `\`, or in `|`, `&&` or `||`.
+fn continues(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    let backslashes = line.len() - line.trim_end_matches('\\').len();
+    backslashes % 2 == 1 || trimmed.ends_with('|') || trimmed.ends_with("&&")
+}
+
 /// Clips `text` to `max` characters on a character boundary, marking a cut with `…`.
 pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -269,7 +311,7 @@ pub(crate) fn clip_chars(text: &str, max: usize) -> String {
 /// module docs), control characters stripped, line breaks shown as ` ⏎ `, at most `max`
 /// characters.
 pub(crate) fn shown(text: &str, max: usize) -> String {
-    let clean = strip_control_and_bidi(text.trim());
+    let clean = spaced_controls(text.trim());
     let scrubbed = scrub_command_line(&clean);
     let redacted = redact(&scrubbed);
     let personal = redact_personal(&redacted);
@@ -320,7 +362,7 @@ mod tests {
             ),
             (
                 format!("cat scratch/NPM_AUTH={fake}/x"),
-                "cat scratch/NPM_AUTH=<hidden>/x",
+                "cat scratch/NPM_AUTH=<hidden>",
             ),
             (
                 format!("NPM_AUTH={fake} npm publish"),
@@ -380,6 +422,56 @@ mod tests {
             (
                 format!("cat <<-EOF\n  EOF\n{fake}\n\t\tEOF\nls src"),
                 "cat <<-EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // A value on the next line after a continuation.
+            (
+                format!("curl -u \\\n  user:{fake} https://x.example"),
+                "curl -u <hidden> https://x.example",
+            ),
+            // A pipe at the end of a line feeds the next one.
+            (
+                format!("echo {fake} |\ndocker login --password-stdin -u bot"),
+                "echo <hidden> | docker login --password-stdin -u <hidden>",
+            ),
+            (
+                format!("cd x &&\necho {fake} |\ndocker login --password-stdin"),
+                "cd x && echo <hidden> | docker login --password-stdin",
+            ),
+            // A value runs to the end of its shell word.
+            (format!("FOO=a/{fake} make"), "FOO=<hidden> make"),
+            (format!("FOO=a\\ {fake} make"), "FOO=<hidden> make"),
+            (format!("FOO=\"a/b/{fake}\" make"), "FOO=<hidden> make"),
+            // URLs with JSON-escaped slashes, without a scheme, or glued to other text.
+            (
+                format!("see https:\\/\\/u:{fake}@h.example"),
+                "see https:\\/\\/<hidden>@h.example",
+            ),
+            (
+                format!("see //u:{fake}@h.example/x"),
+                "see //<hidden>@h.example/x",
+            ),
+            (
+                format!("see _https://u:{fake}@h.example"),
+                "see _https://<hidden>@h.example",
+            ),
+            // A control character is a space, never a join.
+            (
+                format!("tool --password\u{b}{fake}"),
+                "tool --password <hidden>",
+            ),
+            // A delimiter followed by a no-break space ends only at that exact line.
+            (
+                format!("cat <<EOF\u{a0}\nEOF\n{fake}\nEOF\u{a0}\nls src"),
+                "cat <<EOF ⏎ <heredoc: 2 line(s) hidden> ⏎ EOF ⏎ ls src",
+            ),
+            // `<<$'EOF'` and `<<\EOF`: the rest is body.
+            (
+                format!("cat <<$'EOF'\n$EOF\n{fake}\nEOF"),
+                "cat <<$'EOF' ⏎ <heredoc: 3 line(s) hidden>",
+            ),
+            (
+                format!("cat <<\\EOF\n\\EOF\n{fake}"),
+                "cat <<\\EOF ⏎ <heredoc: 2 line(s) hidden>",
             ),
             // A delimiter the shell's reading can't be told from: the rest is body.
             (

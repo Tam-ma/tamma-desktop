@@ -173,61 +173,64 @@ pub(crate) fn run_bounded(
     })
 }
 
-/// Text saying the account cannot serve the requested model (lowercase input). What counts: a
-/// vendor's own sentence or error name; a short message that is the whole line ("Model is
-/// unavailable."); or a short phrase followed by the model it names (`model not found: qwen-x`,
-/// `unknown model 'x'`, `unknown model gpt-4o`). A CLI's own "unknown model flag --foo" or
-/// "model not found in registry.json" after a tool ran is not the account refusing a model.
+/// Text saying the account cannot serve the requested model (lowercase input). What counts:
+/// - a vendor's own sentence or error name (Claude Code's plan, deployment and selected-model
+///   messages, OpenCode's, OpenAI's and Anthropic's errors);
+/// - a short message that is the whole text ("Model is unavailable.");
+/// - a short phrase followed by a word shaped like a model id: letters with a digit, `-` or `/`
+///   (`model not found: qwen-x`, `unknown model 'gpt-x'`, `unknown model gpt-4o`).
+///
+/// A tool's own output after it ran is not the account refusing a model: "unknown model flag
+/// --foo", "model not found in registry.json", "invalid model: expected struct Foo",
+/// "unknown model 3", or a test log with a line "Model is unavailable" in it.
 pub(crate) fn mentions_model_unavailable(lc: &str) -> bool {
     use std::sync::OnceLock;
     static NAMED: OnceLock<regex::Regex> = OnceLock::new();
-    static BARE: OnceLock<regex::Regex> = OnceLock::new();
     static ANTHROPIC: OnceLock<regex::Regex> = OnceLock::new();
+    // The phrase, a colon or a space, maybe a quote, then the word after it.
     let named = NAMED.get_or_init(|| {
         regex::Regex::new(
-            // The phrase, then the model: after a colon, or quoted.
-            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::\s*['"`]?|\s+['"`])[a-z0-9]"#,
+            r#"(?:model (?:is )?(?:not found|not available|unavailable)|no such model|unknown model|invalid model|not a valid model)(?::\s*|\s+)['"`]?([a-z0-9][a-z0-9._:/\-]*)"#,
         )
         .expect("constant regex compiles")
     });
-    // `unknown model gpt-4o`: the phrase, then a word shaped like a model id (a digit, `-` or
-    // `/` in it), not a flag's or a file's name.
-    let bare = BARE.get_or_init(|| {
-        regex::Regex::new(r"(?:unknown|invalid) model ([a-z0-9][a-z0-9._:/\-]*)")
-            .expect("constant regex compiles")
-    });
-    let model_shaped = |id: &str| id.contains(|c: char| c.is_ascii_digit() || c == '-' || c == '/');
-    // The whole message, on a line of its own.
-    let whole_line = lc.lines().any(|line| {
-        matches!(
-            line.trim().trim_end_matches(['.', '!']),
-            "model is unavailable" | "model not found" | "model not available on your plan"
-        )
-    });
+    let model_shaped = |id: &str| {
+        let id = id.trim_end_matches(['.', ',', ';', ':']);
+        id.contains(|c: char| c.is_ascii_alphabetic())
+            && id.contains(|c: char| c.is_ascii_digit() || c == '-' || c == '/')
+    };
     let anthropic = ANTHROPIC.get_or_init(|| {
         regex::Regex::new(r#""message"\s*:\s*"model:"#).expect("constant regex compiles")
     });
+    let whole = matches!(
+        lc.trim().trim_end_matches(['.', '!']),
+        "model is unavailable" | "model not found" | "model not available on your plan"
+    );
     [
         // OpenCode.
         "request failed: model is unavailable",
         "providermodelnotfounderror",
-        // Claude Code.
+        // Claude Code (its own text, from the CLI's bundle).
         "there's an issue with the selected model",
         "it may not exist or you may not have access to it",
-        // OpenAI's error code.
+        "api model not found:",
+        // OpenAI's and Codex's error code.
         "model_not_found",
     ]
     .iter()
     .any(|m| lc.contains(m))
+        // Claude Code: "Claude Opus is not available with the Claude Pro plan. … run /logout
+        // and /login for the plan to take effect." (a model the plan lacks, not a lost login).
+        || (lc.contains("is not available with the claude") && lc.contains(" plan"))
+        // Claude Code: "The model x is not available on your Bedrock deployment. … ask your
+        // admin to enable this model."
+        || (lc.contains("is not available on your") && lc.contains("enable this model"))
         // Anthropic's API: `{"type":"not_found_error","message":"model: claude-x"}`.
         || (lc.contains("not_found_error") && anthropic.is_match(lc))
         // OpenAI's API: "The model `gpt-x` does not exist or you do not have access to it."
         || (lc.contains("the model ") && lc.contains("does not exist or you do not have access"))
-        || named.is_match(lc)
-        || bare
-            .captures_iter(lc)
-            .any(|c| model_shaped(c[1].trim_end_matches(['.', ',', ';', ':'])))
-        || whole_line
+        || named.captures_iter(lc).any(|c| model_shaped(&c[1]))
+        || whole
 }
 
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
@@ -947,43 +950,53 @@ mod tests {
 
     #[test]
     fn a_model_the_account_cannot_use_is_its_own_kind() {
-        for text in [
+        let unavailable = [
             // Claude Code's result text for a model the account may not use.
             "There's an issue with the selected model (claude-x). It may not exist or you may \
              not have access to it. Run /model to pick a different model.",
+            // Claude Code's plan and deployment messages, as its bundle spells them.
+            "Claude Opus is not available with the Claude Pro plan. If you have updated your \
+             subscription plan recently, run /logout and /login for the plan to take effect.",
+            "The model claude-x is not available on your Bedrock deployment. Try switching to \
+             claude-y, or ask your admin to enable this model.",
+            "API model not found: claude-x",
             r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}"#,
             "The model `gpt-x` does not exist or you do not have access to it.",
             "Error: model not found: qwen-x",
             "error: unknown model 'gpt-x'",
             "ProviderModelNotFoundError: unknown model",
             "Upstream request failed: Model is unavailable.",
-            // Short messages that are the whole line.
+            // Short messages that are the whole text.
             "Model is unavailable",
             "model not found",
-            "Error\nModel not available on your plan.",
+            "Model not available on your plan.",
             // The phrase, then a word shaped like a model id.
             "unknown model gpt-4o",
             "invalid model anthropic/claude-x",
             // Anthropic's error, written with spaces.
             r#"{"type": "error", "error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
-        ] {
-            assert_eq!(
-                classify_text(text).kind,
-                ErrorKind::ModelUnavailable,
-                "{text}"
-            );
-        }
-        // A tool's own error that mentions a model is not the account refusing one.
-        for text in [
+        ];
+        // A tool's own output that mentions a model is not the account refusing one.
+        let unknown = [
             "error: unknown model flag --foo",
             "error: model not found in registry.json",
             "warning: model unavailable, using the default",
             "unknown model flag",
             "the model is unavailable in this sandbox until the tool restarts",
             r#"{"type":"not_found_error","message":"file: model.bin"}"#,
-        ] {
-            assert_eq!(classify_text(text).kind, ErrorKind::Unknown, "{text}");
-        }
+            "running 3 tests\nModel is unavailable\ntest result: FAILED",
+            "invalid model: expected struct Foo",
+            "unknown model 3",
+        ];
+        // Every row is checked; a failure lists each wrong one.
+        let wrong: Vec<String> = unavailable
+            .iter()
+            .map(|t| (t, ErrorKind::ModelUnavailable))
+            .chain(unknown.iter().map(|t| (t, ErrorKind::Unknown)))
+            .filter(|(t, want)| classify_text(t).kind != *want)
+            .map(|(t, want)| format!("{t:?}: want {want:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // A missing file that happens to be named after a model is not one.
         assert_eq!(
             classify_text("error: src/model.rs does not exist").kind,
