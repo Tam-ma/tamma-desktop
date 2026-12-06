@@ -352,9 +352,13 @@ impl Workflows {
     pub fn document_validate(&self, raw: Value) -> Result<Value> {
         let p: ValidateParams = parse(raw)?;
         let report = match (p.envelope, p.document_type, p.body) {
-            (Some(env), None, None) => validate_envelope(&env, &p.refs),
+            (Some(env), None, None) => crate::documents::envelope_with_prompt_budget(
+                validate_envelope(&env, &p.refs),
+                &env,
+            ),
             (None, Some(t), Some(body)) => {
-                validate_body(DocumentTypeKey::parse(&t)?, &body, &p.refs)
+                let key = DocumentTypeKey::parse(&t)?;
+                crate::documents::with_prompt_budget(validate_body(key, &body, &p.refs), key, &body)
             }
             _ => {
                 return Err(WorkflowError::invalid(
@@ -389,7 +393,10 @@ impl Workflows {
                         "pass either `envelope` or `document_type` + `body`",
                     ));
                 }
-                let report = validate_envelope(envelope, &p.refs);
+                let report = crate::documents::envelope_with_prompt_budget(
+                    validate_envelope(envelope, &p.refs),
+                    envelope,
+                );
                 if !report.ok {
                     return Err(violations_error(&report));
                 }
@@ -419,7 +426,11 @@ impl Workflows {
                     ));
                 };
                 let key = DocumentTypeKey::parse(t)?;
-                let report = validate_body(key, body, &p.refs);
+                let report = crate::documents::with_prompt_budget(
+                    validate_body(key, body, &p.refs),
+                    key,
+                    body,
+                );
                 if !report.ok {
                     return Err(violations_error(&report));
                 }
