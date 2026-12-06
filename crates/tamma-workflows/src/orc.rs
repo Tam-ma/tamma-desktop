@@ -1755,34 +1755,43 @@ impl Workflows {
         ).optional()?))?.map(std::path::PathBuf::from))
     }
 
-    /// The model can repeat checks the user confirmed in project settings. New
-    /// command lines still need a proposal, even at maximum autonomy.
-    fn can_start_with_checks(&self, args: &Value, root: Option<&(String, String)>) -> Result<bool> {
-        let checks = [args.get("test_command"), args["input"].get("lint_command")];
-        if checks.iter().all(Option::is_none) {
-            return Ok(true);
+    /// The start's checks the person has not confirmed (`test_command`, `lint_command`); none
+    /// means it can start without them. The model can repeat checks the user confirmed in
+    /// project settings. New command lines still need a proposal, even at maximum autonomy.
+    fn unconfirmed_checks(
+        &self,
+        args: &Value,
+        root: Option<&(String, String)>,
+    ) -> Result<Vec<&'static str>> {
+        let checks = [
+            ("test_command", args.get("test_command")),
+            ("lint_command", args["input"].get("lint_command")),
+        ];
+        let asked = || checks.iter().filter(|(_, c)| c.is_some()).map(|(k, _)| *k);
+        if asked().next().is_none() {
+            return Ok(Vec::new());
         }
         let shell = self.read(|c| crate::policy::decide(c, "tool:shell_execute"))?;
-        if shell.decision != Decision::Automated {
-            return Ok(false);
-        }
-        let (Some((_, path)), Some(resolve)) =
-            (root, crate::service::lock(&self.project_config).clone())
+        let resolve = crate::service::lock(&self.project_config).clone();
+        let (Decision::Automated, Some((_, path)), Some(resolve)) = (shell.decision, root, resolve)
         else {
-            return Ok(false);
+            return Ok(asked().collect());
         };
         let config = resolve(Path::new(path))?;
         // A test command counts only as the person's own answer to the test command card,
         // while what it runs is what it ran when confirmed (never another command's slot).
-        let test_ok = checks[0].is_none_or(|argv| {
-            crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
-        });
-        let lint_ok = checks[1].is_none_or(|argv| {
-            config["confirmed_commands"]
+        let confirmed = |key: &str, argv: &Value| match key {
+            "test_command" => {
+                crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
+            }
+            _ => config["confirmed_commands"]
                 .as_array()
-                .is_some_and(|confirmed| confirmed.contains(argv))
-        });
-        Ok(test_ok && lint_ok)
+                .is_some_and(|confirmed| confirmed.contains(argv)),
+        };
+        Ok(checks
+            .iter()
+            .filter_map(|(key, argv)| argv.filter(|argv| !confirmed(key, argv)).map(|_| *key))
+            .collect())
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
@@ -1902,10 +1911,11 @@ impl Workflows {
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
             "workflow.start" => match orc_start_args(&args, project, root) {
                 Ok(mut args) => {
-                    let can_start = match self.can_start_with_checks(&args, root) {
-                        Ok(allowed) => allowed,
+                    let unconfirmed = match self.unconfirmed_checks(&args, root) {
+                        Ok(unconfirmed) => unconfirmed,
                         Err(e) => return json!({"tool":name,"status":"failed","reason":e.message}),
                     };
+                    let can_start = unconfirmed.is_empty();
                     if args["definition_id"]
                         .as_str()
                         .is_some_and(|v| v.starts_with("tamma-ai."))
@@ -1966,6 +1976,23 @@ impl Workflows {
                         else {
                             return json!({"tool":name,"status":"failed","reason":"Choose a flow from the catalog."});
                         };
+                        if args["dry_run"] == true {
+                            // A dry run lands nothing, so it never makes, records or replaces a
+                            // card: it says what a real start would need from the person.
+                            let mut needs_person: Vec<&str> = unconfirmed
+                                .iter()
+                                .map(|check| match *check {
+                                    "test_command" => "unconfirmed_test_command",
+                                    _ => "unconfirmed_lint_command",
+                                })
+                                .collect();
+                            if decision != Decision::Automated {
+                                needs_person.insert(0, "approval_setting");
+                            }
+                            return json!({"tool":name,"status":"completed","dry_run":true,"flow_title":definition.title,
+                                "result":{"dry_run":true,"started":false,"definition_id":definition.id,"needs_person":needs_person},
+                                "next":DRY_RUN_NEEDS_PERSON});
+                        }
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
                             // Supersede any earlier pending start proposal for this project so
@@ -3238,6 +3265,8 @@ fn strip_chat_proposals(reply: &mut Value) {
     }
 }
 
+/// What the Orchestrator reads after a dry run of a start that could not run on its own.
+const DRY_RUN_NEEDS_PERSON: &str = "Dry run only: nothing was planned or started, and no card was made. A real start of this would need the person first, for each reason in needs_person: approval_setting means the current setting asks the person before this start; unconfirmed_test_command or unconfirmed_lint_command means the person has not confirmed that command for this project. Tell the person this plainly.";
 /// What the Orchestrator reads with a start that waits on the person.
 const START_AWAITS_PERSON: &str = "Nothing has started yet. The work starts only when the person presses Approve and start on the card at the end of the chat, which is also listed under Decisions. A reply in chat cannot approve it. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
 
@@ -3326,7 +3355,7 @@ impl NotStarted {
             "refused" => "No work started in that reply: the start was refused for what it asked, and nothing waits for the person's approval. Fix what the refusal names and start again, or tell the person plainly why the work cannot start.",
             "failed" => "No work started in that reply: the start failed, and nothing waits for the person's approval. Tell the person plainly that the work did not start and why. Start again only once what failed is fixed.",
             "denied" => "No work started in that reply: the start was not allowed to run (its result says why), and nothing waits for the person's approval. Do not send it again on your own; tell the person plainly that the work did not start and why, and let them decide.",
-            _ => "No work started in that reply, though the person asked for work: no start was sent, and nothing waits for the person's approval. Start it with workflow.start, or tell the person plainly why it cannot start.",
+            _ => "No work started in that reply, though the person asked for work: no real start was sent (a dry run starts nothing), and nothing waits for the person's approval. Start it with workflow.start, or tell the person plainly why it cannot start.",
         }
     }
 

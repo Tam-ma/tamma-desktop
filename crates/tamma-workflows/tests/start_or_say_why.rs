@@ -672,3 +672,60 @@ fn a_dry_run_leaves_the_waiting_card_alone_and_is_not_work_started() {
     let approved = h.events_of("ORC.TOOL.COMPLETED");
     assert!(approved.last().unwrap().get("dryRun").is_none());
 }
+
+#[test]
+fn a_dry_run_that_would_need_the_person_makes_no_card_and_replaces_none() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let key = json!({"project_id": "proj", "proposal_id": out["tool_results"][0]["proposal_id"]});
+    // The same start as a dry run: its checks are unconfirmed, then also the setting asks.
+    let mut dry = proposed_start();
+    dry.args["dry_run"] = json!(true);
+    for (setting, needs) in [
+        (
+            None,
+            json!(["unconfirmed_test_command", "unconfirmed_lint_command"]),
+        ),
+        (
+            Some(0),
+            json!([
+                "approval_setting",
+                "unconfirmed_test_command",
+                "unconfirmed_lint_command"
+            ]),
+        ),
+    ] {
+        if let Some(value) = setting {
+            wf.governance_dial_set(json!({"value": value}), "local:test")
+                .unwrap();
+        }
+        h.chat
+            .push(reply("Here is what it would take.", vec![dry.clone()]));
+        let out = chat(&wf, &repo, "What would it take?");
+        let result = &out["tool_results"][0];
+        assert_eq!(result["status"], "completed", "{out}");
+        assert_eq!(result["dry_run"], true, "{out}");
+        assert_eq!(result["result"]["started"], false, "{out}");
+        assert_eq!(result["result"]["needs_person"], needs, "{out}");
+        // No card: no proposal id, and Tamma is not told that approving starts anything.
+        assert!(result.get("proposal_id").is_none(), "{out}");
+        let said = result.to_string();
+        assert!(said.contains("no card was made"), "{said}");
+        assert!(
+            !said.contains("Approve and start") && !said.contains("work starts"),
+            "{said}"
+        );
+        // The older card still waits, and no new one was recorded.
+        assert_eq!(
+            wf.orc_start_proposal(key.clone()).unwrap()["state"],
+            "recorded"
+        );
+        assert_eq!(h.events_of("ORC.TOOL.APPROVAL_REQUIRED").len(), 1);
+        let completed = h.events_of("ORC.TOOL.COMPLETED");
+        assert_eq!(completed.last().unwrap()["dryRun"], true, "{completed:?}");
+        assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty());
+    }
+}
