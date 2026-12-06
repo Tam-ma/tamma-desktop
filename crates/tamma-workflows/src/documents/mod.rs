@@ -1078,6 +1078,25 @@ mod tests {
             "{:?}",
             report.violations
         );
+        // What the value is, when it is no object with a form's members.
+        for (value, got) in [
+            (serde_json::json!({}), "; it has no members"),
+            (serde_json::json!([]), "; it is an array"),
+            (serde_json::json!("An empty list."), "; it is a string"),
+            (serde_json::json!(true), "; it is a boolean"),
+            (serde_json::json!(null), "; it is null"),
+        ] {
+            body["screens"][0]["states"]["empty"] = value;
+            let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "SHAPE.INVALID_UNION" && v.message.ends_with(got)),
+                "{got}: {:?}",
+                report.violations
+            );
+        }
         // A string form is named as one.
         let mut body = examples::prompt_example(DocumentTypeKey::UxSpec).clone();
         body["screens"][0]["components"] = serde_json::json!([5]);

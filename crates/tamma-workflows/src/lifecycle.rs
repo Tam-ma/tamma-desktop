@@ -562,7 +562,7 @@ fn bounded_reply(raw: &str) -> String {
     while !raw.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}…[truncated]", &raw[..cut])
+    format!("{}{}", &raw[..cut], crate::ports::REPLY_CUT_MARK)
 }
 
 /// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
