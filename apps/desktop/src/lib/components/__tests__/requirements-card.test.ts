@@ -2,6 +2,10 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonOp } from "../../ipc/daemon-ops";
+import { TransportError } from "../../ipc/transport";
+import { ar } from "../../i18n/catalog.ar";
+import { en } from "../../i18n/catalog.en";
+import { i18n } from "../../i18n/i18n.svelte";
 import { normalizeRun, requirements } from "../../requirements/requirements.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import RequirementsCard from "../canvas/RequirementsCard.svelte";
@@ -29,6 +33,8 @@ function raw(runId: string, stage: "ask" | "approve", waitId: string) {
 }
 
 afterEach(() => {
+  i18n.setLocale("en");
+  i18n.setExperimental([]);
   cleanup();
   requirements.reset();
   vi.restoreAllMocks();
@@ -122,5 +128,74 @@ describe("RequirementsCard", () => {
     await userEvent.click(screen.getByTestId("requirements-route-dismiss"));
     await waitFor(() => expect(screen.queryByTestId("requirements-route")).toBeNull());
     expect(sent).toContainEqual({ op: "requirements_route", run_id: "req-a", message_id: "m-1", route: "dismiss" });
+  });
+
+  // v0.1.43: the shell refused `dismiss` with "route must be answer or new_request", shown as is,
+  // and the card stayed.
+  it("never shows a raw validation error when Dismiss is refused, in English or Arabic", async () => {
+    i18n.setExperimental(["arabic"]);
+    for (const [locale, catalog] of [["en", en], ["ar", ar]] as const) {
+      i18n.setLocale(locale);
+      let held = [{ message_id: "m-1", text: "Confirmed: npm run test and npm run lint." }];
+      const ended = { ...raw("req-a", "ask", "wait-ask-1"), status: "completed", waiting_for_you: false, wait: null, held_count: 1 };
+      vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+        if (args.op.op === "requirements_get") return { ...ended, held_count: held.length, held_messages: held };
+        if (args.op.op === "requirements_route") {
+          // Resolved elsewhere meanwhile (another window): the reload drops the card.
+          held = [];
+          throw new TransportError("DAEMON_OP.INVALID", "route must be answer or new_request");
+        }
+        return { runs: [] };
+      }) as never);
+      render(RequirementsCard, { props: { run: normalizeRun(ended)! } });
+      await userEvent.click(await screen.findByTestId("requirements-route-dismiss"));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(catalog["requirements.error.failed"]);
+      expect(alert.textContent).not.toMatch(/route must be|new_request/);
+      await waitFor(() => expect(screen.queryByTestId("requirements-route")).toBeNull());
+      cleanup();
+      requirements.reset();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("offers a held reply to Tamma's open question as that reply, while the run waits and after it ended", async () => {
+    const sent: DaemonOp[] = [];
+    const held = [{ message_id: "m-1", text: "Confirmed: npm run test and npm run lint.", tamma_asked: true }];
+    let row: Record<string, unknown> = raw("req-a", "ask", "wait-ask-1");
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      sent.push(args.op);
+      if (args.op.op === "requirements_get") return { ...row, held_count: held.length, held_messages: held };
+      if (args.op.op === "requirements_route") return { route: args.op.route };
+      return { runs: [] };
+    }) as never);
+    const { rerender } = render(RequirementsCard, { props: { run: normalizeRun(row)! } });
+    // Both wait: the person says which one it answers.
+    const card = await screen.findByTestId("requirements-route");
+    expect(card).toHaveTextContent(en["requirements.route.tammaTitle"]);
+    expect(screen.getByTestId("requirements-route-answer")).toHaveTextContent(en["requirements.route.answerQuestions"]);
+    expect(screen.getByTestId("requirements-route-new")).toHaveTextContent(en["requirements.route.toTamma"]);
+    expect(card).not.toHaveTextContent(en["requirements.route.newRequest"]);
+
+    // The run ended (requirements approved): Tamma's question is still open, so the saved
+    // message is offered as the answer to it, never only as a new request.
+    row = { ...row, status: "completed", waiting_for_you: false, wait: null, held_count: 1 };
+    await rerender({ run: normalizeRun(row)! });
+    await waitFor(() => expect(screen.getByTestId("requirements-route")).toHaveTextContent(en["requirements.route.tammaEndedTitle"]));
+    expect(screen.queryByTestId("requirements-route-answer")).toBeNull();
+    const send = screen.getByTestId("requirements-route-new");
+    expect(send).toHaveTextContent(en["requirements.route.sendAnswer"]);
+    expect(send).toHaveAccessibleName(en["requirements.route.sendAnswerLabel"].replace("{message}", held[0]!.text));
+    await userEvent.click(send);
+    expect(sent).toContainEqual({ op: "requirements_route", run_id: "req-a", message_id: "m-1", route: "new_request" });
+  });
+
+  it("keeps the answer-or-new-request words for a message Tamma did not ask about", async () => {
+    const ended = { ...raw("req-a", "ask", "wait-ask-1"), status: "completed", waiting_for_you: false, wait: null, held_count: 1 };
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) =>
+      args.op.op === "requirements_get" ? { ...ended, held_messages: [{ message_id: "m-1", text: "Also dark mode", tamma_asked: false }] } : { runs: [] }) as never);
+    render(RequirementsCard, { props: { run: normalizeRun(ended)! } });
+    expect(await screen.findByTestId("requirements-route")).toHaveTextContent(en["requirements.route.endedTitle"]);
+    expect(screen.getByTestId("requirements-route-new")).toHaveTextContent(en["requirements.route.newRequest"]);
   });
 });

@@ -51,6 +51,15 @@ pub const CHOICE_PROCEED: &str = "proceed";
 pub const CHOICE_ESCALATE: &str = "escalate";
 pub const CHOICE_APPROVE: &str = "approve";
 pub const CHOICE_CHANGE: &str = "change";
+/// Every choice a requirements wait offers (`requirements.respond`). Desktop's shell checks
+/// the same list (`tests/shell_contract.rs` keeps the two equal).
+pub const CHOICES: &[&str] = &[
+    CHOICE_ANSWER,
+    CHOICE_PROCEED,
+    CHOICE_ESCALATE,
+    CHOICE_APPROVE,
+    CHOICE_CHANGE,
+];
 
 /// A pending wait for the person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
