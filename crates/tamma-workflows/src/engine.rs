@@ -5747,42 +5747,54 @@ impl Workflows {
                 _ => None,
             })
             .unwrap_or_else(|| ("plan".to_owned(), "test_spec".to_owned()));
+        // The plan and the test spec are given whole, as compact JSON, as every other stage gets
+        // them: a coding step that writes or judges tests needs every planned task and case.
+        // They are bounded where they are accepted (`documents::MAX_PROMPT_DOCUMENT_BYTES`);
+        // the design brief keeps its cap.
         let docs = [
             (
                 plan_stage.as_str(),
                 InputKind::Plan,
                 "The accepted plan",
                 "tamma-plan",
+                true,
             ),
             (
                 test_spec_stage.as_str(),
                 InputKind::TestSpec,
                 "The accepted test specification",
                 "tamma-test-spec",
+                true,
             ),
             (
                 crate::ux_design::STAGE_ID,
                 InputKind::Design,
                 "The accepted design brief",
                 "tamma-design",
+                false,
             ),
         ];
         let mut have = std::collections::BTreeSet::new();
-        for (stage, kind, title, tag) in docs {
+        for (stage, kind, title, tag, whole) in docs {
             let Some(id) = wf.accepted.get(stage) else {
                 continue;
             };
             let body = self.read(|c| require_document(c, id).map(|d| d.envelope.body))?;
-            let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+            let text = if whole {
+                fenced(tag, &body.to_string(), usize::MAX)
+            } else {
+                fenced(
+                    tag,
+                    &serde_json::to_string_pretty(&body).unwrap_or_default(),
+                    MAX,
+                )
+            };
             have.insert(kind);
-            out.push((
-                kind,
-                id.clone(),
-                format!("{title} (given as data):"),
-                fenced(tag, &text, MAX),
-            ));
+            out.push((kind, id.clone(), format!("{title} (given as data):"), text));
         }
-        // A Tamma AI issue cycle keeps its steps' outputs here, not as documents.
+        // A Tamma AI issue cycle keeps its steps' outputs here, not as documents. They stand in
+        // for the accepted plan and test spec, so they get the same bound
+        // (`documents::MAX_PROMPT_DOCUMENT_BYTES`); a longer output keeps its last part, marked.
         let kept = self.cloud_outputs(&wf.workflow_id)?;
         for (role, kind, title, tag) in [
             (
@@ -5810,7 +5822,7 @@ impl Workflows {
                     kind,
                     format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),
                     format!("{title} (given as data):"),
-                    fenced(tag, &s.text, MAX),
+                    fenced(tag, &s.text, crate::documents::MAX_PROMPT_DOCUMENT_BYTES),
                 ));
             }
         }
@@ -6196,6 +6208,27 @@ impl Workflows {
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+        // The same check as the merge step: a worktree moved off the run's branch (an agent may
+        // move `HEAD` to another local branch) gets no commit, so none builds on that branch.
+        if let Some(branch) = rec.branch.as_deref() {
+            // Only reads which branch `HEAD` names; it changes nothing, so it records no act.
+            let head = git
+                .cmd(&root)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .run_allow_fail()
+                .map_err(git_err)?
+                .text();
+            if head.is_empty() {
+                return Err(WorkflowError::conflict(
+                    "implementation worktree is on a detached HEAD, not the run's branch",
+                ));
+            }
+            if head != branch {
+                return Err(WorkflowError::conflict(
+                    "implementation worktree switched branches",
+                ));
+            }
+        }
         let cp = ws
             .checkpoint_for_turn(&rec.worktree_id, turn)
             .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
@@ -8599,6 +8632,36 @@ mod tests {
         assert!(work.contains("Newer resume") && work.contains("New document"));
         assert!(!work.contains("From start"));
         assert_eq!(work.matches("</tamma-supplied-context>").count(), 1);
+    }
+
+    /// A Tamma AI cycle's kept plan stands in for the accepted plan: a coding step gets it
+    /// whole up to the same bound, not only its last 32 KiB.
+    #[test]
+    fn a_kept_tamma_ai_plan_reaches_coding_steps_whole_within_the_document_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let service = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
+        let started = service
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "wait": false}),
+                "local:test",
+            )
+            .unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let row = service.read(|c| load_workflow(c, id)).unwrap();
+        let plan = format!("FIRST_TASK {} LAST_TASK", "p".repeat(40 * 1024));
+        service
+            .keep_cloud_output(&row, "planner", "plan", 1, &plan)
+            .unwrap();
+        let inputs = service.work_inputs(&row, None).unwrap();
+        let (_, _, _, text) = inputs
+            .iter()
+            .find(|(kind, _, _, _)| *kind == crate::inputs::InputKind::Plan)
+            .unwrap();
+        assert!(text.contains("FIRST_TASK") && text.contains("LAST_TASK"));
     }
 
     #[test]
