@@ -20,6 +20,34 @@ struct Run {
     launchers: tempfile::TempDir,
     stored: Arc<Mutex<Vec<ProviderEvent>>>,
     registry: ActiveTurnRegistry,
+    /// The decision engine the turns use: the rules, or one that counts model calls.
+    engine: Arc<dyn tamma_decide::DecisionEngine>,
+}
+
+/// A decision engine with the fast-decisions point on (as with a saved key and consent): each
+/// `evaluate` is a model call, counted. It answers as the rules do.
+#[derive(Debug, Default)]
+struct CountsModelCalls(std::sync::atomic::AtomicUsize);
+
+impl CountsModelCalls {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tamma_decide::DecisionEngine for CountsModelCalls {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        point.mode = tamma_decide::DecisionMode::Act;
+    }
+
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tamma_decide::RulesEngine.evaluate(point, state)
+    }
 }
 
 impl Run {
@@ -45,6 +73,15 @@ impl Run {
             launchers: tempfile::tempdir().unwrap(),
             stored,
             registry,
+            engine: Arc::new(tamma_decide::RulesEngine),
+        }
+    }
+
+    /// A run whose turns use `engine`.
+    fn with_engine(engine: Arc<dyn tamma_decide::DecisionEngine>) -> Self {
+        Self {
+            engine,
+            ..Self::new()
         }
     }
 
@@ -101,7 +138,7 @@ impl Run {
         let (turn, exec) = self
             .registry
             .register(
-                Arc::new(tamma_decide::RulesEngine),
+                self.engine.clone(),
                 &spec,
                 Some(&format!("{workflow}:{stage}")),
                 true,
@@ -661,4 +698,90 @@ fn an_inline_node_script_in_a_read_only_step_is_a_local_run_the_orchestrator_all
     let a = run.audits().pop().unwrap();
     assert_eq!(a["routing"]["answer"], "local_run", "{a}");
     assert_eq!(a["decider"], "orchestrator", "{a}");
+}
+
+/// Under automation the accepted delay for an approval is 100 ms (owner, 2026-12-06). The
+/// Orchestrator's own answers are made by the rules, synchronously: no model is asked on that
+/// path, even with the fast-decisions point on. The model-call count is the gate; the time
+/// bound is generous so it holds on a loaded CI machine.
+#[test]
+fn the_orchestrators_own_answers_ask_no_model_and_return_at_once() {
+    let counter = Arc::new(CountsModelCalls::default());
+    let run = Run::with_engine(counter.clone());
+    let (turn, exec) = run.step("wf-auto", "verify", false);
+    let cases = [
+        (
+            write("auto-scratch", &run.scratch_path().join("check.mjs"), "x\n"),
+            "scratch_write",
+        ),
+        (
+            bash("auto-local", "npm run lint 2>&1 | tail -3"),
+            "local_run",
+        ),
+    ];
+    for (req, answer) in cases {
+        let started = Instant::now();
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce, "{answer}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "{answer} took {took:?}");
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["routing"]["answer"], answer, "{a}");
+        assert!(
+            a["routing"]["delayMs"].as_u64().is_some_and(|ms| ms < 1000),
+            "{a}"
+        );
+    }
+    assert!(!carded(&turn, "auto-scratch") && !carded(&turn, "auto-local"));
+    assert_eq!(
+        counter.calls(),
+        0,
+        "a model was asked on the automated path"
+    );
+    // The same engine is asked for a request the Orchestrator does not answer: the count
+    // above is not zero because the engine is never used.
+    let edits = Run::with_engine(counter.clone());
+    let (_turn, exec) = edits.step("wf-auto-edit", "green", true);
+    exec.decide(&write("edit", &edits.root_path().join("src/cli.js"), "y\n"));
+    assert!(counter.calls() > 0);
+}
+
+/// An Orchestrator answer never waits behind another turn: the Orchestrator's own turn is busy
+/// (parked on a person's answer) while a read-only step's ask is answered.
+#[test]
+fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
+    let run = Run::new();
+    let (orc, orc_exec) = run.step("orc:proj", "orchestrator", true);
+    let outside = tempfile::tempdir().unwrap();
+    let busy = ApprovalRequest {
+        request_id: "orc-busy".into(),
+        tool_name: "Read".into(),
+        input: json!({"file_path": outside.path().join("notes.txt")}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    let parked = std::thread::spawn(move || orc_exec.decide(&busy));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !orc.lock().pending.contains_key("orc-busy") {
+        assert!(
+            Instant::now() < deadline,
+            "the Orchestrator turn never parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_turn, exec) = run.step("wf-busy", "verify", false);
+    let started = Instant::now();
+    let req = bash("while-busy", "npm run lint 2>&1 | tail -3");
+    assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        orc.lock().pending.contains_key("orc-busy"),
+        "the busy turn moved on first"
+    );
+    // The parked ask ends at its own timeout, untouched by the answer above.
+    assert_ne!(parked.join().unwrap(), ApprovalDecision::AllowOnce);
 }

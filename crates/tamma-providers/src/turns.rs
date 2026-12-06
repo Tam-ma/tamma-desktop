@@ -638,6 +638,7 @@ impl LiveTurn {
         req: &ApprovalRequest,
         mut audit: AuditEvent,
         local_server_level: Option<u8>,
+        asked_at: Instant,
     ) -> (AuditEvent, Routing) {
         let mut ask = crate::orchestrator_route::Ask::from_rules(
             policy,
@@ -651,8 +652,16 @@ impl LiveTurn {
             ask.level = level;
             ask.guard = ReasonCode::ExceedsDial;
         }
-        let routing = crate::orchestrator_route::route(&ask);
+        let mut routing = crate::orchestrator_route::route(&ask);
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
+            let delay_ms = u64::try_from(asked_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
+                tracing::warn!(
+                    delay_ms,
+                    "the Orchestrator's answer to an agent's ask took longer than the accepted delay"
+                );
+            }
+            routing.delay_ms = Some(delay_ms);
             let allow = answer != OrchestratorAnswer::ProjectWrite;
             audit.decider = DeciderKind::Orchestrator;
             audit.escalate = false;
@@ -672,6 +681,38 @@ impl LiveTurn {
         (audit, routing)
     }
 
+    /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
+    /// asked; `None` when the ask goes to the person (the full review then runs).
+    fn orchestrator_answers(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        asked_at: Instant,
+    ) -> Option<(ApprovalReview, DecisionMeta)> {
+        policy.read_only_step_answer(self.cwd.as_deref(), req)?;
+        self.net_flagged_to_warned(policy, req);
+        let decision_req = policy.classify_decision(
+            self.project_id.as_deref().unwrap_or(""),
+            &self.workflow_id,
+            self.cwd.as_deref(),
+            req,
+        );
+        let (_, audit) =
+            DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req);
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None, asked_at);
+        orchestrator_disposition(&routing)?;
+        self.emit_decision_audit(&audit, Some(&req.request_id));
+        let mut meta = decision_meta(&decision_req);
+        meta.routing = Some(routing);
+        Some((
+            ApprovalReview {
+                disposition: Disposition::Ask,
+                hint: None,
+            },
+            meta,
+        ))
+    }
+
     /// The Orchestrator's routing of `req` again, when it allowed `req` and that allow no
     /// longer holds: the request changed under it since (a scratch file became a link out of
     /// the run). The new decision is recorded. `None` when the allow still holds.
@@ -680,6 +721,7 @@ impl LiveTurn {
         policy: &crate::approvals::ReadPolicy,
         req: &ApprovalRequest,
         routing: Option<&Routing>,
+        asked_at: Instant,
     ) -> Option<Routing> {
         let routing = routing?;
         if orchestrator_disposition(routing)? != Disposition::Run
@@ -693,7 +735,7 @@ impl LiveTurn {
             self.cwd.as_deref(),
             req,
         );
-        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None);
+        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, None, asked_at);
         self.emit_decision_audit(&audit, Some(&req.request_id));
         Some(routing)
     }
@@ -773,6 +815,7 @@ impl LiveTurn {
         timeout: Option<Duration>,
         consume: bool,
     ) -> Disposition {
+        let asked_at = Instant::now();
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -828,6 +871,13 @@ impl LiveTurn {
         let evaluated_now = std::cell::Cell::new(false);
         let (review, meta) = entry.get_or_init(|| {
             evaluated_now.set(true);
+            // An ask the Orchestrator answers itself is decided by the rules alone, at once: no
+            // model (the fast-decisions point) is asked on that path.
+            if baseline == Disposition::Ask && timeout.is_some() && !local.asks() {
+                if let Some(answered) = self.orchestrator_answers(&policy, req, asked_at) {
+                    return answered;
+                }
+            }
             // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
             let mut review = ApprovalReview::evaluate(
@@ -932,6 +982,7 @@ impl LiveTurn {
                         req,
                         audit,
                         local.asks().then_some(local_level),
+                        asked_at,
                     );
                     meta.routing = Some(routing);
                     audit
@@ -947,7 +998,7 @@ impl LiveTurn {
         let rechecked = if evaluated_now.get() {
             None
         } else {
-            self.recheck_orchestrator_allow(&policy, req, meta.routing.as_ref())
+            self.recheck_orchestrator_allow(&policy, req, meta.routing.as_ref(), asked_at)
         };
         let routing = rechecked.as_ref().or(meta.routing.as_ref());
         let orchestrator_answer = routing.and_then(orchestrator_disposition);

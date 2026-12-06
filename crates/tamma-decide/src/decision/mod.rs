@@ -1281,7 +1281,14 @@ pub struct Routing {
     pub answer: Option<OrchestratorAnswer>,
     #[serde(default)]
     pub asked_by: AskedBy,
+    /// When the Orchestrator answered: milliseconds from the request reaching the turn to the
+    /// answer. Under automation the accepted delay is [`AUTO_APPROVAL_BUDGET_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
 }
+
+/// The accepted delay for an approval that needs no person (owner, 2026-12-06).
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
 
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).

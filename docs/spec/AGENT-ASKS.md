@@ -23,11 +23,19 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 Rule 3 is the only rule that answers today. The Orchestrator:
 
-- **allows** a write inside the run's temp folder (`scratch_write`), or a command that changes
-  nothing outside it (`local_run`);
+- **allows** a write inside the run's temp folder (`scratch_write`: a file tool's write there, or
+  a shell line that only writes there and runs nothing), or a command that runs something and
+  changes nothing outside it (`local_run`). A temp folder inside the run folder is project files,
+  not the temp folder;
 - **refuses** a change to project files (`project_write`). The agent gets the reason "this step is
   read-only and may not change project files. Write scratch files under $TMPDIR instead, or leave
   the change to the implement step", and the turn continues.
+
+Under automation the accepted delay for an approval is 100 ms (owner, 2026-12-06). The
+Orchestrator's own answers are made by the rules alone, synchronously on the turn's approval
+path: no model is asked (the fast-decisions point is skipped for them), and nothing waits on the
+Orchestrator's own session or any other turn. The audit's `routing.delayMs` is the time from the
+request reaching the turn to the answer; one over 100 ms is logged as a warning.
 
 Its allow is checked again when the tool call is dispatched, as the rules' own allow is. If the
 answer no longer holds (a scratch file became a link out of the run), the ask is routed again and
