@@ -476,6 +476,53 @@ fn an_unreadable_git_config_makes_every_git_read_ask() {
     }
 }
 
+/// The line that asked in the first benchmark run to reach done (v0.1.44 gridcalc-sort), in the
+/// run's own worktree with a full commit id. The status read and the confirmed lint run without
+/// asking, in a read-only turn and in one that may edit. Only `git checkout -q <commit>` asks
+/// (`shell.run`, 85): the map has no form that moves `HEAD` to an existing commit or branch,
+/// and it should not get one at a level that runs unasked:
+/// - It leaves the run's worktree on a detached `HEAD`. Commits made after it are on no branch,
+///   so the run's branch, which Tamma diffs, reviews and merges, never gets them, and they are
+///   lost when the worktree is cleaned up.
+/// - Uncommitted changes are carried onto another commit (or the checkout stops partway), so
+///   the worktree no longer matches the run's base and head.
+/// - It runs the repository's `post-checkout` hook: code the repository picks.
+#[test]
+fn a_checkout_in_a_read_chain_asks_for_the_checkout_only() {
+    let run = Run::new("gridcalc");
+    let line =
+        "cd {WT}; git status --short | head -3; git checkout -q {FIRST}; npm run lint | tail -5";
+    assert_eq!(run.first.len(), 40);
+    for policy in [
+        run.policy(CHECKS),
+        ReadPolicy {
+            worktree_edits: true,
+            ..run.policy(CHECKS)
+        },
+    ] {
+        let req = bash(&run.fill(line));
+        let d = policy.classify_decision("", "", Some(&run.worktree), &req);
+        let asking: Vec<_> = d
+            .action
+            .parts
+            .iter()
+            .filter(|p| p.level > 75)
+            .map(|p| (p.command.as_str(), p.action_id.as_str()))
+            .collect();
+        assert_eq!(asking, [("git", "shell.run")], "{:?}", d.action.parts);
+        assert_eq!(run.decide(&policy, &req), ("shell.run".to_owned(), true));
+        table(
+            &run,
+            &policy,
+            &[
+                ("cd {WT}; git status --short | head -3", "fs.read", false),
+                ("npm run lint | tail -5", "test.run", false),
+                ("git checkout -q {FIRST}", "shell.run", true),
+            ],
+        );
+    }
+}
+
 /// A check command nobody confirmed still asks.
 #[test]
 fn an_unconfirmed_lint_command_asks() {
