@@ -1565,6 +1565,8 @@ impl ProviderDriver for ClaudeDriver {
                 c.notes.push(e.message);
             }
         }
+        // Its streamed events carry every tool call.
+        c.reports_tool_activity = c.streaming;
         c
     }
 

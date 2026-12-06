@@ -2128,6 +2128,8 @@ impl ProviderDriver for CodexDriver {
         };
         caps.notes
             .push("no native tool allowlist / turn budget: restricted turns fail closed".into());
+        // Its streamed events carry every tool call.
+        caps.reports_tool_activity = caps.streaming;
         caps
     }
 

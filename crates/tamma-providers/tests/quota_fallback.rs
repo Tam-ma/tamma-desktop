@@ -1232,13 +1232,17 @@ fn a_silent_reply_with_no_tools_allowed_fails_over() {
     );
 }
 
-/// A reply that is only a tool call never fails: a turn that ran tools and then said nothing,
-/// or one whose model spent output tokens on a reply with no text (its tool calls), completes
-/// on the account it ran on.
+/// A reply that is only a tool call never fails: a turn that ran tools and then said nothing
+/// completes, and so does one on a driver that may run tools without reporting them, whose
+/// model spent output tokens on a reply with no text (its unreported tool calls).
 #[test]
 fn a_reply_that_is_only_a_tool_call_completes() {
-    for (i, (tool_activity, output_tokens)) in [(true, 0), (false, 37)].into_iter().enumerate() {
+    for (i, (reports, tool_activity, output_tokens)) in [(true, true, 0), (false, false, 37)]
+        .into_iter()
+        .enumerate()
+    {
         let rig = Rig::new();
+        rig.factory.account("a").set_reports_tool_activity(reports);
         rig.factory.account("a").next_turn(
             serde_json::from_value(json!({
                 "output": "", "tool_activity": tool_activity,
@@ -1251,4 +1255,28 @@ fn a_reply_that_is_only_a_tool_call_completes() {
         assert_eq!(r["selected"]["instance_id"], "a", "{r}");
         assert_eq!(rig.turns("b"), 0);
     }
+}
+
+/// Where the driver reports every tool call, a coding turn that ran none and wrote only
+/// whitespace is a silent reply even though it spent output tokens (the budget went to
+/// hidden reasoning): it fails as uncertain, the stage does not move on, and it is never
+/// replayed elsewhere.
+#[test]
+fn a_coding_turn_that_spent_tokens_and_wrote_nothing_fails() {
+    let rig = Rig::new();
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": " \n ",
+            "usage": {"input_tokens": 120, "output_tokens": 4_000, "reasoning_tokens": 4_000}
+        }))
+        .unwrap(),
+    );
+    let r = rig.agent_turn("wf-thought-only");
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(
+        r["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
+    assert_eq!(rig.turns("b"), 0);
 }

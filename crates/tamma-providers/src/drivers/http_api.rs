@@ -847,20 +847,6 @@ fn mentions_context_overflow(lc: &str) -> bool {
     .any(|m| lc.contains(m))
 }
 
-fn mentions_quota(lc: &str) -> bool {
-    [
-        "insufficient_quota",
-        "quota",
-        "billing",
-        "credit balance",
-        "out of credits",
-        "insufficient credits",
-        "exceeded your current",
-    ]
-    .iter()
-    .any(|m| lc.contains(m))
-}
-
 /// A key or token the provider refused, reported as a 400 (Gemini's `API_KEY_INVALID`).
 fn mentions_bad_credentials(lc: &str) -> bool {
     [
@@ -896,14 +882,18 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
     let mut e = match status {
         401 | 403 => ProviderError::new(ErrorKind::AuthExpired, &msg),
         402 => quota_error(&msg),
-        429 if mentions_quota(&lc) => quota_error(&msg),
+        429 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
         429 => ProviderError::new(ErrorKind::RateLimited, &msg),
         413 => ProviderError::new(ErrorKind::ContextOverflow, &msg),
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
         // A 400 about this account (credit, key, model), not the request itself.
-        400 | 422 if mentions_quota(&lc) => quota_error(&msg),
+        400 | 422 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
         400 | 422 if mentions_bad_credentials(&lc) => {
             ProviderError::new(ErrorKind::AuthExpired, &msg)
         }
@@ -1567,6 +1557,8 @@ impl ProviderDriver for HttpApiDriver {
         }
         c.notes
             .push("stateless HTTP: context continuity uses portable handoff".into());
+        // It runs no local tools.
+        c.reports_tool_activity = true;
         c
     }
 
@@ -1865,5 +1857,22 @@ mod tests {
         );
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
+    }
+
+    /// A 429 body is read by the same rule as a tool's error text: OpenAI's free-tier body
+    /// (a retry in seconds, and a link to `/account/billing`) is a rate limit either way, and
+    /// a per-day window with credits to add is used up either way.
+    #[test]
+    fn a_429_body_is_read_as_its_text_would_be() {
+        for (text, kind) in super::super::harness::LIMIT_CASES {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(classify_http(429, &[], &body).kind, *kind, "{text}");
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        // A 402 is used up whatever its body says.
+        assert_eq!(
+            classify_http(402, &[], "Insufficient credits").kind,
+            ErrorKind::QuotaExhausted
+        );
     }
 }

@@ -172,6 +172,111 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// Whether lowercase vendor text `t` reports a used-up plan or a rate limit, the one rule for
+/// text from a tool's output and from an HTTP error body ([`classify_http`]):
+///
+/// 1. A plan window or credits mean used up: a usage, daily, weekly, monthly, session or
+///    hour limit, a per-day window, out of usage, out of or insufficient credits, a credit
+///    balance or limit, "add N credits", `insufficient_quota`, "exceeded your current quota".
+/// 2. Otherwise a short retry time ("try again in 20s", "retry in 36.5s", "7m12s"), a
+///    per-minute or per-second window, a concurrency cap, or an exhausted resource
+///    (Gemini's per-minute `RESOURCE_EXHAUSTED`) means rate limited.
+/// 3. Otherwise a quota (as a word) or billing means used up.
+/// 4. Otherwise a rate limit, or too many requests, means rate limited.
+/// 5. Otherwise any other "… limit reached" means used up.
+///
+/// [`classify_http`]: crate::drivers::http_api::classify_http
+pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
+    static SHORT_RETRY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let short_retry = SHORT_RETRY.get_or_init(|| {
+        regex::Regex::new(
+            r"(?:try again|retry)(?: in| after)? ~?\d+(?:\.\d+)?\s*(?:ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)(?:\b|\d)",
+        )
+        .expect("valid pattern")
+    });
+    let add_credits = ADD_CREDITS.get_or_init(|| {
+        regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
+    });
+    let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
+    if any(&[
+        "usage limit",
+        "daily limit",
+        "weekly limit",
+        "monthly",
+        "session limit",
+        "hour limit",
+        "per day",
+        "per-day",
+        "perday",
+        "out of usage",
+        "out of extra usage",
+        "out of credits",
+        "insufficient credits",
+        "credit balance",
+        "credit limit",
+        "insufficient_quota",
+        "exceeded your current quota",
+    ]) || add_credits.is_match(t)
+    {
+        Some(ErrorKind::QuotaExhausted)
+    } else if short_retry.is_match(t)
+        || any(&[
+            "per minute",
+            "per min",
+            "perminute",
+            "per second",
+            "per sec",
+            "/min",
+            "max concurrent",
+            "concurrent requests",
+            "resource has been exhausted",
+            "resource_exhausted",
+        ])
+    {
+        Some(ErrorKind::RateLimited)
+    } else if names_quota(t) || any(&["billing", "credit"]) {
+        Some(ErrorKind::QuotaExhausted)
+    } else if any(&["rate limit", "rate_limit", "too many requests"]) {
+        Some(ErrorKind::RateLimited)
+    } else if t.contains("limit reached") {
+        Some(ErrorKind::QuotaExhausted)
+    } else {
+        None
+    }
+}
+
+/// Vendor limit messages and how [`limit_kind`] reads them, shared by the text and HTTP tests.
+#[cfg(test)]
+pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
+    // A short retry time or a per-minute window: rate limited.
+    ("Rate limit reached. Please try again in 6s", ErrorKind::RateLimited),
+    ("API Error: Rate limit reached", ErrorKind::RateLimited),
+    (
+        "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region'. Please retry in 36.588s.",
+        ErrorKind::RateLimited,
+    ),
+    ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
+    ("Max concurrent requests limit reached", ErrorKind::RateLimited),
+    (
+        "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
+        ErrorKind::RateLimited,
+    ),
+    // A per-day window with credits to add, credits that ran out, or a long wait: used up.
+    (
+        "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Insufficient credits. Add more using https://openrouter.ai/credits",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
+        ErrorKind::QuotaExhausted,
+    ),
+];
+
 /// Whether lowercase `t` names a quota as a word ("quota", "quotas", "insufficient_quota"), not
 /// inside another word ("quotation", a `quotaincrease` link).
 fn names_quota(t: &str) -> bool {
@@ -188,23 +293,6 @@ fn names_quota(t: &str) -> bool {
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
-    // "Rate limit reached for …" (OpenAI, also inside stderr lines, a 429 or a JSON body) is a
-    // rate limit, not a plan limit, unless the text also names a plan limit.
-    let rate_limit_for = t.contains("rate limit reached for")
-        && ![
-            "usage limit",
-            "daily limit",
-            "weekly limit",
-            "monthly",
-            "session limit",
-            "hour limit",
-            "credit",
-            "out of usage",
-            "out of extra usage",
-        ]
-        .iter()
-        .any(|plan| t.contains(plan))
-        && !names_quota(&t);
     // Context overflow first: "You've hit your context limit" is not a plan limit.
     let kind = if t.contains("prompt is too long")
         || t.contains("context length")
@@ -214,23 +302,12 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
-    } else if rate_limit_for {
-        ErrorKind::RateLimited
-    } else if t.contains("usage limit")
-        // Any other "… limit reached" is used up, even when it mentions a rate limit.
-        || t.contains("limit reached")
+    } else if let Some(kind) = limit_kind(&t) {
+        kind
+    } else if t.contains("hit your") && t.contains("limit") {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
-        || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
-        || t.contains("out of extra usage")
-        || t.contains("out of usage")
-        || names_quota(&t)
-        || t.contains("out of credits")
-        || t.contains("credit balance")
-    {
         ErrorKind::QuotaExhausted
-    } else if t.contains("rate limit")
-        || t.contains("rate_limit")
-        || t.contains("429")
+    } else if t.contains("429")
         || t.contains("529")
         || t.contains("overloaded")
         || t.contains("too many requests")
@@ -859,6 +936,9 @@ mod tests {
                 "{rate_limited}"
             );
         }
+        for (text, kind) in LIMIT_CASES {
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
         // Each plan term alone turns "Rate limit reached for …" into a used-up plan.
         for term in [
             "usage limit",
@@ -1020,6 +1100,8 @@ mod tests {
         let h = HarnessDriver::new(HarnessSpec::for_driver(&DriverKind::ClaudeAgent));
         let caps = h.capabilities(&ctx);
         assert!(!caps.enforces_tool_allowlist && !caps.enforces_max_turns);
+        // A one-shot harness never reports the tools its agent runs.
+        assert!(!caps.reports_tool_activity);
         let mut req = TurnRequest::new("wf", "a", "m", "x");
         req.max_turns = Some(2);
         assert_eq!(

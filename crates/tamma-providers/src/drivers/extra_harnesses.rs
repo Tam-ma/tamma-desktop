@@ -1695,6 +1695,8 @@ impl ProviderDriver for ExtraHarnessDriver {
                 .notes
                 .push("transport: gemini stream-json (cancellation stops the process)".into()),
         }
+        // Its streamed events carry every tool call.
+        c.reports_tool_activity = c.streaming;
         c
     }
 

@@ -1020,6 +1020,7 @@ fn codex_exec_transport_and_auto_fallback() {
     let caps = driver.capabilities(&f.ctx);
     assert_eq!(caps.protocol, Protocol::CliStructured);
     assert!(!caps.native_rollback && !caps.native_fork);
+    assert!(caps.reports_tool_activity);
     assert_eq!(
         driver.rollback_session(&f.ctx, "th-1", 1).unwrap_err().kind,
         ErrorKind::Unsupported
@@ -1062,11 +1063,13 @@ fn codex_capabilities_and_factory_wiring() {
     assert_eq!(caps.protocol, Protocol::AppServerRpc);
     assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
     assert!(caps.native_resume && caps.native_fork && caps.native_rollback && caps.cancellation);
+    assert!(caps.reports_tool_activity);
     let factory = OfficialDriverFactory;
     let d = factory.driver(&f.ctx.instance);
     assert_eq!(d.capabilities(&f.ctx).protocol, Protocol::AppServerRpc);
     let bad = fixture("codex", json!({"transport": "smoke-signals"}));
-    assert!(!CodexDriver::new().capabilities(&bad.ctx).structured_turns);
+    let caps = CodexDriver::new().capabilities(&bad.ctx);
+    assert!(!caps.structured_turns && !caps.reports_tool_activity);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1775,6 +1778,7 @@ fn acp_capabilities_refuse_rollback_and_fork() {
     assert_eq!(caps.protocol, Protocol::Acp);
     assert!(caps.structured_turns && caps.streaming && caps.handoff_injection);
     assert!(caps.native_resume && caps.cancellation);
+    assert!(caps.reports_tool_activity);
     assert!(
         !caps.native_rollback,
         "Antigravity cannot roll back its conversation"
@@ -1809,7 +1813,8 @@ fn acp_registry_requires_a_validated_binary() {
         driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err().kind,
         ErrorKind::Unsupported
     );
-    assert!(!driver.capabilities(&f.ctx).structured_turns);
+    let caps = driver.capabilities(&f.ctx);
+    assert!(!caps.structured_turns && !caps.reports_tool_activity);
     // Relative or non-existent paths are refused too.
     let rel = fixture("acpRegistry:kimi-code", json!({"binary": "kimi"}));
     assert_eq!(

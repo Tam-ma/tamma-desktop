@@ -1598,33 +1598,15 @@ fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// A reply with no content, as an out-of-quota agent may return in place of an error: once
-/// invisible characters (zero-width, direction marks and isolates, soft hyphens, invisible
-/// operators, Hangul and Braille blanks), bare code-fence lines
+/// invisible characters ([`invisible`]: controls, every format character, Hangul and Braille
+/// blanks) and ANSI escape sequences, bare code-fence lines
 /// (a fence marker with at most a language tag) and empty `<think>`/`<thinking>` blocks are
 /// taken out, nothing but whitespace, or a JSON value with nothing to read ([`blank`]). A
 /// fenced block holding only whitespace is empty too: the fences are all it says.
 fn contentless(output: &str) -> bool {
-    let mut text: String = output
+    let mut text: String = without_ansi_escapes(output)
         .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-                    | '\u{00AD}'
-                    | '\u{034F}'
-                    | '\u{061C}'
-                    | '\u{115F}'
-                    | '\u{1160}'
-                    | '\u{180E}'
-                    | '\u{2800}'
-                    | '\u{3164}'
-                    | '\u{FFA0}'
-            )
-        })
+        .filter(|c| !invisible(*c))
         .collect();
     while let Some(range) = empty_think_block(&text) {
         text.replace_range(range, "");
@@ -1636,6 +1618,66 @@ fn contentless(output: &str) -> bool {
         .join("\n");
     let text = text.trim();
     text.is_empty() || serde_json::from_str::<Value>(text).is_ok_and(|v| blank(&v))
+}
+
+/// Every Unicode format character (general category Cf, Unicode 15.1), as inclusive ranges.
+pub(crate) const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Characters that draw as nothing though they are not format characters: the combining
+/// grapheme joiner, the Hangul fillers and the Braille blank.
+pub(crate) const BLANK_CHARS: &[char] = &[
+    '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{2800}',
+];
+
+/// A character a reader cannot see: a control character other than whitespace (NUL, ESC), a
+/// format character, or a blank one.
+fn invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || FORMAT_CHARS.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c))
+        || BLANK_CHARS.contains(&c)
+}
+
+/// `text` without ANSI escape sequences (`ESC [ … final byte`, as in a colour reset
+/// `\u{1b}[0m`); a lone ESC is left for [`invisible`].
+fn without_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameter and intermediate bytes, then one final byte in `@`..=`~`.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The byte range of the first `<think>…</think>` or `<thinking>…</thinking>` block (any
@@ -1696,12 +1738,14 @@ fn blank(v: &Value) -> bool {
 }
 
 /// An object's field `key` with nothing to read: a blank string, or a list or an object of
-/// nothing to read. `null` and `[]` are an answer of "none", except in a text holder (`text`,
-/// `content`, `result`), where they are text that is not there.
+/// nothing to read. `null`, `[]` and `{}` are an answer of "none" (`{"issues": {}}` as much as
+/// `{"issues": []}`), except in a text holder (`text`, `content`, `result`), where they are
+/// text that is not there.
 fn blank_field(key: &str, v: &Value) -> bool {
     let holder = matches!(key, "text" | "content" | "result");
     match v {
         Value::Array(a) if a.is_empty() => holder,
+        Value::Object(m) if m.is_empty() => holder,
         Value::Null => holder,
         other => blank(other),
     }
@@ -7648,13 +7692,19 @@ impl ProviderHub {
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
             // A reply that is only a tool call never fails: the turn ran tools, or, on a turn
-            // that may use tools, the model spent output tokens on a reply with no text (its
-            // tool calls). With no tools allowed, output tokens and no text is a silent reply
-            // (the budget went to hidden reasoning, or the reply was cut off or filtered).
-            let tools_allowed = spec.allowed_tools.as_deref() != Some(&[]);
+            // that may use tools with a driver that can run tools without saying so, the model
+            // spent output tokens on a reply with no text (its unreported tool calls). Where
+            // tool calls are always reported, or with no tools allowed, output tokens and no
+            // text is a silent reply (the budget went to hidden reasoning, or the reply was cut
+            // off or filtered).
+            let unreported_tools = spec.allowed_tools.as_deref() != Some(&[])
+                && !dispatch
+                    .driver
+                    .capabilities(&dispatch.ctx)
+                    .reports_tool_activity;
             let empty_reply = !tool_activity
                 && matches!(&result, Ok(outcome) if contentless(&outcome.output)
-                    && !(tools_allowed
+                    && !(unreported_tools
                         && outcome.output.trim().is_empty()
                         && outcome.usage.output_tokens > 0));
             let empty_no_work = empty_reply && safe_to_replay;

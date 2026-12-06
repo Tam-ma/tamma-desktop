@@ -749,7 +749,8 @@ fn agent_sdk_launch_uses_node_bridge_and_start_frame() {
     assert!(ClaudeDriver::new()
         .prepare(&ctx, &TurnRequest::new("wf", "a", "m", "x"))
         .is_err());
-    assert!(!ClaudeDriver::new().capabilities(&ctx).structured_turns);
+    let caps = ClaudeDriver::new().capabilities(&ctx);
+    assert!(!caps.structured_turns && !caps.reports_tool_activity);
 }
 
 #[test]
@@ -757,6 +758,7 @@ fn missing_binary_is_unavailable_and_legacy_drivers_get_streaming_for_free() {
     let (_tmp, ctx) = context(json!({"binary": absolute_missing_binary()}));
     let caps = ClaudeDriver::new().capabilities(&ctx);
     assert!(caps.streaming && caps.native_fork && caps.cancellation);
+    assert!(caps.reports_tool_activity);
     let e = ClaudeDriver::new()
         .run_turn(&ctx, &TurnRequest::new("wf", "a", "m", "hi"))
         .unwrap_err();

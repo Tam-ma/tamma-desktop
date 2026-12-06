@@ -336,6 +336,12 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "{\"result\":null}",
         "{\"content\":null,\"type\":\"text\"}",
         "{\"type\":\"text\"}",
+        "{\"content\":{}}",
+        // Terminal escapes and control characters.
+        "\u{1b}[0m",
+        "\u{1b}[1;32m\u{1b}[0m\n",
+        "\u{0}",
+        "\u{1b}\u{7}\u{7f}",
         "{\"result\":{\"text\":\" \"}}",
     ] {
         assert!(contentless(empty), "{empty:?} has nothing to read");
@@ -355,6 +361,10 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "{\"verdict\":null,\"findings\":[]}",
         "{\"verdict\":null}",
         "{\"findings\":[]}",
+        // `{}` in a named field is an answer, as `[]` is.
+        "{\"issues\":{}}",
+        "{\"issues\":[]}",
+        "\u{1b}[1mDone\u{1b}[0m",
         // A `type` field alone is something to read; only a text part's tag is not.
         "{\"type\":\"bug\"}",
         // A fence with code on the same line is content.
@@ -378,4 +388,27 @@ fn the_prompt_estimate_rounds_toward_more_tokens() {
     assert_eq!(estimate_tokens("你好世界"), 4);
     assert_eq!(estimate_tokens("ab你好"), 3);
     assert_eq!(estimate_tokens(&"x".repeat(40_000)), 10_000);
+}
+
+/// Every format character, control character (other than whitespace) and blank character is
+/// invisible, alone or around whitespace; a visible character next to one is still read.
+#[test]
+fn every_invisible_character_is_taken_out() {
+    let mut all: Vec<char> = FORMAT_CHARS
+        .iter()
+        .flat_map(|(lo, hi)| *lo..=*hi)
+        .chain(BLANK_CHARS.iter().copied())
+        .collect();
+    all.extend(
+        (0u32..0x20)
+            .chain(0x7f..0xa0)
+            .filter_map(char::from_u32)
+            .filter(|c| !c.is_whitespace()),
+    );
+    assert!(all.len() > 150, "{}", all.len());
+    for c in all {
+        assert!(contentless(&c.to_string()), "U+{:04X}", c as u32);
+        assert!(contentless(&format!(" {c}\n{c} ")), "U+{:04X}", c as u32);
+        assert!(!contentless(&format!("{c}ok")), "U+{:04X}", c as u32);
+    }
 }

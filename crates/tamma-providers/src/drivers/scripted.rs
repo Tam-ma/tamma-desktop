@@ -167,6 +167,7 @@ fn default_caps() -> Capabilities {
         tool_allowlist_empty_only: false,
         enforces_max_turns: true,
         supports_command_sandbox: false,
+        reports_tool_activity: true,
         notes: vec!["deterministic scripted shim".into()],
     }
 }
@@ -272,6 +273,12 @@ impl ScriptedAccount {
         let mut s = self.lock();
         s.capabilities.enforces_tool_allowlist = enforcing;
         s.capabilities.enforces_max_turns = enforcing;
+    }
+
+    /// Simulates a driver that may run tools without reporting them (`false`), or restores
+    /// the default, which reports every tool call (`true`).
+    pub fn set_reports_tool_activity(&self, reports: bool) {
+        self.lock().capabilities.reports_tool_activity = reports;
     }
 
     pub fn set_credits(&self, ids: &[&str]) {
