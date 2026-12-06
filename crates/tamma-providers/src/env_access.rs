@@ -779,37 +779,44 @@ pub(crate) fn place_paths(
 /// `~/.claude_<account>`) that holds its session transcripts.
 const TRANSCRIPTS: &str = "projects";
 
-/// True when the request names a path inside agent session transcripts under `home`
-/// ([`TRANSCRIPTS`] in a `.claude…` folder): a shell command word anywhere in its text, or a
-/// tool's path. Names compare without case, like the rest of the floor.
-fn names_transcripts(req: &ApprovalRequest, home: Option<&Path>) -> bool {
+/// Every transcripts folder under `home`: [`TRANSCRIPTS`] in each `.claude…` folder there
+/// (names compared without case).
+fn transcript_roots(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".claude")
+        })
+        .map(|e| e.path().join(TRANSCRIPTS))
+        .filter(|p| p.is_dir())
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// True when the request reaches agent session transcripts under `home`. Each transcripts
+/// folder is fenced exactly like Tamma's state root ([`state_root_reach_with_home`]): a tool
+/// aimed in it, a search from a folder that holds it, and a shell command that names a path in
+/// it or whose programs open one (wildcards, `$HOME`, relative paths and links included).
+fn transcripts_refused(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    home: Option<&Path>,
+    sandbox_verified: bool,
+) -> bool {
     let Some(home) = home else {
         return false;
     };
-    let home = fold(&lexical(home));
-    let words = match command_of(req) {
-        Some(command) => command_words_cased(&command, true),
-        None => paths_of(req)
-            .iter()
-            .map(|p| p.to_ascii_lowercase())
-            .collect(),
-    };
-    words
-        .iter()
-        .filter_map(|w| word_path(w, Some(&home)))
-        .any(|p| {
-            let folded = fold(&p);
-            let mut parts = folded
-                .strip_prefix(&home)
-                .map(Path::components)
-                .into_iter()
-                .flatten();
-            matches!(
-                (parts.next(), parts.next()),
-                (Some(Component::Normal(dir)), Some(Component::Normal(sub)))
-                    if dir.to_string_lossy().starts_with(".claude") && sub == TRANSCRIPTS
-            )
-        })
+    transcript_roots(home).iter().any(|root| {
+        state_root_reach_with_home(req, place, root, &[], None, sandbox_verified, Some(home))
+            == Reach::Refuse
+    })
 }
 
 /// What the floor says about this request: a refusal for Tamma's own state or an agent's
@@ -829,14 +836,33 @@ fn verdict(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<Verdict> {
-    if names_transcripts(req, home().as_deref()) {
-        return Some(Verdict::Transcripts);
-    }
+    verdict_in(
+        root,
+        req,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+        home().as_deref(),
+    )
+}
+
+/// [`verdict`] with the home folder the agents' transcripts are under.
+fn verdict_in(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+    sandbox_verified: bool,
+    home: Option<&Path>,
+) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
+    if transcripts_refused(req, place, home, sandbox_verified) {
+        return Some(Verdict::Transcripts);
+    }
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
@@ -863,7 +889,18 @@ pub(crate) fn floor_entry(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots, scratch_dir, sandbox_verified)? {
+    entry_of(verdict(
+        root,
+        req,
+        read_roots,
+        scratch_dir,
+        sandbox_verified,
+    )?)
+}
+
+/// The decision entry for a verdict.
+fn entry_of(verdict: Verdict) -> Option<ActionEntry> {
+    match verdict {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -889,9 +926,14 @@ pub(crate) fn denied(
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
 ) -> bool {
+    verdict(root, req, read_roots, scratch_dir, false).is_some_and(|v| refuses(&v))
+}
+
+/// True for a verdict no person can overrule.
+fn refuses(verdict: &Verdict) -> bool {
     matches!(
-        verdict(root, req, read_roots, scratch_dir, false),
-        Some(Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never))
+        verdict,
+        Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never)
     )
 }
 
@@ -920,62 +962,80 @@ mod tests {
     });
 
     /// A benchmark implementer grepped its own Claude transcript for the acceptance criteria
-    /// it had been given (they were compacted away). No agent reads a session transcript.
+    /// it had been given (they were compacted away). No agent reads a session transcript, by
+    /// any spelling of its path.
     #[test]
     fn agent_session_transcripts_are_refused_at_every_dial() {
-        let home = Path::new("/Users/someone");
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        for d in [".claude_msd", ".claude", ".claude-work"] {
+            std::fs::create_dir_all(home.join(d).join("projects/-repo")).unwrap();
+        }
+        std::fs::create_dir_all(home.join("repo/projects")).unwrap();
+        let h = home.display();
+        let account = home.join(".claude_msd");
+        fn at<'a>(cwd: Option<&'a Path>, home: &'a Path) -> Place<'a> {
+            Place {
+                project: None,
+                cwd: cwd.or(Some(home)),
+            }
+        }
+        let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
+            transcripts_refused(r, at(cwd, &home), Some(&home), false)
+        };
         let named = [
             req(
                 "Bash",
-                json!({"command": r#"f=/Users/someone/.claude_msd/projects/-Users-someone-repo/6eaa.jsonl; grep -o '\"id\":\"AC-[0-9]*' $f | head -40"#}),
+                json!({"command": format!(r#"f={h}/.claude_msd/projects/-repo/6eaa.jsonl; grep -o '\"id\":\"AC-[0-9]*' $f | head -40"#)}),
             ),
             req(
                 "Bash",
-                json!({"command": "cat ~/.claude/projects/repo/s.jsonl"}),
+                json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
             ),
             req(
                 "Bash",
                 json!({"command": "rg AC- $HOME/.claude-work/projects"}),
             ),
+            req("Bash", json!({"command": "cat ~/.cl*/projects/*/s.jsonl"})),
+            req("Bash", json!({"command": "grep -r AC- ~"})),
             req(
                 "Read",
-                json!({"file_path": "/Users/someone/.claude-work/projects/repo/s.jsonl"}),
+                json!({"file_path": format!("{h}/.claude-work/projects/-repo/s.jsonl")}),
             ),
             req(
                 "Grep",
-                json!({"pattern": "AC-", "path": "/USERS/someone/.Claude/projects"}),
+                json!({"pattern": "AC-", "path": format!("{h}/.CLAUDE/projects")}),
             ),
+            req("Grep", json!({"pattern": "AC-", "path": h.to_string()})),
         ];
         for r in &named {
-            assert!(names_transcripts(r, Some(home)), "{}", r.input);
+            assert!(refused(r, None), "{}", r.input);
         }
+        // From inside an agent's folder, by a relative path.
+        let relative = req("Read", json!({"file_path": "projects/-repo/s.jsonl"}));
+        assert!(refused(&relative, Some(&account)));
         let other = [
             req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
-            req("Bash", json!({"command": "ls /tmp/.claude/projects"})),
+            req("Bash", json!({"command": "ls /tmp"})),
             req(
                 "Read",
-                json!({"file_path": "/Users/someone/repo/projects/a.md"}),
-            ),
-            req(
-                "Read",
-                json!({"file_path": "/Users/someone/.claude_msd/projects-old/a.md"}),
+                json!({"file_path": format!("{h}/repo/projects/a.md")}),
             ),
         ];
         for r in &other {
-            assert!(!names_transcripts(r, Some(home)), "{}", r.input);
+            assert!(!refused(r, None), "{}", r.input);
         }
-        assert!(!names_transcripts(&named[0], None), "no home, no rule");
-        // Refused outright, through the floor, under the real home folder.
-        LazyLock::force(&STATE);
-        let real_home = super::home().expect("HOME is set");
-        let command = format!(
-            "grep AC- {}/.claude_msd/projects/x/s.jsonl",
-            real_home.display()
+        assert!(
+            !transcripts_refused(&named[0], at(None, &home), None, false),
+            "no home, no rule"
         );
-        let r = req("Bash", json!({ "command": command }));
-        assert!(denied(None, &r, &[], None));
-        let entry = floor_entry(None, &r, &[], None, true).expect("refused");
+        // The floor refuses it outright: no person can allow it.
+        LazyLock::force(&STATE);
+        let v = verdict_in(None, &named[0], &[], None, true, Some(&home)).expect("a verdict");
+        assert!(matches!(v, Verdict::Transcripts) && refuses(&v));
+        let entry = entry_of(v).expect("an entry");
         assert!(entry.refused, "{entry:?}");
+        assert!(verdict_in(None, &other[0], &[], None, true, Some(&home)).is_none());
     }
 
     #[test]
