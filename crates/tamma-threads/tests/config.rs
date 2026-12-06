@@ -7,7 +7,7 @@ mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::json;
-use tamma_workflows::test_command::CommandAnswer;
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 fn write(p: &std::path::Path, body: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1050,7 +1050,7 @@ fn manifest_commands_offer_the_first_preview_script_and_reconfirm_changed_script
     t.set_project_test_command(
         &fx.repo,
         CommandAnswer::Confirmed(&argv),
-        CommandAnswer::Unasked,
+        LintAnswer::Unasked,
     )
     .unwrap();
     let project = || t.workflow_project_config(&fx.repo).unwrap();

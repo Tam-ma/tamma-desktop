@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tamma_workflows::ports::{
     ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError, ToolCall,
 };
-use tamma_workflows::test_command::{card_owner, CommandAnswer, TestCommandState};
+use tamma_workflows::test_command::{card_owner, CommandAnswer, LintAnswer, TestCommandState};
 use tamma_workflows::{WorkflowEvent, Workflows};
 
 #[derive(Debug)]
@@ -201,21 +201,21 @@ fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) ->
                 config["test_command_declined"] = json!(false);
                 write.stored.lock().unwrap().push(Some(argv.to_vec()));
             }
-            CommandAnswer::Declined(_) => {
+            CommandAnswer::Declined => {
                 config["test_command_declined"] = json!(true);
                 write.stored.lock().unwrap().push(None);
             }
             CommandAnswer::Unasked => {}
         }
         let stored_lint = match lint {
-            CommandAnswer::Confirmed(argv) => {
+            LintAnswer::Confirmed(argv) => {
                 config["lint_command"] = json!(argv);
                 config["lint_command_confirmed"] = json!(argv);
                 config["lint_command_fingerprint"] = json!("c".repeat(64));
                 config["lint_command_current_fingerprint"] = json!("c".repeat(64));
                 Lint::Confirmed(argv.to_vec())
             }
-            CommandAnswer::Declined(offer) => {
+            LintAnswer::Declined(offer) => {
                 assert_eq!(
                     json!(offer),
                     config["lint_candidates"],
@@ -224,7 +224,7 @@ fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) ->
                 config["lint_command_declined"] = json!(true);
                 Lint::Declined
             }
-            CommandAnswer::Unasked => Lint::Unasked,
+            LintAnswer::Unasked => Lint::Unasked,
         };
         // As the host derives it: the confirmed test command, and the lint command while it
         // runs what the person confirmed.
@@ -693,6 +693,93 @@ fn a_run_with_nobody_to_ask_says_it_skipped_an_unconfirmed_lint_command() {
     assert_eq!(skipped.len(), 1, "said once: {skipped:?}");
     assert_eq!(skipped[0]["workflow_id"], json!(id));
     assert_eq!(skipped[0]["reason"], "not_confirmed_since_change");
+    nothing_leaks(&h, &repo);
+}
+
+/// The project's saved lint command, changed since the person confirmed it.
+fn stale_lint(project: &Arc<Project>) {
+    let mut config = project.config.lock().unwrap();
+    config["lint_command"] = json!(["npm", "run", "lint"]);
+    config["lint_command_confirmed"] = json!(["npm", "run", "lint"]);
+    config["lint_command_fingerprint"] = json!("c".repeat(64));
+    config["lint_command_current_fingerprint"] = json!("d".repeat(64));
+}
+
+/// Whether anything ran the lint command.
+fn linted(h: &Harness) -> bool {
+    h.runner
+        .calls()
+        .iter()
+        .any(|(_, a)| a.contains(&"lint".to_owned()))
+}
+
+/// An unconfirmed lint command is never run, whichever way the run's test command stage
+/// goes: the test command declined, a run with nobody to ask and no confirmed test command,
+/// or a host that cannot ask at all. The run finishes and says it skipped lint.
+#[test]
+fn an_unconfirmed_lint_command_is_never_run_whatever_the_test_command_answer() {
+    for case in ["declined", "unattended", "no store"] {
+        let (h, repo) = Harness::new().with_git();
+        let project = Project::new();
+        stale_lint(&project);
+        if case == "declined" {
+            project.config.lock().unwrap()["test_command_declined"] = json!(true);
+        }
+        let wf = if case == "no store" {
+            let mut cfg = h.config();
+            cfg.ports.forge = Arc::new(LocalMergeForge);
+            cfg.ports.chat = Arc::<ClaimsDone>::default();
+            let events = h.events.clone();
+            let wf = common::open_after_tutorial(
+                cfg,
+                Arc::new(move |e: &WorkflowEvent| {
+                    events.lock().unwrap().push(e.clone());
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            wf.governance_dial_set(json!({"value": 100}), "local:test")
+                .unwrap();
+            let read = project.clone();
+            wf.set_project_config(Arc::new(move |_| Ok(read.config.lock().unwrap().clone())));
+            wf
+        } else {
+            open(&h, &project)
+        };
+        implemented(&h);
+        let extra = if case == "unattended" {
+            json!({"person": false})
+        } else {
+            json!({})
+        };
+        let id = start_with(&wf, &repo, "ISSUE-1", extra);
+        let run = common::drive_to_end(&wf, &id);
+        assert!(!linted(&h), "{case}: {:?}", h.runner.calls());
+        assert_eq!(run["status"], "completed", "{case}: {run}");
+        let skipped = h.events_of("TEST_COMMAND.LINT.SKIPPED");
+        assert_eq!(skipped.len(), 1, "{case}: said once: {skipped:?}");
+        assert_eq!(skipped[0]["reason"], "not_confirmed_since_change", "{case}");
+        assert_eq!(asked(&h), 0, "{case}");
+    }
+}
+
+/// A lint command only the project's own config names (nobody confirmed it, and the files
+/// offer none to ask about) is skipped like an unconfirmed test command, and the run says so,
+/// with a person to ask too.
+#[test]
+fn a_lint_command_only_the_repository_config_names_is_skipped_and_said() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new().test_confirmed(json!(["npm", "run", "test"]));
+    project.config.lock().unwrap()["lint_command"] = json!(["sh", "lint.sh"]);
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(!linted(&h) && !h.runner.calls().iter().any(|(_, a)| a[0] == "sh"));
+    let skipped = h.events_of("TEST_COMMAND.LINT.SKIPPED");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0]["reason"], "not_confirmed");
     nothing_leaks(&h, &repo);
 }
 

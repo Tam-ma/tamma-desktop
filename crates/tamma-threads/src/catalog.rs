@@ -23,7 +23,7 @@ use crate::error::{codes, Result, ThreadsError};
 use crate::events::{ev, Ev};
 use crate::service::{canonical_dir, parse, path_label, Threads};
 use crate::tree::now;
-use tamma_workflows::test_command::CommandAnswer;
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 /// The config scope key for a repository (`global` without one).
 pub(crate) fn project_key(repo: Option<&Path>) -> String {
@@ -465,7 +465,7 @@ impl Threads {
         &self,
         repo: &Path,
         test: CommandAnswer<'_>,
-        lint: CommandAnswer<'_>,
+        lint: LintAnswer<'_>,
     ) -> Result<()> {
         let mut edits = match test {
             CommandAnswer::Confirmed(argv) => vec![
@@ -482,14 +482,14 @@ impl Threads {
                     value: Some(json!(false)),
                 },
             ],
-            CommandAnswer::Declined(_) => vec![Edit {
+            CommandAnswer::Declined => vec![Edit {
                 path: "project.test_command_declined".into(),
                 value: Some(json!(true)),
             }],
             CommandAnswer::Unasked => Vec::new(),
         };
         match lint {
-            CommandAnswer::Confirmed(argv) => edits.extend([
+            LintAnswer::Confirmed(argv) => edits.extend([
                 Edit {
                     path: "project.lint_command".into(),
                     value: Some(json!(argv)),
@@ -502,7 +502,7 @@ impl Threads {
             // The commands the card showed. An earlier answer it offered again is no longer the
             // project's lint command: removed with its digest, so it can never count as
             // confirmed again without a new answer.
-            CommandAnswer::Declined(offer) => edits.extend([
+            LintAnswer::Declined(offer) => edits.extend([
                 Edit {
                     path: "project.lint_command_declined".into(),
                     value: Some(json!(offer)),
@@ -516,7 +516,7 @@ impl Threads {
                     value: None,
                 },
             ]),
-            CommandAnswer::Unasked => {}
+            LintAnswer::Unasked => {}
         }
         self.apply(Some(repo), Some("runtime"), edits, None)?;
         Ok(())

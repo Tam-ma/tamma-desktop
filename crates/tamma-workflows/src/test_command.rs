@@ -39,11 +39,22 @@ use crate::tasks::{
 pub const KIND: &str = "test_command";
 /// The failed check a run ends with when the person declined.
 pub const FAILED_CHECK: &str = "test_command";
-/// One command's part of the person's answer on the card.
+/// The test command's part of the person's answer on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandAnswer<'a> {
-    /// The card did not ask about it, or the person's client said nothing about it: left as
-    /// it is.
+    /// The card did not ask about it (a lint-only card): left as it is.
+    Unasked,
+    /// The person confirmed this command.
+    Confirmed(&'a [String]),
+    /// The person declined: runs that need it end not done.
+    Declined,
+}
+
+/// The lint command's part of the person's answer on the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintAnswer<'a> {
+    /// The card did not offer lint, or the person's client said nothing about it: left as it
+    /// is.
     Unasked,
     /// The person confirmed this command.
     Confirmed(&'a [String]),
@@ -54,7 +65,7 @@ pub enum CommandAnswer<'a> {
 /// Records the person's answer for the project at a folder: its test command, then its lint
 /// command.
 pub type TestCommandStore =
-    Arc<dyn Fn(&Path, CommandAnswer<'_>, CommandAnswer<'_>) -> Result<()> + Send + Sync>;
+    Arc<dyn Fn(&Path, CommandAnswer<'_>, LintAnswer<'_>) -> Result<()> + Send + Sync>;
 
 /// Where a project stands on its test command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,11 +316,11 @@ pub(crate) fn answer(
                 } else {
                     "lint_edited"
                 };
-                (Answer::Unasked, Answer::Confirmed(argv), kind)
+                (Test::Unasked, Lint::Confirmed(argv), kind)
             }
             (TaskResponse::Reject, _) => (
-                Answer::Unasked,
-                Answer::Declined(lint_candidates),
+                Test::Unasked,
+                Lint::Declined(lint_candidates),
                 "lint_declined",
             ),
             (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
@@ -326,12 +337,11 @@ pub(crate) fn answer(
     } else {
         let (argv, kind) = test_answer(p, &candidates)?;
         let lint = match lint_typed {
-            Some("") if !lint_candidates.is_empty() => Answer::Declined(lint_candidates),
-            Some(text) if !text.is_empty() => Answer::Confirmed(parse_lint_command(text)?),
-            _ => Answer::Unasked,
+            Some("") if !lint_candidates.is_empty() => Lint::Declined(lint_candidates),
+            Some(text) if !text.is_empty() => Lint::Confirmed(parse_lint_command(text)?),
+            _ => Lint::Unasked,
         };
-        let test = argv.map_or_else(|| Answer::Declined(candidates), Answer::Confirmed);
-        (test, lint, kind)
+        (argv.map_or(Test::Declined, Test::Confirmed), lint, kind)
     };
     let store = lock(&workflows.test_command_store)
         .clone()
@@ -341,19 +351,37 @@ pub(crate) fn answer(
     resolve(tx, task, p, principal, now, kind)
 }
 
-/// One command's part of an answer, owning what the person typed and what the card showed.
-enum Answer {
+/// The test command's part of an answer, owning what the person typed.
+enum Test {
+    Unasked,
+    Confirmed(Vec<String>),
+    Declined,
+}
+
+impl Test {
+    fn as_answer(&self) -> CommandAnswer<'_> {
+        match self {
+            Self::Unasked => CommandAnswer::Unasked,
+            Self::Confirmed(argv) => CommandAnswer::Confirmed(argv),
+            Self::Declined => CommandAnswer::Declined,
+        }
+    }
+}
+
+/// The lint command's part of an answer, owning what the person typed and what the card
+/// showed.
+enum Lint {
     Unasked,
     Confirmed(Vec<String>),
     Declined(Vec<Vec<String>>),
 }
 
-impl Answer {
-    fn as_answer(&self) -> CommandAnswer<'_> {
+impl Lint {
+    fn as_answer(&self) -> LintAnswer<'_> {
         match self {
-            Self::Unasked => CommandAnswer::Unasked,
-            Self::Confirmed(argv) => CommandAnswer::Confirmed(argv),
-            Self::Declined(offer) => CommandAnswer::Declined(offer),
+            Self::Unasked => LintAnswer::Unasked,
+            Self::Confirmed(argv) => LintAnswer::Confirmed(argv),
+            Self::Declined(offer) => LintAnswer::Declined(offer),
         }
     }
 }
@@ -618,26 +646,41 @@ impl Workflows {
         Ok(())
     }
 
-    /// Records, once per run, that it checks without the project's saved lint command because
-    /// that command is not confirmed for what it runs now (ids only).
-    fn note_lint_skipped(&self, wf: &WorkflowRow) -> Result<()> {
+    /// Records, once per run, that it checks without the lint command its params carried
+    /// because nobody confirmed it (or what it runs changed since): ids and a reason only.
+    fn note_lint_skipped(&self, wf: &WorkflowRow, repo: &Path) -> Result<()> {
         if wf.outputs.get("lint_skipped").is_some() {
             return Ok(());
         }
+        // A lint command the person confirmed once, bound to what it ran then; or one only the
+        // project's own config or the run's caller named.
+        let (reason, message) = if self.test_command_config(repo)?["lint_command_confirmed"]
+            .is_null()
+        {
+            (
+                "not_confirmed",
+                "Lint skipped: this run's lint command isn't one a person confirmed for this project. Confirm a lint command on the project's check card.",
+            )
+        } else {
+            (
+                "not_confirmed_since_change",
+                "Lint skipped: the project's lint command isn't confirmed for what it runs now. Confirm it on the project's check card.",
+            )
+        };
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
-                "UPDATE workflows SET outputs = json_set(outputs, '$.lint_skipped', 'not_confirmed_since_change'), updated_at = ?2
+                "UPDATE workflows SET outputs = json_set(outputs, '$.lint_skipped', ?3), updated_at = ?2
                  WHERE workflow_id = ?1",
-                params![wf.workflow_id, now],
+                params![wf.workflow_id, now, reason],
             )?;
             ev(
                 "TEST_COMMAND.LINT.SKIPPED",
                 json!({
                     "project_id": wf.project_id,
                     "workflow_id": wf.workflow_id,
-                    "reason": "not_confirmed_since_change",
-                    "message": "Lint skipped: the project's lint command isn't confirmed for what it runs now. Confirm it on the project's check card.",
+                    "reason": reason,
+                    "message": message,
                 }),
             )
             .tag("workflowId", &wf.workflow_id)
@@ -646,21 +689,31 @@ impl Workflows {
         })
     }
 
-    /// Clears an unconfirmed `test_command` from the run params so it can never be executed,
-    /// while letting the run continue without stopping unfinished work.
-    fn clear_unconfirmed_test_command(&self, wf: &WorkflowRow) -> Result<Stage> {
-        if wf.params["test_command"].is_null() {
+    /// Clears unconfirmed commands from the run params (the test command when `test`, and a
+    /// lint command not in its `confirmed_commands`) so the checks never stop on them, while
+    /// letting the run continue without stopping unfinished work. A dropped lint command is
+    /// said once ([`Self::note_lint_skipped`]). The executor never runs either regardless.
+    fn clear_unconfirmed(&self, wf: &WorkflowRow, repo: &Path, test: bool) -> Result<Stage> {
+        let test = test && !wf.params["test_command"].is_null();
+        let lint = !has_confirmed_lint(wf) && !wf.params["lint_command"].is_null();
+        if !test && !lint {
             return Ok(Stage::Ready);
         }
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
-                "UPDATE workflows SET params = json_set(params, '$.test_command', json('null')), updated_at = ?2
+                "UPDATE workflows SET params = json_set(params,
+                    '$.test_command', CASE WHEN ?3 THEN json('null') ELSE json_extract(params, '$.test_command') END,
+                    '$.lint_command', CASE WHEN ?4 THEN json('null') ELSE json_extract(params, '$.lint_command') END),
+                    updated_at = ?2
                  WHERE workflow_id = ?1",
-                params![wf.workflow_id, now],
+                params![wf.workflow_id, now, test, lint],
             )?;
             Ok(())
         })?;
+        if lint {
+            self.note_lint_skipped(wf, repo)?;
+        }
         Ok(Stage::Updated)
     }
 
@@ -684,10 +737,8 @@ impl Workflows {
                     .filter(|a: &Vec<String>| !a.is_empty());
             let confirmed: Vec<Vec<String>> =
                 serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
-            return match passed {
-                Some(argv) if !confirmed.contains(&argv) => self.clear_unconfirmed_test_command(wf),
-                _ => Ok(Stage::Ready),
-            };
+            let test = passed.is_some_and(|argv| !confirmed.contains(&argv));
+            return self.clear_unconfirmed(wf, repo, test);
         }
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
@@ -710,17 +761,7 @@ impl Workflows {
                 let lint = if has_confirmed_lint(wf) {
                     None
                 } else {
-                    let config = self.test_command_config(repo)?;
-                    let lint = confirmed_lint_in(&config);
-                    // A run with nobody to ask goes on without a lint command saved before it was
-                    // bound to what it runs (or changed since): said once, never silently.
-                    if lint.is_none()
-                        && wf.params["person"] == false
-                        && !config["lint_command_confirmed"].is_null()
-                    {
-                        self.note_lint_skipped(wf)?;
-                    }
-                    lint
+                    confirmed_lint_in(&self.test_command_config(repo)?)
                 };
                 let mut confirmed: Vec<Vec<String>> =
                     serde_json::from_value(wf.params["confirmed_commands"].clone())
@@ -734,9 +775,10 @@ impl Workflows {
                         confirmed.retain(|c| c != p);
                     }
                 }
-                // A lint command the run's start copied from the project unconfirmed (saved before
-                // it was bound to what it runs, or declined since) is never run: cleared, and the
-                // run checks without lint instead of ending not done on it.
+                // A lint command the run's params carry unconfirmed (saved before it was bound to
+                // what it runs, declined since, or named only by the project's own config) is
+                // cleared, so the run checks without lint instead of ending not done on it, and
+                // the run says so.
                 let clear_lint = lint.is_none()
                     && !has_confirmed_lint(wf)
                     && !wf.params["lint_command"].is_null();
@@ -771,9 +813,12 @@ impl Workflows {
                     )?;
                     Ok(())
                 })?;
+                if clear_lint {
+                    self.note_lint_skipped(wf, repo)?;
+                }
                 Ok(Stage::Updated)
             }
-            TestCommandState::Declined => self.clear_unconfirmed_test_command(wf),
+            TestCommandState::Declined => self.clear_unconfirmed(wf, repo, true),
             TestCommandState::Asked {
                 task_id,
                 bookmark_id,

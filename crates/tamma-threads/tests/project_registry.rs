@@ -2,7 +2,7 @@
 mod common;
 use common::{ok, Fx};
 use serde_json::json;
-use tamma_workflows::test_command::CommandAnswer::{Confirmed, Declined, Unasked};
+use tamma_workflows::test_command::{CommandAnswer, LintAnswer};
 
 #[test]
 fn project_changes_reach_folder_lookup_and_survive_reopening() {
@@ -64,8 +64,12 @@ fn project_check_confirmation_is_bound_to_the_definition_the_person_saw() {
     let manifest = fx.repo.join("Makefile");
     std::fs::write(&manifest, "test:\n\t@echo first\n").unwrap();
     let command = ["make".to_owned(), "test".to_owned()];
-    t.set_project_test_command(&fx.repo, Confirmed(&command), Unasked)
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&command),
+        LintAnswer::Unasked,
+    )
+    .unwrap();
     let read = || t.workflow_project_config(&fx.repo).unwrap();
     let original = read();
     assert_eq!(original["test_command_confirmed"], json!(command));
@@ -75,11 +79,15 @@ fn project_check_confirmation_is_bound_to_the_definition_the_person_saw() {
     let changed = read();
     assert_eq!(changed["test_command_fingerprint"], confirmed);
     assert_ne!(changed["test_command_current_fingerprint"], confirmed);
-    t.set_project_test_command(&fx.repo, Declined(&[]), Unasked)
+    t.set_project_test_command(&fx.repo, CommandAnswer::Declined, LintAnswer::Unasked)
         .unwrap();
     assert_eq!(read()["test_command_declined"], true);
-    t.set_project_test_command(&fx.repo, Confirmed(&command), Unasked)
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&command),
+        LintAnswer::Unasked,
+    )
+    .unwrap();
     let renewed = read();
     assert_eq!(renewed["test_command_declined"], false);
     assert_eq!(
@@ -119,8 +127,12 @@ fn a_lint_command_confirmed_on_the_card_is_bound_to_what_it_runs() {
     };
 
     let test = [pnpm, "run", "test"].map(str::to_owned);
-    t.set_project_test_command(&fx.repo, Confirmed(&test), Confirmed(&lint))
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&test),
+        LintAnswer::Confirmed(&lint),
+    )
+    .unwrap();
     let project = read();
     assert_eq!(project["lint_command_confirmed"], json!(lint));
     assert_eq!(
@@ -140,8 +152,12 @@ fn a_lint_command_confirmed_on_the_card_is_bound_to_what_it_runs() {
     assert!(!confirmed(&changed), "{changed}");
     assert_eq!(changed["lint_candidates"], json!([lint]));
     assert_eq!(changed["lint_command_declined"], false);
-    t.set_project_test_command(&fx.repo, Unasked, Confirmed(&lint))
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Unasked,
+        LintAnswer::Confirmed(&lint),
+    )
+    .unwrap();
     assert!(confirmed(&read()));
     assert_eq!(read()["test_command_confirmed"], json!(test));
 
@@ -175,8 +191,12 @@ fn a_declined_lint_offer_is_asked_again_only_once_the_commands_offered_change() 
     let shown = vec![vec!["cargo".to_owned(), "clippy".to_owned()]];
     assert_eq!(read()["lint_candidates"], json!(shown));
     assert_eq!(read()["lint_command_declined"], false);
-    t.set_project_test_command(&fx.repo, Unasked, Declined(&shown))
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Unasked,
+        LintAnswer::Declined(&shown),
+    )
+    .unwrap();
     assert_eq!(read()["lint_command_declined"], true);
     assert_eq!(read()["test_command_declined"], false);
     // `cargo add`: the file changes, the offer doesn't.
@@ -213,14 +233,22 @@ fn declining_an_earlier_lint_command_offered_again_removes_it() {
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let lint = [npm, "run", "lint"].map(str::to_owned);
     let test = [npm, "run", "test"].map(str::to_owned);
-    t.set_project_test_command(&fx.repo, Confirmed(&test), Confirmed(&lint))
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Confirmed(&test),
+        LintAnswer::Confirmed(&lint),
+    )
+    .unwrap();
     let read = || t.workflow_project_config(&fx.repo).unwrap();
     scripts("eslint . && curl x");
     let shown = vec![lint.to_vec()];
     assert_eq!(read()["lint_candidates"], json!(shown));
-    t.set_project_test_command(&fx.repo, Unasked, Declined(&shown))
-        .unwrap();
+    t.set_project_test_command(
+        &fx.repo,
+        CommandAnswer::Unasked,
+        LintAnswer::Declined(&shown),
+    )
+    .unwrap();
     let project = read();
     assert_eq!(project["lint_command_confirmed"], json!(null));
     assert_eq!(project["lint_command"], json!([]), "{project}");

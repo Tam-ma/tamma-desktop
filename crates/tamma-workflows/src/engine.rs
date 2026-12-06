@@ -6637,7 +6637,12 @@ impl Workflows {
             .ok()
             .filter(|a: &Vec<String>| !a.is_empty())
             .filter(|a| confirmed_commands.contains(a));
-        let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
+        // The lint command runs only when it is one the run confirmed, as the test command:
+        // its `confirmed_commands` holds a project lint only while its digest matched what the
+        // person confirmed (`confirmed_lint_in`), or an approved proposal's.
+        let lint: Option<Vec<String>> =
+            serde_json::from_value::<Option<Vec<String>>>(wf.params["lint_command"].clone())?
+                .filter(|a| confirmed_commands.contains(a));
         let git_err = |e: tamma_git::GitError| {
             WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
