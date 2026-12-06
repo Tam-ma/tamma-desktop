@@ -109,10 +109,6 @@ pub const TAG_THREAD: &str = "threadId";
 /// `toolCallId` may be left out for their defaults ([`slim`]).
 pub const REQUIRED_FIELDS: &[&str] = &["workflowId", "turnId", "toolCallId"];
 
-/// The gate's fields, which a tool call's start and the acts it causes carry. A completion carries
-/// only `decision` (the final answer), unless no start was recorded for it.
-pub const GATE_FIELDS: &[&str] = &["actionId", "level", "decision", "decidedBy"];
-
 /// Most paths listed in one event; the rest are counted in `more`.
 pub const MAX_PATHS: usize = 50;
 /// Most items in any other list (commits, servers, plugins); the rest are counted.
@@ -367,9 +363,11 @@ fn tokens(command: &str) -> Vec<Token> {
                             .map_or(chars.len(), |p| pos + p);
                         let line: String = chars[pos..end].iter().collect();
                         pos = end + 1;
-                        // An unquoted delimiter's body joins a line ending in `\` to the next,
-                        // so where it ends isn't a line here: it runs to the end (fail closed).
-                        if !quoted && line.ends_with('\\') {
+                        // An unquoted delimiter's body joins a line ending in an odd run of `\`
+                        // to the next (an even run is escaped backslashes), so where it ends
+                        // isn't a line here: it runs to the end (fail closed).
+                        let trailing = line.chars().rev().take_while(|c| *c == '\\').count();
+                        if !quoted && trailing % 2 == 1 {
                             pos = chars.len() + 1;
                             break;
                         }
@@ -1971,6 +1969,10 @@ mod tests {
             // An unquoted delimiter's body line ending in `\` joins the next line, so the body
             // runs to the end; a quoted delimiter's doesn't.
             (format!("cat <<EOF\nfoo\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
+            // Two backslashes are one escaped backslash: the body still ends at `EOF`.
+            ("cat <<EOF\nfoo\\\\\nEOF\nls src".to_string(), "cat << EOF ; ls src"),
+            // Three: an escaped backslash, then a continuation.
+            (format!("cat <<EOF\nfoo\\\\\\\nEOF\n{pw}\nEOF\nls src"), "cat << EOF"),
             (format!("cat <<'EOF'\n{pw}\\\nEOF\nls src"), "cat << EOF ; ls src"),
             // Two different control characters never spell the same delimiter.
             (format!("cat <<E\u{7}F\nx\nE\u{1b}F\nls {pw}"), "cat << <arg>"),

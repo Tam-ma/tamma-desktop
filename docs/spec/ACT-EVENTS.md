@@ -121,7 +121,7 @@ acts are one tag query (`threadId = …`, type prefix `ACT.`). A tag costs about
 so the other ids are payload fields, not tags; a run's or turn's acts are found through its
 threads. Older events aren't retagged.
 
-**The gate's fields** (`GATE_FIELDS`), only where they are new:
+**The gate's fields**, only where they are new:
 
 | field | meaning |
 |---|---|
@@ -221,7 +221,7 @@ a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letter
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). In an unquoted delimiter's body a line
-ending in `\` joins the next one, so such a body runs to the end of the input. Only a space or a tab separates words, so
+ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so such a body runs to the end of the input. Only a space or a tab separates words, so
 a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
 Every other character, a control or BiDi character included, is part of its word as it is to the
 shell, and such a word is never shown: it neither joins two words nor splits one
