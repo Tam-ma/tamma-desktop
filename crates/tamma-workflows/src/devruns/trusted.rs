@@ -1270,14 +1270,29 @@ fn test_module_at(lines: &[String], i: usize) -> bool {
             return is_mod(&t);
         }
     }
-    false
+    // An attribute after the test cfg that never closes: read as a test module, so what
+    // follows stays guarded.
+    !open_attr.is_empty()
 }
 
 /// The byte just past the `]` that closes the attribute `text` starts with, if it closes.
+/// Brackets inside a string (`"…"`, with escapes) do not count.
 fn attribute_end(text: &str) -> Option<usize> {
     let mut depth = 0i32;
+    let mut quoted = false;
+    let mut escaped = false;
     for (at, c) in text.char_indices() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
         match c {
+            '"' => quoted = true,
             '[' => depth += 1,
             ']' => {
                 depth -= 1;
@@ -1396,7 +1411,7 @@ pub fn tracked_test_files(git: &tamma_git::Git, root: &Path) -> Vec<String> {
 
 /// Whether a path names a test file (by the common layouts and names: `tests/`, `spec/`,
 /// `__tests__`, `Foo.Tests/`, `*.test.*`, `*_spec.*`, `test_*`, …), test data (`fixtures/` at
-/// the top or in a test folder, `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's
+/// the top or under a test root such as `tests/`, `e2e/`, `cypress/` or `Foo.Tests/`, `testdata/`, `__mocks__/`, `__fixtures__/`) or a test runner's
 /// config (`jest.config.*`, `jest.setup.*`, `vitest.config.*`, `playwright.config.*`,
 /// `pytest.ini`).
 pub fn is_test_path(path: &str) -> bool {
@@ -1419,9 +1434,21 @@ pub fn is_test_path(path: &str) -> bool {
         "testdata" | "__mocks__" | "__fixtures__" => true,
         "fixtures" => {
             at == 0
-                || dirs[..at]
-                    .iter()
-                    .any(|d| matches!(*d, "test" | "tests" | "spec" | "__tests__"))
+                || dirs[..at].iter().any(|d| {
+                    matches!(
+                        *d,
+                        "test"
+                            | "tests"
+                            | "spec"
+                            | "__tests__"
+                            | "e2e"
+                            | "cypress"
+                            | "playwright"
+                            | "integration"
+                    ) || d.ends_with(".tests")
+                        || d.ends_with("_tests")
+                        || d.ends_with("-tests")
+                })
         }
         _ => false,
     });
@@ -1685,6 +1712,28 @@ mod tests {
         }
     }
 
+    /// A bracket inside a string in a wrapped attribute does not end it early, and an
+    /// attribute after the test cfg that never closes keeps the rest guarded.
+    #[test]
+    fn a_wrapped_attribute_reads_its_strings_and_fails_closed() {
+        let code = |attr: &str, body: &str| {
+            format!("pub fn a() -> u8 {{ 1 }}\n{attr}\nmod tests {{\n    fn setup() -> u8 {{ {body} }}\n    #[test]\n    fn a() {{ assert_eq!(setup(), 1); }}\n}}\n")
+        };
+        let attr = "#[cfg(test)]\n#[doc = \"a ] in a string\n and [ another\"]";
+        assert_ne!(
+            test_part("src/lib.rs", code(attr, "1").as_bytes()),
+            test_part("src/lib.rs", code(attr, "2").as_bytes())
+        );
+        let unclosed = "pub fn a() -> u8 { 1 }\n#[cfg(test)]\n#[allow(\n    dead_code,\nfn helper() -> u8 { 1 }\n";
+        assert!(test_module_at(
+            &unclosed
+                .split_inclusive('\n')
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            1
+        ));
+    }
+
     /// A product folder named `fixtures` is not test data.
     #[test]
     fn a_product_fixtures_folder_is_not_a_test_path() {
@@ -1715,6 +1764,9 @@ mod tests {
             "pytest.ini",
             "tests/fixtures/a.json",
             "spec/fixtures/a.yml",
+            "e2e/fixtures/user.json",
+            "cypress/fixtures/user.json",
+            "src/app.tests/fixtures/a.json",
         ] {
             assert!(is_test_path(p), "{p}");
         }
@@ -1722,7 +1774,7 @@ mod tests {
             "src/fixture.rs",
             "src/testdata.rs",
             "src/mocks/api.js",
-            "jest.setup.notes.md",
+            "docs/jest-notes.md",
         ] {
             assert!(!is_test_path(p), "{p}");
         }

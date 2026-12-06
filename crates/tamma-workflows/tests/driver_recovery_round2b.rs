@@ -799,7 +799,9 @@ fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
             CommandOutcome {
                 exit_code: Some(101),
                 timed_out: false,
-                output_tail: "error[E0425]: cannot find function `cents` in this scope\n --> src/lib.rs:4:18".into(),
+                output_tail:
+                    "error[E0425]: cannot find function `cents` in this scope\n --> src/lib.rs:4:18"
+                        .into(),
                 full_output: None,
             }
         }
@@ -827,9 +829,18 @@ fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
         rusqlite::params![id, repo.to_str(), json!({"test_command":["cargo","test"],"baseline":{"passed":true,"total":1,"failed":0},
             "baseline_failing":[],"base_oid":base,"red_files":["src/lib.rs"],"red_tests_sha256":"ab"}).to_string()]).unwrap();
     let design = "Invoice totals use integer cents.";
-    db.execute("INSERT INTO dev_run_docs(run_id,stage,step_seq,kind,sha256,byte_len,body,created_at_ms)
-        VALUES (?1,?2,1,'plan',?3,?4,?5,0)", rusqlite::params![id, coding::DESIGN,
-        tamma_workflows::requirements::stages::sha256_hex(design.as_bytes()), design.len(), design]).unwrap();
+    db.execute(
+        "INSERT INTO dev_run_docs(run_id,stage,step_seq,kind,sha256,byte_len,body,created_at_ms)
+        VALUES (?1,?2,1,'plan',?3,?4,?5,0)",
+        rusqlite::params![
+            id,
+            coding::DESIGN,
+            tamma_workflows::requirements::stages::sha256_hex(design.as_bytes()),
+            design.len(),
+            design
+        ],
+    )
+    .unwrap();
     let inline = "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn cents() { assert_eq!(super::cents(), 1); }\n}\n";
     agent.on_with_files(
         Kind::Coding,
@@ -839,7 +850,11 @@ fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
     );
     wf.devrun_drive(id).unwrap();
     let facts: String = db
-        .query_row("SELECT facts FROM dev_run_data WHERE run_id=?1", [id], |r| r.get(0))
+        .query_row(
+            "SELECT facts FROM dev_run_data WHERE run_id=?1",
+            [id],
+            |r| r.get(0),
+        )
         .unwrap();
     let facts: serde_json::Value = serde_json::from_str(&facts).unwrap();
     assert_eq!(facts["whole_file_red_hash"], false, "{facts}");
