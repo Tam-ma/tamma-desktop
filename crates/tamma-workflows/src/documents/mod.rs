@@ -1078,6 +1078,22 @@ mod tests {
             "{:?}",
             report.violations
         );
+        // A string form is named as one.
+        let mut body = examples::prompt_example(DocumentTypeKey::UxSpec).clone();
+        body["screens"][0]["components"] = serde_json::json!([5]);
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.code == "SHAPE.INVALID_UNION"
+                    && v.message.starts_with(
+                        "matches none of the forms allowed here: a string or {\"name\""
+                    )
+                    && v.message.ends_with("; it is a number")),
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1136,6 +1152,55 @@ mod tests {
         assert!(
             !raw.violations.is_empty(),
             "the guidance's own shape is not a review"
+        );
+    }
+
+    /// `shape::form` names a union option by its kind. Only the kinds a schema's union holds can
+    /// reach it; an arm for a kind no union holds is unreachable code (delete it or test it).
+    #[test]
+    fn form_has_no_arm_for_a_kind_no_union_holds() {
+        use std::collections::BTreeSet;
+        fn kind(s: &shape::Shape) -> &'static str {
+            match s {
+                shape::Shape::Str { .. } => "str",
+                shape::Shape::Num { .. } => "num",
+                shape::Shape::Bool => "bool",
+                shape::Shape::Enum(_) => "enum",
+                shape::Shape::Lit(_) => "lit",
+                shape::Shape::Arr { .. } => "arr",
+                shape::Shape::Obj(_) => "obj",
+                shape::Shape::Union(_) => "union",
+            }
+        }
+        fn walk(s: &shape::Shape, held: &mut BTreeSet<&'static str>) {
+            match s {
+                shape::Shape::Union(options) => {
+                    for o in options {
+                        held.insert(kind(o));
+                        walk(o, held);
+                    }
+                }
+                shape::Shape::Obj(fields) => fields.iter().for_each(|f| walk(&f.shape, held)),
+                shape::Shape::Arr { item, .. } => walk(item, held),
+                _ => {}
+            }
+        }
+        let mut held = BTreeSet::new();
+        for k in DocumentTypeKey::ALL {
+            walk(schemas::body_shape(*k), &mut held);
+        }
+        // The kinds `shape::form` names: an object by its members, anything else as a string.
+        let arms: BTreeSet<&str> = ["str", "obj"].into_iter().collect();
+        let unreachable: Vec<&&str> = arms.iter().filter(|a| !held.contains(**a)).collect();
+        assert!(
+            unreachable.is_empty(),
+            "arms no union can reach: {unreachable:?}"
+        );
+        // And a union of another kind would be named "a string": give `form` an arm first.
+        let unnamed: Vec<&&str> = held.iter().filter(|h| !arms.contains(**h)).collect();
+        assert!(
+            unnamed.is_empty(),
+            "union kinds form has no arm for: {unnamed:?}"
         );
     }
 

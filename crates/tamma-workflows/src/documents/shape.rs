@@ -508,7 +508,8 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
 }
 
 /// One union option as a repair message names it: an object by its members (`?` when
-/// optional, a literal member with its value), anything else by its kind.
+/// optional, a literal member with its value), a string as one. A union holds no other kind
+/// (`documents::tests::form_has_no_arm_for_a_kind_no_union_holds`).
 fn form(s: &Shape) -> String {
     match s {
         Shape::Obj(fields) => {
@@ -521,13 +522,7 @@ fn form(s: &Shape) -> String {
                 .collect();
             format!("{{{}}}", members.join(", "))
         }
-        Shape::Str { .. } => "a string".into(),
-        Shape::Num { .. } => "a number".into(),
-        Shape::Bool => "a boolean".into(),
-        Shape::Enum(opts) => format!("one of {}", opts.join(" | ")),
-        Shape::Lit(l) => l.json(),
-        Shape::Arr { .. } => "an array".into(),
-        Shape::Union(opts) => opts.iter().map(form).collect::<Vec<_>>().join(" or "),
+        _ => "a string".into(),
     }
 }
 

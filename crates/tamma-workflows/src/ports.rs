@@ -335,8 +335,13 @@ impl AgentRequest {
                 input.document_id, input.document_type
             ));
         }
-        if let Some(prev) = &self.previous {
-            out.push_str(&format!("Previous output: {prev}\n"));
+        match &self.previous {
+            // A reply with no whole JSON object, kept as it was sent for its repair.
+            Some(Value::String(reply)) => out.push_str(&format!(
+                "Previous output: your reply as you sent it, which held no whole JSON object:\n{reply}\n"
+            )),
+            Some(prev) => out.push_str(&format!("Previous output: {prev}\n")),
+            None => {}
         }
         // Review issues need a response; a question and its answer do not.
         let review_issues = self
@@ -383,9 +388,12 @@ impl AgentRequest {
         // The role prompts' shared rules read repair notes from a closing section with this
         // heading, so the violations go last, under it.
         // The section holds only the violations, so how to treat the rest of the reply comes
-        // just before it.
+        // just before it: kept as it was when the prompt shows it (a repair turn is a fresh
+        // session, so a reply it does not show is not there to keep).
         if !self.violations.is_empty() {
-            out.push_str(&format!("\n{KEEP_WHAT_PASSED}"));
+            if self.previous.is_some() {
+                out.push_str(&format!("\n{KEEP_WHAT_PASSED}"));
+            }
             out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
             for v in &self.violations {
                 out.push_str(&format!(
@@ -474,12 +482,12 @@ pub fn json_reply_problem(raw: &str) -> String {
     const NO_OBJECT: &str = "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it.";
     const AROUND: usize = 60;
     // From the first `{`, which always starts one value to read, right or wrong.
-    let Some((text, first, end)) = raw.find('{').and_then(|start| {
+    let Some((start, text, first, end)) = raw.find('{').and_then(|start| {
         let text = &raw[start..];
         let mut stream =
             serde_json::Deserializer::from_str(text).into_iter::<serde_json::Map<String, Value>>();
         let first = stream.next()?;
-        Some((text, first, stream.byte_offset()))
+        Some((start, text, first, stream.byte_offset()))
     }) else {
         return NO_OBJECT.into();
     };
@@ -514,6 +522,15 @@ pub fn json_reply_problem(raw: &str) -> String {
         }
         Err(e) if e.is_eof() => "The reply ends before its JSON object closes: it was cut off, or a closing brace or bracket is missing. Reply with the whole body as one complete JSON object.".into(),
         Err(e) => {
+            // Prose with braces of its own (`Use {x} here.`) before a whole object: the object
+            // is fine and the text before it is the problem.
+            if let Some(at) = later_whole_object(text) {
+                let lead: String = raw[..start + at].trim_end().chars().take(AROUND).collect();
+                return format!(
+                    "The reply has text before its JSON object: `{lead}…` comes before the object that starts `{}…`. Reply with the document body as one JSON object, with no text before or after it; anything you want to say goes inside the object's own text members.",
+                    after(at)
+                );
+            }
             let at = byte_at(text, e.line(), e.column());
             format!(
                 "The reply's JSON breaks at `…{}` ← here ({e}). Reply with the whole body as one valid JSON object.",
@@ -521,6 +538,25 @@ pub fn json_reply_problem(raw: &str) -> String {
             )
         }
     }
+}
+
+/// The most later `{` that [`later_whole_object`] tries, so a reply full of braces is read a
+/// bounded number of times.
+const LATER_OBJECTS_TRIED: usize = 32;
+
+/// Where in `text` (which starts with a `{` that opens no whole object) a later `{` opens a
+/// whole JSON object, among the first [`LATER_OBJECTS_TRIED`].
+fn later_whole_object(text: &str) -> Option<usize> {
+    text.match_indices('{')
+        .skip(1)
+        .take(LATER_OBJECTS_TRIED)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            serde_json::Deserializer::from_str(&text[at..])
+                .into_iter::<serde_json::Map<String, Value>>()
+                .next()
+                .is_some_and(|r| r.is_ok())
+        })
 }
 
 /// The byte offset of 1-based `line` and `column` (serde_json's position) in `text`.
@@ -2434,6 +2470,9 @@ mod tests {
             "unrecognized keys: file, fix, issue, line",
             true,
         )];
+        // With no previous reply in the prompt there is nothing it can tell the model to keep.
+        assert!(!request.render_prompt().contains(KEEP_WHAT_PASSED));
+        request.previous = Some(json!({"summary": {"text": "Looks fine."}, "issues": []}));
         let repair = request.render_prompt();
         let reminder_at = repair.rfind("## Reply shape").unwrap();
         let heading_at = repair.rfind(REPAIR_HEADING).unwrap();
@@ -2751,6 +2790,32 @@ mod tests {
             json_reply_problem("The design is not JSON."),
             "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it."
         );
+    }
+
+    /// Prose with braces before a whole JSON object: `extract_json_object` finds no object, and
+    /// the problem it is given must name the text before the object, not report the prose's own
+    /// `{x}` as a syntax error in the reply's JSON (the reply's JSON is whole).
+    #[test]
+    fn prose_with_braces_before_a_whole_object_is_told_as_text_before_it() {
+        let raw = "Use {x} here. ```json\n{\"a\":1}\n```";
+        assert_eq!(extract_json_object(raw), None);
+        let problem = json_reply_problem(raw);
+        assert!(!problem.contains("JSON breaks at"), "{problem}");
+        assert!(problem.contains("before"), "{problem}");
+        assert!(problem.contains("`Use {x} here. ```json…`"), "{problem}");
+        assert!(problem.contains("starts `{\"a\":1}"), "{problem}");
+    }
+
+    /// Past the braces it tries, prose is told where its JSON breaks, as before.
+    #[test]
+    fn prose_with_more_braces_than_are_tried_is_told_where_its_json_breaks() {
+        // The first `{x}` is where reading starts; the object is the brace tried after the
+        // others.
+        let raw = |prose: usize| format!("Use {}here. {{\"a\":1}}", "{x} ".repeat(prose));
+        assert!(
+            json_reply_problem(&raw(LATER_OBJECTS_TRIED)).contains("text before its JSON object")
+        );
+        assert!(json_reply_problem(&raw(LATER_OBJECTS_TRIED + 1)).contains("JSON breaks at"));
     }
 
     #[test]

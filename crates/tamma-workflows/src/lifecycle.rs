@@ -519,8 +519,10 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "reviewer_independence_basis": output.reviewer_independence_basis,
         "reviewer_independence_failed": output.reviewer_independence_failed,
         "reviewer_model_listed": output.reviewer_model_listed,
-        // The raw reply is not kept: what was wrong with it is, for the repair turn.
+        // What was wrong with a reply that is not JSON, and the reply itself (bounded), for the
+        // repair turn: a fresh session, which repairs only a reply its prompt shows.
         "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
+        "not_json_reply": output.body.is_none().then(|| bounded_reply(&output.raw)),
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -546,6 +548,21 @@ fn op_annotate(
         params![op_id, serde_json::to_string(violations)?, document_id],
     )?;
     Ok(())
+}
+
+/// The largest previous reply a repair turn is shown, in bytes.
+const MAX_PREVIOUS_REPLY: usize = 65_536;
+
+/// `raw` cut to [`MAX_PREVIOUS_REPLY`] bytes at a character boundary, marked when cut.
+fn bounded_reply(raw: &str) -> String {
+    if raw.len() <= MAX_PREVIOUS_REPLY {
+        return raw.to_owned();
+    }
+    let mut cut = MAX_PREVIOUS_REPLY;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…[truncated]", &raw[..cut])
 }
 
 /// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
@@ -1864,11 +1881,17 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB) and at most 25
-                // violations so repeated repair attempts never accumulate unbounded state.
-                run.context.previous = body.clone().filter(|b| {
-                    serde_json::to_string(b).is_ok_and(|s| s.len() <= 65_536)
-                });
+                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
+                // not JSON as text) and at most 25 violations so repeated repair attempts never
+                // accumulate unbounded state.
+                run.context.previous = match &body {
+                    Some(b) => Some(b.clone()).filter(|b| {
+                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
+                    }),
+                    None => output["not_json_reply"]
+                        .as_str()
+                        .map(|reply| Value::String(reply.to_owned())),
+                };
                 report.violations.truncate(25);
                 run.context.violations = report.violations;
                 save_run(tx, &run, None, &now)?;
@@ -4088,6 +4111,22 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
+    /// a character boundary and marked.
+    #[test]
+    fn a_reply_that_is_not_json_is_kept_bounded() {
+        assert_eq!(bounded_reply("not json"), "not json");
+        let exact = "a".repeat(MAX_PREVIOUS_REPLY);
+        assert_eq!(bounded_reply(&exact), exact);
+        // `é` is two bytes and straddles the limit: the cut falls before it.
+        let long = format!("{}é tail", "a".repeat(MAX_PREVIOUS_REPLY - 1));
+        let kept = bounded_reply(&long);
+        assert_eq!(
+            kept,
+            format!("{}…[truncated]", "a".repeat(MAX_PREVIOUS_REPLY - 1))
+        );
+    }
 
     #[test]
     fn a_step_run_again_says_why() {

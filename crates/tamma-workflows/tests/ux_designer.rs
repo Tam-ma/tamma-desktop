@@ -823,6 +823,49 @@ fn non_json_replies_request_plain_repairs_until_valid() {
     }
 }
 
+/// A repair turn is a fresh prompt (`sub_thread_id` is an identity, not a provider session).
+/// After a reply with no JSON object the step keeps no body (`run.context.previous` is
+/// `body.clone().filter(..)`), so the repair prompt holds no "Previous output". It must not then
+/// tell the model to keep "every other part of your previous reply" or to "put each member back":
+/// either hand the model its reply or drop the instruction.
+#[test]
+fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is_not_given() {
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    let wf = h.open();
+    pause_at_design(&h, &wf);
+    let middle = "MIDDLE_OF_THE_REPLY";
+    let filler = "x".repeat(200);
+    let early = format!(
+        r#"{{"screens":[],"designSystem":{{"tokens":[]}},"components":["button"]}},"accessibility":{{"contrast":"{filler}{middle}{filler}"}},"avoid":[]}}"#
+    );
+    h.agent.push(K::UxSpec, Scripted::Raw(early));
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    respond(&wf, &approval, "accept", json!({}));
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|call| call.document_type == K::UxSpec)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let prompt = calls[1].render_prompt();
+    assert!(
+        !prompt.contains("keep every other part of your previous reply")
+            || prompt.contains("Previous output:")
+            || prompt.contains(middle),
+        "the repair says to keep a previous reply that is not in the prompt:\n{prompt}"
+    );
+    // The reply is handed back as it was sent, so the repair can keep what it got right.
+    assert!(
+        prompt.contains("Previous output: your reply as you sent it, which held no whole JSON object:\n{\"screens\"")
+            && prompt.contains(middle),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
