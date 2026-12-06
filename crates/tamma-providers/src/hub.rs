@@ -48,6 +48,7 @@ use crate::profiles::ProfileLayout;
 use crate::registry::{
     CredentialBinding, InstanceSpec, InstanceState, InstanceUpdateSpec, ProviderInstance, Registry,
 };
+use crate::roles::Standing;
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
@@ -643,6 +644,20 @@ pub enum QuotaSwitch {
 /// The suspension reason of a chat turn whose account ran out: a switch is offered.
 pub const SWITCH_OFFERED: &str = "switch_offered";
 
+/// The suspension reason of a turn whose only runnable choice is a weak model
+/// ([`Standing::Weak`]): Tamma asks the person instead of running it. The turn's result also
+/// carries it as `error.kind`, with the explanation as `error.message`, so a workflow step
+/// stops and asks.
+pub const WEAKER_MODEL_ONLY: &str = "weaker_model_only";
+
+/// Planning and coding: work a weak model never does unless the person ranked it by name.
+fn plans_or_codes(routing_role: Option<&str>) -> bool {
+    matches!(
+        crate::roles::work_role_id(routing_role),
+        "architect" | "developer"
+    )
+}
+
 /// `provider.routing.switch.accept` params: the account Tamma's chat offered.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1082,7 +1097,7 @@ impl Episode {
             ),
             Outcome::Suspended { suspension, .. } => ("suspended", Value::Null, json!(suspension)),
         };
-        json!({
+        let mut view = json!({
             "workflow_id": self.workflow_id,
             "status": status,
             "selected": self.selection(),
@@ -1091,7 +1106,13 @@ impl Episode {
             "chain_id": self.chain_id,
             "chain_revision": self.chain_revision,
             "decisions": self.decisions,
-        })
+        });
+        if let Outcome::Suspended { suspension, .. } = &self.outcome {
+            if suspension.reason == WEAKER_MODEL_ONLY {
+                view["error"] = json!({"kind": WEAKER_MODEL_ONLY, "message": suspension.detail});
+            }
+        }
+        view
     }
 }
 
@@ -1402,6 +1423,23 @@ fn preview_route_switch(
     })
 }
 
+/// The `(account, model)` pairs a saved chain names (entries with a model), account ids folded.
+fn named_entries(chain: &ProviderChain) -> Vec<(String, String)> {
+    chain
+        .entries
+        .iter()
+        .filter(|e| !e.model.trim().is_empty())
+        .map(|e| (e.instance_id.to_ascii_lowercase(), e.model.clone()))
+        .collect()
+}
+
+/// Whether the saved ranking named `entry`'s exact model for its account.
+fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
+    named
+        .iter()
+        .any(|(id, model)| entry.instance_id.eq_ignore_ascii_case(id) && *model == entry.model)
+}
+
 fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     if exclusions
         .iter()
@@ -1563,6 +1601,19 @@ fn suspension(
                 .map(|p| format!("`{}`", p.instance_id))
                 .unwrap_or_else(|| "the next account".into())
         ),
+        WEAKER_MODEL_ONLY => format!(
+            "Only a much weaker model is left in chain `{chain_id}`: {}. Tamma will not use it \
+             without you. To let it do this work, rank it by name for this role in Settings → \
+             Agents → Roles; or wait for a stronger account to come back, then try again.",
+            proposed
+                .as_ref()
+                .map(|p| if p.model.is_empty() {
+                    format!("`{}` on its default model", p.instance_id)
+                } else {
+                    format!("`{}` on `{}`", p.instance_id, p.model)
+                })
+                .unwrap_or_else(|| "a weak model".into())
+        ),
         "pinned_never_switch" => format!(
             "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
         ),
@@ -1573,7 +1624,11 @@ fn suspension(
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
     let mut waiting_on: Vec<String> = Vec::new();
-    if reason != "approval_required" && reason != SWITCH_OFFERED {
+    // A question for the person never resumes on its own when an account comes back.
+    if !matches!(
+        reason,
+        "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY
+    ) {
         for d in decisions {
             let limited = d.exclusions.iter().any(|x| {
                 matches!(
@@ -2079,11 +2134,19 @@ impl HubState {
 
     /// A threshold can favor another company or a paid key. Within a company, only the
     /// first runnable subscription account participates in that comparison.
+    ///
+    /// A threshold never trades a model for a weaker one ([`Standing`], by position in
+    /// `standing`): an eligible candidate is passed over when an account that can still run,
+    /// ranked before it (or `staying`, where the turn already runs), stands higher. The turn
+    /// then stays on that account until it really runs out.
     fn preferred<'a>(
         &self,
         candidates: impl Iterator<Item = &'a CandidateDecision>,
+        standing: &[Standing],
+        staying: Option<Standing>,
     ) -> Option<&'a CandidateDecision> {
         let mut accounts = BTreeMap::new();
+        let mut floor = staying;
         for candidate in candidates.filter(|d| d.hard_eligible()) {
             let inst = self.registry.get(&candidate.instance_id)?;
             if inst.billing == Billing::Subscription {
@@ -2094,11 +2157,28 @@ impl HubState {
                     continue;
                 }
             }
-            if candidate.eligible {
+            let stands = standing[candidate.position];
+            if candidate.eligible && floor.is_none_or(|f| stands <= f) {
                 return Some(candidate);
             }
+            floor = Some(floor.map_or(stands, |f| f.min(stands)));
         }
         None
+    }
+
+    /// The chain a turn routes by, as saved (defaults not filled in, nothing reordered).
+    fn saved_turn_chain<'a>(
+        &'a self,
+        request: &RoutingRequest,
+        fallback: Option<&'a ProviderChain>,
+        strict: bool,
+    ) -> Option<&'a ProviderChain> {
+        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
+        if strict {
+            fallback
+        } else {
+            self.chains.resolve(request).or(fallback)
+        }
     }
 
     /// Resolves the effective chain and applies the reviewer-independence order identically for
@@ -2112,13 +2192,31 @@ impl HubState {
         review_author_models: &[String],
         strict: bool,
     ) -> Result<ProviderChain, HubError> {
-        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
-        let resolved = if strict {
-            fallback
-        } else {
-            self.chains.resolve(request).or(fallback)
-        };
-        let mut chain = resolved.cloned().ok_or_else(no_ready_provider)?;
+        self.resolve_turn_chain_standing(
+            request,
+            fallback,
+            review_authors,
+            review_author_models,
+            strict,
+        )
+        .map(|(chain, _)| chain)
+    }
+
+    /// [`Self::resolve_turn_chain`], with where each entry stands ([`Standing`]) by position.
+    /// An entry is named when the saved ranking names its exact model.
+    fn resolve_turn_chain_standing(
+        &self,
+        request: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        review_authors: &[String],
+        review_author_models: &[String],
+        strict: bool,
+    ) -> Result<(ProviderChain, Vec<Standing>), HubError> {
+        let mut chain = self
+            .saved_turn_chain(request, fallback, strict)
+            .cloned()
+            .ok_or_else(no_ready_provider)?;
+        let named = named_entries(&chain);
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -2130,21 +2228,31 @@ impl HubState {
                 }
             }
         }
-        if !review_authors.is_empty() {
+        let is_named = |e: &ChainEntry| names(&named, e);
+        let entries = std::mem::take(&mut chain.entries);
+        chain.entries = if review_authors.is_empty() {
+            crate::roles::fallback_order(&self.registry, entries, is_named)
+        } else {
             let authors = crate::roles::Authors::resolve(
                 &self.registry,
                 review_authors,
                 review_author_models,
             );
             let rules = chain.policy.role_models.clone();
-            chain.entries = crate::roles::reviewer_order(
+            crate::roles::reviewer_order(
                 &self.registry,
-                std::mem::take(&mut chain.entries),
+                entries,
                 &authors,
+                is_named,
                 |account, model| rules.as_ref().is_none_or(|r| r.permits(account, model)),
-            );
-        }
-        Ok(chain)
+            )
+        };
+        let standing = chain
+            .entries
+            .iter()
+            .map(|e| crate::roles::entry_standing(&self.registry, e, names(&named, e)))
+            .collect();
+        Ok((chain, standing))
     }
 
     /// How independent the selected reviewer is from the authors (`None` for other turns).
@@ -2212,7 +2320,7 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let mut chain = self.resolve_turn_chain(
+        let (mut chain, mut standing) = self.resolve_turn_chain_standing(
             inp.request,
             inp.fallback,
             inp.review_authors,
@@ -2237,11 +2345,21 @@ impl HubState {
                             deny_roles: Vec::new(),
                         },
                     );
+                    standing.insert(0, Standing::Known);
                 }
                 Some((target, Some(model)))
             }
             None => inp.manual,
         };
+        // An entry the person picked for this turn is their choice, whatever it is.
+        if let Some((target, model)) = manual {
+            for (s, e) in standing.iter_mut().zip(&chain.entries) {
+                if e.instance_id.eq_ignore_ascii_case(target) && model.is_none_or(|m| e.model == m)
+                {
+                    *s = Standing::Known;
+                }
+            }
+        }
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let picked = prev.as_ref().is_some_and(|r| r.picked) && inp.manual.is_none();
@@ -2268,6 +2386,8 @@ impl HubState {
             current = None;
         }
         let via_failover = current.is_some() && prev.as_ref().is_some_and(|r| r.via_failover);
+        // Where the work stood before this turn: a question about a weaker model keeps it there.
+        let stood = current.clone();
 
         let oracle = StateOracle {
             st: &*self,
@@ -2382,8 +2502,9 @@ impl HubState {
             };
             decisions = sw.clone();
             if curd.hard_eligible() {
+                let here = Some(standing[cur.position]);
                 let back = (via_failover && policy.auto_return_on_recovery)
-                    .then(|| self.preferred(sw.iter().take(cur.position)))
+                    .then(|| self.preferred(sw.iter().take(cur.position), &standing, here))
                     .flatten();
                 if let Some(b) = back {
                     Outcome::Switched(SwitchInfo {
@@ -2392,7 +2513,11 @@ impl HubState {
                         reason: Some(SwitchReason::Recovered),
                     })
                 } else if !curd.eligible && auto {
-                    match self.preferred(sw.iter().filter(|d| d.position != cur.position)) {
+                    match self.preferred(
+                        sw.iter().filter(|d| d.position != cur.position),
+                        &standing,
+                        here,
+                    ) {
                         Some(t) => Outcome::Switched(SwitchInfo {
                             from: Some(cur),
                             to: Some(sel_of(t)),
@@ -2422,10 +2547,14 @@ impl HubState {
                         .iter()
                         .any(|d| d.eligible && sibling(d));
                 let candidate = self
-                    .preferred(sw.iter().filter(|d| {
-                        d.position != cur.position
-                            && !(advance && d.position < cur.position && sibling(d))
-                    }))
+                    .preferred(
+                        sw.iter().filter(|d| {
+                            d.position != cur.position
+                                && !(advance && d.position < cur.position && sibling(d))
+                        }),
+                        &standing,
+                        None,
+                    )
                     .or_else(|| {
                         sw.iter()
                             .find(|d| d.position != cur.position && d.hard_eligible())
@@ -2477,7 +2606,7 @@ impl HubState {
             }
         } else {
             match self
-                .preferred(plain.iter())
+                .preferred(plain.iter(), &standing, None)
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
                 // Tamma's chat on its first turn, with a used-up account ranked ahead: the same
@@ -2522,6 +2651,29 @@ impl HubState {
                 },
             }
         };
+
+        // Only a weak model is left (or reached by plain order): Tamma says so and asks the
+        // person instead of letting it run. Planning and coding never run on one the person
+        // did not rank by name; other work asks only when something stronger was ranked.
+        let weak = |sel: &Selection| standing[sel.position] == Standing::Weak;
+        let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
+        let chosen_by_person = manual.is_some() || started_here;
+        let landed = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection.clone()),
+            Outcome::Switched(s) => s.to.clone(),
+            Outcome::Suspended { .. } => None,
+        };
+        if let Some(sel) = landed.filter(|sel| {
+            weak(sel)
+                && !chosen_by_person
+                && (plans_or_codes(inp.request.role.as_deref()) || ranked_stronger)
+        }) {
+            outcome = Outcome::Suspended {
+                suspension: suspension(WEAKER_MODEL_ONLY, &chain.id, &decisions, Some(sel), now),
+                newly: !was_suspended,
+                blocked: stood.filter(|s| !weak(s)),
+            };
+        }
 
         if let Outcome::Suspended {
             suspension: offer,

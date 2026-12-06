@@ -286,13 +286,81 @@ pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &s
 /// lists for some kind of work: the models Tamma has looked at and suggests. An unknown model
 /// (a local model, or a default the account never names) is not. Aliases resolve through the
 /// shipped price table, as the suggestions themselves do.
+///
+/// An empty model on an account that names no default runs whatever the tool picks: it counts
+/// as listed when the account offers a listed model and no weak one ([`weak_model`]), as a
+/// Claude or Codex sign-in does, since its tool's default is then one of those.
 pub fn listed_model(account: &ProviderInstance, model: &str) -> bool {
+    let resolved = canonical(shipped_pricing(), account, model);
+    if resolved.is_empty() {
+        let offered = || account.models.iter().filter(|m| !m.trim().is_empty());
+        return offered().any(|m| table_lists(&canonical(shipped_pricing(), account, m)))
+            && !offered().any(|m| weak_model(account, m));
+    }
+    table_lists(&resolved)
+}
+
+fn shipped_pricing() -> &'static Pricing {
     static PRICING: OnceLock<Pricing> = OnceLock::new();
-    let resolved = canonical(PRICING.get_or_init(Pricing::shipped), account, model);
+    PRICING.get_or_init(Pricing::shipped)
+}
+
+fn table_lists(resolved: &str) -> bool {
     SuggestionTable::shipped()
         .families
         .iter()
-        .any(|f| f.matches(&resolved))
+        .any(|f| f.matches(resolved))
+}
+
+/// The largest model, in billions of parameters, that counts as small (7B-class and its near
+/// neighbours): such a model never plans or implements unless the person ranked it by name.
+pub const SMALL_MODEL_MAX_BILLIONS: f64 = 14.0;
+
+/// Local inference runtimes, as a model id's provider prefix names them (`ollama/qwen2.5:7b`).
+const LOCAL_PREFIXES: &[&str] = &["ollama/", "lmstudio/", "llama.cpp/", "llamacpp/"];
+
+/// Whether `account` on `model` (empty: the account's default) is a weak model: one the shipped
+/// table does not list that is small (at most [`SMALL_MODEL_MAX_BILLIONS`] by its name, such as
+/// `qwen2.5:7b`) or runs on this computer with no size in its name. An empty model with no
+/// default is weak when the account runs models locally, or offers a weak model its tool may
+/// pick by default (OpenCode with Ollama models).
+pub fn weak_model(account: &ProviderInstance, model: &str) -> bool {
+    let named = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    let local_account = account.driver.family() == crate::ids::DriverFamily::LocalInference;
+    if named.trim().is_empty() {
+        return local_account
+            || account
+                .models
+                .iter()
+                .any(|m| !m.trim().is_empty() && weak_model(account, m));
+    }
+    if table_lists(&canonical(shipped_pricing(), account, named)) {
+        return false;
+    }
+    let lower = named.trim().to_ascii_lowercase();
+    match billions_in_name(&lower) {
+        Some(b) => b <= SMALL_MODEL_MAX_BILLIONS,
+        None => local_account || LOCAL_PREFIXES.iter().any(|p| lower.starts_with(p)),
+    }
+}
+
+/// The parameter count a model id states, in billions: `qwen2.5:7b` → 7, `llama-3.1-8b` → 8,
+/// `mixtral-8x7b` → 56, `phi3:3.8b-mini` → 3.8. `None` when the name states none.
+fn billions_in_name(model: &str) -> Option<f64> {
+    let base = model.rsplit_once('/').map_or(model, |(_, tail)| tail);
+    base.split([':', '-', '_', ' '])
+        .filter_map(|token| {
+            let digits = token.strip_suffix('b')?;
+            match digits.split_once('x') {
+                Some((n, each)) => Some(n.parse::<f64>().ok()? * each.parse::<f64>().ok()?),
+                None => digits.parse::<f64>().ok(),
+            }
+        })
+        .find(|b| b.is_finite() && *b > 0.0)
 }
 
 /// Whether `account` on `model` is the developer's own account and model.
@@ -606,6 +674,69 @@ mod tests {
         // No model: the account's default decides.
         let defaulted = account("d", "claude", &[], Some("claude-sonnet-5-5"));
         assert!(listed_model(&defaulted, ""));
+    }
+
+    #[test]
+    fn an_unnamed_default_is_listed_only_on_an_account_offering_listed_and_no_weak_models() {
+        // Claude Code's default is one of its models, all of which Tamma knows or are large.
+        let claude = account("c", "claude", &["claude-opus-5-5", "haiku"], None);
+        assert!(listed_model(&claude, ""));
+        // OpenCode may default to a local 7B model it offers.
+        let opencode = account(
+            "o",
+            "opencode",
+            &["claude-opus-5-5", "ollama/qwen2.5:7b"],
+            None,
+        );
+        assert!(!listed_model(&opencode, ""));
+        // Nothing listed offered: unknown.
+        let unknown = account("u", "opencode", &["mystery-model"], None);
+        assert!(!listed_model(&unknown, ""));
+    }
+
+    #[test]
+    fn weak_models_are_small_or_local_and_never_listed() {
+        let opencode = account("o", "opencode", &[], None);
+        for model in [
+            "ollama/qwen2.5:7b",
+            "ollama/llama3.2:3b",
+            "phi3:3.8b-mini",
+            "llama-3.1-8b-instruct",
+            "lmstudio/some-local-model",
+        ] {
+            assert!(weak_model(&opencode, model), "{model}");
+        }
+        for model in [
+            "ollama/llama3.3:70b",
+            "mixtral-8x7b",
+            "ollama/kimi-k2:latest",
+            "claude-opus-5-5",
+            "mystery-cloud-model",
+        ] {
+            assert!(!weak_model(&opencode, model), "{model}");
+        }
+        // A local runtime's model with no size in its name is weak.
+        let ollama = account("l", "ollama", &[], None);
+        assert!(weak_model(&ollama, "some-model"));
+        assert!(weak_model(&ollama, ""));
+        // An unnamed default: the account's default decides, else the models it offers.
+        let defaulted = account("d", "opencode", &[], Some("ollama/qwen2.5:7b"));
+        assert!(weak_model(&defaulted, ""));
+        let offers_weak = account("w", "opencode", &["", "ollama/qwen2.5:7b"], None);
+        assert!(weak_model(&offers_weak, ""));
+        let claude = account("c", "claude", &["claude-opus-5-5", "haiku"], None);
+        assert!(!weak_model(&claude, ""));
+    }
+
+    #[test]
+    fn a_models_size_is_read_from_its_name() {
+        assert_eq!(billions_in_name("ollama/qwen2.5:7b"), Some(7.0));
+        assert_eq!(billions_in_name("mixtral-8x7b"), Some(56.0));
+        assert_eq!(billions_in_name("phi3:3.8b-mini"), Some(3.8));
+        assert_eq!(billions_in_name("claude-opus-5-5"), None);
+        // `0b` and an unparsable count are no size.
+        assert_eq!(billions_in_name("model-0b"), None);
+        assert_eq!(billions_in_name("model-axb"), None);
     }
 
     fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {

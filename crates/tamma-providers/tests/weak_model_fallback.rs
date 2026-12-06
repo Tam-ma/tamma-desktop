@@ -1,0 +1,333 @@
+//! Falling back without falling to a weak model. Benchmark run v0.1.44 tabby-currency moved
+//! planner, implementer, researcher, UX and tester turns to OpenCode's unnamed default
+//! (`ollama/qwen2.5:7b`) while another Claude account was signed in with usage left.
+//!
+//! For every role in the catalog: the main Claude account nears its limit with another Claude
+//! account, a used-up Claude account and OpenCode offering only small local models signed in.
+//! - Near the limit, the work stays on a Claude account; nothing moves to the 7B model.
+//! - Once the main account really runs out, the other Claude account takes the work.
+//! - When only the weak model is left, the turn stops and asks the person (`weaker_model_only`)
+//!   instead of running on it.
+//! - The used-up account is skipped, never tried.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tamma_providers::clock::ManualClock;
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow, WindowKind};
+use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
+
+const T0: i64 = 1_800_000_000_000;
+const HOUR: i64 = 3_600_000;
+const WEAK: &str = "ollama/qwen2.5:7b";
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    factory: Arc<ScriptedFactory>,
+    hub: Arc<ProviderHub>,
+    events: Arc<Mutex<Vec<ProviderEvent>>>,
+    clock: Arc<ManualClock>,
+}
+
+fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: EventSink = {
+            let events = events.clone();
+            Arc::new(move |e| events.lock().unwrap().push(e))
+        };
+        let factory = ScriptedFactory::new();
+        let clock = Arc::new(ManualClock::new(T0));
+        let hub = Arc::new(
+            ProviderHub::open(
+                HubConfig {
+                    providers_dir: dir.path().join("providers"),
+                    factory: factory.clone(),
+                    clock: clock.clone(),
+                    ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                    default_mcp_servers: Vec::new(),
+                    env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+                    sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+                },
+                sink,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        let rig = Rig {
+            _dir: dir,
+            factory,
+            hub,
+            events,
+            clock,
+        };
+        let claude_models = ["claude-opus-5-5", "claude-sonnet-5-5", "haiku"];
+        for id in ["claude-msd", "claude", "claude-hamza"] {
+            rig.add(id, "claude", &claude_models);
+        }
+        // OpenCode offering only small local models; its default is whatever OpenCode picks.
+        rig.add("opencode", "opencode", &[WEAK, "ollama/llama3.2:3b"]);
+        rig
+    }
+
+    fn add(&self, id: &str, driver: &str, models: &[&str]) {
+        self.factory
+            .account(id)
+            .set_models(Ok(models.iter().map(|m| (*m).to_owned()).collect()));
+        let mut account = json!({
+            "instance_id": id, "driver": driver, "account": id,
+            "billing": "subscription", "models": models,
+        });
+        if driver == "claude" {
+            account["account_home"] = json!("isolated");
+        }
+        self.hub.register(spec(account)).unwrap();
+        self.hub.models_refresh(id).unwrap();
+    }
+
+    /// Saves `work_role`'s ranking: the main account by name, OpenCode appended with its
+    /// default ahead of the other Claude accounts (as an account signed in later can land).
+    fn rank(&self, work_role: &str) {
+        self.hub
+            .set_roles(spec(json!({"roles": [{"role": work_role, "entries": [
+                {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+                {"instance_id": "opencode", "model": ""},
+                {"instance_id": "claude", "model": ""},
+                {"instance_id": "claude-hamza", "model": ""},
+            ]}]})))
+            .unwrap();
+    }
+
+    /// The account's quiet usage read reports one weekly window at `pct`.
+    fn reads(&self, id: &str, pct: f64) {
+        let mut s = UsageSnapshot::new(self.now());
+        s.windows = vec![UsageWindow {
+            id: "weekly".into(),
+            kind: WindowKind::Weekly,
+            label: "Weekly".into(),
+            used_percent: pct,
+            resets_at_ms: Some(T0 + 72 * HOUR),
+            window_duration_mins: Some(7 * 24 * 60),
+            model_scope: None,
+            group: None,
+            provenance: Provenance::UpstreamProbe,
+        }];
+        self.factory.account(id).set_probe(Ok(s));
+        self.hub.probe(id).unwrap();
+    }
+
+    fn now(&self) -> i64 {
+        tamma_providers::clock::Clock::now_ms(&*self.clock)
+    }
+
+    fn turn(&self, wf: &str, role: &str) -> Value {
+        let mut turn = json!({
+            "workflow_id": wf, "run_id": wf, "role": role, "task": "work",
+            "input": "do it", "long_task": true,
+        });
+        if tamma_providers::roles::work_role_id(Some(role)) == "reviewer" {
+            turn["review_authors"] = json!(["claude-msd"]);
+            turn["review_author_models"] = json!(["claude-opus-5-5"]);
+        }
+        self.hub.run_turn(spec(turn)).unwrap()
+    }
+
+    fn of(&self, ty: &str) -> Vec<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == ty)
+            .map(|e| e.payload.clone())
+            .collect()
+    }
+
+    fn turns_on(&self, id: &str) -> u64 {
+        self.factory.account(id).counters().turns as u64
+    }
+}
+
+fn selected(r: &Value) -> &str {
+    r["selected"]["instance_id"].as_str().unwrap_or_default()
+}
+
+/// The whole story for one routing role (see the module docs).
+fn falls_back_to_a_comparable_model(role: &str) {
+    let rig = Rig::new();
+    let work_role = tamma_providers::roles::work_role_id(Some(role)).to_owned();
+    rig.rank(&work_role);
+    rig.reads("claude-hamza", 100.0);
+    let wf = format!("wf-{role}");
+
+    // Near its limit (92% of the week, over the long-work threshold): the work stays on a
+    // Claude account. A threshold never trades it for the 7B model.
+    rig.reads("claude-msd", 92.0);
+    let near = rig.turn(&wf, role);
+    assert_eq!(near["status"], "completed", "{role}: {near}");
+    assert!(
+        ["claude-msd", "claude"].contains(&selected(&near)),
+        "{role}: {near}"
+    );
+    // The suggested model on another Claude account is ranked before OpenCode's unknown default.
+    let select = rig
+        .of("PROVIDER_FAILOVER.SELECT.SUCCEEDED")
+        .into_iter()
+        .rfind(|p| p["workflowId"] == wf.as_str())
+        .unwrap();
+    let place = |id: &str| {
+        select["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|d| d["instance_id"] == id)
+            .unwrap()
+    };
+    assert!(place("claude") < place("opencode"), "{role}: {select}");
+
+    // The main account really runs out: the other Claude account takes the work.
+    rig.reads("claude-msd", 100.0);
+    let out = rig.turn(&wf, role);
+    assert_eq!(out["status"], "completed", "{role}: {out}");
+    assert_eq!(selected(&out), "claude", "{role}: {out}");
+
+    // Every Claude account is out: only the weak model is left. Tamma says so and asks.
+    rig.reads("claude", 100.0);
+    let ask = rig.turn(&wf, role);
+    assert_eq!(ask["status"], "suspended", "{role}: {ask}");
+    assert_eq!(
+        ask["suspension"]["reason"], "weaker_model_only",
+        "{role}: {ask}"
+    );
+    assert_eq!(ask["error"]["kind"], "weaker_model_only", "{role}: {ask}");
+    assert_eq!(ask["suspension"]["proposed"]["instance_id"], "opencode");
+    // A question, not a wait: nothing resumes on its own when an account comes back.
+    assert!(
+        ask["suspension"]["waiting_on"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{role}: {ask}"
+    );
+    let detail = ask["suspension"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Only a much weaker model is left") && detail.contains("`opencode`"),
+        "{role}: {detail}"
+    );
+    // Asking again keeps asking; it never slips onto the weak model.
+    assert_eq!(rig.turn(&wf, role)["status"], "suspended");
+
+    // The weak model never ran, and the used-up account was skipped, not tried.
+    assert_eq!(rig.turns_on("opencode"), 0, "{role}");
+    assert_eq!(rig.turns_on("claude-hamza"), 0, "{role}");
+    assert!(
+        rig.of("PROVIDER_RUN.ROLE.RESOLVED")
+            .iter()
+            .all(|r| r["accountId"] != "opencode" && r["model"] != WEAK),
+        "{role}"
+    );
+}
+
+macro_rules! every_role {
+    ($($name:ident => $role:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                falls_back_to_a_comparable_model($role);
+            }
+        )*
+
+        /// Every routing role in the catalog has its test above.
+        #[test]
+        fn every_routing_role_in_the_catalog_is_covered() {
+            let covered = [$($role),*];
+            for work in tamma_providers::roles::WORK_ROLES {
+                for role in work.routing_roles {
+                    assert!(covered.contains(role), "no test for `{role}`");
+                }
+            }
+        }
+    };
+}
+
+every_role! {
+    orchestrator => "orchestrator",
+    planner => "planner",
+    architect => "architect",
+    implementer => "implementer",
+    debugger => "debugger",
+    repairer => "repairer",
+    devops => "devops",
+    researcher => "researcher",
+    analyst => "analyst",
+    triager => "triager",
+    ux_designer => "ux-designer",
+    tester => "tester",
+    reviewer => "reviewer",
+    security => "security",
+    tech_writer => "tech-writer",
+}
+
+#[test]
+fn a_weak_model_the_person_ranked_by_name_plans_and_codes() {
+    let rig = Rig::new();
+    for role in ["architect", "developer"] {
+        rig.hub
+            .set_roles(spec(json!({"roles": [{"role": role, "entries": [
+                {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+                {"instance_id": "opencode", "model": WEAK},
+            ]}]})))
+            .unwrap();
+    }
+    rig.reads("claude-msd", 100.0);
+    for role in ["planner", "implementer"] {
+        let r = rig.turn(&format!("wf-named-{role}"), role);
+        assert_eq!(r["status"], "completed", "{role}: {r}");
+        assert_eq!(selected(&r), "opencode", "{role}: {r}");
+        assert_eq!(r["selected"]["model"], WEAK);
+    }
+}
+
+#[test]
+fn with_nothing_stronger_ranked_a_weak_model_still_never_plans_or_codes_unasked() {
+    let rig = Rig::new();
+    for role in ["architect", "developer", "tester"] {
+        rig.hub
+            .set_roles(spec(
+                json!({"roles": [{"role": role, "entries": [{"instance_id": "opencode", "model": ""}]}]}),
+            ))
+            .unwrap();
+    }
+    for role in ["planner", "implementer"] {
+        let r = rig.turn(&format!("wf-only-{role}"), role);
+        assert_eq!(
+            r["suspension"]["reason"], "weaker_model_only",
+            "{role}: {r}"
+        );
+    }
+    // Other work with nothing stronger ranked runs on what the person has.
+    let tester = rig.turn("wf-only-tester", "tester");
+    assert_eq!(tester["status"], "completed", "{tester}");
+    assert_eq!(selected(&tester), "opencode");
+}
+
+#[test]
+fn a_threshold_still_moves_work_to_a_comparable_model_at_another_company() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude-msd", "model": "claude-opus-5-5"},
+            {"instance_id": "opencode", "model": ""},
+            {"instance_id": "codex", "model": "gpt-6.2-sol"},
+        ]}]})))
+        .unwrap();
+    rig.reads("claude-msd", 92.0);
+    let r = rig.turn("wf-codex", "implementer");
+    assert_eq!(selected(&r), "codex", "{r}");
+}

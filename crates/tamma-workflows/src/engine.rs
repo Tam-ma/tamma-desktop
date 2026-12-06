@@ -8581,6 +8581,25 @@ mod tests {
         );
     }
 
+    /// Only a weak model is left for a step: the hub stops and asks. The step fails with the
+    /// hub's reason and words (it never waits for an account on its own, never runs again by
+    /// itself), so the person is asked.
+    #[test]
+    fn a_turn_stopped_for_a_weaker_model_asks_the_person() {
+        let turn = json!({"status": "suspended",
+        "error": {"kind": "weaker_model_only",
+                  "message": "Only a much weaker model is left in chain `c`: `opencode` on its default model."},
+        "suspension": {"reason": "weaker_model_only", "decisions": [
+            {"instance_id": "claude", "next_eligible_at_ms": 5_000,
+             "exclusions": [{"reason": "quota_exhausted", "window": "weekly", "resets_at_ms": 5_000}]},
+        ]}});
+        let failure = provider_failure(&turn);
+        assert_eq!(failure.reason.as_deref(), Some("weaker_model_only"));
+        assert!(failure.message.contains("Only a much weaker model is left"));
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        assert!(crate::ports::limits_wait_of(&failure.message).is_none());
+    }
+
     /// A run the Orchestrator started, set to `status` with `escalation`.
     fn run_in(service: &Workflows, status: &str, escalation: &Value) -> String {
         let started = service
