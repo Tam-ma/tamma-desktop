@@ -26,6 +26,90 @@ use tamma_decide::{
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
 };
 
+/// Why a tool call goes to a person: which guard or floor on the decision path fired. A closed
+/// set, recorded on `DECISION.APPROVAL.REQUESTED` as `reasonCode` so the run's timing can name
+/// what blocked it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskReason {
+    /// The action's level is above the autonomy dial: the dial fired.
+    #[serde(rename = "dial")]
+    AboveDial,
+    /// A shell script reads what it wrote earlier in the same command, which raises it above
+    /// the dial.
+    WriteThenRead,
+    /// No rule knows the tool.
+    UnknownTool,
+    /// The action asks at every dial value.
+    AlwaysAsks,
+    /// The tool does not show the path or command it acts on.
+    ToolInputUnseen,
+    /// The turn has no checkout to scope the call to.
+    NoCheckout,
+    /// A path or folder outside what the turn may read or write.
+    OutsideCheckout,
+    /// The step may not change the checkout (a read-only step).
+    ReadOnlyStep,
+    /// The call changes a provisioned dependency tree.
+    ProtectedDependency,
+    /// The command's git reaches outside the checkout or the run's own revisions, or a
+    /// backslash names a path the shell and Windows read differently.
+    ShellOutsideCheckout,
+    /// A shell other than a POSIX one, which is never split into parts.
+    NonPosixShell,
+    /// The call turns the sandbox off.
+    SandboxOff,
+    /// A shell part the command map has no entry for (`ACTION.MISSING`).
+    ActionMissing,
+    /// The tool asks for network access or permissions beyond the sandbox.
+    ExtraPermissions,
+    /// A pinned project check changed since it was confirmed.
+    CheckChanged,
+    /// The environment access floor raised the call.
+    AccessFloor,
+    /// The project is past its monthly spend limit.
+    SpendOverLimit,
+    /// Fast decisions tightened a call the rules would run.
+    FastDecisions,
+    /// The decision model escalated a call the rules would run.
+    DeciderEscalated,
+}
+
+impl AskReason {
+    /// The code recorded on the event.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::AboveDial => "dial",
+            Self::WriteThenRead => "write_then_read",
+            Self::UnknownTool => "unknown_tool",
+            Self::AlwaysAsks => "always_asks",
+            Self::ToolInputUnseen => "tool_input_unseen",
+            Self::NoCheckout => "no_checkout",
+            Self::OutsideCheckout => "outside_checkout",
+            Self::ReadOnlyStep => "read_only_step",
+            Self::ProtectedDependency => "protected_dependency",
+            Self::ShellOutsideCheckout => "shell_outside_checkout",
+            Self::NonPosixShell => "non_posix_shell",
+            Self::SandboxOff => "sandbox_off",
+            Self::ActionMissing => "action_missing",
+            Self::ExtraPermissions => "extra_permissions",
+            Self::CheckChanged => "check_changed",
+            Self::AccessFloor => "access_floor",
+            Self::SpendOverLimit => "spend_over_limit",
+            Self::FastDecisions => "fast_decisions",
+            Self::DeciderEscalated => "decider_escalated",
+        }
+    }
+}
+
+/// What the rules do with a tool call before any decider: run it, or ask and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Baseline {
+    Run,
+    /// `None` only if an ask path sets no reason, which the tests rule out.
+    Ask(Option<AskReason>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
     OutOfScope,
@@ -180,9 +264,18 @@ impl ReadPolicy {
 
     /// True when the request runs within the dial without asking.
     pub fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let decision_req = self.classify_decision("", "", root, req);
+        self.baseline(root, req) == Baseline::Run
+    }
+
+    /// Whether the rules run the request within the dial, or ask, and which guard asked.
+    pub fn baseline(&self, root: Option<&Path>, req: &ApprovalRequest) -> Baseline {
+        let (decision_req, reason) = self.classify_decision_inner("", "", root, req);
         let decision = DecisionModule::with_rules(self.dial).decide(&decision_req);
-        decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once())
+        if decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::allow_once()) {
+            Baseline::Run
+        } else {
+            Baseline::Ask(reason)
+        }
     }
 
     /// Evaluates one tool approval through [`DecisionModule::decide`] using today's rules
@@ -225,6 +318,24 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> DecisionRequest {
         self.classify_decision_inner(project_id, run_id, root, req)
+            .0
+    }
+
+    /// Why a call outside the turn's scope is out of it: no checkout, a folder or path outside
+    /// it, or a step that may not change it.
+    fn scope_reason(
+        &self,
+        canonical_root: Option<&Path>,
+        validated_cwd: Option<&Path>,
+        missing_mounted_scratch: bool,
+    ) -> AskReason {
+        if canonical_root.is_none() {
+            AskReason::NoCheckout
+        } else if missing_mounted_scratch || validated_cwd.is_none() || self.worktree_edits {
+            AskReason::OutsideCheckout
+        } else {
+            AskReason::ReadOnlyStep
+        }
     }
 
     fn classify_decision_inner(
@@ -233,7 +344,7 @@ impl ReadPolicy {
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
-    ) -> DecisionRequest {
+    ) -> (DecisionRequest, Option<AskReason>) {
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
@@ -310,6 +421,9 @@ impl ReadPolicy {
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
+        // The guard that puts the primary action out of scope or forces a person, set wherever
+        // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
+        let mut guard: Option<AskReason> = None;
         let (entry, mut abstract_view) = match (own, req.tool_name.as_str()) {
             // A tool that is one action whatever it is given.
             (Some(Own::Fixed(id)), _) => {
@@ -326,6 +440,7 @@ impl ReadPolicy {
                 let cls = classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
                 let mut abs = AbstractContext::from_classification(&cls);
                 abs.traits.insert(ActionTrait::OutOfScope);
+                guard = Some(AskReason::ToolInputUnseen);
                 let entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
                     .with_out_of_scope(true)
                     .with_force_human(
@@ -450,6 +565,11 @@ impl ReadPolicy {
                     || missing_mounted_scratch;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
+                    guard = Some(if canonical_root.is_none() {
+                        AskReason::NoCheckout
+                    } else {
+                        AskReason::OutsideCheckout
+                    });
                 }
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
                     .with_out_of_scope(out_of_scope);
@@ -569,6 +689,7 @@ impl ReadPolicy {
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level);
                 if escaped_scratch {
                     abs.traits.insert(ActionTrait::OutOfScope);
+                    guard = Some(AskReason::OutsideCheckout);
                     entry = entry.with_out_of_scope(true).with_force_human(
                         true,
                         Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
@@ -617,6 +738,11 @@ impl ReadPolicy {
                 let mut abs = AbstractContext::from_classification(&cls);
                 abs.traits.insert(ActionTrait::OutOfScope);
                 abs.traits.insert(ActionTrait::AlwaysHuman);
+                guard = Some(if canonical_root.is_none() {
+                    AskReason::NoCheckout
+                } else {
+                    AskReason::OutsideCheckout
+                });
                 (
                     ActionEntry::always_human(&cls.action_id, &cls.about)
                         .with_out_of_scope(true)
@@ -672,6 +798,15 @@ impl ReadPolicy {
                 let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
+                    guard = Some(if protected_dep {
+                        AskReason::ProtectedDependency
+                    } else {
+                        self.scope_reason(
+                            canonical_root.as_deref(),
+                            validated_cwd.as_deref(),
+                            missing_mounted_scratch,
+                        )
+                    });
                 }
                 (
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level)
@@ -763,6 +898,15 @@ impl ReadPolicy {
                 let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
+                    guard = Some(if protected_dep {
+                        AskReason::ProtectedDependency
+                    } else {
+                        self.scope_reason(
+                            canonical_root.as_deref(),
+                            validated_cwd.as_deref(),
+                            missing_mounted_scratch,
+                        )
+                    });
                 }
                 (
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level)
@@ -834,6 +978,19 @@ impl ReadPolicy {
                     || (!self.worktree_edits && !shell_reads_only(&cls));
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
+                    guard = Some(if canonical_root.is_none() {
+                        AskReason::NoCheckout
+                    } else if validated_cwd.is_none() {
+                        AskReason::OutsideCheckout
+                    } else if !posix_shell(req) {
+                        AskReason::NonPosixShell
+                    } else if foreign_revision {
+                        AskReason::ShellOutsideCheckout
+                    } else if mutates_protected_dep {
+                        AskReason::ProtectedDependency
+                    } else {
+                        AskReason::ReadOnlyStep
+                    });
                 }
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
                     .with_out_of_scope(out_of_scope);
@@ -843,27 +1000,34 @@ impl ReadPolicy {
                 } else if shell_reads_only(&cls) {
                     abs.traits.insert(ActionTrait::ReadOnly);
                 }
-                if sandbox_off {
-                    entry = entry.with_force_human(
-                        true,
-                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
-                    );
+                // The rules read out of scope before a forced person, so a scope guard names
+                // the ask when both hold.
+                let forced = if sandbox_off {
+                    Some((Some(AskReason::SandboxOff), ReasonCode::PolicyHumanRequired))
                 } else if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
-                    entry = entry.with_force_human(
-                        true,
-                        Some(DecisionReason::new(ReasonCode::ActionMissing)),
-                    );
-                } else if shell_forces_human(req)
-                    || mutates_protected_dep
-                    || self.check_review(root, req).is_some()
-                {
+                    Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
+                } else if shell_forces_human(req) {
+                    Some((
+                        Some(AskReason::ExtraPermissions),
+                        ReasonCode::PolicyHumanRequired,
+                    ))
+                } else if mutates_protected_dep {
+                    // Out of scope too, so its scope guard already names it.
+                    Some((None, ReasonCode::PolicyHumanRequired))
+                } else if self.check_review(root, req).is_some() {
                     // #244: a pinned project check whose script, hooks or files changed asks
                     // once, with the card listing what changed.
-                    entry = entry.with_force_human(
-                        true,
-                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
-                    );
+                    Some((
+                        Some(AskReason::CheckChanged),
+                        ReasonCode::PolicyHumanRequired,
+                    ))
+                } else {
+                    None
+                };
+                if let Some((reason, code)) = forced {
+                    entry = entry.with_force_human(true, Some(DecisionReason::new(code)));
+                    guard = guard.or(reason);
                 }
                 (entry, abs)
             }
@@ -977,7 +1141,15 @@ impl ReadPolicy {
             autonomy_level: self.dial.min(100),
         }));
 
-        DecisionRequest {
+        let ask_reason = ask_reason_of(
+            &entry,
+            guard,
+            &shape_parts,
+            floor.as_ref(),
+            spend.as_ref(),
+            self.dial,
+        );
+        let request = DecisionRequest {
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
             kind: DecisionKind::ToolApproval,
@@ -1003,7 +1175,8 @@ impl ReadPolicy {
             },
             abstract_view,
             choices: ChoiceSet::tool_approval(),
-        }
+        };
+        (request, ask_reason)
     }
 
     /// True when the environment access floor denies this request: no person may allow it.
@@ -2463,6 +2636,67 @@ pub fn without_sandbox_escape(input: &serde_json::Value) -> serde_json::Value {
         }
         other => other.clone(),
     }
+}
+
+/// Which guard the rules ask for, in the rules' own order (`tamma_decide`'s effective action):
+/// an unknown action, an always-human one, one out of scope, one forced to a person, then the
+/// highest level above the dial. The primary action's scope and forced-person guards are named
+/// by `guard`; the access floor and the spend limit ride as extra actions and name themselves.
+fn ask_reason_of(
+    primary: &ActionEntry,
+    guard: Option<AskReason>,
+    parts: &[PartDecision],
+    floor: Option<&ActionEntry>,
+    spend: Option<&ActionEntry>,
+    dial: u8,
+) -> Option<AskReason> {
+    let others = [
+        (floor, AskReason::AccessFloor),
+        (spend, AskReason::SpendOverLimit),
+    ];
+    let other = |test: fn(&ActionEntry) -> bool| {
+        others
+            .iter()
+            .find_map(|(e, reason)| e.filter(|e| test(e)).map(|_| *reason))
+    };
+    if primary.is_unknown() {
+        return Some(guard.unwrap_or(AskReason::UnknownTool));
+    }
+    if let Some(reason) = other(ActionEntry::is_unknown) {
+        return Some(reason);
+    }
+    if primary.is_always_human() {
+        return Some(guard.unwrap_or(AskReason::AlwaysAsks));
+    }
+    if let Some(reason) = other(ActionEntry::is_always_human) {
+        return Some(reason);
+    }
+    if primary.out_of_scope {
+        return guard;
+    }
+    if let Some(reason) = other(|e| e.out_of_scope) {
+        return Some(reason);
+    }
+    if primary.force_human {
+        return guard;
+    }
+    if let Some(reason) = other(|e| e.force_human) {
+        return Some(reason);
+    }
+    let level_of = |e: &ActionEntry| e.level.unwrap_or(ALWAYS_HUMAN);
+    let (mut level, mut reason) = (level_of(primary), AskReason::AboveDial);
+    for (e, r) in others {
+        if let Some(e) = e.filter(|e| level_of(e) > level) {
+            (level, reason) = (level_of(e), r);
+        }
+    }
+    let raised_by_write_then_read = parts
+        .iter()
+        .any(|p| p.level > dial && p.raised_by.as_deref() == Some("write_then_read"));
+    if reason == AskReason::AboveDial && raised_by_write_then_read {
+        reason = AskReason::WriteThenRead;
+    }
+    (level > dial).then_some(reason)
 }
 
 /// A shell request asking for more than the run's own folder gives (network approval, extra
@@ -8628,6 +8862,600 @@ mod heredoc_data_353 {
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ask_reasons {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(name: &str, input: serde_json::Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "id".into(),
+            tool_name: name.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        }
+    }
+
+    fn bash(command: &str) -> ApprovalRequest {
+        tool("Bash", json!({"command": command}))
+    }
+
+    fn policy(dial: u8, worktree_edits: bool) -> ReadPolicy {
+        ReadPolicy {
+            dial,
+            worktree_edits,
+            ..Default::default()
+        }
+    }
+
+    /// Every guard that asks names itself; each row fails if its branch stops naming it.
+    #[test]
+    fn every_ask_names_the_guard_or_floor_that_fired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        std::fs::write(root.join(".env"), "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("a.txt"), "").unwrap();
+        let r = Some(root.as_path());
+        let opencode = |name: &str| ApprovalRequest {
+            tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
+            ..tool(name, json!({}))
+        };
+        #[allow(unused_mut)]
+        let mut rows: Vec<(&str, ReadPolicy, Option<&Path>, ApprovalRequest, AskReason)> = vec![
+            ("dial", policy(0, true), r, bash("ls"), AskReason::AboveDial),
+            (
+                "read-only step, write",
+                policy(75, false),
+                r,
+                tool("Write", json!({"file_path": root.join("src/x.rs")})),
+                AskReason::ReadOnlyStep,
+            ),
+            (
+                "read-only step, shell",
+                policy(75, false),
+                r,
+                bash("rm a.txt"),
+                AskReason::ReadOnlyStep,
+            ),
+            (
+                "no checkout",
+                policy(75, true),
+                None,
+                bash("ls"),
+                AskReason::NoCheckout,
+            ),
+            (
+                "outside the checkout",
+                policy(75, true),
+                r,
+                // A folder outside the checkout Tamma can resolve on every platform (a `/`
+                // with no drive is MSYS's tree on Windows: the access floor asks for that).
+                tool(
+                    "Read",
+                    json!({"file_path": "a.txt", "cwd": elsewhere.path()}),
+                ),
+                AskReason::OutsideCheckout,
+            ),
+            (
+                "protected dependency",
+                policy(75, true),
+                r,
+                tool(
+                    "Write",
+                    json!({"file_path": root.join("node_modules/.bin/tool")}),
+                ),
+                AskReason::ProtectedDependency,
+            ),
+            (
+                "shell outside the checkout",
+                policy(75, true),
+                r,
+                bash("cat a\\b.txt"),
+                AskReason::ShellOutsideCheckout,
+            ),
+            (
+                "sandbox off",
+                policy(75, true),
+                r,
+                tool("Bash", json!({"command": "ls", SANDBOX_OFF_FLAG: true})),
+                AskReason::SandboxOff,
+            ),
+            (
+                "action missing",
+                policy(75, true),
+                r,
+                bash("frobnicate --now"),
+                AskReason::ActionMissing,
+            ),
+            (
+                "extra permissions",
+                policy(75, true),
+                r,
+                tool(
+                    "Bash",
+                    json!({"command": "ls", "additionalPermissions": {"network": true}}),
+                ),
+                AskReason::ExtraPermissions,
+            ),
+            (
+                "unknown tool",
+                policy(75, true),
+                r,
+                tool("Frobnicate", json!({})),
+                AskReason::UnknownTool,
+            ),
+            (
+                "tool input unseen",
+                policy(75, true),
+                r,
+                opencode("skill"),
+                AskReason::ToolInputUnseen,
+            ),
+            (
+                "always asks",
+                policy(100, true),
+                r,
+                tool("Read", json!({"file_path": root.join(".env")})),
+                AskReason::AlwaysAsks,
+            ),
+            (
+                "spend over limit",
+                ReadPolicy {
+                    spend_over_limit: true,
+                    ..policy(100, true)
+                },
+                r,
+                ApprovalRequest {
+                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
+                    ..tool("Agent", json!({"prompt": "find the bug"}))
+                },
+                AskReason::SpendOverLimit,
+            ),
+        ];
+        // A generic shell is POSIX everywhere but Windows (the Windows CI job runs this).
+        #[cfg(windows)]
+        rows.push((
+            "non-POSIX shell",
+            policy(75, true),
+            r,
+            tool("shell", json!({"command": "git log --oneline"})),
+            AskReason::NonPosixShell,
+        ));
+        for (name, policy, root, req, expected) in rows {
+            assert_eq!(
+                policy.baseline(root, &req),
+                Baseline::Ask(Some(expected)),
+                "{name}"
+            );
+            assert!(!policy.allows(root, &req), "{name}");
+        }
+        // A call the rules run has no reason.
+        assert_eq!(policy(75, true).baseline(r, &bash("ls")), Baseline::Run);
+    }
+
+    /// Each scope guard of each tool names its own reason: no checkout, a path or folder
+    /// outside it, and a write into a protected dependency tree, by the file, patch, search and
+    /// shell tools.
+    #[test]
+    fn every_scope_guard_names_its_own_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        // Paths as an agent spells them: on Windows `C:\...`, never the verbatim `\\?\C:\...`
+        // that `std::fs::canonicalize` returns (the floor reads that as an MSYS folder).
+        let outside = tamma_core::paths::canonicalize(elsewhere.path()).unwrap();
+        std::fs::write(outside.join("a.txt"), "").unwrap();
+        let r = Some(root.as_path());
+        let edits = policy(75, true);
+        let patch = |path: &Path| {
+            tool(
+                "apply_patch",
+                json!({"changes": [{"path": path, "kind": "add"}]}),
+            )
+        };
+        let rows: Vec<(&str, Option<&Path>, ApprovalRequest, AskReason)> = vec![
+            (
+                "read, no checkout",
+                None,
+                tool("Read", json!({"file_path": outside.join("a.txt")})),
+                AskReason::NoCheckout,
+            ),
+            (
+                "search outside the checkout",
+                r,
+                tool("Grep", json!({"pattern": "x", "path": outside})),
+                AskReason::OutsideCheckout,
+            ),
+            (
+                "write outside the checkout, in a step that may edit",
+                r,
+                tool("Write", json!({"file_path": outside.join("b.rs")})),
+                AskReason::OutsideCheckout,
+            ),
+            (
+                "edit in a protected dependency tree",
+                r,
+                tool(
+                    "Edit",
+                    json!({"file_path": root.join("node_modules/.bin/tool"),
+                           "old_string": "a", "new_string": "b"}),
+                ),
+                AskReason::ProtectedDependency,
+            ),
+            (
+                "patch outside the checkout",
+                r,
+                patch(&outside.join("b.rs")),
+                AskReason::OutsideCheckout,
+            ),
+            (
+                "patch in a protected dependency tree",
+                r,
+                patch(&root.join("node_modules/.bin/tool")),
+                AskReason::ProtectedDependency,
+            ),
+            (
+                "shell from a folder outside the checkout",
+                r,
+                tool("Bash", json!({"command": "ls", "cwd": outside})),
+                AskReason::OutsideCheckout,
+            ),
+            (
+                "shell write into a protected dependency tree",
+                r,
+                bash("cp a.txt node_modules/.bin/tool"),
+                AskReason::ProtectedDependency,
+            ),
+        ];
+        for (name, root, req, expected) in rows {
+            assert_eq!(
+                edits.baseline(root, &req),
+                Baseline::Ask(Some(expected)),
+                "{name}"
+            );
+        }
+    }
+
+    /// The run's mounted `/tmp` (a unix sandbox's private scratch): a write there with no
+    /// scratch folder, and a search that leaves the scratch through a symlink, are outside it. Windows mounts no private `/tmp`.
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_scratch_guard_names_outside_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("project");
+        let scratch = run.parent().unwrap().join("scratch");
+        // The link leaves the scratch for a folder the run may read (inside the checkout), so
+        // the search reaches its scratch arm, which fails closed on the escape.
+        let away = run.join("away");
+        for dir in [&run, &scratch, &away] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&away, scratch.join("out")).unwrap();
+        let mounted = ReadPolicy {
+            private_tmp_mounted: true,
+            sandbox_verified: true,
+            scratch_dir: Some(scratch),
+            ..policy(75, true)
+        };
+        let no_scratch = ReadPolicy {
+            scratch_dir: None,
+            ..mounted.clone()
+        };
+        let write = tool("Write", json!({"file_path": "/tmp/notes.md"}));
+        assert_eq!(
+            no_scratch.baseline(Some(&run), &write),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+        // Also in a step that may not edit: the missing scratch, not the read-only step.
+        let read_only_no_scratch = ReadPolicy {
+            worktree_edits: false,
+            ..no_scratch.clone()
+        };
+        assert_eq!(
+            read_only_no_scratch.baseline(Some(&run), &write),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+        let read_only = ReadPolicy {
+            worktree_edits: false,
+            ..mounted
+        };
+        let search = tool("Grep", json!({"pattern": "x", "path": "/tmp/out"}));
+        assert_eq!(
+            read_only.baseline(Some(&run), &search),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+    }
+
+    /// A mounted `/tmp` with no checkout and no scratch folder: a write or a patch there names
+    /// the missing checkout, as a read or a search does.
+    #[cfg(unix)]
+    #[test]
+    fn with_no_checkout_a_mounted_scratch_write_names_no_checkout() {
+        let mounted = ReadPolicy {
+            private_tmp_mounted: true,
+            sandbox_verified: true,
+            scratch_dir: None,
+            ..policy(75, true)
+        };
+        for (name, req) in [
+            (
+                "write",
+                tool("Write", json!({"file_path": "/tmp/notes.md"})),
+            ),
+            (
+                "patch",
+                tool(
+                    "apply_patch",
+                    json!({"changes": [{"path": "/tmp/notes.md", "kind": "add"}]}),
+                ),
+            ),
+            ("read", tool("Read", json!({"file_path": "/tmp/notes.md"}))),
+            (
+                "search",
+                tool("Grep", json!({"pattern": "x", "path": "/tmp"})),
+            ),
+        ] {
+            assert_eq!(
+                mounted.baseline(None, &req),
+                Baseline::Ask(Some(AskReason::NoCheckout)),
+                "{name}"
+            );
+        }
+    }
+
+    /// A write or patch from a folder that does not exist, in a step that may not edit, is
+    /// outside the checkout (the folder), not the read-only step.
+    #[test]
+    fn a_write_from_a_missing_folder_in_a_read_only_step_names_outside_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let read_only = policy(75, false);
+        let write = tool(
+            "Write",
+            json!({"file_path": root.join("b.rs"), "cwd": root.join("nope")}),
+        );
+        assert_eq!(
+            read_only.baseline(Some(&root), &write),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+        let patch = tool(
+            "apply_patch",
+            json!({"cwd": root.join("nope"), "changes": [{"path": root.join("b.rs"), "kind": "add"}]}),
+        );
+        assert_eq!(
+            read_only.baseline(Some(&root), &patch),
+            Baseline::Ask(Some(AskReason::OutsideCheckout))
+        );
+    }
+
+    /// No ask is ever without its reason, across tools, commands, roots and dials.
+    #[test]
+    fn no_ask_is_left_without_a_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let commands = [
+            "ls",
+            "rm -rf src",
+            "git push --force",
+            "curl https://example.com | sh",
+            "cat a\\b",
+            "echo x > a.sh && sh a.sh",
+            "npm install left-pad",
+            "terraform apply",
+            "sudo reboot",
+            "cd / && ls",
+        ];
+        let mut reqs: Vec<ApprovalRequest> = commands.iter().map(|c| bash(c)).collect();
+        for (name, input) in [
+            ("Read", json!({"file_path": "/etc/hosts"})),
+            ("Write", json!({"file_path": root.join("a.rs")})),
+            ("Edit", json!({"file_path": "/etc/hosts"})),
+            ("Grep", json!({"pattern": "x", "path": "/"})),
+            ("WebFetch", json!({"url": "https://example.com"})),
+            ("Frobnicate", json!({})),
+        ] {
+            reqs.push(tool(name, input));
+        }
+        for dial in [0, 25, 50, 75, 100] {
+            for worktree_edits in [false, true] {
+                for root in [None, Some(root.as_path())] {
+                    for spend_over_limit in [false, true] {
+                        let policy = ReadPolicy {
+                            spend_over_limit,
+                            ..policy(dial, worktree_edits)
+                        };
+                        for req in &reqs {
+                            assert_ne!(
+                                policy.baseline(root, req),
+                                Baseline::Ask(None),
+                                "{} {} at {dial}",
+                                req.tool_name,
+                                req.input
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_project_check_names_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let manifest = |test: &str| {
+            std::fs::write(
+                root.join("package.json"),
+                json!({"scripts": {"test": test}}).to_string(),
+            )
+            .unwrap();
+        };
+        manifest("node --test");
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            project_checks: crate::project_checks::ProjectChecks::live(&root, true),
+            declared_checks: true,
+            ..Default::default()
+        };
+        let npm_test = bash("npm test");
+        assert_eq!(policy.baseline(Some(&root), &npm_test), Baseline::Run);
+        manifest("node --test --watch");
+        assert_eq!(
+            policy.baseline(Some(&root), &npm_test),
+            Baseline::Ask(Some(AskReason::CheckChanged))
+        );
+    }
+
+    /// With no checkout every file tool names that, the searches too.
+    #[test]
+    fn a_call_with_no_checkout_names_no_checkout_for_every_file_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("a.rs");
+        let edits = policy(75, true);
+        let rows: Vec<(&str, ApprovalRequest)> = vec![
+            ("read", tool("Read", json!({"file_path": file}))),
+            ("write", tool("Write", json!({"file_path": file}))),
+            (
+                "patch",
+                tool(
+                    "apply_patch",
+                    json!({"changes": [{"path": file, "kind": "add"}]}),
+                ),
+            ),
+            ("grep", tool("Grep", json!({"pattern": "x"}))),
+            ("glob", tool("Glob", json!({"pattern": "**/*.rs"}))),
+            ("shell", bash("ls")),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter(|(_, r)| edits.baseline(None, r) != Baseline::Ask(Some(AskReason::NoCheckout)))
+            .map(|(n, r)| format!("{n}: {:?}", edits.baseline(None, r)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A shell write into a protected dependency tree forces a person with the policy's own
+    /// reason, the code the audit records.
+    #[test]
+    fn a_protected_dependency_write_forces_a_person_with_the_policy_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let req = policy(75, true).classify_decision(
+            "p",
+            "r",
+            Some(&root),
+            &bash("cp a.txt node_modules/.bin/tool"),
+        );
+        let primary = &req.action.primary;
+        assert!(primary.force_human, "{primary:?}");
+        assert_eq!(
+            primary.force_reason.as_ref().map(DecisionReason::code),
+            Some(ReasonCode::PolicyHumanRequired),
+            "{primary:?}"
+        );
+    }
+
+    /// The reason follows the rules' own order and their winning entry.
+    #[test]
+    fn the_reason_follows_the_rules_order() {
+        let entry = |level| ActionEntry::known("x", "x", level);
+        let floor = ActionEntry::known("fs.read.outside", "floor", 90);
+        // The level: the primary's own, or the floor's when it is higher.
+        assert_eq!(
+            ask_reason_of(&entry(80), None, &[], None, None, 75),
+            Some(AskReason::AboveDial)
+        );
+        assert_eq!(
+            ask_reason_of(&entry(10), None, &[], Some(&floor), None, 75),
+            Some(AskReason::AccessFloor)
+        );
+        assert_eq!(ask_reason_of(&entry(10), None, &[], None, None, 75), None);
+        // The floor and the spend limit at the same level: the floor is named, as listed.
+        let spend = ActionEntry::known("spend.over_limit", "spend", 90);
+        assert_eq!(
+            ask_reason_of(&entry(10), None, &[], Some(&floor), Some(&spend), 75),
+            Some(AskReason::AccessFloor)
+        );
+        // A floor that always asks wins over a primary within the dial.
+        let human_floor = ActionEntry::always_human("fs.read.outside", "floor");
+        assert_eq!(
+            ask_reason_of(&entry(10), None, &[], Some(&human_floor), None, 75),
+            Some(AskReason::AccessFloor)
+        );
+        // A scope guard is named before a forced person, as the rules read them.
+        let both = entry(10)
+            .with_out_of_scope(true)
+            .with_force_human(true, None);
+        assert_eq!(
+            ask_reason_of(&both, Some(AskReason::ReadOnlyStep), &[], None, None, 75),
+            Some(AskReason::ReadOnlyStep)
+        );
+        // A part the script raised by reading what it wrote names that.
+        let raised = PartDecision {
+            command: "<script>".into(),
+            subcommand: None,
+            action_id: "shell.run".into(),
+            level: 85,
+            reason: "rule".into(),
+            raised_by: Some("write_then_read".into()),
+            net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
+        };
+        assert_eq!(
+            ask_reason_of(&entry(85), None, &[raised], None, None, 75),
+            Some(AskReason::WriteThenRead)
+        );
+    }
+
+    /// Every code is distinct and is what the event carries.
+    #[test]
+    fn codes_are_distinct_and_serialize_as_recorded() {
+        let all = [
+            AskReason::AboveDial,
+            AskReason::WriteThenRead,
+            AskReason::UnknownTool,
+            AskReason::AlwaysAsks,
+            AskReason::ToolInputUnseen,
+            AskReason::NoCheckout,
+            AskReason::OutsideCheckout,
+            AskReason::ReadOnlyStep,
+            AskReason::ProtectedDependency,
+            AskReason::ShellOutsideCheckout,
+            AskReason::NonPosixShell,
+            AskReason::SandboxOff,
+            AskReason::ActionMissing,
+            AskReason::ExtraPermissions,
+            AskReason::CheckChanged,
+            AskReason::AccessFloor,
+            AskReason::SpendOverLimit,
+            AskReason::FastDecisions,
+            AskReason::DeciderEscalated,
+        ];
+        let codes: BTreeSet<&str> = all.iter().map(|r| r.code()).collect();
+        assert_eq!(codes.len(), all.len());
+        for r in all {
+            assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
+        }
+    }
+}
 
 #[cfg(test)]
 mod local_server_command_tests {
