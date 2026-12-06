@@ -1030,3 +1030,69 @@ fn a_changed_configuration_is_stored_again() {
     assert_eq!(loaded[1]["plugins"]["names"], json!(["new-plugin"]));
     assert_ne!(loaded[0]["hash"], loaded[1]["hash"]);
 }
+
+/// The turn's session start names the CLI that ran: its name, version and place, with the home
+/// folder as `~`, so a delay inside the CLI can be told apart afterwards.
+#[test]
+fn the_session_start_names_the_cli_with_its_version_and_home_free_place() {
+    let home = tamma_core::homes::local_homes()
+        .into_iter()
+        .next()
+        .expect("this computer has a home folder");
+    let place = PathBuf::from(&home)
+        .join(".local")
+        .join("bin")
+        .join("claude");
+    let events = tamma_providers::turns::replay_turn_on_cli(
+        tamma_providers::detect::TurnCli::Program {
+            name: "claude".into(),
+            version: "2.1.337".into(),
+            path: Some(place),
+        },
+        |emit| {
+            emit(TurnEvent::SessionStarted {
+                native_thread_id: "native-1".into(),
+            })
+        },
+    );
+    assert_contract(&events);
+    let started = of_type(&events, act::SESSION_STARTED);
+    assert_eq!(started.len(), 1);
+    let cli = &started[0]["cli"];
+    assert_eq!(cli["kind"], "program");
+    assert_eq!(cli["name"], "claude");
+    assert_eq!(cli["version"], "2.1.337");
+    let shown = cli["path"].as_str().unwrap();
+    assert!(
+        !shown.contains(&home),
+        "the home folder is scrubbed: {shown}"
+    );
+    assert!(
+        shown.starts_with('~') && shown.ends_with("claude"),
+        "{shown}"
+    );
+}
+
+/// A turn on the Agent SDK's own CLI says so, never naming another program; one on an account
+/// that runs no CLI says it ran none.
+#[test]
+fn the_session_start_says_when_the_cli_is_the_sdk_s_own_or_none_ran() {
+    for (cli, recorded) in [
+        (
+            tamma_providers::detect::TurnCli::Bundled,
+            json!({"kind": "bundled", "name": "claude"}),
+        ),
+        (
+            tamma_providers::detect::TurnCli::None,
+            json!({"kind": "none"}),
+        ),
+    ] {
+        let events = tamma_providers::turns::replay_turn_on_cli(cli, |emit| {
+            emit(TurnEvent::SessionStarted {
+                native_thread_id: "native-1".into(),
+            })
+        });
+        assert_contract(&events);
+        assert_eq!(of_type(&events, act::SESSION_STARTED)[0]["cli"], recorded);
+    }
+}

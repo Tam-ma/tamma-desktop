@@ -215,6 +215,7 @@
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.agent")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.role")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.account")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.cli")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.requested")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.actual")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.session")}</th>
@@ -241,6 +242,13 @@
                     {/if}
                   </td>
                   <td><bdi dir="ltr" class="font-mono">{turn.account ?? "–"} · {turn.provider ?? "–"}</bdi></td>
+                  <td data-testid="run-timing-cli" title={turn.cli?.path ?? undefined}>
+                    {#if turn.cli?.kind === "none"}{t("runTiming.cliNone")}
+                    {:else if turn.cli?.kind === "bundled"}<bdi dir="ltr" class="font-mono">claude</bdi> {t("runTiming.cliBundled")}
+                    {:else if turn.cli?.name}<bdi dir="ltr" class="font-mono">{turn.cli.name}</bdi>
+                      {#if turn.cli.version && turn.cli.version !== "unknown"}<bdi dir="ltr" class="font-mono">{turn.cli.version}</bdi>{:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
+                    {:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
+                  </td>
                   <td data-testid="run-timing-requested">{#if turn.requestedModel}<bdi dir="ltr" class="font-mono">{turn.requestedModel}</bdi>{:else}–{/if}</td>
                   <td data-testid="run-timing-actual" title={turn.modelSource ?? undefined}>
                     {#if turn.actualModel}<bdi dir="ltr" class="font-mono">{turn.actualModel}</bdi>{:else}<span class="text-warn">{t("runTiming.modelUnknown")}</span>{/if}
