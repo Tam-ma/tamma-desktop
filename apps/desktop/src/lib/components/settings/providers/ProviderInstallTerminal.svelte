@@ -155,7 +155,9 @@
     aria-label={i18n.t("provider.install.output", { tool: toolLabel })}
     data-testid="provider-install-output"
   >
-    {#each lines as line (line.id)}<div>{line.text || " "}</div>{/each}
+    {#each lines as line (line.id)}
+      <div>{line.text || " "}</div>
+    {/each}
   </div>
   {#if running}
     <form class="flex items-center gap-1.5" onsubmit={(e) => void submit(e)}>
