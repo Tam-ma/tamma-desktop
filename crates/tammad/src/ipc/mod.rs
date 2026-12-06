@@ -2,6 +2,7 @@
 
 mod activity;
 mod brain;
+mod cli_install;
 pub mod codec;
 mod connectors;
 mod environments;

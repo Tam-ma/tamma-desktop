@@ -607,6 +607,22 @@ pub enum DaemonOp {
     ProviderAgyUpdate {
         instance_id: String,
     },
+    /// The provider's official install command for its CLI on this computer (shown first).
+    ProviderCliInstallPlan {
+        driver: String,
+    },
+    /// Runs that command in a terminal, because the person pressed **Install**.
+    ProviderCliInstall {
+        driver: String,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        allow_elevation: bool,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
+        cols: Option<u16>,
+    },
     ProviderModelsRefresh {
         instance_id: String,
     },
@@ -2707,6 +2723,24 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProviderAgyUpdate { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.agy.update"
+        }
+        DaemonOp::ProviderCliInstallPlan { driver } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            "provider.cli.install.plan"
+        }
+        DaemonOp::ProviderCliInstall {
+            driver,
+            confirmed,
+            allow_elevation,
+            rows,
+            cols,
+        } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("allow_elevation".into(), json!(allow_elevation));
+            put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
+            put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
+            "provider.cli.install"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -5022,6 +5056,14 @@ mod tests {
             (
                 json!({"op": "provider_agy_update", "instance_id": "a"}),
                 "provider.account.agy.update",
+            ),
+            (
+                json!({"op": "provider_cli_install_plan", "driver": "acpRegistry:kimi-code"}),
+                "provider.cli.install.plan",
+            ),
+            (
+                json!({"op": "provider_cli_install", "driver": "claudeAgent", "confirmed": true, "rows": 24, "cols": 88}),
+                "provider.cli.install",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),

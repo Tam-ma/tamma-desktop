@@ -25,7 +25,6 @@ it("persists the chosen accent and rechecks the created account when its binary 
     return {};
   });
   render(AddProviderInstanceDialog, { open: true, existingIds: new Set<string>(), onCreated: saved });
-  await fireEvent.click(screen.getByTestId("wizard-show-more"));
   await fireEvent.click(screen.getByTestId("wizard-driver-pi"));
   await fireEvent.click(screen.getByTestId("wizard-next-btn"));
   await fireEvent.click(screen.getByTestId("provider-accent-trigger"));
@@ -52,7 +51,6 @@ it("shows an already installed additional driver even if its selected-driver pro
     return {};
   });
   render(AddProviderInstanceDialog, { open: true, existingIds: new Set<string>(), onCreated: () => {} });
-  await fireEvent.click(screen.getByTestId("wizard-show-more"));
   const pi = screen.getByTestId("wizard-driver-pi");
   await waitFor(() => expect(pi).toHaveTextContent("Installed"));
   await fireEvent.click(pi);
