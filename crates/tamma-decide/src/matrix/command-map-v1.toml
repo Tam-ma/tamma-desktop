@@ -98,6 +98,21 @@ options = [
 examples = { match = ["pwd"] }
 
 [[form]]
+id = "date.read"
+command = "date"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-u", "-R", "--utc", "--universal", "--rfc-email"], arity = "flag" },
+  { names = ["-I", "--iso-8601"], arity = "optional_attached", value_kind = { kind = "literal_one_of", values = ["date", "hours", "minutes", "seconds", "ns"] } },
+]
+positionals = { any = [{ kind = { kind = "date_format" }, repeat = { type = "optional" } }] }
+examples = { match = ["date", "date -u", "date +%s", "date -u +%Y-%m-%dT%H:%M:%SZ", "date -Iseconds"], not_match = ["date 0101000026", "date -s 2026-01-01", "date --set=2026-01-01", "date -f dates.txt", "date -r package.json"] }
+
+[[form]]
 id = "stat.read"
 command = "stat"
 action_id = "fs.read"
@@ -819,14 +834,60 @@ subcommand = ["switch"]
 action_id = "git.branch.create"
 verb = ["write"]
 where = ["in"]
-required_any_option = ["-c", "-C", "--create", "--force-create"]
+required_any_option = ["-c", "--create"]
 double_dash = "forbidden"
 options = [
-  { names = ["-c", "-C", "--create", "--force-create", "-q", "--quiet"], arity = "flag" },
+  { names = ["-c", "--create", "-q", "--quiet"], arity = "flag" },
 ]
 positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
 guards = ["requires_same_repo"]
-examples = { match = ["git switch -c feature-x"], not_match = ["git switch main"] }
+examples = { match = ["git switch -c feature-x"], not_match = ["git switch -C main", "git switch --force-create main"] }
+
+[[form]]
+id = "git.checkout.detach"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.switch.ref"
+verb = ["write"]
+where = ["in"]
+required_any_option = ["--detach"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--detach"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "checkout_target" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
+examples = { match = ["git checkout --detach fix/x", "git checkout -q --detach 0123456789abcdef0123456789abcdef01234567"], not_match = ["git checkout main", "git checkout -q main", "git checkout --detach main src/app.js", "git checkout -f --detach main", "git checkout --detach -- src/app.js"] }
+
+[[form]]
+id = "git.checkout.previous"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.switch.ref"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "literal", value = "-" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
+examples = { match = ["git checkout -", "git checkout -q -"], not_match = ["git checkout - src/app.js", "git checkout main", "git checkout -f -"] }
+
+[[form]]
+id = "git.switch.ref"
+command = "git"
+subcommand = ["switch"]
+action_id = "git.switch.ref"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--detach"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "checkout_target" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_cwd_in_run", "requires_linked_worktree"]
+examples = { match = ["git switch main", "git switch -", "git switch --detach 0123456789abcdef0123456789abcdef01234567"], not_match = ["git switch -f main", "git switch --discard-changes main", "git switch -c fix/x", "git switch -C main", "git switch --merge main"] }
 
 [[form]]
 id = "git.checkout.create"
@@ -842,7 +903,7 @@ options = [
 ]
 positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
 guards = ["requires_same_repo"]
-examples = { match = ["git checkout -b feature-x"], not_match = ["git checkout main"] }
+examples = { match = ["git checkout -b feature-x"] }
 
 [[form]]
 id = "git.branch.delete_local"

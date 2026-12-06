@@ -1818,6 +1818,8 @@ mod tests {
             shell(format!("cat '{}'", path(&evidence))),
             shell(format!("git diff {g} {b} {h}")),
             shell(format!("git log {g} --oneline {b}..{h}")),
+            // With no diff program configured the flags turn nothing off.
+            shell(format!("git diff {b} {h}")),
             req(
                 "Grep",
                 serde_json::json!({"pattern": "failed", "path": evidence.to_string_lossy()}),
@@ -1853,7 +1855,6 @@ mod tests {
             assert!(policy.refused(Some(&wt), r), "{:?}", r.input);
         }
         for r in [
-            shell(format!("git diff {b} {h}")),
             shell(format!("git show {g} {}", &h[..12])),
             shell(format!(
                 "git diff {g} 1234567890abcdef1234567890abcdef12345678"
@@ -1865,6 +1866,44 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
+        // Where git would start a diff program, the diff must turn it off: here the step's
+        // worktree is a repository with two real commits and `diff.external` set.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let b2 = git(&["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("checks.txt"), "0 failed").unwrap();
+        git(&["commit", "-qam", "head"]);
+        let h2 = git(&["rev-parse", "HEAD"]);
+        let real = serde_json::json!({"base_oid": b2, "head": h2});
+        let runs_in_wt = |c: String| {
+            // A new step's policy: each check reads git's config afresh.
+            let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&real));
+            super::within_bounds(&policy, Some(&wt), &shell(c))
+        };
+        assert!(runs_in_wt(format!("git diff {b2} {h2}")));
+        git(&["config", "diff.external", "false"]);
+        assert!(!runs_in_wt(format!("git diff {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-textconv {b2} {h2}")));
+        assert!(!runs_in_wt(format!("git diff --no-ext-diff {b2} {h2}")));
+        assert!(runs_in_wt(format!("git diff {g} {b2} {h2}")));
         // What the floor puts before a person is out too: a step has no one to ask. (Since
         // the fourth review of #320 the matcher's own decision for a walk over Tamma's data
         // also stands: #315's read check no longer lowers it, so either layer keeps it out.)
