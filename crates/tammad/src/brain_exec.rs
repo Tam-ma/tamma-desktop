@@ -186,6 +186,17 @@ impl DaemonExecutor {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
         let d = ctx.directive;
+        // A planning step: the run's tasks are verified against the plan it saves. Recorded
+        // before it runs, so a plan that is then missing is never taken for a playbook
+        // without one.
+        if role == Role::Planner && d.stage_id != "clarify" {
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                if let Err(e) = w.expect_cloud_plan(wf, &d.stage_id) {
+                    tracing::warn!(error = %e, "could not record the cloud run's planning step");
+                    return CallOutcome::failed("step.failed");
+                }
+            }
+        }
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
         // The change under work, read before an implementing step starts a new one: the
@@ -449,6 +460,9 @@ Return a JSON object with:
                     let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
                     let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
                     delivery.approved = verdict == Some(Some(true));
+                    // A plan this computer could not save would leave the run's tasks unverified
+                    // at its completion check: the planning step fails instead of passing.
+                    let mut plan_unsaved = false;
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
                         // Kept on this computer for the later steps (the server gets a hash).
@@ -479,17 +493,25 @@ Return a JSON object with:
                                 })
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| vec![format!("Complete {}", d.stage_id)]);
-                            let _ = w.record_cloud_plan(wf, tasks);
+                            if let Err(e) = w.record_cloud_plan(wf, tasks) {
+                                tracing::warn!(error = %e, "could not save the cloud run's plan");
+                                plan_unsaved = true;
+                            }
                         }
                     }
                     CallOutcome {
                         review_approved: verdict.map(|v| v.unwrap_or(false)),
                         status: match verdict {
+                            _ if plan_unsaved => CallStatus::Failed,
                             Some(None) => CallStatus::Blocked,
                             Some(Some(false)) => CallStatus::NeedsRevision,
                             _ => CallStatus::Succeeded,
                         },
-                        note: (verdict == Some(None)).then(|| "review.missing_verdict".into()),
+                        note: if plan_unsaved {
+                            Some("step.failed".into())
+                        } else {
+                            (verdict == Some(None)).then(|| "review.missing_verdict".into())
+                        },
                         artifacts: vec![Artifact {
                             kind: if role == Role::Planner && d.stage_id == "clarify" {
                                 DocumentKind::Summary

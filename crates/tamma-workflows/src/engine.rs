@@ -1067,6 +1067,7 @@ pub(crate) fn start_completion_remediation(
         "source_generation": source_generation(wf),
         "settled_reviews": settlements,
         "target": stage.id(),
+        "trigger": crate::done_gates::failure_signature(check),
     });
     if matches!(stage, StageDef::Implement { .. }) {
         let merge = wf.outputs.get("merge").cloned().unwrap_or_default();
@@ -2013,11 +2014,16 @@ impl Workflows {
                             WorkflowError::invalid(format!("invalid project.{key}"))
                         })?);
                     // Where the host asks the person, the test command is confirmed above, from
-                    // the person's answer only; without a card the host's own list confirms it.
-                    if let Some(argv) = command
-                        .as_ref()
-                        .filter(|a| (key != "test_command" || !asks_person) && trusted.contains(a))
-                    {
+                    // the person's answer only, and the lint command only while its digest says
+                    // it runs what the person confirmed; without a card the host's own list
+                    // confirms them.
+                    if let Some(argv) = command.as_ref().filter(|a| match key {
+                        "test_command" if asks_person => false,
+                        "lint_command" if asks_person => {
+                            crate::test_command::confirmed_lint_in(&config).as_ref() == Some(*a)
+                        }
+                        _ => trusted.contains(a),
+                    }) {
                         confirmed.push(argv.clone());
                     }
                 }
@@ -6164,8 +6170,21 @@ impl Workflows {
         )
     }
 
+    /// Records that a `tamma-ai.*` run's playbook reached a planning step, before it runs: its
+    /// tasks are then verified against the plan that step saves. A playbook without one (such
+    /// as `bugfix-fast`) has no plan to verify.
+    pub fn expect_cloud_plan(&self, wf: &WorkflowRow, stage_id: &str) -> Result<()> {
+        self.cfg.faults.hit("cloud_plan.expect")?;
+        self.save_stage_state(
+            &wf.workflow_id,
+            "cloud_plan_expected",
+            &json!({"stage": stage_id}),
+        )
+    }
+
     /// Records the local plan task list for a `tamma-ai.*` workflow run.
     pub fn record_cloud_plan(&self, wf: &WorkflowRow, tasks: Vec<String>) -> Result<()> {
+        self.cfg.faults.hit("cloud_plan.record")?;
         self.save_stage_state(&wf.workflow_id, "cloud_plan", &json!({"tasks": tasks}))
     }
 
@@ -6626,12 +6645,11 @@ impl Workflows {
                     "Choose a repository folder for this project.",
                 )
             })?;
-        let confirmed_commands: Vec<Vec<String>> =
-            serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+        // The test command stage above leaves only confirmed commands in the params: it clears
+        // an unconfirmed test or lint command in every arm before work goes on.
         let argv: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
             .ok()
-            .filter(|a: &Vec<String>| !a.is_empty())
-            .filter(|a| confirmed_commands.contains(a));
+            .filter(|a: &Vec<String>| !a.is_empty());
         let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
         let git_err = |e: tamma_git::GitError| {
             WorkflowError::coded(
@@ -7817,7 +7835,7 @@ impl Workflows {
             .as_array()
             .is_some_and(|a| !a.is_empty());
         let fixable = |c: &&crate::completion::Check| -> bool {
-            if c.ok || c.reason.as_deref() == Some("Skipped until earlier checks pass.") {
+            if c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED) {
                 return false;
             }
             match c.id.as_str() {
