@@ -38,10 +38,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 254 | 246 |
-| fs_write | 367 | 357 |
+| fs_write | 376 | 366 |
 | network | 101 | 101 |
 | durable_state | 576 | 215 |
-| **all** | **1298** | **919** |
+| **all** | **1307** | **928** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -61,11 +61,11 @@ acts **Tamma itself** performs outside a turn.
 
 ## Turn sandbox: profile, launcher, scratch folder
 
-`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it; denied operations inside the OS sandbox are a gap: no act event yet.
+`crates/tamma-providers/src/sandbox.rs`. **Event after:** ACT.SANDBOX.CREATED per turn (stored once per thread while unchanged), ACT.SESSION.ENDED sandboxRemoved, ACT.SANDBOX.BYPASSED when a call runs outside it, ACT.SANDBOX.LOOSENED when a call runs with a local test server; denied operations inside the OS sandbox are a gap: no act event yet; Tamma's own sandbox ticket files, tickets folder and launcher state (written, redeemed, removed) are a gap: no act event yet: not an agent act.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `sandbox.rs` | `drop`: 6 fs_write; `exec_mcp_bypass`: 1 spawn; `group_has_other_member`: 1 spawn; `group_owned_by_uid`: 1 spawn; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 10 fs_write; `process_identity`: 1 spawn; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
+| `sandbox.rs` | `drop`: 8 fs_write; `exec_mcp_bypass`: 1 spawn; `group_has_other_member`: 1 spawn; `group_owned_by_uid`: 1 spawn; `open_failure_marker`: 1 fs_write; `prepare_launcher`: 14 fs_write; `process_identity`: 1 spawn; `redeem_ticket`: 1 fs_write; `take_local_server_ticket`: 1 fs_write; `terminate_active_pgids_in`: 6 fs_write; `write_private_file`: 1 fs_write; `write_private_file_atomic`: 3 fs_write; `write_ticket`: 1 fs_write; `write_verified_seen_marker`: 1 fs_write | none |
 
 ## Provider hub: accounts, profiles, leases, plan sources, run ports, project checks
 
