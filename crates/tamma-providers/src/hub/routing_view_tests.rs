@@ -291,3 +291,58 @@ fn routing_request_carries_the_default_chat_role_and_work_id() {
         assert_eq!(req.role.as_deref(), Some(expected));
     }
 }
+
+/// P0 #1: every shape of a reply with nothing to read is empty (#540, round 3), and a reply
+/// with anything to read is not.
+#[test]
+fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
+    for empty in [
+        "",
+        " \n\t ",
+        "{}",
+        "[]",
+        "null",
+        "```",
+        "```\n```",
+        "```text\n```",
+        "\u{200B}",
+        "\u{FEFF}",
+        "\u{200B}\u{200C}\u{200D}\u{2060}",
+        "[\"\"]",
+        "[null]",
+        "{\"result\":\"\"}",
+        "{\"text\":\"\"}",
+        "[{\"type\":\"text\",\"text\":\"\"}]",
+        "<think></think>",
+        "<think> \n </think>\n```\n```",
+        "```json\n{\"result\": \"  \"}\n```",
+    ] {
+        assert!(contentless(empty), "{empty:?} has nothing to read");
+    }
+    for real in [
+        "Done.",
+        "0",
+        "false",
+        "{\"result\":\"ok\"}",
+        "[{\"type\":\"text\",\"text\":\"Fixed it.\"}]",
+        "```rust\nfn main() {}\n```",
+        "<think>plan</think>",
+        "<think></think>Done.",
+        "<think>unclosed",
+        "\u{200B}ok",
+    ] {
+        assert!(!contentless(real), "{real:?} has something to read");
+    }
+}
+
+/// The prompt estimate rounds up: four ASCII characters a token, and a token for every other
+/// character, so CJK text is never under-counted.
+#[test]
+fn the_prompt_estimate_rounds_toward_more_tokens() {
+    assert_eq!(estimate_tokens(""), 1);
+    assert_eq!(estimate_tokens("abcd"), 1);
+    assert_eq!(estimate_tokens("abcde"), 2);
+    assert_eq!(estimate_tokens("你好世界"), 4);
+    assert_eq!(estimate_tokens("ab你好"), 3);
+    assert_eq!(estimate_tokens(&"x".repeat(40_000)), 10_000);
+}

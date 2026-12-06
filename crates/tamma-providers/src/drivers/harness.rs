@@ -187,8 +187,9 @@ pub fn classify_text(text: &str) -> ProviderError {
     {
         ErrorKind::ContextOverflow
     } else if t.contains("usage limit")
-        // "Rate limit reached for …" is a rate limit, not a plan limit.
-        || (t.contains("limit reached") && !t.contains("rate limit"))
+        // "Rate limit reached for …" (OpenAI) is a rate limit, not a plan limit; any other
+        // "… limit reached" is used up, even when it mentions a rate limit.
+        || (t.contains("limit reached") && !t.trim_start().starts_with("rate limit reached for"))
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
         || t.contains("out of extra usage")
@@ -820,10 +821,19 @@ mod tests {
                 .kind,
             ErrorKind::RateLimited
         );
-        assert_eq!(
-            classify_text("5-hour limit reached ∙ resets 3pm").kind,
-            ErrorKind::QuotaExhausted
-        );
+        for used_up in [
+            "5-hour limit reached ∙ resets 3pm",
+            "Daily limit reached. Rate limit resets at midnight",
+            "Weekly limit reached (rate limit)",
+            "Session limit reached - rate limited until 4pm",
+            "Rate limit reached: monthly credit limit reached",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
     }
 
     #[test]

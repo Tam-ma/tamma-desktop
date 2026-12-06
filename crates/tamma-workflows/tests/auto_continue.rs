@@ -254,6 +254,40 @@ fn only_a_weaker_model_left_stops_at_once_and_asks_the_person() {
     assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
 }
 
+/// The step's prompt fits no available model's window (#540): the run stops at once with the
+/// hub's words (tokens needed, the largest window, what to do), never continued by Tamma and
+/// never with reset-credit advice.
+#[test]
+fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(Some(tamma_workflows::ports::CONTEXT_TOO_SMALL), words),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0].contains("Tamma stopped the run at the"),
+        "{}",
+        stopped[0]
+    );
+    assert!(
+        stopped[0].contains("needs about 20000 tokens"),
+        "{}",
+        stopped[0]
+    );
+    assert!(!stopped[0].contains("Redeem"), "{}", stopped[0]);
+    assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
+}
+
 /// Failures running the step again would not fix go to the Orchestrator as before: a turn
 /// that failed for one account's usage (the hub already failed over), and an error about the
 /// request itself.

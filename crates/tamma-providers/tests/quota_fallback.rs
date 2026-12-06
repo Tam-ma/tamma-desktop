@@ -943,11 +943,32 @@ fn an_agent_turn_never_falls_to_a_weak_model_unasked() {
 }
 
 /// P0 #1 (v0.1.44: Kimi research turns returned 0 tokens and 2 bytes and counted as done). A
-/// reply that is empty, only whitespace, `{}`, `[]` or `null` is a failed turn. A turn that provably did no
+/// reply that is empty, only whitespace, `{}`, `[]` or `null`, or has nothing else to read (empty code
+/// fences, zero-width characters, JSON of blank strings, an empty think block) is a failed turn. A turn that provably did no
 /// work fails over to the next account; any other turn fails, and the step never advances on it.
 #[test]
 fn an_empty_whitespace_or_brace_reply_is_a_failed_turn() {
-    for (i, empty) in ["", " \n\t ", "{}", "[]", "null"].into_iter().enumerate() {
+    for (i, empty) in [
+        "",
+        " \n\t ",
+        "{}",
+        "[]",
+        "null",
+        "```",
+        "```\n```",
+        "```text\n```",
+        "\u{200B}",
+        "\u{FEFF}",
+        r#"[""]"#,
+        "[null]",
+        r#"{"result":""}"#,
+        r#"{"text":""}"#,
+        r#"[{"type":"text","text":""}]"#,
+        "<think></think>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let rig = Rig::new();
         rig.hub
             .register(spec(

@@ -494,6 +494,68 @@ fn a_model_whose_context_is_too_small_for_the_prompt_is_skipped() {
     assert_eq!(selected(&fits), "codex", "{fits}");
 }
 
+/// A prompt too big for every model that may run it stops with its own reason and words: how
+/// many tokens it needs, the largest window, and what to do. It is not called a reset wait,
+/// and no reset-credit advice is given (no reset makes it fit).
+#[test]
+fn a_prompt_too_big_for_every_window_says_so_with_its_own_reason() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "codex", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "codex", "model": ""},
+        ]}]})))
+        .unwrap();
+    let big = sized(&rig, "wf-big", 50_000, None);
+    assert_eq!(big["status"], "suspended", "{big}");
+    assert_eq!(big["suspension"]["reason"], "context_too_small", "{big}");
+    assert_eq!(big["error"]["kind"], "context_too_small", "{big}");
+    let words = big["error"]["message"].as_str().unwrap();
+    // The prompt plus room for the reply.
+    assert!(
+        words.starts_with("The prompt needs about 52048 tokens"),
+        "{words}"
+    );
+    assert!(words.contains("holds 16000"), "{words}");
+    assert!(
+        words.contains("rank a larger-window model by name"),
+        "{words}"
+    );
+    assert!(!words.contains("Redeem"), "{words}");
+    assert!(big["suspension"]["waiting_on"].is_null(), "{big}");
+    assert_eq!(rig.turns_on("codex"), 0);
+}
+
+/// Where a ranking's work last ran is set by turns only: an idle route switched back to a
+/// recovered account (no turn ran there) does not change which account a later fallback
+/// record says the work left.
+#[test]
+fn an_idle_switch_back_does_not_move_where_the_work_last_ran() {
+    let rig = ranked_hamza_msd_codex();
+    rig.reads("claude-hamza", 100.0);
+    let ran = rig.turn("wf-a", "implementer");
+    assert_eq!(selected(&ran), "claude-msd", "{ran}");
+    rig.reads("claude-msd", 100.0);
+    // claude-hamza recovers while wf-a is idle: its route switches back, with no turn.
+    let before = rig.turns_on("claude-hamza");
+    rig.clock.advance(60_000);
+    rig.reads("claude-hamza", 5.0);
+    assert!(!rig.of("PROVIDER.QUOTA.RECOVERED").is_empty());
+    assert_eq!(rig.turns_on("claude-hamza"), before);
+    rig.clock.advance(60_000);
+    rig.reads("claude-hamza", 100.0);
+
+    let after = rig.turn("wf-b", "implementer");
+    assert_eq!(selected(&after), "codex", "{after}");
+    let fell = fell_back(&rig, "wf-b");
+    assert_eq!(fell["fromAccountId"], "claude-msd", "{fell}");
+}
+
 /// The person's own choice stands whatever the prompt: a model they ranked by name, or one
 /// they pinned for the turn, is never skipped for its context size.
 #[test]

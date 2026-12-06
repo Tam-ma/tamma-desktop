@@ -322,6 +322,10 @@ pub const UNKNOWN_CONTEXT_TOKENS: u64 = 8_192;
 /// Room left in a context window for the reply when a turn names no output cap.
 pub const REPLY_RESERVE_TOKENS: u64 = 2_048;
 
+/// The largest context window a person may set for an account (`config.context_tokens`);
+/// anything larger is refused, so a typo can never switch the check off.
+pub const MAX_CONTEXT_TOKENS: u64 = 10_000_000;
+
 /// The window assumed for a hosted model Tamma knows nothing more about.
 const HOSTED_CONTEXT_TOKENS: u64 = 128_000;
 
@@ -366,7 +370,7 @@ fn configured_context_tokens(account: &ProviderInstance, model: &str) -> Option<
     let set = account.config.get("context_tokens")?;
     set.as_u64()
         .or_else(|| set.get(model.trim()).and_then(serde_json::Value::as_u64))
-        .filter(|w| *w > 0)
+        .filter(|w| (1..=MAX_CONTEXT_TOKENS).contains(w))
 }
 
 /// The context window of `account` on `model` (empty: the account's default): the person's
@@ -378,6 +382,11 @@ fn configured_context_tokens(account: &ProviderInstance, model: &str) -> Option<
 pub fn context_tokens(account: &ProviderInstance, model: &str) -> u64 {
     if let Some(window) = configured_context_tokens(account, model) {
         return window;
+    }
+    // A model on a local endpoint is small whatever it is called (`claude-opus-5-5` on
+    // Ollama is not Claude's window).
+    if local_endpoint(account) {
+        return UNKNOWN_CONTEXT_TOKENS;
     }
     let known = |m: &str| {
         let resolved = canonical(shipped_pricing(), account, m);
@@ -989,6 +998,22 @@ mod tests {
         let mut local_api = account("a", "anthropicApi", &[], None);
         local_api.config = serde_json::json!({"base_url": "http://localhost:8080"});
         assert_eq!(context_tokens(&local_api, "m"), UNKNOWN_CONTEXT_TOKENS);
+        // A local endpoint's model is small whatever its name: the table and prefixes do not
+        // apply to it.
+        let ollama = account("l", "ollama", &[], None);
+        let lmstudio = account("s", "lmstudio", &[], None);
+        for (local, model) in [
+            (&ollama, "claude-opus-5-5"),
+            (&ollama, "anthropic/claude-sonnet-4-5"),
+            (&lmstudio, "gpt-6.2-sol"),
+            (&local_api, "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                context_tokens(local, model),
+                UNKNOWN_CONTEXT_TOKENS,
+                "{model}"
+            );
+        }
         // A hosted model in a tool that runs any model: its vendor's window.
         assert_eq!(
             context_tokens(&opencode, "anthropic/claude-sonnet-4-5"),
@@ -1013,6 +1038,14 @@ mod tests {
         opencode.config =
             serde_json::json!({"context_tokens": {"ollama/qwen2.5:7b": 65_536, "other": 0}});
         assert_eq!(context_tokens(&opencode, "ollama/qwen2.5:7b"), 65_536);
+        // Past the largest allowed window: ignored, never "no limit".
+        opencode.config = serde_json::json!({"context_tokens": u64::MAX});
+        assert_eq!(
+            context_tokens(&opencode, "ollama/qwen2.5:7b"),
+            UNKNOWN_CONTEXT_TOKENS
+        );
+        opencode.config =
+            serde_json::json!({"context_tokens": {"ollama/qwen2.5:7b": 65_536, "other": 0}});
         // Unset for this model, or zero: the usual lookup.
         assert_eq!(
             context_tokens(&opencode, "ollama/llama3.2:3b"),

@@ -282,7 +282,8 @@ const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
 
 /// Whether the run holds its step until the person runs it again (`devruns.retry`): the last
 /// turn's outcome is unknown, so it may have changed the workspace, or only a much weaker
-/// model was left for it ([`crate::ports::WEAKER_MODEL_ONLY`]), which the person decides on.
+/// model was left for it ([`crate::ports::WEAKER_MODEL_ONLY`]), which the person decides on, or
+/// the prompt fits no available model's window ([`crate::ports::CONTEXT_TOO_SMALL`]).
 /// The drive loop stops on it and `devruns.retry` lifts only this hold.
 fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     Ok(row.status == status::ACTIVE
@@ -294,7 +295,9 @@ fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
                 .facts
                 .last_error_code
                 .as_deref(),
-            Some(RECONCILE_TURN | crate::ports::WEAKER_MODEL_ONLY)
+            Some(
+                RECONCILE_TURN | crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL
+            )
         ))
 }
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
@@ -1699,12 +1702,23 @@ impl Workflows {
                     e.message,
                 ));
             }
-            // Only a much weaker model is left: the step holds, with the reason, until the
-            // person runs it again ([`held`]); it is never an empty reply or a failed attempt.
-            Err(e) if e.reason.as_deref() == Some(crate::ports::WEAKER_MODEL_ONLY) => {
+            // Only a much weaker model is left, or the prompt fits no model's window: the step
+            // holds, with the reason, until the person runs it again ([`held`]); it is never an
+            // empty reply or a failed attempt.
+            Err(e)
+                if matches!(
+                    e.reason.as_deref(),
+                    Some(crate::ports::WEAKER_MODEL_ONLY | crate::ports::CONTEXT_TOO_SMALL)
+                ) =>
+            {
+                let code = if e.reason.as_deref() == Some(crate::ports::WEAKER_MODEL_ONLY) {
+                    crate::ports::WEAKER_MODEL_ONLY
+                } else {
+                    crate::ports::CONTEXT_TOO_SMALL
+                };
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
-                    crate::ports::WEAKER_MODEL_ONLY,
+                    code,
                     e.message,
                 ));
             }

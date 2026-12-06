@@ -165,6 +165,7 @@ it.each([
   ["cancelled", "Reply stopped."],
   ["provider_turn.no_ready_provider", "Sign in to a coding tool"],
   ["weaker_model_only", "Only a much weaker model is left"],
+  ["context_too_small", "longer than any available model can read"],
   ["provider_disconnected", "Check your provider connection"],
 ])("shows actionable status copy for a streaming reply that ends with %s", (failure, copy) => {
   render(OrcRow, {

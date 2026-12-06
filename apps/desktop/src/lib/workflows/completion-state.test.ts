@@ -55,4 +55,5 @@ it("says a step stopped for a weaker model in the person's language, not the hub
   const failure = { code: "weaker_model_only", message: "Only a much weaker model is left in chain `c`.", details: null };
   expect(plainDockErrorReason({ failure })).toBe("Stopped: only a much weaker model is left");
   expect(plainDockErrorReason({ failure: { ...failure, code: "unavailable" } })).toBe("Only a much weaker model is left in chain `c`.");
+  expect(plainDockErrorReason({ failure: { ...failure, code: "context_too_small" } })).toBe("Stopped: the prompt is too long for every available model");
 });

@@ -89,9 +89,19 @@ describe("a held step (v0.1.40 roombook n=209)", () => {
     await waitFor(() => expect(sent.some((op) => op.op === "devruns_retry")).toBe(true));
   });
 
+  // #540: the prompt fits no available model's window. Tamma holds the step, says why in the
+  // person's language and shows the hub's numbers; no wait makes it fit.
+  it("says why when the prompt is too long for every model, with the hub's numbers", () => {
+    const words = "The prompt needs about 20000 tokens but the largest available model holds 8192.";
+    render(DevRunCard, { props: { run: normalizeRun(heldRun({ last_error: words, last_error_code: "context_too_small" }))! } });
+    expect(screen.getByTestId("devrun-held")).toHaveTextContent(i18n.t("devruns.contextTooSmall.title"));
+    expect(screen.getByTestId("devrun-held-detail")).toHaveTextContent(words);
+    expect(screen.queryByTestId("devrun-retrying")).toBeNull();
+  });
+
   it.each(["en", "ar"] as const)("has the wording in %s", (locale) => {
     i18n.setLocale(locale);
-    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain", "devruns.weaker.title", "devruns.weaker.body", "chat.weakerModelOnly", "dock.error.weakerModelOnly"] as const) {
+    for (const key of ["devruns.held.title", "devruns.held.body", "devruns.held.runAgain", "devruns.weaker.title", "devruns.weaker.body", "chat.weakerModelOnly", "dock.error.weakerModelOnly", "devruns.contextTooSmall.title", "devruns.contextTooSmall.body", "chat.contextTooSmall", "dock.error.contextTooSmall"] as const) {
       expect(i18n.t(key)).not.toBe(key);
     }
   });

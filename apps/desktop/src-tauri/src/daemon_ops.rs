@@ -520,6 +520,9 @@ pub enum DaemonOp {
         models: Option<Vec<String>>,
         #[serde(default)]
         default_model: Option<String>,
+        /// The context window Tamma assumes for this account's models; 0 clears it.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     ProviderAcpVerify {
         instance_id: String,
@@ -2537,7 +2540,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             binary,
             models,
             default_model,
+            context_tokens,
         } => {
+            if context_tokens.is_some_and(|w| w > 10_000_000) {
+                return Err(bad("context_tokens must be at most 10000000"));
+            }
+            put(&mut m, "context_tokens", *context_tokens);
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }

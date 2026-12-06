@@ -55,6 +55,10 @@ pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
 /// Stable code: only a much weaker model is left for a step (every comparable account is out
 /// or excluded). The step stops and the person is asked; Tamma never runs it again by itself.
 pub const WEAKER_MODEL_ONLY: &str = tamma_providers::hub::WEAKER_MODEL_ONLY;
+/// Stable code: the prompt is larger than the context window of every model that may run the
+/// step. The step stops with the hub's words (how many tokens it needs, the largest window);
+/// nothing retries it, since no wait makes the prompt fit.
+pub const CONTEXT_TOO_SMALL: &str = tamma_providers::hub::CONTEXT_TOO_SMALL;
 /// A step that stopped because the daemon is stopping: the run is not failed, it goes on
 /// after the restart.
 pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
@@ -1978,15 +1982,18 @@ fn incomplete_reply(v: &Value) -> PortError {
             data: Some(quota.clone()),
         };
     }
-    // Only a much weaker model is left: the person is asked, and nothing retries it.
-    if v["error"]["kind"] == WEAKER_MODEL_ONLY {
+    // Only a much weaker model is left, or the prompt fits no model's window: the person is
+    // asked, and nothing retries it.
+    if let Some(kind @ (WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL)) = v["error"]["kind"].as_str() {
         return PortError {
-            reason: Some(WEAKER_MODEL_ONLY.into()),
-            ..PortError::fatal(
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Only a much weaker model is left."),
-            )
+            reason: Some(kind.into()),
+            ..PortError::fatal(v["error"]["message"].as_str().unwrap_or(
+                if kind == WEAKER_MODEL_ONLY {
+                    "Only a much weaker model is left."
+                } else {
+                    "The prompt is larger than every available model's context window."
+                },
+            ))
         };
     }
     PortError {
@@ -2080,6 +2087,15 @@ mod tests {
         assert_eq!(weaker.reason.as_deref(), Some(WEAKER_MODEL_ONLY));
         assert_eq!(weaker.message, "Only a much weaker model is left.");
         assert!(!weaker.retryable);
+        let too_big = incomplete_reply(&json!({"status": "suspended",
+            "error": {"kind": "context_too_small", "message": "The prompt needs about 20000 tokens."}}));
+        assert_eq!(too_big.reason.as_deref(), Some(CONTEXT_TOO_SMALL));
+        assert_eq!(too_big.message, "The prompt needs about 20000 tokens.");
+        assert!(!too_big.retryable);
+        for kind in [WEAKER_MODEL_ONLY, CONTEXT_TOO_SMALL] {
+            let bare = incomplete_reply(&json!({"status": "suspended", "error": {"kind": kind}}));
+            assert!(!bare.message.is_empty() && !bare.retryable, "{kind}");
+        }
         let quota = incomplete_reply(&json!({"status": "suspended",
             "quota": {"message": "Out until 5pm."}, "reconcile_required": true}));
         assert_eq!(quota.reason.as_deref(), Some(QUOTA_EXHAUSTED));

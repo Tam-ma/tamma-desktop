@@ -8705,6 +8705,29 @@ mod tests {
         assert!(crate::ports::limits_wait_of(&failure.message).is_none());
     }
 
+    /// The prompt fits no available model's window (#540): the step fails with the hub's own
+    /// reason and words (tokens needed, the largest window, what to do), not a bare code, not
+    /// a wait for limits, and never retried.
+    #[test]
+    fn a_turn_too_big_for_every_window_surfaces_the_hub_message() {
+        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+        let turn = json!({"status": "suspended",
+        "error": {"kind": "context_too_small", "message": words},
+        "suspension": {"reason": "context_too_small", "detail": words, "decisions": [
+            {"instance_id": "ollama",
+             "exclusions": [{"reason": "context_too_small", "needed_tokens": 20_000, "window_tokens": 8_192}]},
+        ]}});
+        let failure = provider_failure(&turn);
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some(crate::ports::CONTEXT_TOO_SMALL)
+        );
+        assert_eq!(failure.message, words);
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        assert!(crate::ports::limits_wait_of(&failure.message).is_none());
+        assert!(!failure.message.contains("Redeem"));
+    }
+
     /// A run the Orchestrator started, set to `status` with `escalation`.
     fn run_in(service: &Workflows, status: &str, escalation: &Value) -> String {
         let started = service

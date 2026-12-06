@@ -459,6 +459,15 @@ impl Registry {
                 }
             }
         }
+        if spec
+            .context_tokens
+            .is_some_and(|w| w > crate::suggestions::MAX_CONTEXT_TOKENS)
+        {
+            return Err(HubError::invalid(format!(
+                "`context_tokens` must be at most {}",
+                crate::suggestions::MAX_CONTEXT_TOKENS
+            )));
+        }
         if let Some(models) = &spec.models {
             if models.len() > 256 {
                 return Err(HubError::invalid("at most 256 models per account"));
@@ -888,6 +897,15 @@ mod tests {
         assert_eq!(cleared.config.get("binary"), None);
         assert_eq!(cleared.config.get("context_tokens"), None);
         assert_eq!(cleared.config_generation, 3);
+        // Past the largest allowed window: refused, nothing changes.
+        let err = r
+            .update(InstanceUpdateSpec {
+                instance_id: "claude-work".into(),
+                context_tokens: Some(u64::MAX),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.message.contains("at most 10000000"), "{}", err.message);
         // The same window again changes nothing.
         let same = r
             .update(InstanceUpdateSpec {

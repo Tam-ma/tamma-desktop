@@ -658,6 +658,10 @@ pub const SWITCH_OFFERED: &str = "switch_offered";
 /// carries it as `error.kind`, with the explanation as `error.message`, so a workflow step
 /// stops and asks.
 pub const WEAKER_MODEL_ONLY: &str = "weaker_model_only";
+/// Suspension reason: no candidate can run, and some would but for the prompt not fitting its
+/// context window (and none waits for a reset). Shortening the prompt or ranking a
+/// larger-window model is the way on; nothing resumes it by itself.
+pub const CONTEXT_TOO_SMALL: &str = "context_too_small";
 
 /// Planning and coding: work a weak model never does unless the person ranked it by name.
 fn plans_or_codes(routing_role: Option<&str>) -> bool {
@@ -1119,8 +1123,11 @@ impl Episode {
             "decisions": self.decisions,
         });
         if let Outcome::Suspended { suspension, .. } = &self.outcome {
-            if suspension.reason == WEAKER_MODEL_ONLY {
-                view["error"] = json!({"kind": WEAKER_MODEL_ONLY, "message": suspension.detail});
+            if matches!(
+                suspension.reason.as_str(),
+                WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
+            ) {
+                view["error"] = json!({"kind": suspension.reason, "message": suspension.detail});
             }
         }
         view
@@ -1574,18 +1581,61 @@ fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &Provider
     }
 }
 
-/// A reply with no content: nothing but whitespace, or an empty JSON value (`{}`, `[]`,
-/// `""`, `null`), as an out-of-quota agent may return in place of an error.
+/// About how many tokens `text` is, rounded up: four ASCII characters a token, and one token
+/// for every other character (CJK text runs near one token a character).
+fn estimate_tokens(text: &str) -> u64 {
+    let (ascii, other) = text.chars().fold((0u64, 0u64), |(a, o), c| {
+        if c.is_ascii() {
+            (a + 1, o)
+        } else {
+            (a, o + 1)
+        }
+    });
+    (ascii.div_ceil(4) + other).max(1)
+}
+
+/// A reply with no content, as an out-of-quota agent may return in place of an error: once
+/// zero-width characters, code-fence lines and empty `<think>` blocks are taken out, nothing
+/// but whitespace, or a JSON value whose strings are all empty (`{}`, `[]`, `null`, `[""]`,
+/// `{"text":""}`, `[{"type":"text","text":""}]`).
 fn contentless(output: &str) -> bool {
-    let text = output.trim();
-    text.is_empty()
-        || serde_json::from_str::<Value>(text).is_ok_and(|v| match v {
-            Value::Object(m) => m.is_empty(),
-            Value::Array(a) => a.is_empty(),
-            Value::String(t) => t.trim().is_empty(),
-            Value::Null => true,
-            _ => false,
+    let mut text: String = output
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
         })
+        .collect();
+    while let Some(start) = text.find("<think>") {
+        let Some(len) = text[start..].find("</think>") else {
+            break;
+        };
+        if !text[start + "<think>".len()..start + len].trim().is_empty() {
+            break;
+        }
+        text.replace_range(start..start + len + "</think>".len(), "");
+    }
+    let text: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    text.is_empty() || serde_json::from_str::<Value>(text).is_ok_and(|v| blank(&v))
+}
+
+/// A JSON value with nothing to read: null, or strings that are all blank, in any nesting. A
+/// content part's `type` tag (`{"type": "text", "text": ""}`) is not something to read.
+fn blank(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(t) => t.trim().is_empty(),
+        Value::Array(a) => a.iter().all(blank),
+        Value::Object(m) => m.iter().all(|(k, v)| k == "type" || blank(v)),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// Whether a candidate was passed over for its limits: out of usage or nearly used up.
@@ -1687,6 +1737,26 @@ fn suspension(
     now: i64,
 ) -> Suspension {
     let next = decisions.iter().filter_map(|d| d.next_eligible_at_ms).min();
+    // Candidates that could run but for the prompt's size: (needed, window).
+    let too_small: Vec<(u64, u64)> = decisions
+        .iter()
+        .filter(|d| !d.exclusions.is_empty())
+        .filter_map(|d| {
+            d.exclusions.iter().try_fold((0, 0), |_, x| match x {
+                Exclusion::ContextTooSmall {
+                    needed_tokens,
+                    window_tokens,
+                } => Some((*needed_tokens, *window_tokens)),
+                _ => None,
+            })
+        })
+        .collect();
+    let reason =
+        if reason == "all_candidates_unavailable" && next.is_none() && !too_small.is_empty() {
+            CONTEXT_TOO_SMALL
+        } else {
+            reason
+        };
     let parts: Vec<String> = decisions
         .iter()
         .map(|d| {
@@ -1731,12 +1801,25 @@ fn suspension(
                 })
                 .unwrap_or_else(|| "a weak model".into())
         ),
+        CONTEXT_TOO_SMALL => {
+            let needed = too_small.iter().map(|t| t.0).max().unwrap_or_default();
+            let largest = too_small.iter().map(|t| t.1).max().unwrap_or_default();
+            format!(
+                "The prompt needs about {needed} tokens but the largest available model in chain \
+                 `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model \
+                 by name in Settings → Agents → Roles."
+            )
+        }
         "pinned_never_switch" => format!(
             "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
         ),
         _ => format!("All candidates in chain `{chain_id}` are unavailable."),
     };
-    let action = "Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually.";
+    let action = if reason == CONTEXT_TOO_SMALL {
+        ""
+    } else {
+        " Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually."
+    };
     let when = next
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
@@ -1744,7 +1827,7 @@ fn suspension(
     // A question for the person never resumes on its own when an account comes back.
     if !matches!(
         reason,
-        "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY
+        "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
     ) {
         for d in decisions {
             let limited = d.exclusions.iter().any(|x| {
@@ -1768,7 +1851,7 @@ fn suspension(
     }
     Suspension {
         reason: reason.into(),
-        detail: format!("{lead} {}.{when} {action}", parts.join(" | ")),
+        detail: format!("{lead} {}.{when}{action}", parts.join(" | ")),
         next_eligible_at_ms: next,
         proposed,
         decisions: decisions.to_vec(),
@@ -2843,11 +2926,15 @@ impl HubState {
         // route, so the next unpinned turn re-resolves the configured order (and the pick
         // cannot leak to another sender on the same route).
         let ran_before = self.last_ran.get(&chain.id).cloned();
+        // Only a turn (it always carries a prompt estimate) records where the work went; an
+        // idle-route sweep or an accepted switch does not.
         if let Some(sel) = match &outcome {
             Outcome::Kept { selection, .. } => Some(selection),
             Outcome::Switched(s) => s.to.as_ref(),
             Outcome::Suspended { .. } => None,
-        } {
+        }
+        .filter(|_| inp.input_tokens > 0)
+        {
             self.last_ran.insert(chain.id.clone(), sel.clone());
         }
         if inp.pin.is_some() {
@@ -6824,7 +6911,8 @@ impl ProviderHub {
             .unwrap_or_else(|| tamma_core::redact::sanitize(&spec.input, 120));
         let input_tokens = spec
             .estimated_input_tokens
-            .unwrap_or((spec.input.len() as u64 / 4).max(1));
+            .unwrap_or_else(|| estimate_tokens(&spec.input))
+            .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
         // behalf. The caller asks (Settings → Agents → Roles).
         let ranking_error = (!spec.strict_pin)
