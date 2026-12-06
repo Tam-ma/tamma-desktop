@@ -649,6 +649,7 @@ impl ScriptedDriver {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
+                tool_set: None,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
@@ -656,6 +657,7 @@ impl ScriptedDriver {
                 input,
                 tool_use_id: Some(call_id.clone()),
                 suggestions: None,
+                tool_set: None,
             };
             sink.on_event(TurnEvent::ApprovalRequested(approval.clone()));
             let decision = if req.tool_permitted(tool) {
