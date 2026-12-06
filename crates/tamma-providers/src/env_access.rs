@@ -8,6 +8,9 @@
 //!   Tamma's state root (but the run's own worktree and, for reads, its evidence folder), and
 //!   any shell command that names the labels file, the state root, a path under it or a folder
 //!   that holds it, is refused at every dial.
+//! - Agents never read agent session transcripts (`~/.claude*/projects`): another session's
+//!   conversation is not an input, and Tamma hands each step what it needs. Any tool aimed
+//!   there, and any shell command that names a path there, is refused at every dial.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -772,10 +775,49 @@ pub(crate) fn place_paths(
     (project, cwd)
 }
 
-/// What the floor says about this request: a refusal for Tamma's own state, else the
-/// environment floor of its command, else a person for paths Tamma cannot resolve.
+/// The folder in a Claude Code configuration folder (`~/.claude`, `~/.claude-<profile>`,
+/// `~/.claude_<account>`) that holds its session transcripts.
+const TRANSCRIPTS: &str = "projects";
+
+/// True when the request names a path inside agent session transcripts under `home`
+/// ([`TRANSCRIPTS`] in a `.claude…` folder): a shell command word anywhere in its text, or a
+/// tool's path. Names compare without case, like the rest of the floor.
+fn names_transcripts(req: &ApprovalRequest, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let home = fold(&lexical(home));
+    let words = match command_of(req) {
+        Some(command) => command_words_cased(&command, true),
+        None => paths_of(req)
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect(),
+    };
+    words
+        .iter()
+        .filter_map(|w| word_path(w, Some(&home)))
+        .any(|p| {
+            let folded = fold(&p);
+            let mut parts = folded
+                .strip_prefix(&home)
+                .map(Path::components)
+                .into_iter()
+                .flatten();
+            matches!(
+                (parts.next(), parts.next()),
+                (Some(Component::Normal(dir)), Some(Component::Normal(sub)))
+                    if dir.to_string_lossy().starts_with(".claude") && sub == TRANSCRIPTS
+            )
+        })
+}
+
+/// What the floor says about this request: a refusal for Tamma's own state or an agent's
+/// transcripts, else the environment floor of its command, else a person for paths Tamma
+/// cannot resolve.
 enum Verdict {
     StateRoot,
+    Transcripts,
     Floor(EnvAction, Floor),
     Unresolved,
 }
@@ -787,6 +829,9 @@ fn verdict(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<Verdict> {
+    if names_transcripts(req, home().as_deref()) {
+        return Some(Verdict::Transcripts);
+    }
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
@@ -823,6 +868,10 @@ pub(crate) fn floor_entry(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
         ),
+        Verdict::Transcripts => Some(
+            ActionEntry::always_human("fs.read.outside", "Read an agent session's transcript")
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
+        ),
         Verdict::Floor(action, floor) => floor.entry(action),
         // A person decides at every dial: the command opens paths Tamma cannot resolve, or
         // searches from a folder that holds Tamma's data.
@@ -842,7 +891,7 @@ pub(crate) fn denied(
 ) -> bool {
     matches!(
         verdict(root, req, read_roots, scratch_dir, false),
-        Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
+        Some(Verdict::StateRoot | Verdict::Transcripts | Verdict::Floor(_, Floor::Never))
     )
 }
 
@@ -869,6 +918,65 @@ mod tests {
         env_floor::set_state_root(&root);
         root
     });
+
+    /// A benchmark implementer grepped its own Claude transcript for the acceptance criteria
+    /// it had been given (they were compacted away). No agent reads a session transcript.
+    #[test]
+    fn agent_session_transcripts_are_refused_at_every_dial() {
+        let home = Path::new("/Users/someone");
+        let named = [
+            req(
+                "Bash",
+                json!({"command": r#"f=/Users/someone/.claude_msd/projects/-Users-someone-repo/6eaa.jsonl; grep -o '\"id\":\"AC-[0-9]*' $f | head -40"#}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "cat ~/.claude/projects/repo/s.jsonl"}),
+            ),
+            req(
+                "Bash",
+                json!({"command": "rg AC- $HOME/.claude-work/projects"}),
+            ),
+            req(
+                "Read",
+                json!({"file_path": "/Users/someone/.claude-work/projects/repo/s.jsonl"}),
+            ),
+            req(
+                "Grep",
+                json!({"pattern": "AC-", "path": "/USERS/someone/.Claude/projects"}),
+            ),
+        ];
+        for r in &named {
+            assert!(names_transcripts(r, Some(home)), "{}", r.input);
+        }
+        let other = [
+            req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
+            req("Bash", json!({"command": "ls /tmp/.claude/projects"})),
+            req(
+                "Read",
+                json!({"file_path": "/Users/someone/repo/projects/a.md"}),
+            ),
+            req(
+                "Read",
+                json!({"file_path": "/Users/someone/.claude_msd/projects-old/a.md"}),
+            ),
+        ];
+        for r in &other {
+            assert!(!names_transcripts(r, Some(home)), "{}", r.input);
+        }
+        assert!(!names_transcripts(&named[0], None), "no home, no rule");
+        // Refused outright, through the floor, under the real home folder.
+        LazyLock::force(&STATE);
+        let real_home = super::home().expect("HOME is set");
+        let command = format!(
+            "grep AC- {}/.claude_msd/projects/x/s.jsonl",
+            real_home.display()
+        );
+        let r = req("Bash", json!({ "command": command }));
+        assert!(denied(None, &r, &[], None));
+        let entry = floor_entry(None, &r, &[], None, true).expect("refused");
+        assert!(entry.refused, "{entry:?}");
+    }
 
     #[test]
     fn reads_commands_from_every_harness() {

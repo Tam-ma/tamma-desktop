@@ -5560,40 +5560,50 @@ impl Workflows {
                 _ => None,
             })
             .unwrap_or_else(|| ("plan".to_owned(), "test_spec".to_owned()));
+        // The plan and the test spec are given whole, as compact JSON, as every other stage gets
+        // them: a coding step that writes or judges tests needs every planned task and case.
+        // They are bounded where they are accepted (`documents::MAX_PROMPT_DOCUMENT_BYTES`);
+        // the design brief keeps its cap.
         let docs = [
             (
                 plan_stage.as_str(),
                 InputKind::Plan,
                 "The accepted plan",
                 "tamma-plan",
+                true,
             ),
             (
                 test_spec_stage.as_str(),
                 InputKind::TestSpec,
                 "The accepted test specification",
                 "tamma-test-spec",
+                true,
             ),
             (
                 crate::ux_design::STAGE_ID,
                 InputKind::Design,
                 "The accepted design brief",
                 "tamma-design",
+                false,
             ),
         ];
         let mut have = std::collections::BTreeSet::new();
-        for (stage, kind, title, tag) in docs {
+        for (stage, kind, title, tag, whole) in docs {
             let Some(id) = wf.accepted.get(stage) else {
                 continue;
             };
             let body = self.read(|c| require_document(c, id).map(|d| d.envelope.body))?;
-            let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+            let text = if whole {
+                fenced(tag, &body.to_string(), usize::MAX)
+            } else {
+                fenced(
+                    tag,
+                    &serde_json::to_string_pretty(&body).unwrap_or_default(),
+                    MAX,
+                )
+            };
             have.insert(kind);
-            out.push((
-                kind,
-                id.clone(),
-                format!("{title} (given as data):"),
-                fenced(tag, &text, MAX),
-            ));
+            out.push((kind, id.clone(), format!("{title} (given as data):"), text));
         }
         // A Tamma AI issue cycle keeps its steps' outputs here, not as documents.
         let kept = self.cloud_outputs(&wf.workflow_id)?;
