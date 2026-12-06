@@ -138,6 +138,10 @@ describe("Install beside How to install", () => {
     expect(fake.calls[refresh]).toEqual({ op: "provider_tools_refresh", force: true });
     // Still not found afterwards: say so, and offer Install again.
     expect(await screen.findByTestId("provider-install-after")).toHaveTextContent("still can't find Claude");
+    // A second try starts a fresh terminal, which reports its own exit.
+    await fireEvent.click(screen.getByTestId("provider-install-btn"));
+    await waitFor(() => expect(onInstalled).toHaveBeenCalledTimes(2));
+    expect(fake.installs).toHaveLength(2);
   });
 
   it("above the dial, nothing runs until the person confirms the command", async () => {

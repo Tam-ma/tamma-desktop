@@ -163,7 +163,9 @@
     {/if}
 
     {#if terminalId && (phase === "running" || phase === "checking" || phase === "after")}
-      <ProviderInstallTerminal {terminalId} {toolLabel} command={p.command} onExit={(code) => void finished(code)} />
+      {#key terminalId}
+        <ProviderInstallTerminal {terminalId} {toolLabel} command={p.command} onExit={(code) => void finished(code)} />
+      {/key}
     {/if}
     {#if phase === "checking"}
       <p class="text-xs text-muted" role="status">{i18n.t("provider.install.checking", { tool: toolLabel })}</p>
