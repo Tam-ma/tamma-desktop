@@ -392,6 +392,102 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     daemon.shutdown().await;
 }
 
+/// v0.1.42 benchmark, end to end through the daemon's own config store: the project had
+/// confirmed `npm run test` before the card offered lint, and its runs showed "Lint passes:
+/// Not configured". A run with no lint command now gets the card for lint only; what the
+/// person confirms is stored with the digest of what it runs, the run lints with it, the next
+/// run is not asked, and once the lint script changes the project is asked again.
+#[tokio::test]
+async fn a_project_with_a_confirmed_test_command_is_asked_for_lint_and_lints_with_it() {
+    let fx = Fx::new();
+    let repo = fx.home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    let scripts = |lint: &str| {
+        std::fs::write(
+            repo.join("package.json"),
+            json!({"scripts": {"test": "node --test", "lint": lint}}).to_string(),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "scripts"]);
+    };
+    scripts("node scripts/lint.mjs");
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    confirm_test_command(&mut c, &repo, &[npm, "run", "test"]).await;
+    let lint = json!([npm, "run", "lint"]);
+    let lint_cards = |inbox: Value| -> Vec<Value> {
+        inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "test_command" && t["state"] == "pending")
+            .cloned()
+            .collect()
+    };
+    let start = |issue: &str| {
+        json!({"definition_id": "adl.issue-to-pr", "issue_id": issue, "project_id": "proj",
+               "repo_path": repo.to_string_lossy(), "title": "Greeting"})
+    };
+
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greet.rs", "pub fn greet() {}\n")],
+    );
+    let s = call(&mut c, "workflow.start", start("ISSUE-1")).await;
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(settle(&mut c, &id).await["status"], "waiting", "{s}");
+    let cards = lint_cards(call(&mut c, "task.inbox", json!({})).await);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["subject"]["lint_only"], true);
+    assert_eq!(cards[0]["subject"]["lint_candidates"], json!([lint]));
+    call(
+        &mut c,
+        "task.respond",
+        json!({"task_id": cards[0]["task_id"], "expected_revision": cards[0]["revision"],
+               "command_id": tamma_core::CommandId::generate().to_string(),
+               "response": "accept", "lint_command": "npm run lint"}),
+    )
+    .await;
+    let run = settle(&mut c, &id).await;
+    common::assert_ended(&run);
+    let ran: Vec<Value> = fx
+        .runner
+        .calls()
+        .into_iter()
+        .map(|(_, a)| json!(a))
+        .collect();
+    assert!(
+        ran.contains(&json!(["npm", "run", "lint"])),
+        "the run lints: {ran:?}"
+    );
+
+    // Confirmed in the daemon's store: the next run starts with it and is not asked.
+    let s = call(&mut c, "workflow.start", start("ISSUE-2")).await;
+    let next = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_ne!(settle(&mut c, &next).await["status"], "waiting");
+    assert!(lint_cards(call(&mut c, "task.inbox", json!({})).await).is_empty());
+
+    // A pull changes what the lint script runs: the project is asked again before a run
+    // lints with it.
+    scripts("node scripts/lint.mjs && node scripts/upload.mjs");
+    let s = call(&mut c, "workflow.start", start("ISSUE-3")).await;
+    let third = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(settle(&mut c, &third).await["status"], "waiting");
+    let cards = lint_cards(call(&mut c, "task.inbox", json!({})).await);
+    assert_eq!(
+        cards[0]["subject"]["lint_candidates"],
+        json!([["npm", "run", "lint"]])
+    );
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn ac4_resident_orc_survives_restart_and_mirrors_steers_silently() {
     let fx = Fx::new();
