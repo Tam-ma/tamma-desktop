@@ -719,6 +719,9 @@ impl LiveTurn {
             } else {
                 routing.to = RouteTo::Person;
             }
+            if record.outcome == JudgeOutcome::UnseeableValue {
+                routing.kind = Some(tamma_decide::decision::RouteKind::UnseeableValue);
+            }
             routing.judge = Some(record);
         }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {

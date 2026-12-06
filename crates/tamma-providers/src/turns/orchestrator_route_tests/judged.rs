@@ -202,6 +202,14 @@ fn a_policy_escalation_never_calls_the_judge() {
         assert_eq!(a["routing"]["to"], "person", "{}: {a}", req.request_id);
         assert_eq!(a["routing"]["rule"], rule, "{}: {a}", req.request_id);
         assert_eq!(a["routing"].get("judge"), None, "{}: {a}", req.request_id);
+        // The routing kind (supervisor's ruling on opaque values): a known always-ask action.
+        let kind = (rule == "always_ask").then_some("always_ask");
+        assert_eq!(
+            a["routing"]["kind"].as_str(),
+            kind,
+            "{}: {a}",
+            req.request_id
+        );
     }
     // A managed refusal is never an ask at all.
     let (turn, exec) = run.step("wf-policy-refused", "implement", true);
@@ -568,6 +576,8 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
         assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
         assert_eq!(a["actionId"], "shell.opaque", "{a}");
         assert_eq!(a["decider"], "llm_judged", "{a}");
+        assert_eq!(a["routing"]["kind"], "unclear", "{a}");
+        assert_eq!(a["level"], 101, "{a}");
         assert_eq!(judge.calls(), i + 1, "a judged call was remembered");
     }
     let req = bash("hidden", "bash -c $X");
@@ -575,7 +585,8 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
     assert!(!decision.is_allow(), "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "unclear", "{a}");
-    assert_eq!(a["routing"]["judge"]["outcome"], "unmapped", "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unseeable_value", "{a}");
+    assert_eq!(a["routing"]["kind"], "unseeable_value", "{a}");
     assert_eq!(
         judge.calls(),
         2,

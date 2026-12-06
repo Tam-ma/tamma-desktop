@@ -32,7 +32,7 @@ use crate::approvals::ReadPolicy;
 use crate::driver::ApprovalRequest;
 use std::path::Path;
 use tamma_decide::decision::{
-    AskedBy, AuditEvent, ReasonCode, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
+    AskedBy, AuditEvent, ReasonCode, RouteKind, RouteRule, RouteTo, Routing, ALWAYS_HUMAN,
 };
 use tamma_decide::matrix::{MapRejectionReason, PartDecision, ACTION_MISSING};
 
@@ -86,6 +86,11 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
         judge: None,
+        kind: match rule {
+            RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
+            RouteRule::Unclear => Some(RouteKind::Unclear),
+            _ => None,
+        },
     };
     // A tool the harness does not have, a command the engine could not take apart, or a
     // program the command map does not know, whose other parts are all within the dial: the

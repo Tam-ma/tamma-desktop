@@ -801,7 +801,7 @@ fn a_call_with_a_value_the_model_cannot_see_is_not_sent_to_it() {
         "p",
         &|| false,
     );
-    assert_eq!(record.outcome, JudgeOutcome::Unmapped, "{record:?}");
+    assert_eq!(record.outcome, JudgeOutcome::UnseeableValue, "{record:?}");
     assert!(judge.seen.lock().unwrap().is_empty());
 }
 
@@ -898,7 +898,7 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
         );
         assert_eq!(
             record.outcome,
-            JudgeOutcome::Unmapped,
+            JudgeOutcome::UnseeableValue,
             "{command}: {record:?}"
         );
         assert!(judge.seen.lock().unwrap().is_empty(), "{command}");
@@ -1324,6 +1324,10 @@ fn words_a_shell_reads_differently_are_not_cleared() {
         ("frobnicate -xonotes.md", "onotes.md"),
         ("frobnicate 0x7f.0.0.1", "src/a.txt"),
         ("frobnicate 0177.0x1", "src/a.txt"),
+        // Third security review: a trailing dot, or a malformed numeric address.
+        ("frobnicate 127.0.0.1.", "src/a.txt"),
+        ("frobnicate 2130706433.", "src/a.txt"),
+        ("frobnicate 1..2", "src/a.txt"),
     ] {
         let mapped = f.map(&bash(command), &list(&[&[("fs.write", &[named], &[])]]));
         if mapped.outcome == JudgeOutcome::Allowed {

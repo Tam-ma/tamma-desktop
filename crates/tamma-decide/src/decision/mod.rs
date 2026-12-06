@@ -1318,6 +1318,9 @@ pub enum JudgeOutcome {
     Unavailable,
     /// As many judge turns as Tamma allows at once are already running: the person answers.
     Busy,
+    /// The call holds a value nobody can see before it runs (`bash -c $X`, a substitution the
+    /// engine cannot bound): the model is not asked, and the person answers.
+    UnseeableValue,
     /// The tool input is too large to show the model whole: the person answers.
     TooLarge,
     /// The tool input holds a secret or hidden (control or direction) characters, so the
@@ -1402,6 +1405,28 @@ pub struct Routing {
     /// For an unclear ask: how the Orchestrator's model judged it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeRecord>,
+    /// What kind of ask it was, when it is one of the kinds the router tells apart by kind
+    /// rather than by level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RouteKind>,
+}
+
+/// The kind of an ask the router tells apart by what it is, not by its level (supervisor's
+/// ruling on opaque values). `unknown` and `shell.opaque` stay at 101, which only means the
+/// dial can never allow them on their own; which way they go is set by their kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    /// A known always-ask action (a secrets read, an outside write, ...): the person answers,
+    /// and the model is not asked.
+    AlwaysAsk,
+    /// Something the rules could not read (`shell.opaque`, `unknown`, an unknown tool, a file
+    /// written then run): the Orchestrator's model names its actions, and the engine decides on
+    /// them by levels.
+    Unclear,
+    /// A value nobody can see before it runs (`bash -c $X`): the person answers, with no model
+    /// call.
+    UnseeableValue,
 }
 
 /// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of

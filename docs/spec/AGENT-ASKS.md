@@ -93,6 +93,18 @@ remote host, a protected path, a secret) is policy too: only a disqualifier noth
 The supervisor's ruling on #587: the model never grants anything on its own authority. It only
 says what the action IS, and the engine decides by levels.
 
+The supervisor's ruling on opaque values (it replaces anything earlier that conflicts):
+
+- **Order.** #585's literal evaluation of `$(echo …)`/`$(printf …)` runs first, then #584's reader
+  marks what is still unknown, then the judge. Merge order: #584, #585, #587.
+- **Level.** `shell.opaque` and `unknown` stay at 101: the dial can never allow them on their own.
+  A lower level would let a high dial run an unread command with no judge at all.
+- **Route by kind, not by level** (`routing.kind`): a known always-ask action goes to the person
+  with no judge (`always_ask`); `shell.opaque`, `unknown` and an unknown tool go to the judge, and
+  the engine decides on its list by levels (`unclear`); a value nobody can see before it runs
+  (`bash -c $X`) goes to the person with no model call (`unseeable_value`). The dial and scope
+  rules (`above_dial`, `guard_needs_person`, `read_only_step`) carry no kind: their `rule` says why.
+
 Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon as
 `ChatJudge` over `HubChat` (`crates/tamma-workflows/src/ports.rs`).
 
@@ -135,7 +147,7 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   or host: with none there is nothing to class (a read-only step's scope included), so it is
   `unmapped`. The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
-  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to any variable outside a small inert set
+  `Read`; a host as a fetch. A call whose words the engine cannot place is `unseeable_value` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to any variable outside a small inert set
 (`CI`, `DEBUG`, `FORCE_COLOR`, `LANG`, `LC_ALL`, `NO_COLOR`, `NODE_ENV`, `RUST_BACKTRACE`, `RUST_LOG`,
 `TERM`, `TZ`), quoted, appended (`PATH+=…`), indexed (`a[0]=…`) or through `env` (`LD_PRELOAD=…`,
 `PATH=…` change what runs), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
@@ -182,7 +194,7 @@ wrote it, with secrets redacted as commands are (the event store is local and re
 but secrets), beside the engine's classification. `reason` is always the engine's words, never the
 model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
 `escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `busy`,
-`too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it.
+`unseeable_value`, `too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the

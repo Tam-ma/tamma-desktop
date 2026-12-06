@@ -674,8 +674,10 @@ fn place(w: &str, out: &mut Vec<Target>) {
     } else if let Some((_, host)) = w.rsplit_once('@').filter(|(_, h)| host_like(h)) {
         // `user@host`.
         out.push(Target::Host(host.to_ascii_lowercase()));
-    } else if w.eq_ignore_ascii_case("localhost") || numeric_address(w) {
+    } else if w.eq_ignore_ascii_case("localhost") || numeric_address(w) == Numeric::Address {
         out.push(Target::Host(w.to_ascii_lowercase()));
+    } else if numeric_address(w) == Numeric::Malformed {
+        out.push(Target::Unresolvable);
     } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
         out.push(Target::Path(w.to_owned()));
     } else if w
@@ -714,12 +716,25 @@ fn host_like(h: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
+/// What a numeric-looking word is.
+#[derive(Debug, PartialEq, Eq)]
+enum Numeric {
+    /// Not numeric: digits with no dot (a count, a line number) or any other word.
+    No,
+    /// An address as `inet_aton` reads one.
+    Address,
+    /// Dotted or hex digits that are not a well-formed address (`1..2`, `1.2.3.4.5`): what a
+    /// resolver makes of it the engine cannot tell.
+    Malformed,
+}
+
 /// Whether `w` is a numeric address as `inet_aton` reads one: one to four dot-separated
 /// numbers, each decimal, octal (`0177`) or hex (`0x7f`): `127.0.0.1`, `127.1`, `0x7f.0.0.1`,
-/// `0177.0x1`, `0x7f000001`. A lone decimal counts from eight digits (`2130706433`); a shorter
-/// one only reaches `0.0.0.0/8`, and is left to the bare-word check, so a count or a line
-/// number need not be named as a host.
-fn numeric_address(w: &str) -> bool {
+/// `0177.0x1`, `0x7f000001`. Anything else dotted or hex-prefixed (`127.0.0.1.`, `1..2`) is
+/// malformed. A lone decimal counts from eight digits (`2130706433`); a
+/// shorter one only reaches `0.0.0.0/8`, and is left to the bare-word check, so a count or a
+/// line number need not be named as a host.
+fn numeric_address(w: &str) -> Numeric {
     let number = |n: &str| {
         if let Some(hex) = n.strip_prefix("0x").or_else(|| n.strip_prefix("0X")) {
             !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -727,10 +742,22 @@ fn numeric_address(w: &str) -> bool {
             !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
         }
     };
+    let hexish = w.contains(|c: char| c.is_ascii_digit())
+        && w.chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | 'x' | 'X'));
+    let hex_prefixed = w.starts_with("0x") || w.starts_with("0X");
+    if !hexish || (!(w.contains('.') || hex_prefixed) && w.len() < 8) {
+        return Numeric::No;
+    }
     let parts = w.split('.').collect::<Vec<_>>();
-    let well_formed = parts.len() <= 4 && parts.iter().all(|p| number(p));
-    let lone_decimal = parts.len() == 1 && !w.starts_with("0x") && !w.starts_with("0X");
-    well_formed && (!lone_decimal || w.len() >= 8)
+    if parts.len() <= 4 && parts.iter().all(|p| number(p)) {
+        Numeric::Address
+    } else if w.contains('.') || hex_prefixed {
+        Numeric::Malformed
+    } else {
+        // Eight or more hex-looking characters with no dot and no `0x`: a hash, not an address.
+        Numeric::No
+    }
 }
 
 /// `host` without its port, lowercased.
@@ -996,9 +1023,9 @@ pub fn run(
     };
     if cannot_place(ask) {
         return record(
-            JudgeOutcome::Unmapped,
+            JudgeOutcome::UnseeableValue,
             None,
-            "the call has a word the engine cannot place",
+            "the call holds a value nobody can see before it runs",
         );
     }
     if let Some(why) = known_escalation(ask) {
