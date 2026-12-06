@@ -229,13 +229,20 @@ fn orc_chat_uses_only_the_governed_toolset() {
         .collect();
     assert_eq!(
         statuses,
-        ["completed", "completed", "approval_required", "denied"],
+        [
+            "completed",
+            "completed",
+            "approval_required",
+            "denied",
+            "denied"
+        ],
         "{r}"
     );
+    // The inbox lookup does not use up an action, so the shell call is reached and refused as
+    // outside the toolset.
     assert_eq!(
-        r["tool_results"].as_array().unwrap().len(),
-        4,
-        "at most 4 tool calls per turn"
+        r["tool_results"][4]["reason"], "not in the orchestrator toolset",
+        "{r}"
     );
     // The orc routed the start; the engine owns execution (no kicker here → still running).
     let started = &r["tool_results"][0]["result"];
