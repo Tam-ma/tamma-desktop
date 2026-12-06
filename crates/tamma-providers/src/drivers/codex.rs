@@ -29,6 +29,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde_json::{json, Map, Value};
 
@@ -292,7 +293,7 @@ impl RpcLauncher for ProcessLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&launch.agent_pids)?;
-        let mut child = cmd.spawn().map_err(not_started)?;
+        let mut child = cmd.spawn_retrying().map_err(not_started)?;
         let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())

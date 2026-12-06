@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tamma_core::spawn_retry::write_executable;
 use tamma_git::{
     CheckoutMode, CreateRequest, GitError, IntegrationMode, Workspace, WorkspaceConfig,
 };
@@ -287,17 +288,11 @@ fn plant_hooks(fx: &Fx) -> PathBuf {
         "post-checkout",
         "reference-transaction",
     ] {
-        let path = hooks.join(name);
-        std::fs::write(
-            &path,
+        write_executable(
+            &hooks.join(name),
             format!("#!/bin/sh\necho {name} >> '{}'\n", marker.display()),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
     }
     marker
 }

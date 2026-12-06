@@ -70,19 +70,17 @@ fn push_preview_rejects_configurations_that_change_the_destination_or_refset() {
 #[cfg(unix)]
 #[test]
 fn invalid_git_output_reports_the_missing_repository_path_or_revision_count() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
     let head = git(&fx.repo, &["rev-parse", "HEAD"]);
     let binary = fx.base.join("fixture-git");
     let reply = fx.base.join("stdout");
-    std::fs::write(
+    tamma_core::spawn_retry::write_executable(
         &binary,
         r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 'git version 2.42.0'; else exec /bin/cat "${0%/*}/stdout"; fi
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ws =
         Workspace::open_with(tamma_git::Git::with_binary(binary).unwrap(), fx.config()).unwrap();
     for (output, detail) in [

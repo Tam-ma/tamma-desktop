@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use tamma_core::spawn_retry::write_executable;
 use tamma_git::deps::{
     build_install_env, count_script_or_build_packages, detect_ecosystem, evaluate_match,
     has_project_registry_or_script_config, plan_install, resolve_trusted_binary,
@@ -1099,8 +1100,7 @@ fn trusted_binary_resolution_and_allowlisted_install_env() {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p).unwrap();
         }
-        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(path, "#!/bin/sh\nexit 0\n").unwrap();
     };
     make_exec(&project.join("npm"));
     make_exec(&worktree.join("npm"));
@@ -2829,8 +2829,7 @@ fn private_copy_post_check_and_venv_python_symlink_hardening() {
     std::fs::write(py_repo.join("pyproject.toml"), "[project]\nname = \"py\"\n").unwrap();
     std::fs::write(py_repo.join("uv.lock"), "version = 1\n").unwrap();
     let project_fake_py = py_repo.join("python3");
-    std::fs::write(&project_fake_py, "#!/bin/sh\necho evil\n").unwrap();
-    std::fs::set_permissions(&project_fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&project_fake_py, "#!/bin/sh\necho evil\n").unwrap();
     commit_all(&py_repo, "init");
 
     std::fs::create_dir_all(py_repo.join(".venv/bin")).unwrap();
@@ -2879,8 +2878,7 @@ fn private_copy_post_check_and_venv_python_symlink_hardening() {
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let outside_py = outside_dir.join("python3");
-    std::fs::write(&outside_py, "#!/bin/sh\necho py\n").unwrap();
-    std::fs::set_permissions(&outside_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&outside_py, "#!/bin/sh\necho py\n").unwrap();
     let spoofed_backslash = py_repo.join(".venv").join(r"bin\python3");
     std::os::unix::fs::symlink(&outside_py, &spoofed_backslash).unwrap();
     let copy_dst3 = base.join("isolated-venv-copy-backslash");
