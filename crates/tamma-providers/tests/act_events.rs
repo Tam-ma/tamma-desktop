@@ -9,8 +9,9 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 use tamma_core::act_events as act;
-use tamma_providers::driver::{SessionInventory, TurnEvent};
+use tamma_providers::driver::{ApprovalRequest, SessionInventory, TurnEvent};
 use tamma_providers::events::ProviderEvent;
+use tamma_providers::tool_actions::ToolSet;
 use tamma_providers::turns::{replay_turn, replay_turns};
 
 /// Text a tool's output and input carry in these tests: none of it may reach an event.
@@ -50,10 +51,16 @@ fn repo() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn started(id: &str, name: &str, input: Value) -> TurnEvent {
+    started_in(None, id, name, input)
+}
+
+/// A call a harness with tool set `set` started.
+fn started_in(set: Option<ToolSet>, id: &str, name: &str, input: Value) -> TurnEvent {
     TurnEvent::ToolCallStarted {
         call_id: id.into(),
         name: name.into(),
         input,
+        tool_set: set,
     }
 }
 
@@ -360,6 +367,58 @@ fn calls_without_an_id_are_recorded_unpaired() {
     // The end is recorded as one with no start: it names nothing it can't know.
     assert_eq!(ends[0]["toolName"], Value::Null);
     assert_eq!(ends[0]["durationMs"], Value::Null);
+}
+
+/// A harness's own tool name is read against its own tool set, as the gate reads its approval
+/// requests: a call that ran without asking records the action the gate decides when the same
+/// call asks. Without the set, the same name is another action (or none).
+#[test]
+fn each_harness_tool_records_the_action_the_gate_decides_for_it() {
+    let (_dir, root) = repo();
+    let cases: [(ToolSet, &str, Value); 5] = [
+        (ToolSet::Claude, "LS", json!({"path": "."})),
+        (ToolSet::Codex, "permissions", json!({})),
+        (ToolSet::OpenCode, "list", json!({"path": "."})),
+        (ToolSet::Pi, "bash", json!({"command": "ls"})),
+        (
+            ToolSet::Acp,
+            "edit: Edit a.txt",
+            json!({"path": "a.txt", "locations": [{"path": "a.txt"}]}),
+        ),
+    ];
+    for (i, (set, name, input)) in cases.iter().enumerate() {
+        let events = replay_turn(Some(root.clone()), false, |emit| {
+            // Asked: the gate decides it, and its answer is the event's action id.
+            emit(TurnEvent::ApprovalRequested(ApprovalRequest {
+                request_id: "asked".into(),
+                tool_name: (*name).into(),
+                input: input.clone(),
+                tool_use_id: Some("asked".into()),
+                suggestions: None,
+                tool_set: Some(*set),
+            }));
+            emit(started_in(Some(*set), "asked", name, input.clone()));
+            emit(completed("asked"));
+            // The same call, run without asking.
+            emit(started_in(Some(*set), "ran", name, input.clone()));
+            emit(completed("ran"));
+            // The same name with no tool set.
+            emit(started_in(None, "bare", name, input.clone()));
+            emit(completed("bare"));
+        });
+        assert_contract(&events);
+        let action = |id: &str| {
+            of_type(&events, act::TOOL_STARTED)
+                .into_iter()
+                .find(|e| e["toolCallId"] == id)
+                .map(|e| e["actionId"].clone())
+                .unwrap_or_else(|| panic!("case #{i}: no start for {id}"))
+        };
+        let gate = action("asked");
+        assert!(gate.is_string(), "case #{i}: {gate}");
+        assert_eq!(action("ran"), gate, "case #{i}: {set:?}");
+        assert_ne!(action("bare"), gate, "case #{i}: {set:?} without its set");
+    }
 }
 
 /// Tool names every driver streams (each harness's own names) and Tamma's own MCP tools. A

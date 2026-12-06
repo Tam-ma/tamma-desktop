@@ -615,6 +615,7 @@ impl Wire for StreamJsonWire {
                                     call_id: id,
                                     name: str_at(&b, "name").unwrap_or_default().into(),
                                     input: b.get("input").cloned().unwrap_or(Value::Null),
+                                    tool_set: Some(crate::tool_actions::ToolSet::Claude),
                                 }));
                             }
                         }

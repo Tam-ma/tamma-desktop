@@ -1022,6 +1022,11 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        /// The harness whose tool names `name` is one of, as on its approval requests
+        /// ([`ApprovalRequest::tool_set`]), so the call's act events name the action the gate
+        /// would decide for it. Never sent to clients.
+        #[serde(skip)]
+        tool_set: Option<crate::tool_actions::ToolSet>,
     },
     ToolCallCompleted {
         call_id: String,

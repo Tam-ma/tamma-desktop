@@ -961,10 +961,11 @@ impl TurnEventSink for RegistrySink {
                 call_id,
                 name,
                 input,
+                tool_set,
             } => {
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
-                self.turn.act_tool_started(call_id, name, input);
+                self.turn.act_tool_started(call_id, name, input, *tool_set);
             }
             TurnEvent::ToolCallCompleted {
                 call_id,
@@ -3188,6 +3189,7 @@ mod tests {
                 call_id: id.into(),
                 name: "Bash".into(),
                 input: json!({"command": "ls"}),
+                tool_set: None,
             });
             if complete {
                 exec.sink.on_event(TurnEvent::ToolCallCompleted {
@@ -3412,6 +3414,7 @@ mod tests {
                 call_id: id.into(),
                 name: "Bash".into(),
                 input: json!({ "command": command }),
+                tool_set: None,
             });
             exec.sink.on_event(TurnEvent::ToolCallCompleted {
                 call_id: id.into(),

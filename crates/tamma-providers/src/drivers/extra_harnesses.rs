@@ -432,6 +432,7 @@ impl OpenCodeCodec {
                 call_id: id.clone(),
                 name: s_at(part, "/tool").unwrap_or_default().into(),
                 input: state.get("input").cloned().unwrap_or(Value::Null),
+                tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
             }));
         }
         let status = s_at(state, "/status").unwrap_or_default();
@@ -739,6 +740,7 @@ impl Codec for PiCodec {
                         call_id: id,
                         name: s_at(&v, "/toolName").unwrap_or("tool").into(),
                         input: v.get("args").cloned().unwrap_or(Value::Null),
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
                     }));
                 }
             }
@@ -894,6 +896,10 @@ impl Codec for CursorCodec {
                         call_id: id.clone(),
                         name,
                         input: inner.get("args").cloned().unwrap_or(Value::Null),
+                        // Cursor and Gemini run headless and never ask Tamma, so no tool set
+                        // maps their names (`tool_actions`): their calls are read as the
+                        // gate's own shapes, or as an unknown tool.
+                        tool_set: None,
                     }));
                 }
                 if s_at(&v, "/subtype") == Some("completed") {
@@ -981,6 +987,8 @@ impl Codec for GeminiCodec {
                 call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                 name: s_at(&v, "/tool_name").unwrap_or("tool").into(),
                 input: v.get("parameters").cloned().unwrap_or(Value::Null),
+                // No tool set, as for Cursor above.
+                tool_set: None,
             })),
             "tool_result" => {
                 let is_error = s_at(&v, "/status") == Some("error");

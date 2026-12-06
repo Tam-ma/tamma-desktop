@@ -1184,6 +1184,7 @@ impl CodexTurn {
                             call_id: id,
                             name,
                             input,
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 } else if str_at(item, "type") == Some("agentMessage") {
@@ -1211,6 +1212,7 @@ impl CodexTurn {
                                     call_id: id.clone(),
                                     name,
                                     input,
+                                    tool_set: Some(crate::tool_actions::ToolSet::Codex),
                                 });
                             }
                             if self.tools_done.insert(id.clone()) {
@@ -1925,6 +1927,7 @@ impl CodexDriver {
                             call_id: item_id,
                             name: item_ty.to_owned(),
                             input: item.clone(),
+                            tool_set: Some(crate::tool_actions::ToolSet::Codex),
                         });
                     }
                 }

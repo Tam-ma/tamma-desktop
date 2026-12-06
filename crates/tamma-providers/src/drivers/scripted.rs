@@ -649,6 +649,7 @@ impl ScriptedDriver {
                 call_id: call_id.clone(),
                 name: tool.clone(),
                 input: input.clone(),
+                tool_set: None,
             });
             let approval = ApprovalRequest {
                 request_id: format!("approval-{}", req.attempt_id),
