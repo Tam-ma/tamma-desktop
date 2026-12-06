@@ -1318,7 +1318,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         GIT_FETCHED => &["refs", "more", "truncated"],
         GIT_PUSHED => &["remote", "branch", "sha", "deleted"],
         GIT_WORKTREE_ADDED | GIT_WORKTREE_REMOVED => &["path"],
-        SESSION_STARTED => &["harnessSessionId", "role"],
+        SESSION_STARTED => &["harnessSessionId", "role", "cli"],
         SESSION_ENDED => &[
             "status",
             "durationMs",
