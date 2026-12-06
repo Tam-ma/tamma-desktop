@@ -1459,7 +1459,7 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&r.store, &link).unwrap();
-        let mut refused = vec![
+        let refused: Vec<ApprovalRequest> = [
             // The file-read and search tools.
             read(&r.store),
             read(&r.state.join("tamma.db")),
@@ -1501,9 +1501,11 @@ mod tests {
                 r.evidence.join("checks/implement-test.txt").display(),
                 r.store.display()
             )),
-        ];
-        #[cfg(unix)]
-        refused.push(read(&link));
+        ]
+        .into_iter()
+        // The link exists only where it could be made (unix).
+        .chain(cfg!(unix).then(|| read(&link)))
+        .collect();
         for q in &refused {
             assert!(refused_at_100(&r, q), "{} {:?}", q.tool_name, q.input);
         }
