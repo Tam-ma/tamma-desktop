@@ -795,25 +795,50 @@ fn shown_command(argv: &[String]) -> String {
         .filter(|arg| !arg.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    // Only the first MAX_LINE characters are ever shown, so a pinned command longer than
+    // MAX_REDACT is cut before redacting, at the last whole word: a word cut in half could
+    // be half a secret the redactor no longer recognises, so it is dropped, not shown. This
+    // keeps redaction linear on hostile input (thousands of URLs in one word).
+    const MAX_REDACT: usize = 4096;
+    let joined = if joined.len() > MAX_REDACT {
+        let mut cut = MAX_REDACT;
+        while !joined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let head = &joined[..cut];
+        format!("{} …", head.rsplit_once(' ').map_or("", |(kept, _)| kept))
+    } else {
+        joined
+    };
     // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
     // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
     // Both run before clipping, since a clipped secret no longer matches.
     let joined = USERINFO.replace_all(&joined, "$1").into_owned();
     // A kept address keeps only its own `host:` and scans the rest of the match again, so a
     // later URL in the same word (`https://h:8443/x,https://u:pa/ss@h2`) is still stripped.
+    // A loop, not recursion: a word of many kept addresses costs one more search each and
+    // never grows the stack.
     fn strip_split(line: &str) -> String {
-        USERINFO_SPLIT
-            .replace_all(line, |m: &regex::Captures<'_>| {
-                let port = m[3].split_once('/').is_some_and(|(digits, _)| {
-                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                });
-                if port || m[2].starts_with('[') {
-                    format!("{}{}:{}", &m[1], &m[2], strip_split(&format!("{}@", &m[3])))
-                } else {
-                    m[1].to_owned()
-                }
-            })
-            .into_owned()
+        let mut out = String::with_capacity(line.len());
+        let mut at = 0;
+        while let Some(m) = USERINFO_SPLIT.captures_at(line, at) {
+            let whole = m.get(0).expect("group 0 always matches");
+            let host = m.get(2).expect("group 2 is not optional");
+            out.push_str(&line[at..whole.start()]);
+            let port = m[3].split_once('/').is_some_and(|(digits, _)| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+            if port || m[2].starts_with('[') {
+                // Keep `scheme://host:` and search again right after it.
+                at = host.end() + 1;
+                out.push_str(&line[whole.start()..at]);
+            } else {
+                out.push_str(&m[1]);
+                at = whole.end();
+            }
+        }
+        out.push_str(&line[at..]);
+        out
     }
     let joined = strip_split(&joined);
     let unlinked = URL
@@ -1362,8 +1387,30 @@ mod tests {
         ] {
             let shown = shown_command(&argv(&["fetch", word.as_str()]));
             assert!(!shown.contains(&secret), "{word} → {shown}");
-            assert!(shown.contains("@h2/b") || shown.contains("h2/b"), "{shown}");
+            assert!(shown.contains("h2/b"), "{shown}");
         }
+        // Thousands of kept addresses in one word, then a password: no stack overflow and
+        // quick. (The shown line is clipped, so the stripping itself is checked above.)
+        let many = format!(
+            "{}https://u:a/{secret}@h2/b",
+            "https://h:8443/x,".repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let shown = shown_command(&argv(&["fetch", many.as_str()]));
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(shown.starts_with("`fetch"), "{shown}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // The cut lands inside a two-byte character: it steps back to the character's start
+        // instead of panicking, and the half word is dropped.
+        let pad = "a".repeat(4096 - "fetch ".len() - 1);
+        let wide = format!("{pad}é https://u:{secret}@h/r.git");
+        let shown = shown_command(&argv(&["fetch", wide.as_str()]));
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(shown.starts_with("`fetch"), "{shown}");
     }
 
     /// A coding run shows the last verify's lint run to green, red review and self-review:
