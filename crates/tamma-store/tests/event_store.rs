@@ -173,6 +173,182 @@ fn history_is_append_only() {
     }
 }
 
+/// Every committed row of both history tables, each column rendered by `quote()` so blobs,
+/// text and numbers compare byte for byte.
+fn history_rows(conn: &Connection) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT quote(seq) || '|' || quote(event_id) || '|' || quote(type) || '|' ||
+                quote(schema_version) || '|' || quote(recorded_at) || '|' ||
+                quote(correlation_id) || '|' || quote(causation_id) || '|' ||
+                quote(command_id) || '|' || quote(principal_id) || '|' || quote(payload)
+         FROM dcb_events ORDER BY seq",
+        "SELECT quote(seq) || '|' || quote(tag_key) || '|' || quote(tag_value)
+         FROM dcb_event_tags ORDER BY seq, tag_key, tag_value",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        rows.extend(
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap),
+        );
+    }
+    rows
+}
+
+/// Tries every statement form that could replace or rewrite a committed row, against an
+/// untagged event (seq 1) and a tagged one (seq 2), with foreign keys both on and off so the
+/// guard cannot lean on a per-connection PRAGMA. Each must fail and leave history untouched.
+fn assert_history_cannot_be_rewritten(fx: &Fixture) {
+    let conn = Connection::open(fx.db()).unwrap();
+    let before = history_rows(&conn);
+    assert_eq!(before.len(), 3, "two events and one tag: {before:?}");
+    let event_id = |seq: i64| -> String {
+        conn.query_row(
+            "SELECT event_id FROM dcb_events WHERE seq = ?1",
+            [seq],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let cols = "event_id, type, schema_version, recorded_at, correlation_id, payload";
+    let forged = "'X.Y.Z', 1, '2026-01-01T00:00:00.000Z', \
+                  '0190a0a0-0000-7000-8000-00000000ffff', '{\"forged\":true}'";
+    let fresh_id = "'0190a0a0-0000-7000-8000-00000000eeee'";
+    let mut attempts = Vec::new();
+    for seq in [1_i64, 2] {
+        let id = format!("'{}'", event_id(seq));
+        let other = 3 - seq;
+        attempts.extend([
+            // Collide on the seq primary key.
+            format!("INSERT OR REPLACE INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged})"),
+            format!("REPLACE INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged})"),
+            format!("INSERT OR IGNORE INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged})"),
+            format!("INSERT INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged}) ON CONFLICT DO NOTHING"),
+            format!(
+                "INSERT INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged}) \
+                 ON CONFLICT (seq) DO UPDATE SET payload = excluded.payload"
+            ),
+            format!(
+                "INSERT INTO dcb_events (seq, {cols}) VALUES ({seq}, {fresh_id}, {forged}) \
+                 ON CONFLICT DO UPDATE SET payload = excluded.payload"
+            ),
+            // Collide on the event_id unique key under a brand-new seq.
+            format!("INSERT OR REPLACE INTO dcb_events ({cols}) VALUES ({id}, {forged})"),
+            format!("REPLACE INTO dcb_events ({cols}) VALUES ({id}, {forged})"),
+            format!(
+                "INSERT INTO dcb_events ({cols}) VALUES ({id}, {forged}) \
+                 ON CONFLICT (event_id) DO UPDATE SET payload = excluded.payload"
+            ),
+            // Rewrite in place, or move onto the other event's key.
+            format!("UPDATE OR REPLACE dcb_events SET payload = '{{\"forged\":true}}' WHERE seq = {seq}"),
+            format!("UPDATE OR REPLACE dcb_events SET seq = {other} WHERE seq = {seq}"),
+            format!("UPDATE OR REPLACE dcb_events SET event_id = {id} WHERE seq = {other}"),
+        ]);
+    }
+    attempts.extend(
+        [
+            "INSERT OR REPLACE INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r')",
+            "REPLACE INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r')",
+            "INSERT OR IGNORE INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r')",
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r') \
+             ON CONFLICT DO NOTHING",
+            "INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r') \
+             ON CONFLICT DO UPDATE SET tag_value = 'forged'",
+            "UPDATE OR REPLACE dcb_event_tags SET tag_value = 'forged' WHERE seq = 2",
+            "UPDATE OR REPLACE dcb_event_tags SET seq = 1 WHERE seq = 2",
+        ]
+        .map(String::from),
+    );
+    for foreign_keys in ["ON", "OFF"] {
+        conn.execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys}"))
+            .unwrap();
+        for sql in &attempts {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(
+                err.contains("append-only"),
+                "foreign_keys={foreign_keys} {sql}: {err}"
+            );
+            assert_eq!(
+                history_rows(&conn),
+                before,
+                "foreign_keys={foreign_keys} {sql}"
+            );
+        }
+    }
+}
+
+fn append_untagged_then_tagged(store: &tamma_store::Store) {
+    append_one(store, ev("LOG.WRITE.COMPLETED", json!({"n": 1}), &[]));
+    append_one(
+        store,
+        ev("LOG.WRITE.COMPLETED", json!({"n": 2}), &[("repoId", "r")]),
+    );
+}
+
+#[test]
+fn history_cannot_be_replaced_on_a_fresh_store() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    append_untagged_then_tagged(&store);
+    store.shutdown();
+    assert_history_cannot_be_rewritten(&fx);
+}
+
+#[test]
+fn history_cannot_be_replaced_after_upgrading_from_the_previous_schema() {
+    let fx = Fixture::new();
+    let previous = migrations::MIGRATIONS
+        .iter()
+        .position(|(name, _)| *name == "0005_dcb_events_no_replace")
+        .unwrap();
+    {
+        let mut conn = Connection::open(fx.db()).unwrap();
+        migrations::migrate_to(&mut conn, previous).unwrap();
+        conn.execute_batch(
+            "INSERT INTO dcb_events (event_id, type, schema_version, recorded_at, correlation_id, payload)
+             VALUES ('0190a0a0-0000-7000-8000-000000000001', 'LOG.WRITE.COMPLETED', 1,
+                     '2026-01-01T00:00:00.000Z', '0190a0a0-0000-7000-8000-000000000002', '{\"n\":1}');
+             INSERT INTO dcb_events (event_id, type, schema_version, recorded_at, correlation_id, payload)
+             VALUES ('0190a0a0-0000-7000-8000-000000000003', 'LOG.WRITE.COMPLETED', 1,
+                     '2026-01-01T00:00:00.000Z', '0190a0a0-0000-7000-8000-000000000004', '{\"n\":2}');
+             INSERT INTO dcb_event_tags (seq, tag_key, tag_value) VALUES (2, 'repoId', 'r');",
+        )
+        .unwrap();
+    }
+    fx.open().shutdown();
+    assert_history_cannot_be_rewritten(&fx);
+}
+
+#[test]
+fn collision_guards_use_key_lookups() {
+    let fx = Fixture::new();
+    fx.open().shutdown();
+    let conn = Connection::open(fx.db()).unwrap();
+    for (sql, index) in [
+        (
+            "SELECT 1 FROM dcb_events WHERE seq = 1",
+            "INTEGER PRIMARY KEY",
+        ),
+        (
+            "SELECT 1 FROM dcb_events WHERE event_id = 'e'",
+            "sqlite_autoindex_dcb_events_1",
+        ),
+        (
+            "SELECT 1 FROM dcb_event_tags WHERE seq = 1 AND tag_key = 'k' AND tag_value = 'v'",
+            "PRIMARY KEY",
+        ),
+    ] {
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+            .unwrap();
+        assert!(
+            plan.starts_with("SEARCH") && plan.contains(index),
+            "{sql}: {plan}"
+        );
+    }
+}
+
 #[test]
 fn event_and_projection_commit_atomically() {
     let fx = Fixture::new();
