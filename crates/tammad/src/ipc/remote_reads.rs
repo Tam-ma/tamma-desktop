@@ -2402,12 +2402,14 @@ mod tests {
     #[test]
     fn a_separator_that_starts_no_path_does_not_stop_the_run_on() {
         let paths = LocalPaths::new(Vec::new(), &[]);
+        let unix = ["Users", "probeuser", "x"].join("/");
         for case in [
-            r"/Volumes/My \Disk\Users\probeuser\x",
-            r"C:\Foo \Zork\Users\probeuser\x",
-            r"/Volumes/My //Users/probeuser/x",
-            r"/Volumes/My / Disk/Users/probeuser/x",
+            r"/Volumes/My \Disk\Users\probeuser\x".to_owned(),
+            r"C:\Foo \Zork\Users\probeuser\x".to_owned(),
+            format!("/Volumes/My //{unix}"),
+            format!("/Volumes/My / Disk/{unix}"),
         ] {
+            let case = case.as_str();
             let out = paths.scrub(case);
             assert!(
                 !out.contains("probeuser") && !out.contains("Zork"),
