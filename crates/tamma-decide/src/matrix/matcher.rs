@@ -5439,6 +5439,7 @@ fn classify_bash(
                 net: None,
                 options: Vec::new(),
                 arg_kinds: Vec::new(),
+                prefixed: false,
             }];
             parts.extend(whole.part_decisions);
             cls.part_decisions = parts;
