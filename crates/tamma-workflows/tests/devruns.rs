@@ -3410,6 +3410,202 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
 
+/// Red's run names a failing test red did not declare: Tamma reads it as an old test red broke.
+const RED_BROKE_OLD: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n    totals::existing_total\n\ntest result: FAILED. 3 passed; 3 failed; 0 ignored";
+
+/// The roombook loop (v0.1.42): Tamma refused red's result 33 times and the card only showed
+/// "Failing before the change 0". Now each refusal says why on the card and in the event, the
+/// next attempt is told which tests it means, and the third identical refusal asks the person.
+#[test]
+fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    }
+    f.runner.push(0, PASS4);
+    for _ in 0..3 {
+        f.runner.push(101, RED_BROKE_OLD);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["summary"]["red_refused"], "old_test_broke", "{r}");
+    assert_eq!(r["stage_label"], "Waiting for your guidance", "{r}");
+    assert_eq!(wait_options(&r), ["more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.starts_with("The failing tests were not accepted: 1 failing test in the run is not a test the new tests declare, so Tamma counted it as an existing test that broke. Writing failing tests: the same result 3 times in a row"),
+        "{question}"
+    );
+    // Each refused attempt's step event says why, as a closed code.
+    let refused: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["redRefused"] == "old_test_broke")
+            .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    // The next attempt is told which test it means, and never that its tests already pass.
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[1].contains("`totals::existing_total`"),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts.iter().all(|p| !p.contains("already pass")));
+
+    // The person's guidance is the way forward: red runs again with it and is accepted.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    f.runner.push(101, RED2);
+    script_coding_rest(&f.agent, 1);
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "more_info",
+            "note": "Leave totals alone; it was already flaky."}),
+        "local:test",
+    )
+    .unwrap();
+    let prompts = red_prompts(&f.agent);
+    assert!(prompts[3].contains("Leave totals alone; it was already flaky."));
+    let done = get(&wf, &id);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(done["summary"]["red_refused"].is_null(), "{done}");
+}
+
+/// The roombook red run itself, through the driver: `node --test` output, and a test file whose
+/// one loop title gives two names. Red is accepted on the first attempt with every new test
+/// counted (v0.1.42 refused it 33 times and counted 0).
+#[test]
+fn a_node_red_run_with_a_loop_title_is_accepted_through_the_driver() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Tests for moving a booking.", "checks": ok_checks_coding(coding::RED)}),
+        &[(
+            "test/move-api.test.js",
+            include_str!("fixtures/node-red-roombook/added.js"),
+        )],
+    );
+    f.runner
+        .push(0, include_str!("fixtures/node-red-roombook/before.txt"));
+    f.runner
+        .push(1, include_str!("fixtures/node-red-roombook/after.txt"));
+    script_coding_rest(&f.agent, 1);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["node".into(), "--test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["summary"]["tests_written"], 5, "{run}");
+    assert_eq!(run["summary"]["tests_failed"], 5, "{run}");
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+}
+
+/// Red changes no file: nothing to hash, and the run shows no new tests. The card, the event
+/// and the agent's next attempt all say "no new tests" (the agent was told "the receipt does
+/// not show a real test run" while the card said `no_new_tests`).
+#[test]
+fn a_red_step_that_changes_no_file_is_told_what_the_card_says() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        );
+    }
+    for _ in 0..4 {
+        f.runner.push(0, PASS4);
+    }
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let r = get(&wf, &id);
+    assert_eq!(r["summary"]["red_refused"], "no_new_tests", "{r}");
+    assert!(
+        r["wait"]["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("The failing tests were not accepted: the test run has no new tests."),
+        "{r}"
+    );
+    let refused: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["redRefused"] == "no_new_tests")
+            .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    for p in &prompts[1..] {
+        assert!(p.contains("shows no new tests"), "{p}");
+        assert!(!p.contains("does not show a real test run"), "{p}");
+    }
+}
+
+/// A revision that adds no tests skips red's verdict and goes on to green: the "no new tests"
+/// measured at red is not left on the summary for the rest of the run.
+#[test]
+fn a_revision_that_adds_no_tests_leaves_no_red_refusal_behind() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "No behaviour changes: no new tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(0, PASS4);
+    let mut spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.labels = vec![coding::REVISION_LABEL.into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 1);
+    assert!(run["summary"]["red_refused"].is_null(), "{run}");
+}
+
 fn design_turns(agent: &ScriptedDevAgent) -> usize {
     agent
         .calls()
