@@ -1183,7 +1183,8 @@ pub fn replay_turns(
         let registered = registry.register_with_ask(
             Arc::new(tamma_decide::RulesEngine),
             &spec,
-            Some("thread-replay"),
+            // A stage turn's delegated thread, as a workflow names it.
+            Some("wf-replay:implement"),
             false,
             Duration::from_secs(1),
             None,
@@ -3237,7 +3238,8 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter(|e| e["event_type"] == event_type && e["payload"]["toolCallId"] == id)
-                .map(|e| e["payload"].clone())
+                // As a reader sees it: the defaults stored events leave out filled back in.
+                .map(|e| tamma_core::act_events::full(event_type, &e["payload"]))
                 .collect()
         };
         let loosened = |id: &str| act(tamma_core::act_events::SANDBOX_LOOSENED, id);
