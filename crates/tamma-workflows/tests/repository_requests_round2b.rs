@@ -1,4 +1,5 @@
 //! The project and workflow identifiers persisted by the repository command handlers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 use serde_json::json;

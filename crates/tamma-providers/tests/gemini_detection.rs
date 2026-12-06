@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 use std::{fs, os::unix::fs::PermissionsExt};

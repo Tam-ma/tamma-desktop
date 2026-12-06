@@ -10,7 +10,6 @@
 //! shows what changed. Anything that cannot be read is treated as changed (fail closed).
 use std::collections::BTreeMap;
 use std::path::Path;
-use tamma_core::spawn_retry::SpawnRetry as _;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -469,7 +468,7 @@ fn safe_git_command(
     cwd: &Path,
     args: &[&str],
     raw_env: &[(String, String)],
-) -> Option<std::process::Command> {
+) -> Option<tamma_core::process::Cmd> {
     let mut env: Vec<(String, String)> = raw_env
         .iter()
         .filter(|(k, _)| !SCRUBBED_GIT_ENV.iter().any(|s| k.eq_ignore_ascii_case(s)))

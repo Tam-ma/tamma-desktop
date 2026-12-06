@@ -1,5 +1,6 @@
 //! Reading a commit's git hooks into the commands they run, and their level from the command
 //! map (`hook_commands`). Nothing here runs a hook.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

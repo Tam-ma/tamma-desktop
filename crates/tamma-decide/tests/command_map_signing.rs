@@ -1,6 +1,7 @@
 //! Tests for the generic Ed25519 signed envelope (`signed_envelope`), command-map signing,
 //! key rotation, rollback protection, fail-closed empty map, and release-build production-key
 //! guarantees.
+#![allow(clippy::disallowed_types)]
 
 use std::path::Path;
 

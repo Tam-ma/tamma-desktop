@@ -1,4 +1,5 @@
 //! Offline tests: a scripted Jev only. CI never calls the live API.
+#![allow(clippy::disallowed_types)]
 
 use std::{
     collections::BTreeMap,

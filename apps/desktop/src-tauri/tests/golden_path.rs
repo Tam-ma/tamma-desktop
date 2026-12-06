@@ -1,4 +1,5 @@
 //! The socket-level contract used by Composer and Task View.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "../../../../crates/tammad/tests/common/mod.rs"]
 mod common;

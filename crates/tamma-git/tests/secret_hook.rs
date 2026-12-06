@@ -1,4 +1,5 @@
 //! The default-on pre-commit hook: install, chain, refuse and remove, against real system Git.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

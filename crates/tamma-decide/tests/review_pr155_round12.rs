@@ -11,6 +11,7 @@
 //!   resolved from `.git/config`: local/`file://` outside project -> 101 for push/fetch/pull/
 //!   ls-remote (including `git fetch --all`), inside project -> 85, network URL -> unchanged.
 //! - L2: `git push --recurse-submodules=*` other than `no`/`check` -> 85.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

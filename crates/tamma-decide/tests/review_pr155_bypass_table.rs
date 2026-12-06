@@ -3,6 +3,7 @@
 //! Each table asserts the level the spec requires ("unknown or unmatched input must fall back
 //! to the worst case"; `fs.read.secrets`, `fs.write.outside`, `fs.delete.outside`, the three
 //! locked actions and the 44 always-ask actions never drop below 101).
+#![allow(clippy::disallowed_types)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;

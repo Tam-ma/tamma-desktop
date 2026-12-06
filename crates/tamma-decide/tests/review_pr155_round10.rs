@@ -19,6 +19,7 @@
 //! - M8: `git log -p`, `git show <rev>`, `git diff <rev> <rev>` -> 85 when repo `.git/index` tracks
 //!   a shared-list file, and stay 1 when the index is clean.
 //! - LOW: `*` wildcard refspecs -> 85; `rg --hidden foo ~` -> 101; `git grep` stays 85.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

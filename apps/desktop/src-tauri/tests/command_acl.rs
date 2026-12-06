@@ -1,5 +1,6 @@
 //! Every command the shell registers must be declared in `build.rs` and granted to the main
 //! window. A missing entry makes the command silently fail in the packaged app.
+#![allow(clippy::disallowed_types)]
 use std::collections::BTreeSet;
 
 fn src(path: &str) -> String {

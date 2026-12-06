@@ -13,6 +13,7 @@
 //! - L4: `.git/config` cached per classification and capped at 1 MiB / 10k entries -> fail closed
 //!   to 85 quickly.
 //! - Over-raises: `git diff --stat origin/main...HEAD` and `git log --follow src/main.rs` -> 1.
+#![allow(clippy::disallowed_types)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

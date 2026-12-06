@@ -14,10 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1641,7 +1641,10 @@ impl ProcessRunner {
                 }
             }
         };
-        let mut cmd = Command::new(&program);
+        let mut cmd = Cmd::new(&program);
+        // A project check (build, lint, test) the workflow runs. A run repeats the same checks
+        // in one folder, so repeats fold into a count.
+        cmd.act_as("test.run").foldable();
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()
