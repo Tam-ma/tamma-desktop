@@ -1,6 +1,7 @@
 //! The implement stage's `commit-tree` goes through the staged-secret guard (PR 4): a secret
 //! file in the reviewed tree ends the run `blocked-secret` before anything is committed,
 //! reviewed or pushed, and no event names the file.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

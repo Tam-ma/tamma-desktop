@@ -19,7 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use tamma_core::process::Cmd;
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
@@ -51,7 +51,7 @@ const PROFILE_ENV: &[&str] = &[
 /// Supply Windows shell and Userenv with their normal bootstrap paths. Scope all
 /// caller-provided variables to the child and start the unconfined launcher in System32.
 pub(crate) fn configure<'a>(
-    command: &mut Command,
+    command: &mut Cmd,
     cwd: &Path,
     env: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> Result<(), Unavailable> {

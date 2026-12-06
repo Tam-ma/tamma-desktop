@@ -1,4 +1,5 @@
 //! What the commit card can disclose from a Husky hook using its v8 source line.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_workflows::hook_commands::{resolve_with_cli, HookInput, HookOp};
 

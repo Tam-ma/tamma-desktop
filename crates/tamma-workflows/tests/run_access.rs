@@ -2,6 +2,7 @@
 //! data home (the checks Tamma ran, the reports, the done evidence), and for reviewers the
 //! diff against the base. Nothing else outside the worktree: not another run's folder, not
 //! Tamma's store, and never a write into the evidence folder.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

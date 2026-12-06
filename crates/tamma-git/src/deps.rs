@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
-use tamma_core::spawn_retry::SpawnRetry as _;
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -823,7 +823,7 @@ impl SystemRuntimeProbe {
         let empty = Path::new("");
         for bin in candidates {
             if let Ok(path) = resolve_trusted_binary(bin, empty, empty, &raw_path) {
-                let out = Command::new(&path)
+                let out = Cmd::new(&path)
                     .arg("--version")
                     .env_clear()
                     .env("LC_ALL", "C")
@@ -2988,7 +2988,7 @@ impl ShareBackend for SystemShareBackend {
             CowSupport::ApfsClonefile => {
                 // `/bin/cp -c -R -P` uses `clonefile(2)` on APFS and preserves internal symlinks.
                 // `probe_cow` has already confirmed both paths share the same APFS volume.
-                let status = Command::new("/bin/cp")
+                let status = Cmd::new("/bin/cp")
                     .args(["-c", "-R", "-P", "--"])
                     .arg(src)
                     .arg(dst)
@@ -3009,7 +3009,7 @@ impl ShareBackend for SystemShareBackend {
                 } else {
                     "/usr/bin/cp"
                 };
-                let status = Command::new(cp)
+                let status = Cmd::new(cp)
                     .args(["--reflink=always", "-a", "--"])
                     .arg(src)
                     .arg(dst)
@@ -3069,7 +3069,7 @@ fn windows_same_refs_volume(src: &Path, dst_parent: &Path) -> bool {
     if !a.eq_ignore_ascii_case(&b) {
         return false;
     }
-    let out = Command::new("fsutil")
+    let out = Cmd::new("fsutil")
         .args(["fsinfo", "volumeinfo", &a])
         .env_clear()
         .stdin(Stdio::null())

@@ -1,4 +1,5 @@
 //! Check identity resolution in a daemon process with isolated Git settings.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 #[allow(dead_code)]

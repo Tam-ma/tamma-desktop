@@ -2,6 +2,7 @@
 //! before expiry, backs off on `5xx`, stops on `invalid_grant`, never runs for a borrowed seat
 //! or without a refresh value, and never presents a refresh value that a request's lazy
 //! refresh already presented.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashSet;

@@ -1,4 +1,5 @@
 //! A private CLI folder must still have access to the user's home and keychain.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 use tamma_providers::{
     launch_env::LaunchEnv,

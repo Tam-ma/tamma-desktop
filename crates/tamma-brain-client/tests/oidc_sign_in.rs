@@ -2,6 +2,7 @@
 //! the mock issuer, the access-token exchange at the mock portal, the refresh token kept only
 //! in the vault (rotation, reuse and revocation send the person back to sign-in), and today's
 //! portal sign-in when no service is configured.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
