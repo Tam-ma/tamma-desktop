@@ -837,22 +837,18 @@ const REGEX_WORD_OPENERS: &[char] = &['b', 't'];
 /// be a drive-like root (`\C\Windows`).
 const OTHER_ESCAPE_LETTERS: &str = "AzZGeh";
 
-/// Whether a first part is a regex escape the escape letters lack: one of
+/// Whether a whole first part is a regex escape the escape letters lack: one of
 /// [`OTHER_ESCAPE_LETTERS`], a hex or Unicode code (`\x20`, `\u00e9`), or a Unicode class
-/// (`\pL`, `\p{L}`).
+/// (`\pL`). A longer name is a root's (`\PROGRAMDATA`, `\x2041`).
 fn other_escape(first: &str) -> bool {
-    let hex = |s: &str, n: usize| {
-        s.as_bytes()
-            .get(..n)
-            .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
-    };
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut chars = first.chars();
     match (chars.next(), chars.as_str()) {
         (Some(c), "") => OTHER_ESCAPE_LETTERS.contains(c),
         (Some('x'), rest) => hex(rest, 2),
         (Some('u'), rest) => hex(rest, 4),
         // `\p{L}` reads as a regex already, by its brace.
-        (Some('p' | 'P'), rest) => rest.starts_with(|c: char| c.is_ascii_uppercase()),
+        (Some('p' | 'P'), rest) => matches!(rest.as_bytes(), [c] if c.is_ascii_uppercase()),
         _ => false,
     }
 }
@@ -1024,6 +1020,9 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
             && later
                 .first()
                 .is_some_and(|s| names_a_folder(s) || plain_secret(s)))
+            // A secret name after it is a place whatever the first part reads as (`\x86\.aws`,
+            // `\e\.ssh`).
+            || later.iter().any(|s| secret_dot_name(s))
             || glob_next
             || names >= 2
     } else if escaped_punctuation(first) {

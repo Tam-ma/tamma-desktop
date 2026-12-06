@@ -1476,6 +1476,16 @@ fn an_acp_text_query_spelled_like_a_place_asks() {
         json!({"query": r"\xa\s*", "path": "src"}),
         json!({"query": r"\u00e\s*", "path": "src"}),
         json!({"query": r"\xaé\s*", "path": "src"}),
+        // An escape is the whole first part; a longer name is a root's (`\PROGRAMDATA`, `\x2041`).
+        json!({"query": r"\PROGRAMDATA\x", "path": "src"}),
+        json!({"query": r"\pa\x", "path": "src"}),
+        json!({"query": r"\x2041\x", "path": "src"}),
+        json!({"query": r"\u00e9ab\x", "path": "src"}),
+        // A secret name after an escape-like first part is still a place.
+        json!({"query": r"\PROGRAMDATA\.ssh", "path": "src"}),
+        json!({"query": r"\x86\.aws", "path": "src"}),
+        json!({"query": r"\e\.ssh", "path": "src"}),
+        json!({"query": r"\d\.ssh", "path": "src"}),
         // A share named like an escape letter, then a bare secret suffix.
         json!({"query": r"\\s\.key", "path": "src"}),
         // A root that opens with an escape letter but not a regex word: no `\bWord\b` in it.
