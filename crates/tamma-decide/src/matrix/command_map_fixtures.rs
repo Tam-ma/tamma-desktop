@@ -1098,15 +1098,8 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
     // --- Git branches (git.branch.create = 20, git.branch.delete.local = 35) ---
     {
         let mut f = base_form("git.switch.create", "git", &["switch"], "git.branch.create");
-        f.required_any_option = s(&["-c", "-C", "--create", "--force-create"]);
-        f.options = vec![flag(&[
-            "-c",
-            "-C",
-            "--create",
-            "--force-create",
-            "-q",
-            "--quiet",
-        ])];
+        f.required_any_option = s(&["-c", "--create"]);
+        f.options = vec![flag(&["-c", "--create", "-q", "--quiet"])];
         f.double_dash = DoubleDashPolicy::Forbidden;
         f.positionals.pre_dd = vec![slot(
             ArgKind::BranchName,
