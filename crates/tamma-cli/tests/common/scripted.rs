@@ -56,6 +56,7 @@ where
                 "config",
                 "workflows",
                 "saqr",
+                "storage",
             ]
             .map(str::to_owned),
         );

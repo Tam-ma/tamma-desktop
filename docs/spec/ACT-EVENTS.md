@@ -106,7 +106,8 @@ These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test 
 type (`missing_fields`).
 
 **One tag: `threadId`.** It is the delegated thread's id for a thread turn, the workflow's
-sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route). A thread's own
+sub-thread for a stage turn, else the workflow id (Orchestrator chat: its route).
+`ACT.STORAGE.CLEARED`, which no thread does, has none. A thread's own
 acts are one tag query (`threadId = …`, type prefix `ACT.`). A tag costs about 118 bytes stored,
 so the other ids are payload fields, not tags; a run's or turn's acts are found through its
 threads. Older events aren't retagged.
@@ -122,7 +123,7 @@ threads. Older events aren't retagged.
 
 | event | gate fields |
 |---|---|
-| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED` | all four |
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
 
@@ -271,6 +272,25 @@ change is a deletion. Files committed in the same tool call are named by the com
 | `ACT.GIT.PUSHED` | `remote`, `branch`, `sha`, `deleted` | `git.push`, `git.branch.delete.remote` |
 | `ACT.GIT.WORKTREE_ADDED` / `_REMOVED` | `path` | `worktree.create`, `worktree.remove.clean` |
 
+### `ACT.STORAGE.CLEARED`
+
+One per item a Storage page clear acts on (`crates/tammad/src/storage.rs`, `ClearAct`): Tamma's
+own act, outside any turn. `workflowId`, `turnId` and `toolCallId` are `null`, and it carries no
+`threadId` tag (no thread did it); a reader finds them by type. `STORAGE.CLEAR.COMPLETED` still
+sums up the whole clear.
+
+| field | meaning |
+|---|---|
+| `op` | `removed` (a file, folder or worktree checkout), `emptied` (a folder kept, its contents gone: a tool's cache) or `truncated` (a log emptied in place) |
+| `path` | The item, relative to Tamma's folder (else the home folder as `~`, other absolute paths redacted): `shown_path` |
+| `bytes`, `files` | What it freed, measured before and after; for an item that failed part way, what did go |
+| `status` | `ok`, `partial` (failed after freeing some) or `failed` (freed nothing: refused, or a worktree with uncommitted work) |
+
+Gate fields: `actionId` is the clear's action (`storage.clear.logs`, …), `level` its effective
+level (`null` when the policy couldn't be read), `decision` `asked` (the person confirmed the
+preview in Tamma Desktop) or `auto` (the autonomy policy ran it), and `decidedBy` `tamma`. An
+item the gates keep (its run came back, an agent started) isn't acted on and records nothing.
+
 ### Turn-level facts
 
 These carry `toolCallId: null` and no gate fields.
@@ -384,7 +404,8 @@ the act was done, and limits them to what the repository records:
   command line is the record. Ignored files (`.gitignore`) aren't listed.
 - **Tamma's own git acts outside a turn** (workflow commit steps, merge-back, checkpoint restore)
   aren't observed this way. They keep their own events (`REPO.COMMIT_PUSH.RECORDED`,
-  `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`).
+  `THREAD.TRANSFER.COMMITTED`, `CHECKPOINT.*`, `WORKTREE.*`). A worktree checkout the Storage
+  page removes is `ACT.STORAGE.CLEARED`.
 
 ## Sandbox: what can't be detected
 

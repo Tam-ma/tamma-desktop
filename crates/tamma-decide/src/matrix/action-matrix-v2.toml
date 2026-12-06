@@ -579,6 +579,91 @@ aliases  = ["tool:event_store_query", "tool:log_search"]
 note     = "Split from data.read: logs carry more raw text than documents."
 
 [[action]]
+id       = "storage.read"
+level    = 1
+about    = "See how much room each part of Tamma's data takes on this computer."
+examples = ["Settings → Storage", "tamma storage"]
+match    = ["rpc(storage.report)", "rpc(storage.refresh)", "rpc(storage.clear.preview)"]
+traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+note     = "Sizes are measured in the background and cached; reading never walks folders."
+
+[[action]]
+id       = "storage.clear.evidence"
+level    = 35
+about    = "Remove finished runs' evidence folders (screenshots, test output). Nothing rebuilds them; the run's history in the event store is kept."
+examples = ["Settings → Storage → Run evidence → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+
+[[action]]
+id       = "storage.clear.logs"
+level    = 30
+about    = "Clear Tamma's logs: empty the service log, remove older logs and finished runs' worktree setup logs."
+examples = ["Settings → Storage → Logs → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+
+[[action]]
+id       = "storage.clear.scratch"
+level    = 35
+about    = "Clear scratch and temporary folders that belong to finished runs."
+examples = ["Settings → Storage → Scratch and temporary files → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+
+[[action]]
+id       = "storage.clear.sandbox"
+level    = 35
+about    = "Clear the command sandbox's leftover launch files while no agent runs."
+examples = ["Settings → Storage → Sandbox → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+
+[[action]]
+id       = "storage.clear.worktree"
+level    = 35
+about    = "Remove a finished run's worktree checkout. One with uncommitted changes, or with a commit no branch or checkpoint holds, is refused; its branch and checkpoints are always kept."
+examples = ["Settings → Storage → Worktrees → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
+note     = "Same level as worktree.remove.clean. An active run's worktree is refused at every level."
+
+[[action]]
+id       = "storage.clear.provider_cache"
+level    = 40
+about    = "Clear an account tool's cache and temporary files while no agent runs. Its sign-in and settings stay."
+examples = ["Settings → Storage → Provider tools → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
+
+[[action]]
 id       = "forge.read"
 level    = 3
 about    = "Read pull requests, checks and CI logs with the user's account."
