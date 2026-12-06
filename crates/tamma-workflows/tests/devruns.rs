@@ -3487,6 +3487,54 @@ fn no_step_is_told_tamma_measures_when_there_is_no_test_command() {
     }
 }
 
+/// v0.1.44 benchmark (gridcalc-sort): the design notes scoped error handling to the new sort
+/// code and marked logging n/a because "the project has no logger", so the page's `load()`
+/// in a file the change edited kept swallowing an unreadable saved sheet. The design and
+/// self-review briefs ask about the existing code the change edits or relies on, and do not
+/// take a missing logger as a reason to report nothing.
+#[test]
+fn design_and_self_review_ask_about_the_existing_paths_the_change_touches() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "completed");
+    let calls = f.agent.calls();
+    let brief = |stage: &str| {
+        calls
+            .iter()
+            .find(|c| c.stage == stage)
+            .unwrap_or_else(|| panic!("no {stage} step"))
+            .prompt
+            .clone()
+    };
+    let touched = "in the existing code the change edits or relies on";
+    let design = brief(coding::DESIGN);
+    for want in [
+        touched,
+        "name each swallowed error on those paths",
+        // Design changes no files: the fix goes into the notes, and green makes it.
+        "put its fix in these design notes for green to make",
+        "\"The project has no logger\" alone is no reason to report nothing",
+    ] {
+        assert!(
+            design.contains(want),
+            "design brief lacks {want:?}:\n{design}"
+        );
+    }
+    let review = brief(coding::SELF_REVIEW);
+    for want in [touched, "reported where a person or an operator sees it"] {
+        assert!(
+            review.contains(want),
+            "self-review brief lacks {want:?}:\n{review}"
+        );
+    }
+}
+
 /// v0.1.44 benchmark: the coding card said "Lint passes: Not configured" because its summary
 /// never said whether the run had a lint command. It names the command the run checks with,
 /// next to what Tamma measured, and `null` when there is none.

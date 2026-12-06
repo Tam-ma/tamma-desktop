@@ -188,6 +188,27 @@ pub(crate) fn event_subject(e: &tamma_core::StoredEvent) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The only fields of a stored event a remote ever receives, in an `events.resume` page.
+/// Payloads, the other tags, and the ids of commands, principals and correlations stay on the
+/// computer; so does every ACT.* and PROVIDER_RUN.* event, whose family is not remote-visible.
+pub(crate) const REMOTE_EVENT_FIELDS: [&str; 3] = ["seq", "type", "subject"];
+
+/// What a remote receives about `e`, or `None` when its family is not remote-visible: exactly
+/// the [`REMOTE_EVENT_FIELDS`].
+pub(crate) fn remote_entry(e: &tamma_core::StoredEvent) -> Option<Value> {
+    if !remote_visible(e.event_type.as_str()) {
+        return None;
+    }
+    let values = [json!(e.seq.get()), json!(e.event_type), event_subject(e)];
+    Some(Value::Object(
+        REMOTE_EVENT_FIELDS
+            .iter()
+            .map(|f| (*f).to_owned())
+            .zip(values)
+            .collect(),
+    ))
+}
+
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
 pub(crate) struct StoreExecutor(
@@ -196,6 +217,22 @@ pub(crate) struct StoreExecutor(
 );
 
 impl StoreExecutor {
+    /// Every registered project's folder, against which a remote reply's free text is made
+    /// project-relative. None while the daemon runs without its threads service.
+    fn project_folders(&self) -> Vec<String> {
+        let threads = self
+            .1
+            .get()
+            .and_then(|s| s.upgrade())
+            .and_then(|s| s.threads.clone());
+        threads
+            .and_then(|t| t.project_folders().ok())
+            .into_iter()
+            .flatten()
+            .map(|(_, _, path)| path)
+            .collect()
+    }
+
     fn dispatch(&self, c: &RemoteCommand, principal: &str) -> tamma_saqr::Result<Value> {
         let state = self
             .1
@@ -227,12 +264,7 @@ impl StoreExecutor {
                             .expect("a cursor at or below the head is a valid sequence"),
                     ))
                     .map_err(|e| failed(e.to_string()))?;
-                let events: Vec<_> = page
-                    .events
-                    .iter()
-                    .filter(|e| remote_visible(e.event_type.as_str()))
-                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type,"subject":event_subject(e)}))
-                    .collect();
+                let events: Vec<_> = page.events.iter().filter_map(remote_entry).collect();
                 Ok(
                     json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false,"hasMore":page.has_more}),
                 )
@@ -466,17 +498,11 @@ impl CommandExecutor for StoreExecutor {
             CommandId::parse(&c.command_id).map_err(|_| invalid("commandId must be a UUIDv7"))?;
         let principal = PrincipalId::new(Principal::remote_name(&c.device_id))
             .map_err(|_| invalid("invalid remote principal"))?;
-        let result = self.dispatch(c, principal.as_str())?;
-        if !matches!(
-            c.method.as_str(),
-            "orc.prompt"
-                | "orc.steer"
-                | "orc.stop"
-                | "task.respond"
-                | "peer.message.deliver"
-                | "peer.message.reply"
-                | "peer.message.ack"
-        ) {
+        // A read leaves this computer only through its field allowlist.
+        let reply = self.dispatch(c, principal.as_str())?;
+        let paths = super::remote_reads::LocalPaths::local(self.project_folders());
+        let result = super::remote_reads::remote_reply(&c.method, reply, &paths);
+        if !super::remote_reads::is_write(&c.method) {
             return Ok(result);
         }
         let ty = EventType::parse("REMOTE.COMMAND.ACCEPTED")
@@ -1468,6 +1494,49 @@ mod peer_tests {
     }
 
     #[test]
+    fn a_remote_receives_only_the_allowed_fields_of_allowed_families() {
+        let stored = |event_type: &str| {
+            serde_json::from_value::<tamma_core::StoredEvent>(json!({
+                "seq": "9",
+                "event_id": "0190a5b0-0000-7000-8000-000000000003",
+                "type": event_type,
+                "schema_version": 1,
+                "recorded_at": "2026-12-03T00:00:00Z",
+                "correlation_id": "0190a5b0-0000-7000-8000-000000000004",
+                "principal_id": "someone",
+                "payload": {"command": "curl https://host.example/a", "path": "src/a.rs"},
+                "tags": [{"key": "threadId", "value": "t-1"}, {"key": "secret", "value": "s"}],
+            }))
+            .unwrap()
+        };
+        let entry = remote_entry(&stored("THREAD.MESSAGE.APPENDED")).unwrap();
+        let fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut allowed = REMOTE_EVENT_FIELDS.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(fields, allowed);
+        assert_eq!(
+            entry,
+            json!({"seq": 9, "type": "THREAD.MESSAGE.APPENDED",
+                   "subject": {"kind": "thread", "id": "t-1"}})
+        );
+        // What an agent did, and how a provider ran, never leaves the computer.
+        for local in [
+            "ACT.TOOL.STARTED",
+            "ACT.TOOL.COMPLETED",
+            "ACT.WEB.FETCHED",
+            "ACT.SESSION.STARTED",
+            "PROVIDER_RUN.TURN.STREAMED",
+        ] {
+            assert_eq!(remote_entry(&stored(local)), None, "{local}");
+        }
+    }
+
+    #[test]
     fn only_remote_visible_event_families_reach_a_remote() {
         for kept in [
             "PROJECT.REGISTER.COMPLETED",
@@ -1489,6 +1558,9 @@ mod peer_tests {
             "TERMINAL.LEASE.GRANTED",
             "REPO_HYGIENE.SCAN.COMPLETED",
             "PROVIDER.TURN.COMPLETED",
+            "PROVIDER_RUN.TURN.STREAMED",
+            "ACT.TOOL.STARTED",
+            "ACT.GIT.COMMITTED",
             "SOMETHING.NEW",
             "THREADS",
             "",

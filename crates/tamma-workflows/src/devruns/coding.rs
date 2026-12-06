@@ -125,8 +125,8 @@ pub fn must_be_done(stage: &str, id: &str) -> bool {
 pub fn check_text(stage: &str, id: &str) -> &'static str {
     match (stage, id) {
         (DESIGN, "conventions") => "read the code around the change and the project's conventions; name the patterns this change follows",
-        (DESIGN, "error_handling") => "error handling: which failures are expected, what is retried, what fails closed, what the user sees; no swallowed errors",
-        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger",
+        (DESIGN, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
+        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
         (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
         (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility",
         (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
@@ -144,8 +144,8 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (VERIFY, "logs") => "the logs it produces were read: no noise, no secrets, errors logged once with context",
         (VERIFY, "traces") => "the traces or metrics it adds show up",
         (VERIFY, "data") => "the data it writes was read back; a migration was applied and reverted where there is one",
-        (SELF_REVIEW, "error_handling") => "error handling matches the design notes; no swallowed errors",
-        (SELF_REVIEW, "logging") => "logging matches the design notes; no secrets or personal data",
+        (SELF_REVIEW, "error_handling") => "error handling matches the design notes, in the new code and in the existing code the change edits or relies on; no swallowed errors on those paths",
+        (SELF_REVIEW, "logging") => "logging matches the design notes: each failure on the existing paths the change edits or relies on is reported where a person or an operator sees it; no secrets or personal data",
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
         (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
