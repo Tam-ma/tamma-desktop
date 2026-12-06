@@ -635,6 +635,20 @@ fn unreadable(
     command: &str,
     reason: String,
 ) -> Classification {
+    unreadable_opaque(matrix, resolver, action_id, command, reason, None)
+}
+
+/// [`unreadable`] for a `shell.opaque` command, with why ([`OpaqueCause`]) and, for a whole
+/// command, the text a judge in this process may read (a part's text is set where the part is
+/// recorded, in [`part_decision`]).
+fn unreadable_opaque(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    action_id: &str,
+    command: &str,
+    reason: String,
+    opaque: Option<(OpaqueCause, Option<&str>)>,
+) -> Classification {
     let mut cls = match matrix.action_by_id(action_id) {
         Some(act) => build_classification(
             matrix,
@@ -658,6 +672,8 @@ fn unreadable(
         net: None,
         options: Vec::new(),
         arg_kinds: Vec::new(),
+        opaque_cause: opaque.map(|(cause, _)| cause),
+        text: opaque.and_then(|(_, text)| text).map(str::to_owned),
     }];
     cls
 }
@@ -703,6 +719,26 @@ pub struct PartDecision {
     /// (`<option>`), beside the option names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_kinds: Vec<String>,
+    /// For a `shell.opaque` part: why the reader left it to a person (a closed code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_cause: Option<OpaqueCause>,
+    /// The part's own command text, for a judge in this process. Never serialized: it may hold
+    /// a value, path or URL, which nothing recorded or sent may.
+    #[serde(skip)]
+    pub text: Option<String>,
+}
+
+/// Why a part is `shell.opaque`, for a judge to route on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpaqueCause {
+    /// Valid shell in a shape the reader does not model (`unread: …`, a grammar the map
+    /// refuses, `eval`, `xargs`, a remote or container shell, a script it does not open).
+    UnmodeledShape,
+    /// Arithmetic, a subscript or a `${…@…}` transform over a value not known here.
+    DynamicEvaluation,
+    /// A value not known here picks the program, a subcommand, an option or code.
+    UnknownValuePicks,
 }
 
 /// The normalised shape of a request, one key both the approval request and a remembered
@@ -4997,6 +5033,8 @@ struct ParsedSegment {
     argv: Vec<String>,
     /// Per word of `argv`: whether it used dynamic shell syntax.
     argv_dynamic: Vec<bool>,
+    /// Per word: an expansion outside quotes, a glob character outside quotes.
+    argv_unquoted: Vec<(bool, bool)>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
     output_targets: Vec<String>,
@@ -5013,6 +5051,10 @@ struct RawShellToken {
     has_dynamic_syntax: bool,
     starts_with_var: bool,
     starts_with_glob: bool,
+    /// An expansion outside quotes anywhere in the word: the shell splits its value into words.
+    unquoted_dynamic: bool,
+    /// A glob character outside quotes anywhere in the word.
+    unquoted_glob: bool,
 }
 
 /// Matches an unquoted redirection operator at the start of `rest`, including fd-prefixed forms
@@ -5079,6 +5121,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
+    let mut tok_unquoted = (false, false);
     // The character at byte `i` and its length. `i` only ever moves by whole characters, so
     // it stays on a character boundary: a multi-byte character is pushed whole, never as
     // its bytes, and slicing at `i` cannot panic.
@@ -5094,7 +5137,8 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                  has_token: &mut bool,
                  tok_dynamic: &mut bool,
                  tok_starts_var: &mut bool,
-                 tok_starts_glob: &mut bool| {
+                 tok_starts_glob: &mut bool,
+                 tok_unquoted: &mut (bool, bool)| {
         if *has_token {
             out.push(RawShellToken {
                 text: std::mem::take(cur),
@@ -5102,11 +5146,14 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 has_dynamic_syntax: *tok_dynamic,
                 starts_with_var: *tok_starts_var,
                 starts_with_glob: *tok_starts_glob,
+                unquoted_dynamic: tok_unquoted.0,
+                unquoted_glob: tok_unquoted.1,
             });
             *has_token = false;
             *tok_dynamic = false;
             *tok_starts_var = false;
             *tok_starts_glob = false;
+            *tok_unquoted = (false, false);
         }
     };
 
@@ -5120,6 +5167,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 &mut tok_dynamic,
                 &mut tok_starts_var,
                 &mut tok_starts_glob,
+                &mut tok_unquoted,
             );
             i += 1;
             continue;
@@ -5234,6 +5282,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 &mut tok_dynamic,
                 &mut tok_starts_var,
                 &mut tok_starts_glob,
+                &mut tok_unquoted,
             );
             out.push(RawShellToken {
                 text: op.to_owned(),
@@ -5241,6 +5290,8 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 has_dynamic_syntax: false,
                 starts_with_var: false,
                 starts_with_glob: false,
+                unquoted_dynamic: false,
+                unquoted_glob: false,
             });
             i += op.len();
             continue;
@@ -5257,6 +5308,10 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if b == b'$' || b == b'`' {
             tok_dynamic = true;
+            tok_unquoted.0 = true;
+        }
+        if matches!(b, b'*' | b'?' | b'[') {
+            tok_unquoted.1 = true;
         }
         has_token = true;
         let (c, n) = at(i);
@@ -5270,6 +5325,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         &mut tok_dynamic,
         &mut tok_starts_var,
         &mut tok_starts_glob,
+        &mut tok_unquoted,
     );
     out
 }
@@ -5280,6 +5336,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     let raw_tokens = split_tokens_with_redirects(segment);
     let mut argv = Vec::new();
     let mut argv_dynamic = Vec::new();
+    let mut argv_unquoted = Vec::new();
     let mut argv_starts_with_var = Vec::new();
     let mut argv_starts_with_glob = Vec::new();
     let mut output_targets = Vec::new();
@@ -5347,6 +5404,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         }
         argv.push(tok.text.clone());
         argv_dynamic.push(tok.has_dynamic_syntax);
+        argv_unquoted.push((tok.unquoted_dynamic, tok.unquoted_glob));
         argv_starts_with_var.push(tok.starts_with_var);
         argv_starts_with_glob.push(tok.starts_with_glob);
         i += 1;
@@ -5362,6 +5420,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     ParsedSegment {
         argv,
         argv_dynamic,
+        argv_unquoted,
         argv_starts_with_var,
         argv_starts_with_glob,
         output_targets,
@@ -5413,6 +5472,8 @@ fn classify_bash(
                 net: None,
                 options: Vec::new(),
                 arg_kinds: Vec::new(),
+                opaque_cause: None,
+                text: None,
             }];
             return cls;
         }
@@ -5446,15 +5507,25 @@ fn classify_bash(
             );
         }
         super::normalize::Split::Unread(super::normalize::Why::Limit(what)) => {
-            unsupported = Some((SHELL_OVERSIZE, "<size>", format!("limit: {what}")));
+            unsupported = Some((SHELL_OVERSIZE, "<size>", format!("limit: {what}"), None));
             None
         }
         super::normalize::Split::Unread(super::normalize::Why::Unsupported(what)) => {
-            unsupported = Some((SHELL_OPAQUE, "<unread>", format!("unread: {what}")));
+            unsupported = Some((
+                SHELL_OPAQUE,
+                "<unread>",
+                format!("unread: {what}"),
+                Some(OpaqueCause::UnmodeledShape),
+            ));
             None
         }
         super::normalize::Split::Unread(super::normalize::Why::Dynamic(what)) => {
-            unsupported = Some((SHELL_OPAQUE, "<dynamic>", format!("dynamic: {what}")));
+            unsupported = Some((
+                SHELL_OPAQUE,
+                "<dynamic>",
+                format!("dynamic: {what}"),
+                Some(OpaqueCause::DynamicEvaluation),
+            ));
             None
         }
         // The 16 KB cap is on the command text that runs: a heredoc body is data the
@@ -5477,10 +5548,14 @@ fn classify_bash(
     // under a name of its own, and is otherwise `shell.opaque` (101) with what was not read, or
     // `shell.oversize` (101) with the limit. Each unread shape is a reader defect; the watch
     // query (`scripts/unread-shell.py`) lists them.
-    if let Some((action_id, part, reason)) = unsupported {
+    // Why the reader left the script unread, for an opaque part of the older reading it keeps.
+    let mut reader_cause = None;
+    if let Some((action_id, part, reason, cause)) = unsupported {
         if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
-            return unreadable(matrix, resolver, action_id, part, reason);
+            let opaque = cause.map(|c| (c, Some(command)));
+            return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
         }
+        reader_cause = cause;
     }
 
     let mut part_ctx = ctx.clone();
@@ -5539,6 +5614,8 @@ fn classify_bash(
                             net: None,
                             options: Vec::new(),
                             arg_kinds: Vec::new(),
+                            opaque_cause: None,
+                            text: None,
                         });
                     }
                     continue;
@@ -5666,7 +5743,12 @@ fn classify_bash(
             net: None,
             options: Vec::new(),
             arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
         });
+    }
+    for p in parts.iter_mut().filter(|p| p.action_id == SHELL_OPAQUE) {
+        p.opaque_cause = reader_cause.or(p.opaque_cause);
     }
     whole.part_decisions = parts;
     if whole.net_target.is_none() {
@@ -6205,6 +6287,8 @@ fn redirect_parts(
             net: None,
             options: Vec::new(),
             arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
         });
     }
 }
@@ -6319,6 +6403,8 @@ fn hold_line_breaks(
     }
 }
 
+/// What one flattened part is, from its own classification. A `shell.opaque` part keeps why
+/// ([`OpaqueCause`]): the one its classification recorded, or an unmodelled shape.
 fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> PartDecision {
     let parsed = parse_segment_redirects(text);
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
@@ -6382,6 +6468,12 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     } else {
         raised_by(cls)
     };
+    let opaque_cause = (action_id == SHELL_OPAQUE).then(|| {
+        cls.part_decisions
+            .iter()
+            .find_map(|p| p.opaque_cause)
+            .unwrap_or(OpaqueCause::UnmodeledShape)
+    });
     PartDecision {
         command: shape.command,
         subcommand: shape.subcommand,
@@ -6392,6 +6484,8 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         net: cls.net.clone(),
         options: shape.options,
         arg_kinds: shape.arg_kinds,
+        opaque_cause,
+        text: Some(text.to_owned()),
     }
 }
 
@@ -12247,57 +12341,152 @@ fn args_may_inject_option(
     false
 }
 
+/// What the tokenizer saw in each word of a simple command, from the program word on.
+struct WordFlags<'a> {
+    /// Any expansion (`$x`, a substitution, `$'…'`).
+    dynamic: &'a [bool],
+    /// The word starts with an expansion.
+    starts_with_var: &'a [bool],
+    /// An expansion outside quotes, a glob character outside quotes.
+    unquoted: &'a [(bool, bool)],
+}
+
+/// Programs whose operands are code they run or evaluate (a sed script, an awk program, a find
+/// expression, an interpreter's `-e`/`-c`): a value anywhere in one of their words changes it.
+const CODE_OPERANDS: &[&str] = &[
+    "sed", "gsed", "awk", "gawk", "mawk", "nawk", "find", "xargs", "perl", "ruby", "node",
+    "python", "python3", "sh", "bash", "zsh", "dash", "ksh",
+];
+
+/// Programs every option of which still only reads what it names: an unknown value that becomes
+/// one of their options leaves the action a read, its target unknown (judged as outside the
+/// project). Not `file` (`-C` writes a magic file), `tree` (`-o` writes), `sort` (`-o`), `rg`
+/// (`--pre` runs a program), or `test`/`[` (`-v 'a[$(cmd)]'` evaluates the subscript).
+const OPTIONS_ONLY_READ: &[&str] = &[
+    "cat",
+    "ls",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "stat",
+    "du",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "nl",
+    "od",
+    "hexdump",
+    "strings",
+    "cmp",
+    "md5sum",
+    "shasum",
+    "sha1sum",
+    "sha256sum",
+];
+
+/// What a value the reader cannot know decides in one simple command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unknown {
+    /// Nothing the matcher does not already judge (no such value, or one it reads as a path).
+    Nothing,
+    /// The action itself: the command is `shell.opaque` unless it already always asks.
+    Action,
+    /// Only what a read of [`OPTIONS_ONLY_READ`] reads: it is at least `fs.read.outside`.
+    Target,
+}
+
+/// A read whose target a value the reader cannot know may name (an option such as
+/// `--file=…` included) asks as a read outside the project does; a higher reading stays.
+fn at_least_outside_read(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    cls: Classification,
+) -> Classification {
+    matrix
+        .action_by_id("fs.read.outside")
+        .map(|act| build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false))
+        .filter(|outside| outside.level > cls.level)
+        .unwrap_or(cls)
+}
+
 /// Whether a value the reader cannot know (`$x`, a substitution's output, a `$'…'` string) can
-/// pick what a simple command does. Any such value in the program word picks it (left after the
-/// wrappers are stripped). In a later word of a program that reads its words (every one but the
-/// output-only builtins), a word that starts with the value can be the wrapped program, the
-/// subcommand, an option or the operand that decides the action, wherever it stands; a `--`
-/// ends nothing (`sed -- "$x" f`, `chmod -- "$x" f`). A word with the value after typed text
-/// picks it when that text starts an option (`--for$x`), or anywhere before the paths of a
-/// program that may have subcommands, since global options can put the subcommand at any word
-/// (`git pu$x`, `git -C . -c a=b pu$x`, `gh pr mer$x`); elsewhere it is a value the program
-/// reads (`rg "x$HOME"`, `-H "Bearer $TOKEN"`, `git log -- "src/a$x.js"`).
+/// pick what a simple command does ([`Unknown::Action`]), or only what a read program reads
+/// ([`Unknown::Target`]). Elsewhere it is a value the program reads, and the action
+/// stands with that target unknown (`cat "$f"`, `ls "$HOME"`, `rg "x$HOME"`).
+///
+/// - The program word (left after the wrappers are stripped) picks the program when it holds
+///   such a value or a glob outside quotes (`/bin/r?`).
+/// - Past the output-only builtins (`echo`, `true`, `false`, `:`) and a typed `printf` format:
+///   - in every word of a program whose operands are code (`sed -n "1p;$x"`), even past `--`;
+///   - before the paths `--` starts, in a program that may have subcommands, since global
+///     options can put the subcommand at any word (`git -C . "pu$x"`);
+///   - before `--`, where the value can be an option (it starts the word, follows a typed `-`,
+///     or stands outside quotes, where the shell splits it into words: `find . -name a$x` with
+///     `x=' -delete'`), unless every option of the program still only reads
+///     ([`OPTIONS_ONLY_READ`]).
 fn unknown_value_picks_action(
     cmd0: &str,
     argv: &[String],
-    dynamic: &[bool],
-    starts_with_var: &[bool],
+    words: &WordFlags<'_>,
     has_subcommands: bool,
-) -> bool {
-    if dynamic.first().copied().unwrap_or(false) {
-        return true;
+) -> Unknown {
+    let flag = |v: &[bool], idx: usize| v.get(idx).copied().unwrap_or(false);
+    // `a[1]=x` is an array assignment, not a glob.
+    let assigns = argv.first().is_some_and(|w| {
+        w.split_once('[').is_some_and(|(name, rest)| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && rest.contains("]=")
+        })
+    });
+    let glob = words.unquoted.first().is_some_and(|u| u.1) && !assigns;
+    if flag(words.dynamic, 0) || glob {
+        return Unknown::Action;
     }
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
-        return false;
+        return Unknown::Nothing;
     }
     // `printf` takes no option after its format: past a typed format every word is data.
     let data_from = match argv.get(1) {
         Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
         _ => argv.len(),
     };
-    // Paths follow a `--` the program reads that way: past it no word is a subcommand.
+    let code = CODE_OPERANDS.contains(&cmd0);
+    let options_pick = !OPTIONS_ONLY_READ.contains(&cmd0);
+    // Paths follow a `--` the program reads that way: past it no word is a subcommand or option.
     let allow_dd = command_allows_double_dash_paths(cmd0, argv);
     let mut past_dd = false;
-    argv.iter()
+    let mut target = false;
+    let picks = argv
+        .iter()
         .enumerate()
         .take(data_from)
         .skip(1)
         .any(|(idx, word)| {
-            if starts_with_var.get(idx).copied().unwrap_or(false) {
-                return true;
-            }
             if allow_dd && word == "--" {
                 past_dd = true;
             }
-            if !dynamic.get(idx).copied().unwrap_or(false) {
+            if !flag(words.dynamic, idx) {
                 return false;
             }
+            target = true;
+            let unquoted = words.unquoted.get(idx).is_some_and(|u| u.0);
             let typed: String = word
                 .chars()
                 .take_while(|c| !matches!(c, '$' | '`'))
                 .collect();
-            typed.starts_with('-') || (has_subcommands && !past_dd)
-        })
+            let option = flag(words.starts_with_var, idx) || unquoted || typed.starts_with('-');
+            code || (!past_dd && options_pick && (option || has_subcommands))
+        });
+    match (picks, target && !options_pick) {
+        (true, _) => Unknown::Action,
+        (false, true) => Unknown::Target,
+        (false, false) => Unknown::Nothing,
+    }
 }
 
 struct MatcherFormHost<'a> {
@@ -12715,7 +12904,7 @@ fn classify_bash_segment(
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
-    let mut unknown_picks = false;
+    let mut unknown = Unknown::Nothing;
     let cls = classify_bash_segment_inner(
         matrix,
         ctx,
@@ -12725,15 +12914,21 @@ fn classify_bash_segment(
         map,
         resolver,
         depth,
-        &mut unknown_picks,
+        &mut unknown,
     );
-    if unknown_picks && cls.level < ALWAYS_HUMAN {
-        return unreadable(
+    // Text the map's grammar refuses keeps its reading: the whole command is then
+    // `shell.opaque`, its words not read.
+    if unknown == Unknown::Target && is_in_simple_subset(segment) {
+        return at_least_outside_read(matrix, resolver, cls);
+    }
+    if unknown == Unknown::Action && cls.level < ALWAYS_HUMAN {
+        return unreadable_opaque(
             matrix,
             resolver,
             SHELL_OPAQUE,
             "<dynamic>",
             "dynamic: a value that picks the program, subcommand or option".to_owned(),
+            Some((OpaqueCause::UnknownValuePicks, None)),
         );
     }
     cls
@@ -12749,17 +12944,18 @@ fn classify_bash_segment_inner(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
     depth: usize,
-    unknown_picks: &mut bool,
+    unknown: &mut Unknown,
 ) -> Classification {
     let parsed = parse_segment_redirects(segment);
     // A program named by a variable or substitution (`$CMD args`) is built while it runs.
     if parsed.cmd0_is_dynamic {
-        return unreadable(
+        return unreadable_opaque(
             matrix,
             resolver,
             SHELL_OPAQUE,
             "<dynamic>",
             "a program named while the command runs".to_owned(),
+            Some((OpaqueCause::UnknownValuePicks, None)),
         );
     }
     if ctx.is_path_budget_exceeded() {
@@ -12768,6 +12964,7 @@ fn classify_bash_segment_inner(
     let parsed_argv_len = parsed.argv.len();
     let parsed_starts_with_var = parsed.argv_starts_with_var;
     let parsed_dynamic = parsed.argv_dynamic.clone();
+    let parsed_unquoted = parsed.argv_unquoted.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
@@ -12843,11 +13040,15 @@ fn classify_bash_segment_inner(
     let has_subcommands = map
         .forms_for(raw_cmd0)
         .is_none_or(|forms| forms.iter().any(|f| !f.subcommand.is_empty()));
-    *unknown_picks = unknown_value_picks_action(
+    let stripped_unquoted = parsed_unquoted.get(arg_offset..).unwrap_or(&[]);
+    *unknown = unknown_value_picks_action(
         raw_cmd0,
         &stripped.argv,
-        stripped_dynamic,
-        stripped_starts_var,
+        &WordFlags {
+            dynamic: stripped_dynamic,
+            starts_with_var: stripped_starts_var,
+            unquoted: stripped_unquoted,
+        },
         has_subcommands,
     );
 

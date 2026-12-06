@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, Classification, CommandMap, MatchContext,
-    ShippedLevels, ToolCall,
+    classify_call_with_map, shipped_matrix, ActionMatrix, Classification, CommandMap, MatchContext,
+    OpaqueCause, PartDecision, ShippedLevels, ToolCall,
 };
 
 struct Run {
@@ -101,6 +101,14 @@ fn unread(cls: &Classification) -> Option<String> {
             p.action_id == "unknown" || matches!(p.command.as_str(), "<unread>" | REFUSED)
         });
     gave_up.then(|| format!("{} {} | {}", cls.action_id, cls.level, parts()))
+}
+
+/// Every `shell.opaque` part says why, and keeps its text for a judge in this process.
+fn opaque_parts_say_why(cls: &Classification) -> Option<String> {
+    cls.part_decisions
+        .iter()
+        .find(|p| p.action_id == "shell.opaque" && (p.opaque_cause.is_none() || p.text.is_none()))
+        .map(|p| format!("an opaque part without its cause or text: {p:?}"))
 }
 
 /// The part the main parser's simple subset refused.
@@ -191,6 +199,9 @@ fn every_corpus_row_is_read_or_named_invalid() {
             ));
         }
         let cls = run.bash(&cmd);
+        if let Some(why) = opaque_parts_say_why(&cls) {
+            bad.push(format!("{source}: {why}: {cmd:?}"));
+        }
         let got = cls.action_id.as_str();
         if invalid {
             let error = cls.part_decisions.first().map(|p| p.reason.as_str());
@@ -265,6 +276,9 @@ fn every_benchmark_command_is_read() {
             seen += 1;
             let cmd = run.fill(cmd);
             let cls = run.bash(&cmd);
+            if let Some(why) = opaque_parts_say_why(&cls) {
+                bad.push(format!("{name}: {why}: {cmd:?}"));
+            }
             if cls.action_id == "shell.invalid" {
                 // The corpus keeps the first 500 characters of a long command: a cut one is
                 // invalid, and bash says so too.
@@ -570,24 +584,27 @@ fn an_unknown_value_never_picks_the_action() {
             picks.push(shape.replace("{}", value));
         }
     }
-    // The shapes from the v0.1.46 replay: a loop that names each file, then reads it.
-    picks.push("for f in $(ls src); do printf '== %s\\n' \"$f\"; cat \"$f\"; done".to_owned());
-    picks.push("for f in src/*.js; do cat \"$(printf '%s' \"$f\")\"; done".to_owned());
     // Part of a word, or after `--`, a value still picks the action.
     for cmd in [
         "git pu$(printf sh) --force origin main",
         "git \"pu$x\" --force origin main",
         "kubectl de`printf lete` ns prod",
         "sed -- \"$x\" src/a.js",
-        "chmod -- \"$x\" src/a.js",
-        "cat -- \"$x\"",
         "env -- r$x -rf ~",
         "gh pr mer$x 1",
         "git -C . -c a=b pu$x --force origin main",
         "kubectl -n prod --context c de$x ns prod",
         "kubectl exec pod -- r$x -rf /",
+        // Outside quotes the value is split into words: `x=' -delete'` adds an option.
+        "find . -name a$x",
+        "sort src/a.js$x",
+        // In a program whose operands are code, a value in quotes still changes the code.
+        "sed -n \"1p;$x\" src/a.js",
+        "awk \"{print}$x\" src/a.js",
+        // A glob in the program word picks the program on disk.
+        "/bin/r? -rf src",
         "rm --for$x -r src",
-        "cat \"--$x\" src/a.js",
+        "sort \"--$x\" src/a.js",
         "npm \"pub$x\"",
     ] {
         picks.push(cmd.to_owned());
@@ -602,13 +619,151 @@ fn an_unknown_value_never_picks_the_action() {
         "for f in src/*.js; do printf '== %s\\n' \"$f\"; done",
         // Typed text first: a value the program reads, not a subcommand or option.
         "ls | rg \"x$HOME\"",
-        "cat src/a$x.js",
+        "cat \"src/a$x.js\"",
         "grep -n \"a$x\" src/a.js",
         "git log -- \"src/a$x.js\"",
+        // Every option of `cat` still reads, and past `--` a value is an operand: the action
+        // stands, its target unknown (the v0.1.46 replay's loops among them).
+        "for f in $(ls src); do printf '== %s\\n' \"$f\"; cat \"$f\"; done",
+        "for f in src/*.js; do cat \"$(printf '%s' \"$f\")\"; done",
+        "chmod -- \"$x\" src/a.js",
+        "cat -- \"$x\"",
+        "cat src/a$x.js",
+        "cat \"--$x\" src/a.js",
     ];
     let got = decisions(&run, &text);
     let locked: Vec<&String> = got.iter().filter(|d| d.ends_with(" 101")).collect();
     assert!(locked.is_empty(), "{locked:#?}");
+}
+
+/// An unknown value in an argument keeps the action, its target unknown: a read is judged as
+/// one outside the project (the supervisor's ruling on #584). Only a value that can pick the
+/// program, a subcommand, an option that changes the action, or code is `shell.opaque`, and
+/// each opaque part says why and keeps its text for a judge in this process, never serialized.
+#[test]
+fn an_unknown_value_in_an_argument_keeps_the_action() {
+    let run = Run::new();
+    for (cmd, want) in [
+        ("for f in src/a.js; do cat \"$f\"; done", "fs.read"),
+        ("cat \"$UNSET\"", "fs.read.outside"),
+        ("ls \"$HOME\"", "fs.read.outside"),
+        ("cat $UNSET", "fs.read.outside"),
+        // A value that may be `--file=…` reads what it names: never below a read outside.
+        ("grep \"$pat\" src/a.js", "fs.read.outside"),
+        // A higher reading stays.
+        ("grep \"$pat\" ~/.ssh/id_rsa", "fs.read.secrets"),
+        // Words the map's grammar refuses stay unread.
+        ("grep -n \"a ${\\|b\" src/a.js", "shell.opaque"),
+        ("$CMD file", "shell.opaque"),
+        ("find . -name a$x", "shell.opaque"),
+        ("sort \"$x\"", "shell.opaque"),
+        // `-v 'a[$(cmd)]'` evaluates the subscript: a value in a test can run a command.
+        ("[ -v \"$x\" ]", "shell.opaque"),
+        ("test -n \"$x\"", "shell.opaque"),
+    ] {
+        let cls = run.bash(cmd);
+        assert_eq!(cls.action_id, want, "{cmd}: {:?}", cls.part_decisions);
+        if want == "fs.read" {
+            assert!(cls.level <= 75, "{cmd} must run: {}", cls.level);
+        }
+    }
+    for (cmd, cause) in [
+        ("$CMD file", OpaqueCause::UnknownValuePicks),
+        ("find . -name a$x", OpaqueCause::UnknownValuePicks),
+        ("git \"$x\" --force", OpaqueCause::UnknownValuePicks),
+        ("echo $(( $1 + 1 ))", OpaqueCause::DynamicEvaluation),
+        ("for i in a b; { echo $i; }", OpaqueCause::UnmodeledShape),
+        ("echo {1..10}", OpaqueCause::UnmodeledShape),
+        ("eval \"$x\"", OpaqueCause::UnknownValuePicks),
+        ("xargs rm < src/a.js", OpaqueCause::UnmodeledShape),
+    ] {
+        let cls = run.bash(cmd);
+        assert_eq!(cls.action_id, "shell.opaque", "{cmd}");
+        let opaque: Vec<&PartDecision> = cls
+            .part_decisions
+            .iter()
+            .filter(|p| p.action_id == "shell.opaque")
+            .collect();
+        assert!(!opaque.is_empty(), "{cmd}: {:?}", cls.part_decisions);
+        for p in opaque {
+            assert_eq!(p.opaque_cause, Some(cause), "{cmd}: {p:?}");
+            assert!(
+                p.text.as_deref().is_some_and(|t| !t.is_empty()),
+                "{cmd}: {p:?}"
+            );
+            let json = serde_json::to_value(p).unwrap();
+            assert!(json.get("text").is_none(), "{cmd}: text serialized: {json}");
+            assert!(json.get("opaque_cause").is_some(), "{cmd}: {json}");
+        }
+    }
+    // A part that is not opaque has no cause, and none is serialized.
+    let cls = run.bash("cat src/a.js");
+    assert!(cls.part_decisions.iter().all(|p| p.opaque_cause.is_none()));
+    let json = serde_json::to_value(&cls.part_decisions[0]).unwrap();
+    assert!(
+        json.get("opaque_cause").is_none() && json.get("text").is_none(),
+        "{json}"
+    );
+}
+
+/// A matrix without the reader's actions (a test's own) still names why a command was not read:
+/// the action is `unknown`, 101, and the part keeps the reason.
+#[test]
+fn a_matrix_without_the_reader_actions_keeps_the_reason() {
+    let matrix = ActionMatrix::from_toml(
+        r#"
+schema  = "tamma.action-matrix/2"
+version = 2
+
+[dial]
+min = 0
+max = 100
+default = 75
+never = 101
+
+[facts]
+"sandbox" = { values = "verified | none", when_unknown = "none" }
+
+[fallback]
+"Bash" = "shell.run"
+
+[wrappers]
+strip = ["env"]
+elevate = ["sudo"]
+opaque = ["sh -c"]
+
+[overrides]
+enabled = true
+locked = []
+
+[[action]]
+id = "shell.run"
+level = 85
+about = "Fallback command"
+judged = true
+traits = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command"] }
+"#,
+    )
+    .unwrap();
+    let run = Run::new();
+    for (cmd, reason) in [("ls |", "syntax: "), ("for i in a; { ls; }", "unread: ")] {
+        let cls = classify_call_with_map(
+            &matrix,
+            &run.ctx(),
+            &ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("unknown", 101),
+            "{cmd}"
+        );
+        let part = &cls.part_decisions[0];
+        assert!(part.reason.starts_with(reason), "{cmd}: {part:?}");
+    }
 }
 
 /// A function this command defines hides the program it is named after only when the

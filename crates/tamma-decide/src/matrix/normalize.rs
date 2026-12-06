@@ -154,6 +154,9 @@ pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -
         Ok(t) => t,
         Err(why) => return Split::Unread(why),
     };
+    if names_extglob(&toks) {
+        return Split::Unread(Why::Unsupported("`extglob` patterns (`@(…)`, `!(…)`)"));
+    }
     if let Err(why) = well_formed_checked(&toks) {
         return Split::Unread(why);
     }
@@ -161,6 +164,41 @@ pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -
         Ok(f) => Split::Parts(f),
         Err(why) => Split::Unread(why),
     }
+}
+
+/// Whether a `shopt` command names `extglob`. Once it is on, `@(a|b)`, `+(…)` and `!(…)` are
+/// patterns, not a subshell after a word; the lexer reads them the second way, so the whole
+/// script is left unread.
+fn names_extglob(toks: &[Tok]) -> bool {
+    let mut shopt = false;
+    toks.iter().any(|t| match t {
+        Tok::Word(w) => {
+            let l = literal(w);
+            let l = l.as_deref().unwrap_or(w);
+            shopt |= l == "shopt";
+            shopt && l == "extglob"
+        }
+        _ => {
+            shopt = false;
+            false
+        }
+    })
+}
+
+/// Whether the loop at the start of `toks` (`for NAME [in WORDS];` or `for (( … ))`) has a
+/// `{ …; }` body where `do … done` would stand: bash accepts that, the reader does not read it.
+fn loop_has_brace_body(toks: &[Tok]) -> bool {
+    let mut j = 2;
+    if matches!(toks.get(j), Some(Tok::Word(w)) if w == "in") {
+        j += 1;
+        while matches!(toks.get(j), Some(Tok::Word(_))) {
+            j += 1;
+        }
+    }
+    while matches!(toks.get(j), Some(Tok::Op(";") | Tok::Newline)) {
+        j += 1;
+    }
+    matches!(toks.get(j), Some(Tok::Word(w)) if w == "{")
 }
 
 /// Flattens `command`, or returns `None` when the script is outside what the pass knows.
@@ -191,6 +229,7 @@ fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> 
     let mut st = State {
         vars: BTreeMap::new(),
         tmp_overridden: false,
+        ifs_changed: false,
         scratch: scratch.map(shell_spelling),
         cwd: cwd.map(shell_spelling),
         temp_seq: 0,
@@ -1983,6 +2022,9 @@ struct State {
     /// Set once the script assigns, exports or unsets `TMPDIR`, `TMP` or `TEMP`: from then on
     /// they no longer mean the run's scratch folder.
     tmp_overridden: bool,
+    /// Set once the script may have set `IFS`: from then on a known value expanded outside
+    /// quotes is split where this pass cannot see, so it is read as a value not known here.
+    ifs_changed: bool,
     scratch: Option<String>,
     cwd: Option<String>,
     temp_seq: usize,
@@ -2060,6 +2102,7 @@ impl State {
         match name {
             "TMPDIR" | "TMP" | "TEMP" => self.tmp_overridden = true,
             "PWD" => self.cwd = None,
+            "IFS" => self.ifs_changed = true,
             _ => {}
         }
     }
@@ -2236,6 +2279,8 @@ impl State {
                     if matches!(&value, Some(Value::Literal(v)) if v.contains(['\n', '\r'])) {
                         self.newline_value = true;
                     }
+                    // With `IFS` set, a value outside quotes splits where this pass cannot see.
+                    let value = value.filter(|_| in_double || !self.ifs_changed);
                     if let Some(text) = value.as_ref().and_then(|v| substitute(v, in_double)) {
                         out.push_str(&text);
                         i += len;
@@ -2354,6 +2399,9 @@ impl State {
                     // Where the loop's own `done` is, wherever the loop stands (after `if`,
                     // `while`, `!`) and whatever it holds.
                     let Some(end) = compound_end(toks, i) else {
+                        if loop_has_brace_body(&toks[i..]) {
+                            return self.fail(Why::Unsupported("a loop with a `{ …; }` body"));
+                        }
                         return self.syntax(format!("`{w}` with no `done`"));
                     };
                     self.cond += 1;
@@ -2718,6 +2766,11 @@ impl State {
             }
             after = &sub[close + 1..];
         }
+        // `${x@P}` expands the value as a prompt, running a `$(…)` in it; no `@` transform is
+        // modelled. (`${@}` names the positional parameters, with no transform.)
+        if after.starts_with('@') && inner.len() > after.len() {
+            return Some("a ${…@…} transform of a value");
+        }
         match after.strip_prefix(':') {
             Some(range) if !range.starts_with(['-', '=', '+', '?']) => {
                 range.split(':').find_map(|piece| self.arith_dynamic(piece))
@@ -3075,6 +3128,37 @@ impl State {
                 }
             }
         }
+        // A builtin that takes a variable's name evaluates a subscript in it as arithmetic,
+        // even one the shell left quoted: `read 'a[$(cmd)]'` runs `cmd`.
+        if matches!(
+            base.as_str(),
+            "read"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "export"
+                | "readonly"
+                | "unset"
+                | "printf"
+                | "mapfile"
+                | "readarray"
+                | "getopts"
+                | "wait"
+        ) {
+            for w in &words[1..] {
+                let l = literal(w).unwrap_or_else(|| w.replace(['\'', '"'], ""));
+                let name = l.split_once('=').map_or(l.as_str(), |(n, _)| n);
+                let name = name.strip_prefix("-v").unwrap_or(name);
+                // The closing `]` (and a `+=`'s `+`) adds nothing arithmetic reads.
+                if let Some((n, sub)) = name.split_once('[') {
+                    if is_name(n) {
+                        if let Some(what) = self.arith_dynamic(sub) {
+                            return self.fail(Why::Dynamic(what));
+                        }
+                    }
+                }
+            }
+        }
         if matches!(base.as_str(), "declare" | "typeset" | "local")
             && words[1..]
                 .iter()
@@ -3329,6 +3413,7 @@ impl State {
         self.vars.clear();
         self.fns.clear();
         self.tmp_overridden = true;
+        self.ifs_changed = true;
         self.cwd = None;
     }
 }
@@ -3692,6 +3777,11 @@ const MAX_BRACE_WORDS: usize = 8;
 fn brace_expand(word: &str) -> Option<Vec<String>> {
     // `~` inside a list may expand once the list does (`{src,~}`).
     if word.contains(['\'', '"', '\\', '$', '`', '~']) {
+        return None;
+    }
+    // Each list adds a word at least, and the recursion below goes one list deeper per call:
+    // more lists than words allowed can never fit, and would walk the stack once per list.
+    if word.matches('{').count() > MAX_BRACE_WORDS {
         return None;
     }
     let open = word.find('{')?;
@@ -4731,9 +4821,115 @@ mod tests {
         assert!(!dynamic("i=2; echo ${a[i]} ${a[i+1]} ${PIPESTATUS[0]}"));
     }
 
-    /// A `case` inside `$( … )` inside double quotes: its arm patterns end in `)`, which close
-    /// nothing, and a backquote or another `$( … )` in an arm is read too (CI's generated set,
-    /// bash 5).
+    /// A builtin that takes a variable's name evaluates its subscript as arithmetic, quoted or
+    /// not (`read 'a[$(cmd)]'` runs `cmd`, bash 3.2); a number or `@` there runs nothing.
+    #[test]
+    fn a_subscript_in_a_name_a_builtin_takes_is_dynamic() {
+        let dynamic = |c: &str| matches!(split(c, None, None), Split::Unread(Why::Dynamic(_)));
+        for c in [
+            "read 'a[$(id)]' <<< x",
+            "declare 'a[$(id)]=1'",
+            "typeset \"a[$(id)]\"=1",
+            "local 'a[$(id)]'",
+            "export 'a[$(id)]'",
+            "readonly 'a[$(id)]+=1'",
+            "unset 'a[$(id)]'",
+            "printf -v 'a[$(id)]' x",
+            "printf '-va[$(id)]' x",
+            "mapfile 'a[$(id)]' < src/a.js",
+            "readarray 'a[$(id)]' < src/a.js",
+            "getopts ab 'a[$(id)]'",
+            "wait -p 'a[$(id)]'",
+            "i=$1; unset 'a[i]'",
+        ] {
+            assert!(dynamic(c), "{c}");
+        }
+        for c in [
+            "read 'a[1]' <<< x",
+            "unset 'a[@]'",
+            "i=2; declare 'a[i]=1'",
+            "echo 'a[$(id)]'",
+            "readonly 'a[1]+=1'",
+            "declare 'a[1]=$(id)'",
+            "read '1a[$(id)]' <<< x",
+        ] {
+            assert!(!dynamic(c), "{c}");
+        }
+    }
+
+    /// `${x@P}` runs the `$( … )` in a value as a prompt does; no `@` transform is modelled.
+    /// `${@}` is the positional parameters, with no transform.
+    #[test]
+    fn a_parameter_transform_is_dynamic() {
+        let dynamic = |c: &str| matches!(split(c, None, None), Split::Unread(Why::Dynamic(_)));
+        for c in [
+            "echo \"${x@P}\"",
+            "echo ${x@Q}",
+            "echo ${a[1]@E}",
+            ": \"${x@a}\"",
+        ] {
+            assert!(dynamic(c), "{c}");
+        }
+        assert!(!dynamic("echo \"${@}\""));
+    }
+
+    /// Once `IFS` may have changed, a known value outside quotes splits where the reader
+    /// cannot see; inside double quotes it is one word still.
+    #[test]
+    fn a_changed_ifs_makes_unquoted_values_unknown() {
+        assert_eq!(f("v=src; ls $v").unwrap(), "ls src");
+        assert_eq!(f("IFS=,; v=src; ls \"$v\"").unwrap(), "IFS=, ; ls src");
+        for c in [
+            "IFS=,; v=src; ls $v",
+            "IFS=, ls; v=src; ls $v",
+            "read IFS <<< x; v=src; ls $v",
+            "for IFS in a; do :; done; v=src; ls $v",
+            "printf -v x y; v=src; ls $v",
+        ] {
+            let joined = f(c).unwrap_or_else(|| panic!("{c}: unread"));
+            assert!(!joined.contains(" src"), "{c}: {joined}");
+        }
+    }
+
+    /// Valid bash the reader does not read is named so: a loop with a `{ …; }` body, and
+    /// `extglob` patterns once a `shopt` names the option. Without it they are syntax errors.
+    #[test]
+    fn brace_body_loops_and_extglob_are_unread_never_invalid() {
+        let unread = |c: &str| matches!(split(c, None, None), Split::Unread(Why::Unsupported(_)));
+        let invalid = |c: &str| matches!(split(c, None, None), Split::Unread(Why::Syntax(_)));
+        for c in [
+            "for ((i=0;i<3;i++)) { echo $i; }",
+            "for ((i=0;i<3;i++)); { echo $i; }",
+            "for i in a b; { echo $i; }",
+            "for i\n{ echo $i; }",
+            "select i in a b\n{ echo $i; }",
+            "shopt -s extglob\ncase aa in @(a|aa)) ls;; esac",
+            "shopt -s extglob\nls !(a).js",
+            "shopt -s 'extglob'; ls +(a).js",
+        ] {
+            assert!(unread(c), "{c}");
+        }
+        for c in [
+            "for i in a b; echo $i",
+            "for ((i=0;i<3;i++)); echo",
+            "case aa in @(a|aa)) ls;; esac",
+            "shopt -s nullglob; echo extglob; case a in @(a)) ls;; esac",
+        ] {
+            assert!(invalid(c), "{c}");
+        }
+    }
+
+    /// A word with more `{…}` lists than words allowed stays as written, without walking the
+    /// stack once per list.
+    #[test]
+    fn many_brace_lists_stay_as_written() {
+        assert_eq!(brace_expand("{a,b}{c,d}").unwrap().len(), 4);
+        assert_eq!(brace_expand("{a,b}{c,d}{e,f}").unwrap().len(), 8);
+        assert_eq!(brace_expand(&"{a,b}".repeat(4)), None);
+        assert_eq!(brace_expand(&"{a,b}".repeat(5_000)), None);
+        assert_eq!(brace_expand(&"a{b}".repeat(9)), None);
+    }
+
     /// The nesting every reader would walk: quotes, substitutions, groups and compound
     /// commands, with a case pattern's `)`, quoted text, comments and a quoted heredoc body
     /// opening and closing nothing.
@@ -4841,6 +5037,9 @@ mod tests {
         }
     }
 
+    /// A `case` inside `$( … )` inside double quotes: its arm patterns end in `)`, which close
+    /// nothing, and a backquote or another `$( … )` in an arm is read too (CI's generated set,
+    /// bash 5).
     #[test]
     fn a_case_in_a_quoted_substitution_is_read() {
         for cmd in [

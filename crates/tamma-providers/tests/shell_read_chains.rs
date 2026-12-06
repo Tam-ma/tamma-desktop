@@ -312,10 +312,9 @@ fn adversarial_lines_still_ask() {
                 "fs.delete.untracked",
                 true,
             ),
-            // Substitutions: the value is unknown, and a word a program reads can be one of its
-            // options, so it is never below 101.
-            ("cat $(echo package.json)", "shell.opaque", true),
-            ("cat `echo package.json`", "shell.opaque", true),
+            // Substitutions: the value is unknown, so what `cat` reads is too: a read outside.
+            ("cat $(echo package.json)", "fs.read.outside", true),
+            ("cat `echo package.json`", "fs.read.outside", true),
             (
                 "cat package.json; echo $(rm -rf x)",
                 "fs.delete.untracked",
@@ -371,7 +370,7 @@ fn adversarial_lines_still_ask() {
             // `printf -v` does set the loop variable: its value is unknown.
             (
                 "for f in a b; do printf -v f '%s' /etc/passwd; cat \"$f\"; done",
-                "shell.opaque",
+                "fs.read.outside",
                 true,
             ),
             // `printf -v` itself has no map form.
@@ -380,7 +379,7 @@ fn adversarial_lines_still_ask() {
             // when `cat` runs is not known.
             (
                 "x=/etc/passwd; x=package.json & cat $x",
-                "shell.opaque",
+                "fs.read.outside",
                 true,
             ),
             // Arithmetic over numbers is a number.

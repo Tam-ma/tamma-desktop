@@ -9238,6 +9238,8 @@ mod ask_reasons {
             net: None,
             options: Vec::new(),
             arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
         };
         assert_eq!(
             ask_reason_of(&entry(85), None, &[raised], None, None, 75),
