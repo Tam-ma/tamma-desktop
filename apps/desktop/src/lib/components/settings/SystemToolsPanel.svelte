@@ -106,7 +106,7 @@
               {item.binaryPath}
             </p>
           {:else if !item.installed && spec}
-            <ToolInstallHelp tool={spec.id} searched={item.searched} />
+            <ToolInstallHelp tool={spec.id} />
           {/if}
         </li>
       {/each}
