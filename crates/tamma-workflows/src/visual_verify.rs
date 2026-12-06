@@ -1113,7 +1113,7 @@ fn scrub_arg_for_prompt(arg: &str) -> String {
 ///   (`U+2066..=U+2069`), zero-width/BOM markers, and Unicode tag characters;
 /// - Invisible filler / default-ignorable characters (`U+034F`, Hangul fillers `U+115F..=U+1160`,
 ///   `U+3164`, `U+FFA0`, Khmer vowel inherents, Braille blank `U+2800`, variation selectors).
-fn is_unsafe_prompt_unicode(c: char) -> bool {
+pub(crate) fn is_unsafe_prompt_unicode(c: char) -> bool {
     c.is_control()
         || (c.is_whitespace() && c != ' ')
         || matches!(
