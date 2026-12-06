@@ -2,13 +2,13 @@
 # `label<TAB>pattern` (Rust regex syntax), tried in order; the first match names the shape.
 # Kept out of the Rust source so a pattern that names a write (`File::create`, `fs::write`)
 # is not read as a call by the act-site scan (crates/tamma-store/tests/act_sites.rs).
-a write call	\.(?:write\w*|save\w*|persist\w*|append\w*|mkdir\w*|unlink\w*|rmSync|rmdir\w*|rename\w*|copyFile\w*|setItem|removeItem|setex|sadd|hset\w*|lpush|rpush|zadd|put|post|patch|execute\w*|commit|rollback)\(
+# Calls named by a write verb (`save`, `WriteAllText`, `deleteMany`, …) are found by
+# `trusted::names_a_write`, after these.
 a database call	\b(?:db|database|conn|connection|client|pool|stmt|statement|tx|txn|cursor|knex)\.(?:run|exec|query|insert\w*|update\w*|delete\w*|create\w*|upsert\w*)\(
 a database call	\.collection\([^)]*\)\.(?:add|set|update|delete)\(
 a file write	\bos\.(?:Create|WriteFile|Remove\w*|Rename|Mkdir\w*|OpenFile)\(|\bFile::create\(|\bopen\([^)]*['\x22][wax]b?\+?['\x22]
-a file write	(?:^|\W)(?:writeFile|appendFile|createWriteStream|copyFile|unlink|rmdir|mkdir)\w*\(|\bshutil\.(?:copy\w*|move|rmtree)\(|\b(?:json|pickle|marshal)\.dump\(|\bos\.(?:remove|replace|makedirs)\(
-a database call	\.(?:insertOne|insertMany|updateOne|updateMany|replaceOne|deleteOne|deleteMany|bulkWrite|findOneAndUpdate|findOneAndReplace|findOneAndDelete|createMany|upsert|bulkCreate|findOrCreate)\(
-fs::	\bfs::
+a file write	\bshutil\.(?:copy\w*|move|rmtree)\(|\b(?:json|pickle|marshal)\.dump\(|\bos\.(?:remove|replace|makedirs)\(
+fs::	\bfs::(?:write|create_dir\w*|remove_\w+|rename|copy|hard_link|set_permissions)\(
 panic!	\bpanic!
 bail!	\bbail!
 throw	\bthrow\s
@@ -23,4 +23,4 @@ an error value	\bnew \w*Error\(|\bPromise\.reject\(|\bfmt\.Errorf\(|\berrors\.Ne
 a Go error path	\berr\s*!=\s*nil|\breturn\b.*,\s*err\s*$
 unwrap	\.unwrap\(\)|\.expect\(
 exit	\b(?:process\.exit|os\.Exit|sys\.exit)\(|process::exit\(
-SQL write	\b(?:UPDATE|INSERT|DELETE)\b
+SQL write	\b(?:UPDATE|INSERT|DELETE)\b|(?i:\binsert\s+into\b|\bdelete\s+from\b|\bupdate\s+\S+\s+set\b)
