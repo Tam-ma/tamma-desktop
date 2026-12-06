@@ -342,6 +342,7 @@ fn s1_chain_flag_cannot_lower_a_shell_commit() {
         action_id: "git.commit".into(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: vec![],
@@ -367,6 +368,7 @@ fn s1_chain_flag_cannot_lower_a_shell_commit() {
         action_id: "git.commit".into(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: vec![],
@@ -606,8 +608,10 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
         R::PositionalCountMismatch,
         R::PositionalKindFailed,
         R::GuardFailed,
+        R::GuardSteppedAside,
         R::WhenFactFailed,
         R::S1WriteThenRead,
+        R::S1SandboxUnverified,
         R::StructuralDisqualifier,
         R::Raised,
     ];
@@ -626,8 +630,10 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
             | R::PositionalCountMismatch
             | R::PositionalKindFailed
             | R::GuardFailed
+            | R::GuardSteppedAside
             | R::WhenFactFailed
             | R::S1WriteThenRead
+            | R::S1SandboxUnverified
             | R::StructuralDisqualifier
             | R::Raised => {}
         }
