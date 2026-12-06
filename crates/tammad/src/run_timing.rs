@@ -69,6 +69,8 @@ pub(crate) const TYPES: &[&str] = &[
     "ORC.TOOL.COMPLETED",
     "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.FAILED",
+    // What a switched Orchestrator read before it acted (`tamma_workflows::orc::subthreads`).
+    "ORC.CONTEXT.READ",
     "REQUIREMENTS.RUN.STARTED",
     "REQUIREMENTS.RUN.STEPPED",
     "REQUIREMENTS.RUN.WAITING",

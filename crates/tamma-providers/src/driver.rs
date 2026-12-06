@@ -592,6 +592,10 @@ pub struct TurnRequest {
     /// Reasoning options the person chose for this turn (see [`ProviderDriver::model_options`]).
     #[serde(default)]
     pub options: Option<TurnOptions>,
+    /// The turn may start no native sub-agent (Claude's `Task` / `Agent`, Codex's collab
+    /// agents): an Orchestrator turn, whose sub-agents run on threads of their own.
+    #[serde(default)]
+    pub no_native_agents: bool,
 }
 
 impl TurnRequest {
@@ -615,6 +619,7 @@ impl TurnRequest {
             allowed_tools: None,
             max_turns: None,
             options: None,
+            no_native_agents: false,
         }
     }
 

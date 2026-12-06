@@ -934,6 +934,12 @@ pub struct StartAt {
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
 /// turn.
 pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
+/// A turn was refused because its route (`workflow_id`) already has a live turn: one route key
+/// holds one live turn. A caller that must not wait (a person's message to the Orchestrator)
+/// runs on a key of its own instead.
+pub const ROUTE_BUSY: &str = "route_busy";
+/// The Orchestrator's routing role: its turns start no native sub-agent.
+pub const ORCHESTRATOR_ROLE: &str = "orchestrator";
 
 /// `provider.routing.chain.set` params.
 #[derive(Debug, Clone, Deserialize)]
@@ -6644,7 +6650,7 @@ impl ProviderHub {
                     return Err(HubError::conflict(format!(
                         "workflow `{}` already has a live attempt",
                         spec.workflow_id
-                    )));
+                    )).with_data(json!({"reason": ROUTE_BUSY})));
                 }
                 // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
                 // consuming pending switches, reserving budget, or dispatching to the provider.
@@ -7023,6 +7029,7 @@ impl ProviderHub {
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
                     options,
+                    no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);

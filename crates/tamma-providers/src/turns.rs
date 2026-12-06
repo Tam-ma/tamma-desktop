@@ -597,6 +597,17 @@ impl LiveTurn {
         }
     }
 
+    /// An Orchestrator turn asking for a native sub-agent (`agent.delegate`).
+    fn refuses_native_agent(&self, req: &ApprovalRequest) -> bool {
+        self.role.as_deref() == Some(crate::hub::ORCHESTRATOR_ROLE)
+            && matches!(
+                crate::tool_actions::resolve(req),
+                crate::tool_actions::ToolAction::Own(crate::tool_actions::Own::Fixed(
+                    "agent.delegate"
+                ))
+            )
+    }
+
     fn effective_policy<'a>(
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
@@ -1221,6 +1232,13 @@ pub const NET_REFUSAL: &str = "refused by Tamma's network rules: this sends one 
 tokens, or goes to a site on this project's block list (it asked for credentials). Only the \
 person can clear a blocked site, in Settings";
 
+/// The answer to a native sub-agent (`agent.delegate`) asked for in an Orchestrator turn. The
+/// Orchestrator's own turn stays free for the person and for a provider or model switch, so a
+/// sub-agent runs on a background thread of its own.
+pub const NATIVE_AGENT_REFUSAL: &str = "refused: Tamma's own turn starts no sub-agent inside \
+it. Start one with the background_agent tool (it runs on its own thread and its result comes \
+back to you as a message), or start a workflow.";
+
 pub const OUTSIDE_REFUSAL: &str = "refused: this changes a repository outside this project. \
 Reading it is fine; to change it, open a thread in that project and hand the work to it";
 
@@ -1266,6 +1284,9 @@ impl ApprovalHandler for RegistryApprovals {
     }
 
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
+        if self.turn.refuses_native_agent(req) {
+            return ApprovalDecision::deny(NATIVE_AGENT_REFUSAL);
+        }
         match self.turn.approval(req, Some(self.timeout), true) {
             // Even with a lowered level, a shell commit or push runs only after the check.
             Disposition::Run => {
@@ -1702,7 +1723,8 @@ impl ActiveTurnRegistry {
             return Err(HubError::conflict(format!(
                 "workflow `{}` already has a live turn",
                 spec.workflow_id
-            )));
+            ))
+            .with_data(json!({"reason": crate::hub::ROUTE_BUSY})));
         }
         if running.len() >= MAX_RUNNING_TURNS {
             return Err(HubError::new(

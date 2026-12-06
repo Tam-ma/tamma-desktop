@@ -1981,10 +1981,21 @@ impl ChatModel for HubChat {
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
-        let v = self
-            .turns
-            .run_owned(&self.hub, spec, None, None)
-            .map_err(|e| PortError {
+        // A person's message never waits for, or is refused by, a turn already live on the
+        // project's chat key (an earlier reply, a wake-up): it runs at once on a key of its own,
+        // so a provider or model switch takes effect on this message.
+        let v = match self.turns.run_owned(&self.hub, spec.clone(), None, None) {
+            Err(e)
+                if req.workflow_id.is_none()
+                    && e.data.as_ref().and_then(|d| d["reason"].as_str())
+                        == Some(tamma_providers::hub::ROUTE_BUSY) =>
+            {
+                spec.workflow_id = format!("{}:{}", spec.workflow_id, req.message_id);
+                self.turns.run_owned(&self.hub, spec, None, None)
+            }
+            other => other,
+        }
+        .map_err(|e| PortError {
                 reason: e
                     .data
                     .as_ref()

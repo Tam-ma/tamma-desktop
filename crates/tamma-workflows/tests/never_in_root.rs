@@ -124,8 +124,9 @@ fn the_orch_worktree_moves_to_the_remote_default_only_while_clean() {
     let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
     assert_eq!(head(&path), landed);
 
-    // One turn at a time: a second turn waits for the first, then starts from the commit that
-    // landed meanwhile.
+    // Turns share it: a second turn starts at once (never waiting for the first, so a model
+    // switch is never held up), and the checkout is not moved under the running turn. The
+    // first turn after both end starts from the commit that landed meanwhile.
     std::fs::write(repo.join("later.txt"), "later\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--no-verify", "-m", "later"]);
@@ -137,14 +138,16 @@ fn the_orch_worktree_moves_to_the_remote_default_only_while_clean() {
             let second = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
             tx.send((second.path.clone(), head(&path))).unwrap();
         });
-        let waited = rx.recv_timeout(std::time::Duration::from_millis(500));
-        assert!(waited.is_err(), "the second turn waits: {waited:?}");
-        assert_eq!(head(&path), landed, "not moved under the running turn");
-        drop(held);
-        let (second, at) = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let (second, at) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the second turn does not wait for the first");
         assert_eq!(second.as_deref(), Some(path.as_path()));
-        assert_eq!(at, later);
+        assert_eq!(at, landed, "not moved under the running turn");
     });
+    drop(held);
+    let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
+    assert_eq!(head(&path), later);
+    drop(held);
 
     // A turn committed in it: it is left as it is from then on.
     std::fs::write(path.join("orch.txt"), "orch\n").unwrap();

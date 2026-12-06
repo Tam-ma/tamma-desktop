@@ -1074,13 +1074,13 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     assert!(followup
         .prompt
         .contains(tamma_workflows::issues::UNTRUSTED_NOTE));
-    let fenced = followup
+    // (The project's recent events are fenced too, so the issue is in one of several blocks.)
+    assert!(followup
         .prompt
         .split("<untrusted_issue_data>\n")
-        .nth(1)
-        .and_then(|rest| rest.split("</untrusted_issue_data>").next())
-        .unwrap();
-    assert!(fenced.contains("Crash when saving an empty file"));
+        .skip(1)
+        .filter_map(|rest| rest.split("</untrusted_issue_data>").next())
+        .any(|fenced| fenced.contains("Crash when saving an empty file")));
     let tools = wf.orc_tools().unwrap();
     assert!(tools["tools"]
         .as_array()

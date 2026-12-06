@@ -317,6 +317,9 @@ pub struct Workflows {
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
+    /// Runs the Orchestrator's background threads (installed by the host; `None` = a side task
+    /// runs inside the turn that asked for it).
+    pub(crate) side_quest_runner: Mutex<Option<crate::orc::subthreads::SideQuestRunner>>,
     /// The issue sources behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
@@ -393,6 +396,7 @@ impl Workflows {
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
             waker: Mutex::new(None),
+            side_quest_runner: Mutex::new(None),
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),

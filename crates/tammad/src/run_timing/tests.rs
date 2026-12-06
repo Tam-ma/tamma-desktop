@@ -1907,3 +1907,19 @@ fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
     assert!(t.notes.iter().any(|n| n.code == "truncated"));
     assert_eq!(t.buckets.total(), t.wall_ms);
 }
+
+#[test]
+fn an_orchestrators_reading_after_a_switch_shows_as_tamma_time() {
+    use tamma_workflows::orc::subthreads::CONTEXT_READ;
+    // The daemon reads only these types from the store.
+    assert!(TYPES.contains(&CONTEXT_READ));
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        turn(2, 10, 10, "t1"),
+        ev(3, CONTEXT_READ, 40, json!({"workflowId": "wf-x", "item": "sub_agents"})),
+        turn(4, 60, 10, "t2"),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let line = t.delays.iter().find(|d| d.kind == "tamma").unwrap();
+    assert_eq!((line.ms, line.cause.as_str()), (30_000, CONTEXT_READ));
+}

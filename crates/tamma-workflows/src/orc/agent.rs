@@ -1299,7 +1299,8 @@ impl Workflows {
                 allowed_tools: Some(Vec::new()),
                 workflow_id: Some(help_turn_key(&project_id, &p.run_id, &inbound)),
                 run_id: None,
-                model: None,
+                // The Orchestrator the person has now answers, also after a switch.
+                model: self.orc_current_pin(&project_id)?,
                 options: None,
                 strict_pin: false,
             };
