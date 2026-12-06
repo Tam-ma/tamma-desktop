@@ -295,6 +295,7 @@ fn limits() -> RpcLimits {
         request_timeout: Duration::from_secs(5),
         exit_grace: Duration::from_secs(5),
         idle_ttl: Duration::from_secs(60),
+        catalog_grace: Duration::from_millis(300),
     }
 }
 
@@ -2737,3 +2738,6 @@ fn a_separate_antigravity_sign_in_fails_closed() {
     let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
     assert!(!home.join("login-env").exists(), "agy was never started");
 }
+
+#[path = "codex_and_acp/acp_models.rs"]
+mod acp_models;
