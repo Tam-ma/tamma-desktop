@@ -121,11 +121,14 @@ pub fn route(ask: &Ask<'_>) -> Routing {
 
 /// A part the rules raised only because they could not prove it safe: a file the same line
 /// writes and then runs or reads (`write_then_read`), or a structural disqualifier (a shape the
-/// command map refuses to read, such as `$(…)` naming the files a program reads).
+/// command map refuses to read, such as `nohup`) that nothing else raised. A disqualifier the
+/// engine raised for a known escalation (`sudo`, a remote host, a protected path, a secret)
+/// is policy, which the person answers, never the model.
 fn unproven(part: &PartDecision) -> bool {
+    let disqualified = part.reason.strip_prefix("map.")
+        == Some(MapRejectionReason::StructuralDisqualifier.as_str());
     part.raised_by.as_deref() == Some("write_then_read")
-        || part.reason.strip_prefix("map.")
-            == Some(MapRejectionReason::StructuralDisqualifier.as_str())
+        || (disqualified && part.raised_by.is_none())
 }
 
 /// The action ids the engine gives shell it could not read: a command it could not take apart

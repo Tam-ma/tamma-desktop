@@ -248,7 +248,7 @@ pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
 type ApprovalsListenerSlot = Arc<Mutex<Option<ApprovalsListener>>>;
 
 /// The Orchestrator's model for unclear asks, and how long an asking turn waits on it.
-type JudgeSlot = Arc<Mutex<Option<(Arc<dyn crate::orchestrator_judge::ApprovalJudge>, Duration)>>>;
+type JudgeSlot = Arc<Mutex<Option<Arc<crate::orchestrator_judge::Attached>>>>;
 
 #[derive(Debug, Clone, Serialize)]
 struct PendingApproval {
@@ -677,12 +677,10 @@ impl LiveTurn {
         if routing.to == RouteTo::Judge {
             // Only this turn waits: the judge runs on its own thread and its own turn key.
             let judge = self.judge.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let (judge, deadline) = judge.map_or((None, Duration::ZERO), |(j, d)| (Some(j), d));
             let record = crate::orchestrator_judge::run(
-                judge,
+                judge.as_deref(),
                 &ask,
                 self.project_id.as_deref().unwrap_or(""),
-                deadline,
                 &|| self.control.is_cancelled() || self.lock().status != LiveTurnStatus::Running,
             );
             if record.outcome == JudgeOutcome::Allowed {
@@ -1686,7 +1684,9 @@ impl ActiveTurnRegistry {
         judge: Arc<dyn crate::orchestrator_judge::ApprovalJudge>,
         deadline: Duration,
     ) {
-        *self.judge.lock().unwrap_or_else(|p| p.into_inner()) = Some((judge, deadline));
+        *self.judge.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(
+            crate::orchestrator_judge::Attached::new(judge, deadline),
+        ));
     }
 
     /// Installs who is told each time a turn raises a tool approval or one is resolved

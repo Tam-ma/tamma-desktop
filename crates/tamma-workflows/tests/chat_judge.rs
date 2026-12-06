@@ -11,6 +11,7 @@ use serde_json::json;
 use tamma_providers::clock::SystemClock;
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::orchestrator_judge::{judge_key, ApprovalJudge, JudgeRequest};
+use tamma_providers::turns::ActiveTurnRegistry;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
 use tamma_workflows::ports::{ChatJudge, ChatModel, ChatReply, ChatRequest, HubChat, PortError};
 
@@ -24,6 +25,7 @@ fn hub() -> (
     Arc<ScriptedFactory>,
     Arc<ProviderHub>,
     HubChat,
+    Arc<ActiveTurnRegistry>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let factory = ScriptedFactory::new();
@@ -56,11 +58,9 @@ fn hub() -> (
         "entries": [{"instance_id": "first", "model": "m"}, {"instance_id": "second", "model": "m"}]
     }})))
     .unwrap();
-    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
-        |_| {},
-    )));
-    let chat = HubChat::new(hub.clone(), turns);
-    (dir, factory, hub, chat)
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let chat = HubChat::new(hub.clone(), turns.clone());
+    (dir, factory, hub, chat, turns)
 }
 
 fn judge_request(key: &str) -> JudgeRequest {
@@ -100,7 +100,8 @@ impl ChatModel for Recorded {
 #[test]
 fn a_judge_turn_runs_on_its_own_key_with_no_tools() {
     let chat = Arc::new(Recorded::default());
-    let judge = ChatJudge::new(chat.clone());
+    let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+    let judge = ChatJudge::new(chat.clone(), turns);
     let key = judge_key();
     let reply = judge.judge(&judge_request(&key)).unwrap();
     assert_eq!(reply.text, r#"{"cannot_map":"Not sure."}"#);
@@ -118,7 +119,7 @@ fn a_judge_turn_runs_on_its_own_key_with_no_tools() {
 /// own key is refused, which is what a judge on `orc-<project>` would cause.
 #[test]
 fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
-    let (_dir, factory, hub, chat) = hub();
+    let (_dir, factory, hub, chat, turns) = hub();
     let hold = |factory: &ScriptedFactory, account: &str| {
         let (started_tx, started) = mpsc::channel();
         let (release, held) = mpsc::channel::<()>();
@@ -132,7 +133,7 @@ fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
     // A judge holds a turn on its own key, on the chat's first account.
     let (started, release) = hold(&factory, "first");
     let key = judge_key();
-    let judge = ChatJudge::new(Arc::new(chat.clone()));
+    let judge = ChatJudge::new(Arc::new(chat.clone()), turns.clone());
     let request = judge_request(&key);
     let running = std::thread::spawn(move || judge.judge(&request));
     started.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -175,4 +176,36 @@ fn switching_the_orchestrator_s_model_is_not_refused_while_a_judge_runs() {
         refused.as_ref().is_err_and(|e| e.contains("live attempt")),
         "{refused:?}"
     );
+}
+
+/// A judge turn the asking turn gave up on is cancelled by its key: the turn ends without a
+/// reply, as cancelled.
+#[test]
+fn a_judge_turn_is_cancelled_by_its_key() {
+    let (_dir, factory, _hub, chat, turns) = hub();
+    factory.account("first").next_interactive_turn(
+        tamma_providers::drivers::scripted::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        },
+    );
+    let judge = Arc::new(ChatJudge::new(Arc::new(chat), turns.clone()));
+    let key = judge_key();
+    let request = judge_request(&key);
+    let running = {
+        let judge = judge.clone();
+        std::thread::spawn(move || judge.judge(&request))
+    };
+    // The scripted turn waits 20 s for a steer unless it is cancelled.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !running.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the turn was never cancelled"
+        );
+        judge.cancel(&key);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reply = running.join().unwrap();
+    assert!(reply.is_err(), "{reply:?}");
 }

@@ -85,7 +85,10 @@ The owner's ruling: "no you should involve llm when its not clear". An ask is un
 escalated it because they could not read the act, not by policy (rules 1 and 3). Policy is never
 unclear and never reaches the model: a managed refusal (never an ask), turning the sandbox off
 (`shell.run.unsandboxed`, 101), a known level-101 action, an always-ask rule, a part whose own
-action is above the dial, and an ask that is also out of scope.
+action is above the dial, and an ask that is also out of scope. A structural disqualifier the
+engine raised for a known escalation (`sudo`, `doas`, `nice sudo`: `shell.run.elevated`, 95; a
+remote host, a protected path, a secret) is policy too: only a disqualifier nothing raised
+(`nohup`) is unclear.
 
 The supervisor's ruling on #587: the model never grants anything on its own authority. It only
 says what the action IS, and the engine decides by levels.
@@ -99,7 +102,15 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   supervisor's rulings: "all sub agents of orch should be run on sub threads that dont block orch's
   provider or model switch", and "any side quest that the orch need to do is a bg thread".
 - **A background thread.** The judge runs on its own thread. Only the asking agent's turn waits,
-  for at most the deadline (`JUDGE_DEADLINE`, 20 s). Every other turn and the chat go on.
+  for at most the deadline (`JUDGE_DEADLINE`, 20 s). Every other turn and the chat go on. At the
+  deadline, or when the asking turn ends, the judge turn is cancelled by its key. At most four
+  judge turns run at once (`MAX_RUNNING_JUDGES`); past that the person answers (`busy`), and a
+  place is given back when its turn ends.
+- **A known escalation is not asked about.** In a shell call the engine could not read whole,
+  each command between shell separators (`;`, `|`, `&`, parentheses, braces, new lines), with
+  leading `if`/`then`/`do`/... and quotes taken off, is classed by the rules. One they read
+  themselves above the dial (`ssh host ls` inside a `case`, `sudo` after a command they could not
+  read): the person (`escalated`), with no model call.
 - **Data, not instructions.** The prompt fences the tool call, and the parts the rules could not
   read, as `<tool_call untrusted="true">`, with tag delimiters escaped. The model must judge
   exactly what runs, so nothing is cut, masked or stripped: an input over 16 KiB (`too_large`), or
@@ -111,10 +122,16 @@ Code: `crates/tamma-providers/src/orchestrator_judge.rs`, attached by the daemon
   `{"cannot_map":"…"}` (optionally in one code fence). Anything else is `unreadable`, an
   `{"verdict":"allow"}` included.
 - **The engine decides.** The list must map every numbered part once, name only ids the action
-  map has, and name every path, dotted file name and URL host in the call (`unmapped`
-  otherwise). The engine then classes each named action at its own level, and each path and host
+  map has, and name every path, dotted file name and host in the call (`unmapped`
+  otherwise). A host is a URL's host, an IPv4 address, `localhost`, `host:port`, or an scp-style
+  `[user@]host:path` or `user@host` (a host, never a project file). A path glued to a short flag
+  (`-o/etc/x`, `-I/etc/ssl`) is the path it names. A bare word (`build`) must be named when the
+  project has a file or folder by that name. A write, delete or network action must name a path
+  or host: with none there is nothing to class (a read-only step's scope included), so it is
+  `unmapped`. The engine then classes each named action at its own level, and each path and host
   as it would any call: a path under a delete as `rm`, under a write as `Write`, otherwise as
-  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
+  `Read`; a host as a fetch. A call whose words the engine cannot place is `unmapped` without asking the model, since the model could not map a value it cannot see: a `$X`/`${X}` expansion, a substitution the engine cannot bound (below), a backslash or a quote inside a word, an assignment to a variable that changes what a command loads
+(`PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH`, `GIT_*`, ...), or a change of folder (`cd`, `pushd`, `popd`, `-C dir`, `--chdir`, `--directory`, `--work-tree`, `--git-dir`). So is a named path starting with `~` or stepping up with `..`.
 - **A substitution only when bounded** (supervisor's ruling on #587). A `$(…)` or backtick
   substitution may reach the model only when the engine itself classes its inner command a plain
   read inside the project within the dial (every part `fs.read`, run by the rules), and the
@@ -157,8 +174,8 @@ target `{ kind: "path" | "host", target, action, level, allowed }`: the path or 
 wrote it, with secrets redacted as commands are (the event store is local and records everything
 but secrets), beside the engine's classification. `reason` is always the engine's words, never the
 model's. Whenever the model was asked, `routing.judge` is there, whatever came of it (`allowed`,
-`escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `too_large`,
-`withheld`), so a card the person answers says why the engine did not clear it.
+`escalated`, `unmapped`, `unreadable`, `timed_out`, `failed`, `unavailable`, `busy`,
+`too_large`, `withheld`), each with the engine's reason, so a card the person answers says why the engine did not clear it.
 
 When the person answers, the audit keeps the rules' decider and reason code, and `routing.to` is
 `person`. The pending approval in `provider.turn.events` (`pending_approvals[].routing`) and the

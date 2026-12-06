@@ -20,13 +20,14 @@
 use crate::driver::ApprovalRequest;
 use crate::orchestrator_route::Ask;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tamma_decide::decision::{
     ChoiceId, DecisionOutcome, JudgeOutcome, JudgeRecord, JudgedAction, JudgedTarget, ALWAYS_HUMAN,
 };
-use tamma_decide::matrix::{shipped_matrix, ActionVerb};
+use tamma_decide::matrix::{shipped_matrix, ActionVerb, ActionWhere};
 
 /// How long the asking turn waits on the judge before the person is asked.
 pub const JUDGE_DEADLINE: Duration = Duration::from_secs(20);
@@ -68,6 +69,45 @@ pub struct JudgeReply {
 /// their own.
 pub trait ApprovalJudge: Send + Sync {
     fn judge(&self, request: &JudgeRequest) -> Result<JudgeReply, String>;
+    /// Stops the judge turn on `key`: the asking turn stopped waiting for it.
+    fn cancel(&self, key: &str);
+}
+
+/// The most judge turns that run at once for one attached judge.
+pub const MAX_RUNNING_JUDGES: usize = 4;
+
+/// A judge attached to the turns: the port, how long an asking turn waits on it, and how many
+/// of its turns may run at once.
+pub struct Attached {
+    port: Arc<dyn ApprovalJudge>,
+    deadline: Duration,
+    running: Arc<AtomicUsize>,
+    cap: usize,
+}
+
+impl Attached {
+    pub fn new(port: Arc<dyn ApprovalJudge>, deadline: Duration) -> Self {
+        Self::with_cap(port, deadline, MAX_RUNNING_JUDGES)
+    }
+
+    pub fn with_cap(port: Arc<dyn ApprovalJudge>, deadline: Duration, cap: usize) -> Self {
+        Self {
+            port,
+            deadline,
+            running: Arc::default(),
+            cap,
+        }
+    }
+}
+
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("deadline", &self.deadline)
+            .field("running", &self.running)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A fresh turn key for one judge turn: `orc-judge-<uuid>`. Never the Orchestrator's chat key
@@ -190,7 +230,7 @@ struct NamedAction {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PartMap {
-    part: usize,
+    part: u16,
     actions: Vec<NamedAction>,
 }
 
@@ -258,7 +298,8 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
     let expected = unread_parts(ask).len();
     let mut seen = BTreeSet::new();
     for p in &list.parts {
-        if p.part == 0 || p.part > expected || !seen.insert(p.part) {
+        let n = usize::from(p.part);
+        if n == 0 || n > expected || !seen.insert(n) {
             return Mapped::new(
                 JudgeOutcome::Unmapped,
                 "the list names a part the call does not have, or one part twice",
@@ -331,12 +372,20 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
         Target::Either(s) => {
             !paths.contains(trim_slash(s)) && !hosts.contains(&s.to_ascii_lowercase())
         }
+        Target::Bare(w) => {
+            !paths.contains(w.as_str())
+                && ask
+                    .root
+                    .is_some_and(|root| root.join(w).symlink_metadata().is_ok())
+        }
         Target::Unresolvable => true,
     }) {
         let why = match left_out {
             Target::Unresolvable => "the call has a word the engine cannot place",
             Target::Host(_) => "the list leaves out a host the call names",
-            Target::Path(_) | Target::Either(_) => "the list leaves out a path the call names",
+            Target::Path(_) | Target::Either(_) | Target::Bare(_) => {
+                "the list leaves out a path the call names"
+            }
         };
         return Mapped::new(JudgeOutcome::Unmapped, why);
     }
@@ -354,6 +403,19 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                     format!("{} is not in the action map", printable_id(&named.action)),
                 );
             };
+            // A write, delete or network action with no target leaves nothing for the rules to
+            // class (a read-only step's scope included).
+            let mutates = entry.app == "net"
+                || entry.verb.iter().zip(&entry.where_).any(|(verb, place)| {
+                    matches!(verb, ActionVerb::Write | ActionVerb::Delete)
+                        && *place != ActionWhere::Tamma
+                });
+            if mutates && named.paths.is_empty() && named.hosts.is_empty() {
+                return Mapped::new(
+                    JudgeOutcome::Unmapped,
+                    format!("{} names no path or host", entry.id),
+                );
+            }
             if named.paths.len() + named.hosts.len() > MAX_TARGETS {
                 return Mapped::new(JudgeOutcome::Unmapped, "an action lists too many targets");
             }
@@ -381,7 +443,7 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                 }
             }
             actions.push(JudgedAction {
-                part: u16::try_from(p.part).unwrap_or(u16::MAX),
+                part: p.part,
                 action: entry.id.clone(),
                 level,
                 targets,
@@ -439,6 +501,8 @@ enum Target {
     Host(String),
     /// A dotted name (`notes.md`, `example.com`): a path or a host.
     Either(String),
+    /// Any other word (`build`): a path when the project has a file or folder by that name.
+    Bare(String),
     /// A word the engine cannot place: an expansion (`$HOME`, `${X}`), a backtick
     /// substitution, or a change of folder (`cd`) that moves every relative path after it.
     Unresolvable,
@@ -486,32 +550,48 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
             let edge = |c: char| ";|&<>()'\"".contains(c);
             raw.trim_matches(edge).contains(['\'', '"'])
         });
-        if expands || quoted_inside {
+        if expands || quoted_inside || loads_code(&outer) {
             out.targets.push(Target::Unresolvable);
         }
         let split = |c: char| c.is_whitespace() || ";|&<>()'\"`$=,{}[]".contains(c);
         for w in outer.split(split).filter(|w| !w.is_empty()) {
             if changes_folder(w) {
                 out.targets.push(Target::Unresolvable);
-                continue;
-            }
-            if let Some((_, rest)) = w.split_once("://") {
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-                let host = authority.rsplit('@').next().unwrap_or("");
-                let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-                out.targets.push(Target::Host(host));
-            } else if w.starts_with('-') {
-                if w.contains('/') {
-                    out.targets.push(Target::Path(w.to_owned()));
+            } else if let Some(long) = w.strip_prefix("--") {
+                // A long flag's value is glued with `=` (split above) or is the next word.
+                if let Some(i) = long.find('/') {
+                    out.targets.push(Target::Path(long[i..].to_owned()));
                 }
-            } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-                out.targets.push(Target::Path(w.to_owned()));
-            } else if w
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
-            {
-                out.targets.push(Target::Either(w.to_owned()));
+            } else if let Some(flag) = w.strip_prefix('-') {
+                // A path glued to a short flag (`-o/etc/x`, `-Isrc`) is the path it names.
+                let mut chars = flag.chars();
+                if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    out.targets.extend(place(chars.as_str()));
+                }
+            } else {
+                out.targets.extend(place(w));
             }
+        }
+    }
+    /// What a word that is not a flag names.
+    fn place(w: &str) -> Option<Target> {
+        if w.is_empty() {
+            None
+        } else if let Some((_, rest)) = w.split_once("://") {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or("");
+            Some(Target::Host(host_name(host)))
+        } else if let Some(host) = network_host(w) {
+            Some(Target::Host(host))
+        } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
+            Some(Target::Path(w.to_owned()))
+        } else if w
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            Some(Target::Either(w.to_owned()))
+        } else {
+            Some(Target::Bare(w.to_owned()))
         }
     }
     let mut out = Words::default();
@@ -593,6 +673,148 @@ fn changes_folder(w: &str) -> bool {
             .any(|flag| w.starts_with(flag))
         || w.strip_prefix("-C")
             .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
+}
+
+/// `host` without its port, lowercased.
+fn host_name(host: &str) -> String {
+    host.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// The host a word names on the network, when it is one: an IPv4 address, `localhost`,
+/// `host:port`, or an scp-style `[user@]host:path`.
+fn network_host(w: &str) -> Option<String> {
+    let host_chars = |h: &str| {
+        !h.is_empty()
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    };
+    let ipv4 = |h: &str| {
+        let octets = h.split('.').collect::<Vec<_>>();
+        octets.len() == 4
+            && octets
+                .iter()
+                .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
+    };
+    let (left, rest) = match w.split_once(':') {
+        Some((left, rest)) => (left, Some(rest)),
+        None => (w, None),
+    };
+    let (user, host) = match left.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, left),
+    };
+    if !host_chars(host) {
+        return None;
+    }
+    let named = host.eq_ignore_ascii_case("localhost") || ipv4(host);
+    let dotted = host.contains('.') && host.contains(|c: char| c.is_ascii_alphabetic());
+    let network = match rest {
+        // `host:port`, `[user@]host:path`.
+        Some(_) => named || dotted || user.is_some(),
+        // `user@host`, a bare address, `localhost`.
+        None => named || (user.is_some() && dotted),
+    };
+    network.then(|| host.to_ascii_lowercase())
+}
+
+/// Variables that change what a command loads or runs: a value the model cannot see the
+/// effect of.
+const CODE_LOADING_VARS: &[&str] = &[
+    "PATH",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "CLASSPATH",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "GEM_PATH",
+    "GEM_HOME",
+    "ZDOTDIR",
+];
+
+/// Prefixes of variables that change what a command loads or runs.
+const CODE_LOADING_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_", "NPM_CONFIG_", "npm_config_"];
+
+/// Whether `s` assigns a variable that changes what a command loads (`LD_PRELOAD=…`,
+/// `PATH=…`).
+fn loads_code(s: &str) -> bool {
+    s.split(|c: char| c.is_whitespace() || ";|&(){}".contains(c))
+        .filter_map(|w| w.split_once('=').map(|(name, _)| name))
+        .any(|name| {
+            CODE_LOADING_VARS.contains(&name)
+                || CODE_LOADING_PREFIXES.iter().any(|p| name.starts_with(p))
+        })
+}
+
+/// A known escalation in a shell call the engine could not read whole: a command between
+/// shell separators that the engine reads itself, above the dial (`ssh host ls` inside a
+/// `case`, `sudo` after a command it could not read). The person answers, and the model is not
+/// asked.
+fn known_escalation(ask: &Ask<'_>) -> Option<String> {
+    if !crate::orchestrator_route::is_shell(ask.req) {
+        return None;
+    }
+    const KEYWORDS: &[&str] = &[
+        "if", "then", "elif", "else", "do", "while", "until", "time", "!", "{",
+    ];
+    let mut strings = Vec::new();
+    collect_strings(&ask.req.input, &mut strings);
+    let segments = strings
+        .iter()
+        .flat_map(|s| s.split(|c: char| ";|&()\n{}".contains(c)))
+        .map(|seg| {
+            let seg = seg.replace(['\'', '"', '`'], " ");
+            let mut words = seg.split_whitespace().peekable();
+            while words.next_if(|w| KEYWORDS.contains(w)).is_some() {}
+            words.collect::<Vec<_>>().join(" ")
+        })
+        .filter(|seg| !seg.is_empty())
+        .collect::<BTreeSet<_>>();
+    segments.iter().find_map(|seg| {
+        let call = synthetic("Bash", serde_json::json!({ "command": seg }));
+        let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
+        let mut parts = audit.shape.iter().flat_map(|s| s.parts.iter()).peekable();
+        // A call the rules class whole, with no parts (`ssh host ls`: `effect:env.shell`).
+        let whole = parts.peek().is_none()
+            && !matches!(audit.action_id.as_str(), "unknown" | "shell.opaque")
+            && audit.level > ask.rules.dial;
+        let (action, level) = if whole {
+            (audit.action_id.clone(), audit.level)
+        } else {
+            let p = parts
+                .find(|p| !crate::orchestrator_route::unread(p) && p.level > ask.rules.dial)?;
+            (p.action_id.clone(), p.level)
+        };
+        Some(format!(
+            "part of it the rules read as {action} {level}, above the dial {}",
+            ask.rules.dial
+        ))
+    })
+}
+
+/// Every string in a tool input, at any depth.
+fn collect_strings<'v>(v: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s),
+        serde_json::Value::Array(items) => items.iter().for_each(|x| collect_strings(x, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|x| collect_strings(x, out)),
+        _ => {}
+    }
 }
 
 /// Whether the call names a word the engine cannot place ([`Target::Unresolvable`]), or a
@@ -722,65 +944,125 @@ fn printable_id(id: &str) -> &str {
 /// or until `cancelled` says the asking turn ended. With no judge attached, or a tool input
 /// the model may not see as is ([`prompt`]), the person answers at once.
 pub fn run(
-    judge: Option<Arc<dyn ApprovalJudge>>,
+    attached: Option<&Attached>,
     ask: &Ask<'_>,
     project_id: &str,
-    deadline: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> JudgeRecord {
     let started = Instant::now();
-    let record = |outcome, model, reason| JudgeRecord {
+    let record = |outcome, model, reason: &str| JudgeRecord {
         outcome,
         model,
-        reason,
+        reason: Some(reason.to_owned()),
         actions: Vec::new(),
         delay_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
-    let Some(judge) = judge else {
-        return record(JudgeOutcome::Unavailable, None, None);
+    let Some(attached) = attached else {
+        return record(
+            JudgeOutcome::Unavailable,
+            None,
+            "no model is attached to map it",
+        );
     };
     let prompt = match prompt(ask) {
         Ok(prompt) => prompt,
-        Err(outcome) => return record(outcome, None, None),
+        Err(JudgeOutcome::TooLarge) => {
+            return record(
+                JudgeOutcome::TooLarge,
+                None,
+                "the call is too large to show the model whole",
+            );
+        }
+        Err(outcome) => {
+            return record(
+                outcome,
+                None,
+                "the call holds a secret or hidden characters, so the model is not shown it",
+            );
+        }
     };
     if cannot_place(ask) {
-        let why = "the call has a word the engine cannot place".to_owned();
-        return record(JudgeOutcome::Unmapped, None, Some(why));
+        return record(
+            JudgeOutcome::Unmapped,
+            None,
+            "the call has a word the engine cannot place",
+        );
     }
+    if let Some(why) = known_escalation(ask) {
+        return record(JudgeOutcome::Escalated, None, &why);
+    }
+    // A place among the running judge turns, held until the turn itself ends.
+    let running = attached.running.clone();
+    if running.fetch_add(1, Ordering::SeqCst) >= attached.cap {
+        running.fetch_sub(1, Ordering::SeqCst);
+        return record(
+            JudgeOutcome::Busy,
+            None,
+            "too many judge turns are running already",
+        );
+    }
+    let place = Place(running);
+    let key = judge_key();
     let request = JudgeRequest {
         project_id: project_id.to_owned(),
-        key: judge_key(),
+        key: key.clone(),
         prompt,
     };
+    let judge = attached.port.clone();
     let (tx, rx) = mpsc::channel();
-    // A thread that could not start drops `tx`, and the wait below reads that as a failure.
+    // A thread that could not start drops `tx` (and the place), and the wait below reads that
+    // as a failure.
     let _ = std::thread::Builder::new()
         .name("orc-judge".into())
         .spawn(move || {
+            let _place = place;
             // The asking turn may have stopped waiting: nobody reads a late reply.
             let _ = tx.send(judge.judge(&request));
         });
-    let until = started + deadline;
+    let until = started + attached.deadline;
     loop {
         let left = until.saturating_duration_since(Instant::now());
-        // The asking turn ended: it stops waiting as it would at the deadline.
-        if left.is_zero() || cancelled() {
-            return record(JudgeOutcome::TimedOut, None, None);
+        // The asking turn ended: it stops waiting as it would at the deadline, and the judge
+        // turn is stopped.
+        let gave_up = if left.is_zero() {
+            Some("the model did not answer in time")
+        } else if cancelled() {
+            Some("the asking turn ended before the model answered")
+        } else {
+            None
+        };
+        if let Some(why) = gave_up {
+            attached.port.cancel(&key);
+            return record(JudgeOutcome::TimedOut, None, why);
         }
         match rx.recv_timeout(left.min(POLL)) {
             Ok(Ok(reply)) => {
                 let mapped = map_reply(ask, &reply.text);
                 return JudgeRecord {
                     actions: mapped.actions,
-                    ..record(mapped.outcome, reply.model, mapped.reason)
+                    reason: mapped.reason,
+                    ..record(mapped.outcome, reply.model, "")
                 };
             }
-            // The turn failed, or the judge thread ended without a reply.
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return record(JudgeOutcome::Failed, None, None);
+            Ok(Err(_)) => return record(JudgeOutcome::Failed, None, "the judge turn failed"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return record(
+                    JudgeOutcome::Failed,
+                    None,
+                    "the judge turn ended without a reply",
+                );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+/// A place among an attached judge's running turns, given back when dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

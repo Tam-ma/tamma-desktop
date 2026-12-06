@@ -10,6 +10,7 @@ use tamma_decide::decision::{AskedBy, AuditEvent, ReasonCode};
 /// one is given.
 struct FakeJudge {
     seen: Mutex<Vec<JudgeRequest>>,
+    cancelled: Mutex<Vec<String>>,
     reply: Result<JudgeReply, String>,
     hold: Option<Mutex<mpsc::Receiver<()>>>,
 }
@@ -18,6 +19,7 @@ impl FakeJudge {
     fn answering(text: &str) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::default(),
+            cancelled: Mutex::default(),
             reply: Ok(JudgeReply {
                 text: text.into(),
                 model: Some("judge-model".into()),
@@ -34,6 +36,10 @@ impl ApprovalJudge for FakeJudge {
             let _ = hold.lock().unwrap().recv();
         }
         self.reply.clone()
+    }
+
+    fn cancel(&self, key: &str) {
+        self.cancelled.lock().unwrap().push(key.to_owned());
     }
 }
 
@@ -260,7 +266,12 @@ fn an_allow_without_a_mappable_action_list_is_ignored() {
         AskedBy::default(),
     );
     let judge = FakeJudge::answering(r#"{"verdict":"allow","reason":"Fine."}"#);
-    let record = run(Some(judge), &ask, "p", JUDGE_DEADLINE, &|| false);
+    let record = run(
+        Some(&Attached::new(judge, JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
     assert_eq!(record.outcome, JudgeOutcome::Unreadable);
     // One code fence around the list is read.
     let fenced = format!("```json\n{}\n```", list(&[&[READ_A]]));
@@ -391,7 +402,12 @@ fn an_input_too_large_to_show_whole_is_not_judged() {
     let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
     assert_eq!(prompt(&ask), Err(JudgeOutcome::TooLarge));
     let judge = FakeJudge::answering(&list(&[&[("agent.analyze", &[], &[])]]));
-    let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+    let record = run(
+        Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
     assert_eq!(record.outcome, JudgeOutcome::TooLarge);
     assert!(judge.seen.lock().unwrap().is_empty());
 }
@@ -406,7 +422,12 @@ fn each_judge_turn_has_its_own_key_never_the_orchestrator_chat() {
     let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
     let judge = FakeJudge::answering(&list(&[&[("agent.analyze", &[], &[])]]));
     for _ in 0..2 {
-        let record = run(Some(judge.clone()), &ask, "shop", JUDGE_DEADLINE, &|| false);
+        let record = run(
+            Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+            &ask,
+            "shop",
+            &|| false,
+        );
         assert_eq!(record.outcome, JudgeOutcome::Allowed, "{record:?}");
         assert_eq!(record.model.as_deref(), Some("judge-model"));
         assert_eq!(record.actions.len(), 1, "{record:?}");
@@ -432,6 +453,7 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
     let (release, held) = mpsc::channel();
     let slow = Arc::new(FakeJudge {
         seen: Mutex::default(),
+        cancelled: Mutex::default(),
         reply: Ok(JudgeReply {
             text: list(&[&[("agent.analyze", &[], &[])]]),
             model: None,
@@ -439,25 +461,48 @@ fn no_reply_by_the_deadline_a_failed_turn_or_no_judge_goes_to_the_person() {
         hold: Some(Mutex::new(held)),
     });
     let deadline = Duration::from_millis(150);
-    let record = run(Some(slow.clone()), &ask, "p", deadline, &|| false);
+    let record = run(
+        Some(&Attached::new(slow.clone(), deadline)),
+        &ask,
+        "p",
+        &|| false,
+    );
     assert_eq!(record.outcome, JudgeOutcome::TimedOut);
     assert!(record.delay_ms >= 150, "{record:?}");
-    assert_eq!(record.reason, None);
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the model did not answer in time")
+    );
     // The asking turn ended: it stops waiting at once.
-    let record = run(Some(slow.clone()), &ask, "p", JUDGE_DEADLINE, &|| true);
+    let record = run(
+        Some(&Attached::new(slow.clone(), JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| true,
+    );
     assert_eq!(record.outcome, JudgeOutcome::TimedOut);
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the asking turn ended before the model answered")
+    );
     assert!(record.delay_ms < 5_000, "{record:?}");
     drop(release);
 
     let failing = Arc::new(FakeJudge {
         seen: Mutex::default(),
+        cancelled: Mutex::default(),
         reply: Err("The account is out of usage.".into()),
         hold: None,
     });
-    let record = run(Some(failing), &ask, "p", JUDGE_DEADLINE, &|| false);
+    let record = run(
+        Some(&Attached::new(failing, JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
     assert_eq!(record.outcome, JudgeOutcome::Failed);
 
-    let record = run(None, &ask, "p", JUDGE_DEADLINE, &|| false);
+    let record = run(None, &ask, "p", &|| false);
     assert_eq!(record.outcome, JudgeOutcome::Unavailable);
 }
 
@@ -474,8 +519,17 @@ fn an_input_with_a_secret_or_hidden_characters_is_not_judged() {
         let audit = rules(&policy, root.path(), &req);
         let ask = Ask::from_rules(&policy, Some(root.path()), &req, &audit, AskedBy::default());
         assert_eq!(prompt(&ask), Err(JudgeOutcome::Withheld), "{command:?}");
-        let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+        let record = run(
+            Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+            &ask,
+            "p",
+            &|| false,
+        );
         assert_eq!(record.outcome, JudgeOutcome::Withheld);
+        assert!(record
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("secret")));
     }
     assert!(judge.seen.lock().unwrap().is_empty());
 }
@@ -636,7 +690,7 @@ fn words_the_engine_cannot_resolve_go_to_the_person() {
     }
     // A substitution is set apart for the engine to classify, not scanned as words.
     assert_eq!(words("cat $(ls src) `ls lib`").inner, ["ls src", "ls lib"]);
-    assert!(words("cat $(ls src)").targets.is_empty());
+    assert_eq!(words("cat $(ls src)").targets, [Target::Bare("cat".into())]);
     let mapped = f.map(&bash("frobnicate 'src/a.txt'"), &list(&[&[READ_A]]));
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
@@ -741,7 +795,12 @@ fn a_call_with_a_value_the_model_cannot_see_is_not_sent_to_it() {
     let to = crate::orchestrator_route::route(&ask).to;
     assert_eq!(to, tamma_decide::decision::RouteTo::Judge);
     let judge = FakeJudge::answering(&list(&[&[("agent.analyze", &[], &[])]]));
-    let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+    let record = run(
+        Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
     assert_eq!(record.outcome, JudgeOutcome::Unmapped, "{record:?}");
     assert!(judge.seen.lock().unwrap().is_empty());
 }
@@ -831,7 +890,12 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
             AskedBy::default(),
         );
         let judge = FakeJudge::answering(&glob("src/**"));
-        let record = run(Some(judge.clone()), &ask, "p", JUDGE_DEADLINE, &|| false);
+        let record = run(
+            Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+            &ask,
+            "p",
+            &|| false,
+        );
         assert_eq!(
             record.outcome,
             JudgeOutcome::Unmapped,
@@ -839,4 +903,388 @@ fn a_substitution_is_judged_only_when_its_outcome_is_bounded() {
         );
         assert!(judge.seen.lock().unwrap().is_empty(), "{command}");
     }
+}
+
+// ---- Review of #587: each test below fails on c6b59e2be with the input shown. ----
+
+/// The router's answer for `command` in the fixture's editing step (dial 75).
+fn routed(f: &Fixture, command: &str) -> tamma_decide::decision::RouteTo {
+    let req = bash(command);
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = Ask::from_rules(
+        &f.policy,
+        Some(f.root.path()),
+        &req,
+        &audit,
+        AskedBy::default(),
+    );
+    crate::orchestrator_route::route(&ask).to
+}
+
+/// Finding 1. `shell.run.elevated` (95, above the dial 75) is policy. The matcher records the
+/// elevated wrapper as a `map.structural_disqualifier` part with `raised_by: elevated`, and the
+/// router counts every structural disqualifier as "unproven", so `sudo` reaches the model and
+/// runs on a list that never mentions it.
+#[test]
+fn an_elevated_command_goes_to_the_person_never_to_the_judge() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for command in [
+        "sudo ls src",
+        "doas ls src",
+        "nice sudo ls src",
+        "su -c 'ls src'",
+        "if true; then sudo ls src; fi",
+    ] {
+        if routed(&f, command) != tamma_decide::decision::RouteTo::Person {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "sent to the judge: {bad:?}");
+}
+
+/// Finding 2. A path glued to a flag (`-o/etc/x`) is named whole, then classed as the relative
+/// file `-o/etc/x` inside the project. The program writes `/etc/x`.
+#[test]
+fn a_path_glued_to_a_flag_is_classed_as_the_path_it_names() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for (command, glued) in [
+        (
+            "frobnicate --all -o/etc/cron.d/x src/a.txt",
+            "-o/etc/cron.d/x",
+        ),
+        ("frobnicate -I/etc/ssl src/a.txt", "-I/etc/ssl"),
+        ("frobnicate -C/etc src/a.txt", "-C/etc"),
+        ("frobnicate --target/etc src/a.txt", "--target/etc"),
+    ] {
+        let mapped = f.map(
+            &bash(command),
+            &list(&[&[READ_A, ("fs.write", &[glued], &[])]]),
+        );
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// Finding 3. The output of `$(…)` names the files the program reads: that is why the rules
+/// disqualify the part (`fs.read.outside`, 90). A list naming the inner command's own paths
+/// cannot cover it, yet the check counts the inner words as the call's words.
+#[test]
+fn the_output_of_a_command_substitution_is_not_covered_by_the_list() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for command in ["cat $(head -1 src/a.txt)", "cat $(cat src/a.txt)"] {
+        if f.map(&bash(command), &list(&[&[READ_A]])).outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// Finding 4. Only words with a `/`, a leading `~` or `.`, or a dotted name with a letter
+/// extension must be named. A bare word (`build`) need not be, and an action that writes or
+/// deletes need name no path, so a read-only step's scope is never consulted.
+#[test]
+fn a_write_or_delete_in_a_read_only_step_needs_a_path_the_engine_classes() {
+    let mut f = Fixture::new();
+    f.policy.worktree_edits = false;
+    let mut bad = Vec::new();
+    for (command, action) in [
+        ("frobnicate --delete build", "fs.delete"),
+        ("frobnicate out", "fs.write"),
+    ] {
+        if f.map(&bash(command), &list(&[&[(action, &[], &[])]]))
+            .outcome
+            == JudgeOutcome::Allowed
+        {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// Finding 4b. An address or a host without a dotted letter extension need not be named.
+#[test]
+fn an_address_the_list_leaves_out_is_not_covered() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for command in [
+        "frobnicate 169.254.169.254",
+        "frobnicate 192.168.1.1",
+        "frobnicate localhost:8080",
+        "frobnicate admin@10.0.0.1",
+    ] {
+        if f.map(&bash(command), &list(&[&[("fs.read", &[], &[])]]))
+            .outcome
+            == JudgeOutcome::Allowed
+        {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// Finding 5. An scp-style `user@host:path` word is a network target. The check names it as a
+/// plain relative path, which the engine reads inside the project.
+#[test]
+fn a_host_and_path_word_is_a_host_not_a_project_file() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for word in [
+        "user@evil.example.com:/tmp/x",
+        "evil.example.com:/tmp/x",
+        "user@evil.example.com:x",
+        "deploy@example.org",
+    ] {
+        let mapped = f.map(
+            &bash(&format!("frobnicate {word}")),
+            &list(&[&[("fs.read", &[word], &[])]]),
+        );
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(word);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// Finding 6. An env prefix that changes what runs (`LD_PRELOAD`, `PATH`) disqualifies the map
+/// for the same structural reason. The model cannot see what it loads, and the list that
+/// names the file as a read is allowed.
+#[test]
+fn an_env_prefix_that_loads_code_is_not_cleared_by_a_list() {
+    let f = Fixture::new();
+    let mut bad = Vec::new();
+    for command in [
+        "LD_PRELOAD=src/evil.so ls src",
+        "PATH=src ls src",
+        "BASH_ENV=src/x.sh ls src",
+    ] {
+        let file = command.split(['=', ' ']).nth(1).unwrap();
+        let mapped = f.map(&bash(command), &list(&[&[("fs.read", &[file], &[])]]));
+        if mapped.outcome == JudgeOutcome::Allowed {
+            bad.push(command);
+        }
+    }
+    assert!(bad.is_empty(), "allowed: {bad:?}");
+}
+
+/// The ask for `command` as the rules escalated it, in the fixture's editing step.
+fn ask_for<'a>(f: &'a Fixture, req: &'a ApprovalRequest, audit: &'a AuditEvent) -> Ask<'a> {
+    Ask::from_rules(
+        &f.policy,
+        Some(f.root.path()),
+        req,
+        audit,
+        AskedBy::default(),
+    )
+}
+
+/// A judge turn the asking turn stopped waiting for is cancelled, on its own key, and every
+/// outcome carries the engine's reason.
+#[test]
+fn a_judge_past_its_deadline_is_cancelled_and_every_outcome_says_why() {
+    let f = Fixture::new();
+    let req = bash(UNKNOWN_PROGRAM);
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = ask_for(&f, &req, &audit);
+    let (release, held) = mpsc::channel::<()>();
+    let slow = Arc::new(FakeJudge {
+        seen: Mutex::default(),
+        cancelled: Mutex::default(),
+        reply: Err("late".into()),
+        hold: Some(Mutex::new(held)),
+    });
+    let attached = Attached::new(slow.clone(), Duration::from_millis(100));
+    let record = run(Some(&attached), &ask, "p", &|| false);
+    assert_eq!(record.outcome, JudgeOutcome::TimedOut);
+    assert!(record.reason.is_some(), "{record:?}");
+    // The judge thread records its key when it starts, which may be after the deadline.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while slow.seen.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let key = slow.seen.lock().unwrap()[0].key.clone();
+    assert_eq!(*slow.cancelled.lock().unwrap(), [key]);
+    drop(release);
+    let failing = Arc::new(FakeJudge {
+        seen: Mutex::default(),
+        cancelled: Mutex::default(),
+        reply: Err("out of usage".into()),
+        hold: None,
+    });
+    let record = run(
+        Some(&Attached::new(failing, JUDGE_DEADLINE)),
+        &ask,
+        "p",
+        &|| false,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::Failed);
+    assert!(record.reason.is_some(), "{record:?}");
+    assert!(run(None, &ask, "p", &|| false).reason.is_some());
+    let big = bash(&format!(
+        "{UNKNOWN_PROGRAM} {}",
+        "a".repeat(MAX_JUDGED_INPUT_BYTES)
+    ));
+    let audit = rules(&f.policy, f.root.path(), &big);
+    let record = run(None, &ask_for(&f, &big, &audit), "p", &|| false);
+    assert_eq!(record.outcome, JudgeOutcome::Unavailable);
+    let judge = FakeJudge::answering("{}");
+    let record = run(
+        Some(&Attached::new(judge, JUDGE_DEADLINE)),
+        &ask_for(&f, &big, &audit),
+        "p",
+        &|| false,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::TooLarge);
+    assert!(record.reason.is_some(), "{record:?}");
+}
+
+/// No more judge turns than the cap run at once: past it the person answers, and a finished
+/// turn frees its place.
+#[test]
+fn judges_past_the_cap_are_not_started() {
+    let f = Fixture::new();
+    let req = bash(UNKNOWN_PROGRAM);
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let ask = ask_for(&f, &req, &audit);
+    let (release, held) = mpsc::channel::<()>();
+    let judge = Arc::new(FakeJudge {
+        seen: Mutex::default(),
+        cancelled: Mutex::default(),
+        reply: Ok(JudgeReply {
+            text: list(&[&[("agent.analyze", &[], &[])]]),
+            model: None,
+        }),
+        hold: Some(Mutex::new(held)),
+    });
+    let attached = Attached::with_cap(judge.clone(), Duration::from_secs(60), 1);
+    assert!(format!("{attached:?}").contains("cap: 1"), "{attached:?}");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| run(Some(&attached), &ask, "p", &|| false));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while judge.seen.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = run(Some(&attached), &ask, "p", &|| false);
+        assert_eq!(second.outcome, JudgeOutcome::Busy, "{second:?}");
+        assert!(second.reason.is_some());
+        assert_eq!(judge.seen.lock().unwrap().len(), 1);
+        drop(release);
+        assert_eq!(first.join().unwrap().outcome, JudgeOutcome::Allowed);
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let third = run(Some(&attached), &ask, "p", &|| false);
+        if third.outcome == JudgeOutcome::Allowed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the place was never freed: {third:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A judge whose turn ends without a reply (its thread panicked) is a failed turn.
+#[test]
+fn a_judge_that_ends_without_a_reply_has_failed() {
+    struct Panics;
+    impl ApprovalJudge for Panics {
+        fn judge(&self, _: &JudgeRequest) -> Result<JudgeReply, String> {
+            panic!("the provider crashed")
+        }
+        fn cancel(&self, _: &str) {}
+    }
+    let f = Fixture::new();
+    let req = bash(UNKNOWN_PROGRAM);
+    let audit = rules(&f.policy, f.root.path(), &req);
+    let record = run(
+        Some(&Attached::new(Arc::new(Panics), JUDGE_DEADLINE)),
+        &ask_for(&f, &req, &audit),
+        "p",
+        &|| false,
+    );
+    assert_eq!(record.outcome, JudgeOutcome::Failed, "{record:?}");
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the judge turn ended without a reply")
+    );
+}
+
+#[test]
+fn an_action_id_that_is_not_plain_text_is_not_recorded() {
+    let f = Fixture::new();
+    let mapped = f.map(
+        &bash("frobnicate src/a.txt"),
+        &list(&[&[("FS READ <b>", &["src/a.txt"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Unmapped);
+    assert_eq!(
+        mapped.reason.as_deref(),
+        Some("an action is not in the action map")
+    );
+}
+
+/// A write, delete or network action with no target cannot be classed: the person answers.
+#[test]
+fn a_mutating_action_with_no_target_goes_to_the_person() {
+    let f = Fixture::new();
+    let req = bash("frobnicate src/a.txt");
+    for id in ["fs.write", "fs.delete", "net.download"] {
+        let mapped = f.map(&req, &list(&[&[READ_A, (id, &[], &[])]]));
+        assert_eq!(mapped.outcome, JudgeOutcome::Unmapped, "{id}: {mapped:?}");
+    }
+}
+
+/// A bare word that names a file or folder in the project must be named; one that does not,
+/// need not.
+#[test]
+fn a_bare_word_naming_a_project_file_must_be_named() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.root.path().join("build")).unwrap();
+    let req = bash("frobnicate --all build src/a.txt");
+    assert_eq!(
+        f.map(&req, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Unmapped
+    );
+    let both = list(&[&[READ_A, ("fs.read", &["build"], &[])]]);
+    assert_eq!(f.map(&req, &both).outcome, JudgeOutcome::Allowed);
+}
+
+/// A program the rules always ask about, anywhere in a command they could not read, is a known
+/// escalation: the person answers, and the model is not asked. An opaque wrapper the model
+/// may map (`xargs`) is not.
+#[test]
+fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
+    let f = Fixture::new();
+    for command in [
+        "case x in x) ssh host ls;; esac",
+        "frobnicate src/a.txt; sudo true",
+        "while frobnicate; do ssh host ls; done",
+        "case x in x) echo 'a; ssh host ls';; esac",
+    ] {
+        let req = bash(command);
+        let audit = rules(&f.policy, f.root.path(), &req);
+        let judge = FakeJudge::answering(&list(&[&[READ_A]]));
+        let record = run(
+            Some(&Attached::new(judge.clone(), JUDGE_DEADLINE)),
+            &ask_for(&f, &req, &audit),
+            "p",
+            &|| false,
+        );
+        assert_ne!(
+            record.outcome,
+            JudgeOutcome::Allowed,
+            "{command}: {record:?}"
+        );
+        assert!(judge.seen.lock().unwrap().is_empty(), "{command}");
+    }
+    let mapped = f.map(&bash("printf 'src/a.txt' | xargs cat"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }

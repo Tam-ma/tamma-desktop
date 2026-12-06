@@ -1279,7 +1279,10 @@ async fn open_workflows(
             );
             // Unclear agent asks go to the Orchestrator's model, each on its own turn key.
             turns.set_approval_judge(
-                Arc::new(tamma_workflows::ports::ChatJudge::new(chat.clone())),
+                Arc::new(tamma_workflows::ports::ChatJudge::new(
+                    chat.clone(),
+                    turns.clone(),
+                )),
                 tamma_providers::orchestrator_judge::JUDGE_DEADLINE,
             );
             cfg.ports.chat = chat;

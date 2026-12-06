@@ -1302,7 +1302,8 @@ pub enum JudgeOutcome {
     /// every path and host it touches, within the dial: the act runs.
     Allowed,
     /// The engine classed a named action, path or host above the dial, always-ask, or out of
-    /// the step's scope: the person answers.
+    /// the step's scope, or read a command in the call above the dial itself before asking the
+    /// model: the person answers.
     Escalated,
     /// The model could not map the call to named actions, or its list did not cover the call
     /// (a part or a path or host left out, an action the map does not have): the person answers.
@@ -1315,6 +1316,8 @@ pub enum JudgeOutcome {
     Failed,
     /// No judge is attached (no provider account): the person answers.
     Unavailable,
+    /// As many judge turns as Tamma allows at once are already running: the person answers.
+    Busy,
     /// The tool input is too large to show the model whole: the person answers.
     TooLarge,
     /// The tool input holds a secret or hidden (control or direction) characters, so the

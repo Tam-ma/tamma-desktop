@@ -17,8 +17,7 @@ const DISQUALIFIED: &str = "nohup cat src/a.txt";
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 
 /// The model's list for a one-part ask: it reads `out.txt`, within the dial.
-const ALLOW: &str =
-    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt"]}]}]}"#;
+const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt","test"]}]}]}"#;
 
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
 struct FakeJudge {
@@ -61,6 +60,7 @@ impl ApprovalJudge for FakeJudge {
             model: Some("orc-model".into()),
         })
     }
+    fn cancel(&self, _key: &str) {}
 }
 
 /// The turn's own answer to `req` again, as at dispatch.
@@ -350,7 +350,7 @@ fn an_unreadable_reply_an_allow_or_a_list_the_engine_escalates_goes_to_the_perso
         ("Looks fine to me, allow it.", "unreadable"),
         (r#"{"verdict":"allow","reason":"It runs the tests."}"#, "unreadable"),
         (
-            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write.outside","paths":["out.txt"]}]}]}"#,
+            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write.outside","paths":["out.txt","test"]}]}]}"#,
             "escalated",
         ),
         (r#"{"parts":[{"part":1,"actions":[{"action":"fs.read"}]}]}"#, "unmapped"),
@@ -601,4 +601,82 @@ fn a_literal_the_engine_reads_itself_never_reaches_the_judge() {
         assert!(!carded(&turn, &req.request_id));
     }
     assert_eq!(judge.calls(), 0);
+}
+
+// ---- Review of #587: each test below fails on c6b59e2be with the input shown. ----
+
+/// A list that names one read of a file in the project: all the model need say.
+const READ_CLI: &str =
+    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["src/cli.js"]}]}]}"#;
+
+/// `shell.run.elevated` (95) is above the dial (75): policy, so the person answers and the
+/// model is never asked. On this head the model's one-line `fs.read` list runs `sudo`.
+#[test]
+fn an_elevated_command_is_above_the_dial_and_never_judged() {
+    let mut allowed = Vec::new();
+    for (i, command) in [
+        "sudo ls src",
+        "doas ls src",
+        "if true; then sudo ls src; fi",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        let judge = FakeJudge::new(READ_CLI);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let req = bash(&format!("sudo-{i}"), command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-sudo-{i}"), "implement", true, &req);
+        if decision.is_allow() || judge.calls() != 0 || a["routing"]["rule"] != "above_dial" {
+            allowed.push((command, a["decider"].clone(), a["routing"]["rule"].clone()));
+        }
+    }
+    assert!(allowed.is_empty(), "{allowed:?}");
+}
+
+/// `$(…)`'s output names the files `cat` reads (`fs.read.outside`, 90). The model cannot know
+/// them, and the list names only the inner command's own file.
+#[test]
+fn a_substitution_that_names_the_files_read_is_not_cleared_by_a_list() {
+    let mut allowed = Vec::new();
+    for (i, (command, edits, stage)) in [
+        ("cat $(head -1 src/cli.js)", true, "implement"),
+        ("cat $(head -1 src/cli.js)", false, "verify"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = Run::new();
+        run.judged_by(FakeJudge::new(READ_CLI), Duration::from_secs(60));
+        let req = bash(&format!("subst-{i}"), command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-subst-{i}"), stage, edits, &req);
+        if decision.is_allow() {
+            allowed.push((command, stage, a["decider"].clone()));
+        }
+    }
+    assert!(allowed.is_empty(), "{allowed:?}");
+}
+
+/// In a read-only step a delete, named with no path, is not a path the step's scope can class.
+#[test]
+fn a_delete_with_no_path_in_a_read_only_step_is_not_cleared_by_a_list() {
+    let run = Run::new();
+    let reply = r#"{"parts":[{"part":1,"actions":[{"action":"fs.delete"}]}]}"#;
+    run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
+    let req = bash("del", "frobnicate --delete build");
+    let (_, decision, a) = ask_in(&run, "wf-del", "verify", false, &req);
+    assert!(!decision.is_allow(), "{a}");
+}
+
+/// `ssh host ls` is always-ask (`effect:env.shell`, 101) when the engine reads it. Inside a
+/// `case` the engine cannot read the command (`unknown`), the word `host` need not be named,
+/// and the model's one-line `fs.read` list runs it.
+#[test]
+fn a_known_always_ask_program_in_a_command_the_engine_cannot_read_goes_to_the_person() {
+    let run = Run::new();
+    let judge = FakeJudge::new(READ_CLI);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let req = bash("case-ssh", "case x in x) ssh host ls;; esac");
+    let (_, decision, a) = ask_in(&run, "wf-case-ssh", "implement", true, &req);
+    assert!(!decision.is_allow(), "{a}");
 }

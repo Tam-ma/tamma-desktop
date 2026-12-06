@@ -2043,11 +2043,16 @@ impl ChatModel for HubChat {
 #[derive(Debug, Clone)]
 pub struct ChatJudge {
     chat: Arc<dyn ChatModel>,
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
 }
 
 impl ChatJudge {
-    pub fn new(chat: Arc<dyn ChatModel>) -> Self {
-        ChatJudge { chat }
+    /// A judge over `chat`, whose turns run in `turns` (cancelled there by their key).
+    pub fn new(
+        chat: Arc<dyn ChatModel>,
+        turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    ) -> Self {
+        ChatJudge { chat, turns }
     }
 }
 
@@ -2077,6 +2082,10 @@ impl tamma_providers::orchestrator_judge::ApprovalJudge for ChatJudge {
             model: reply.models.reported,
             text: reply.text,
         })
+    }
+
+    fn cancel(&self, key: &str) {
+        self.turns.cancel_workflow(key);
     }
 }
 
