@@ -830,6 +830,12 @@ fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_comple
     assert_eq!(not_done.len(), 1, "{not_done:?}");
     assert_eq!(not_done[0]["workflow_id"], "brain-run-completed-1");
     assert_eq!(not_done[0]["server_status"], "completed");
+    // A standalone Tamma AI run has no workflow row: something called it directly.
+    assert_eq!(not_done[0]["origin"], "direct");
+    assert_eq!(
+        h.events_of(tamma_workflows::completion::EVENT)[0]["origin"],
+        "direct"
+    );
     assert_eq!(not_done[0]["failed_checks"], json!(failed));
     assert_eq!(
         not_done[0]["message"],

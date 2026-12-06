@@ -68,6 +68,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.DENIED",
     "ORC.TOOL.FAILED",
+    "ORC.WORK.NOT_STARTED",
+    "ORC.START.DISMISSED",
     "APPROVAL.REQUEST.CREATED",
     "APPROVAL.REQUEST.PENDING",
     "APPROVAL.RESPOND.COMPLETED",
@@ -1424,6 +1426,31 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             Some("orchestrator".into()),
             ActivityCategory::Error,
             "Tamma could not complete an action",
+            None,
+        ),
+        // Tamma meant to start work, and none started or waits on the person.
+        "ORC.WORK.NOT_STARTED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Error,
+            "The work has not started",
+            match string(p, &["code"]) {
+                Some("refused") => Some("The start was refused for what it asked".to_owned()),
+                Some("failed") => Some("The start failed".to_owned()),
+                Some("denied") => Some("The start was not allowed to run".to_owned()),
+                Some("not_called") => Some("No start was sent".to_owned()),
+                _ => None,
+            },
+        ),
+        "ORC.START.DISMISSED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Decision,
+            "You dismissed work waiting to start",
             None,
         ),
         "APPROVAL.RESPOND.COMPLETED"
@@ -2941,6 +2968,11 @@ mod tests {
             case("ORC.TOOL.APPROVAL_REQUIRED", json!({})),
             case("ORC.TOOL.DENIED", json!({})),
             case("ORC.TOOL.FAILED", json!({})),
+            case(
+                "ORC.WORK.NOT_STARTED",
+                json!({"orcId": "orc-1", "messageId": "m1", "code": "denied"}),
+            ),
+            case("ORC.START.DISMISSED", json!({"proposalId": "p1"})),
             case("APPROVAL.REQUEST.CREATED", json!({})),
             case("APPROVAL.REQUEST.PENDING", json!({})),
             case(

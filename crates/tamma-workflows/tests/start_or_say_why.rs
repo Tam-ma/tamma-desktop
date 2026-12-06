@@ -3,12 +3,19 @@
 //! (s1, orch-claude-opus-5-5, 2026-12-06T03:11): the Orchestrator's first start was refused,
 //! its fixed start waited on the person's card, and the person's "Yes, go ahead and do it now."
 //! in chat started nothing.
+//!
+//! "Meant to start work" is read from the turn's structure (a start that did not run, or
+//! Jev reading the person's message as a request for work), never from the reply's words.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use common::Harness;
 use serde_json::{json, Value};
+use tamma_decide::{
+    point_text, Answer, DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation,
+    RulesEngine,
+};
 use tamma_workflows::ports::{ChatReply, ToolCall};
 
 fn reply(text: &str, calls: Vec<ToolCall>) -> ChatReply {
@@ -134,7 +141,7 @@ fn a_refused_start_with_nothing_waiting_says_the_work_did_not_start() {
 }
 
 #[test]
-fn a_denied_start_names_its_status() {
+fn a_start_that_fails_for_another_reason_says_it_failed() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     h.chat.push(reply(
@@ -148,24 +155,112 @@ fn a_denied_start_names_its_status() {
     let out = chat(&wf, &repo, "Triage this");
     assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty(), "{out}");
 
-    // A start for another project only fails (no closed code): its status names it.
+    // A start for another project fails without a refusal code.
     h.chat.push(reply(
         "Starting.",
         vec![start(
             json!({"definition_id": "adl.triage", "project_id": "elsewhere"}),
         )],
     ));
-    chat(&wf, &repo, "Triage that");
+    let out = chat(&wf, &repo, "Triage that");
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
     let missed = h.events_of("ORC.WORK.NOT_STARTED");
     assert_eq!(missed.len(), 1);
-    assert_eq!(missed[0]["code"], "refused");
-    assert_eq!(missed[0]["refusal"], "failed");
+    assert_eq!(missed[0]["code"], "failed");
+    assert!(missed[0].get("refusal").is_none(), "{}", missed[0]);
+    chat(&wf, &repo, "What happened?");
+    let prompt = h.chat.calls().last().unwrap().prompt.clone();
+    assert!(
+        prompt.contains("[chat/start.missed] No work started in that reply: the start failed"),
+        "{prompt}"
+    );
 }
 
 #[test]
-fn a_reply_that_promises_a_start_without_sending_one_is_surfaced() {
+fn a_start_over_the_action_limit_was_not_allowed_and_is_not_retried() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
+    // Four actions use up the reply's limit; the start after them does not run.
+    let mut calls: Vec<ToolCall> = (0..4)
+        .map(|_| ToolCall {
+            tool: "nope".into(),
+            args: json!({}),
+        })
+        .collect();
+    calls.push(start(json!({"definition_id": "adl.triage"})));
+    h.chat.push(reply("Done.", calls));
+    let out = chat(&wf, &repo, "Triage this");
+    assert_eq!(out["tool_results"][4]["status"], "denied", "{out}");
+    let missed = h.events_of("ORC.WORK.NOT_STARTED");
+    assert_eq!(missed.len(), 1, "{out}");
+    assert_eq!(missed[0]["code"], "denied");
+    assert!(missed[0].get("refusal").is_none(), "{}", missed[0]);
+    // The Orchestrator reads that it was not allowed, not "fix it and start again".
+    chat(&wf, &repo, "And?");
+    let prompt = h.chat.calls().last().unwrap().prompt.clone();
+    assert!(
+        prompt.contains(
+            "[chat/start.missed] No work started in that reply: the start was not allowed to run"
+        ) && prompt.contains("Do not send it again on your own"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Fix what the refusal names"), "{prompt}");
+}
+
+/// Stands in for Jev reading every person's message as a request for work (P1, acting).
+#[derive(Debug)]
+struct ReadsWork;
+
+impl DecisionEngine for ReadsWork {
+    fn configure(&self, point: &mut DecisionPoint) {
+        if point.id == "P1" {
+            point.mode = DecisionMode::Act;
+            point.thresholds.insert("propose_work".into(), 0.8);
+        }
+    }
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        let mut e = RulesEngine.evaluate(point, state);
+        if point.id == "P1" {
+            let probabilities = point_text::P1_OPTIONS
+                .map(|(id, _)| {
+                    let p = if id == "propose_work" { 0.95 } else { 0.025 };
+                    (id.to_owned(), p)
+                })
+                .into();
+            e.answers.insert(
+                "intent".into(),
+                Answer::Choice {
+                    choice: "propose_work".into(),
+                    confidence: 0.95,
+                    probabilities,
+                },
+            );
+            e.engine = "jev".into();
+            e.fallback_reason = None;
+            e.chosen_action = "propose_work".into();
+        }
+        e
+    }
+}
+
+fn open_reading_work(h: &Harness) -> tamma_workflows::Workflows {
+    let mut cfg = h.config();
+    cfg.ports.decisions = std::sync::Arc::new(ReadsWork);
+    let events = h.events.clone();
+    common::open_after_tutorial(
+        cfg,
+        std::sync::Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_request_for_work_answered_with_no_start_and_no_question_is_surfaced() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_reading_work(&h);
     h.chat.push(reply(
         "Got it. I'll start the work now and let you know.",
         vec![],
@@ -175,67 +270,146 @@ fn a_reply_that_promises_a_start_without_sending_one_is_surfaced() {
     assert_eq!(missed.len(), 1);
     assert_eq!(missed[0]["code"], "not_called");
     assert!(missed[0].get("refusal").is_none(), "{}", missed[0]);
-    chat(&wf, &repo, "And?");
+    h.chat.push(reply("Here is where it stands.", vec![]));
+    chat(&wf, &repo, "Build it now");
     let prompt = h.chat.calls().last().unwrap().prompt.clone();
     assert!(
-        prompt.contains("[chat/start.missed] No work started in that reply, though it said the work would start"),
+        prompt.contains(
+            "[chat/start.missed] No work started in that reply, though the person asked for work"
+        ),
         "{prompt}"
     );
+    assert_eq!(h.events_of("ORC.WORK.NOT_STARTED").len(), 2);
 
-    // Saying nothing started, or answering a question, is not a promise.
-    for text in [
-        "Nothing has started yet. Which room should it use?",
-        "The run started yesterday and is waiting on you.",
-        "I'm starting to think the test is flaky.",
-        "I'll start with a question: which room?",
-    ] {
-        h.chat.push(reply(text, vec![]));
-        chat(&wf, &repo, "Status?");
-    }
-    assert_eq!(h.events_of("ORC.WORK.NOT_STARTED").len(), 1);
+    // The same in Arabic: the signal is the turn's structure, not the reply's words.
+    h.chat.push(reply("حسنًا، سأبدأ العمل الآن.", vec![]));
+    chat(&wf, &repo, "ابنِ الميزة");
+    let missed = h.events_of("ORC.WORK.NOT_STARTED");
+    assert_eq!(missed.len(), 3);
+    assert_eq!(missed[2]["code"], "not_called");
 }
 
 #[test]
-fn every_promise_phrase_is_caught() {
+fn a_reply_that_asks_the_person_waits_on_their_answer() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_reading_work(&h);
     for text in [
-        "I will begin right away.",
-        "Let me kick off the work.",
-        "I'm going to launch it.",
-        "I am now starting the run.",
-        "I'll tell you when work starts.",
-        "I'll start on it.",
-        "I’ll start the work now.",
-        "I’m starting it.",
+        "Which room? I'll start the work as soon as you answer.",
+        "أي غرفة؟ سأبدأ العمل حين تجيب.",
     ] {
-        let (h, repo) = Harness::new().with_git();
-        let wf = h.open();
         h.chat.push(reply(text, vec![]));
-        chat(&wf, &repo, "Go");
-        assert_eq!(h.events_of("ORC.WORK.NOT_STARTED").len(), 1, "{text}");
+        chat(&wf, &repo, "Build the move feature");
     }
+    assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty());
+    assert!(
+        h.chat
+            .calls()
+            .iter()
+            .all(|c| !c.prompt.contains("chat/start.missed")),
+        "Tamma is never told to start it while it waits on an answer"
+    );
 }
 
 #[test]
-fn a_promise_with_work_started_or_waiting_is_not_flagged() {
+fn a_promise_is_never_read_from_the_reply_s_words() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
+    for text in [
+        "I'll start the work now.",
+        "I’m starting it.",
+        "سأبدأ العمل الآن.",
+    ] {
+        h.chat.push(reply(text, vec![]));
+        chat(&wf, &repo, "Go");
+    }
+    assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty());
+}
+
+#[test]
+fn a_request_with_work_started_or_waiting_is_not_flagged() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_reading_work(&h);
     // Started.
     h.chat.push(reply(
-        "I'll start it now.",
+        "Started it.",
         vec![start(json!({"definition_id": "adl.triage"}))],
     ));
     chat(&wf, &repo, "Triage");
     // Proposed in this reply.
-    h.chat.push(reply(
-        "I'll start once you approve.",
-        vec![proposed_start()],
-    ));
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
     chat(&wf, &repo, "Build");
     // Proposed earlier and still waiting.
     h.chat
-        .push(reply("I'll start once you approve the card.", vec![]));
+        .push(reply("It starts once you approve the card.", vec![]));
     chat(&wf, &repo, "Go");
     assert!(h.events_of("ORC.WORK.NOT_STARTED").is_empty());
+}
+
+#[test]
+fn a_waiting_start_can_be_dismissed_and_never_starts() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let id = out["tool_results"][0]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = json!({"project_id": "proj", "proposal_id": id});
+    let dismissed = wf.orc_dismiss_start(key.clone()).unwrap();
+    assert_eq!(dismissed["state"], "dismissed");
+    // Again: the same answer, and no second event.
+    assert_eq!(
+        wf.orc_dismiss_start(key.clone()).unwrap()["state"],
+        "dismissed"
+    );
+    assert_eq!(
+        h.events_of("ORC.START.DISMISSED"),
+        vec![json!({"projectId": "proj", "proposalId": id})]
+    );
+    // It can no longer be approved.
+    assert!(wf.orc_approve_start(key.clone(), "local:test").is_err());
+    assert_eq!(wf.orc_start_proposal(key).unwrap()["state"], "dismissed");
+    // Tamma reads that the person turned it down.
+    chat(&wf, &repo, "Never mind.");
+    let prompt = h.chat.calls().last().unwrap().prompt.clone();
+    assert!(
+        prompt.contains("The person dismissed the start proposal"),
+        "{prompt}"
+    );
+    // An unknown proposal is not found.
+    assert!(wf
+        .orc_dismiss_start(json!({"project_id": "proj", "proposal_id": "nope"}))
+        .is_err());
+}
+
+#[test]
+fn a_start_that_runs_replaces_an_older_waiting_proposal() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    h.chat
+        .push(reply("It waits for your approval.", vec![proposed_start()]));
+    let out = chat(&wf, &repo, "Build");
+    let id = out["tool_results"][0]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A start that needs no approval runs.
+    h.chat.push(reply(
+        "Started it.",
+        vec![start(json!({"definition_id": "adl.triage"}))],
+    ));
+    let out = chat(&wf, &repo, "Triage instead");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    // The older card can no longer start the work a second time.
+    let key = json!({"project_id": "proj", "proposal_id": id});
+    assert_eq!(
+        wf.orc_start_proposal(key.clone()).unwrap()["state"],
+        "superseded"
+    );
+    assert!(wf.orc_approve_start(key, "local:test").is_err());
 }
 
 #[test]

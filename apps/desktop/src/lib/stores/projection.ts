@@ -103,7 +103,7 @@ export const PROJECTED_TYPES = [
   "ORC.PEER.TIMED_OUT",
   "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
-  "ORC.WORK.NOT_STARTED",
+  "ORC.WORK.NOT_STARTED", "ORC.START.DISMISSED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
@@ -206,6 +206,8 @@ const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }
 /** Why a turn that meant to start work ended with none started and none waiting on you. */
 const NOT_STARTED_DETAILS = new Map<string, MessageKey>([
   ["refused", "chat.notStarted.refused"],
+  ["failed", "chat.notStarted.failed"],
+  ["denied", "chat.notStarted.denied"],
   ["not_called", "chat.notStarted.notCalled"],
 ]);
 
@@ -1107,7 +1109,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
-      if (pending && proposalId && state.threads[projectId]) {
+      // A start that ran without a card replaces any card still waiting in that project.
+      const startRan = ev.type === "ORC.TOOL.COMPLETED" && p["tool"] === "workflow.start" && !proposalId;
+      if (((pending && proposalId) || startRan) && state.threads[projectId]) {
         for (const existing of state.threads[projectId]) {
           if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
             existing.proposalId = null;
@@ -1132,7 +1136,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
-        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? "Ready to start" : "Needs your OK",
+        "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? i18n.t("chat.start.ready") : "Needs your OK",
         "ORC.TOOL.DENIED": "Action blocked by your settings",
         "ORC.TOOL.FAILED": "Tamma could not complete the action",
       };
@@ -1143,6 +1147,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       });
       // A start waiting on you is a decision: the Decisions pane lists it too.
       if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "ORC.START.DISMISSED": {
+      // You turned the start down: it no longer waits, here or under Decisions.
+      const projectId = str(p, "projectId");
+      const proposalId = str(p, "proposalId");
+      const row = projectId && proposalId
+        ? state.threads[projectId]?.find((x) => x.kind === "activity" && x.id === proposalId)
+        : undefined;
+      if (row?.kind === "activity") {
+        row.proposalId = null;
+        row.label = i18n.t("chat.start.dismissed");
+      }
       return;
     }
     case "ORC.WORK.NOT_STARTED": {

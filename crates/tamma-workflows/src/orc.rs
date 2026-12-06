@@ -1950,7 +1950,19 @@ impl Workflows {
                             json!({"origin": "chat", "request_id": chat.message_id});
                     }
                     if decision == Decision::Automated && can_start {
+                        // A start that ran replaces any proposal still waiting on the person,
+                        // so an older card cannot start the work a second time.
                         self.start_with_approved_lint(args, &principal)
+                            .and_then(|started| {
+                                self.tx(|tx| {
+                                    tx.execute(
+                                        "UPDATE orc_messages SET state = 'superseded'
+                                         WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
+                                        [project],
+                                    )?;
+                                    Ok(started)
+                                })
+                            })
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -2177,6 +2189,72 @@ impl Workflows {
             })?;
         }
         Ok(result)
+    }
+
+    /// `orc.dismiss_start {project_id, proposal_id}`: the person turns down a start proposal
+    /// still waiting on them. It can no longer be approved, and Tamma reads that it was
+    /// turned down on its next turn. Dismissing one already dismissed changes nothing.
+    pub fn orc_dismiss_start(&self, raw: Value) -> Result<Value> {
+        let id = raw["proposal_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing proposal"))?;
+        let project = raw["project_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
+        stable_id("proposal_id", id)?;
+        stable_id("project_id", project)?;
+        let now = self.now();
+        self.tx(|tx| {
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM orc_messages
+                     WHERE message_id = ?1 AND project_id = ?2 AND kind = 'start.proposal'",
+                    [id, project],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match state.as_deref() {
+                None => Err(WorkflowError::not_found(
+                    "No start proposal with that id in this project.",
+                )),
+                Some("dismissed") => {
+                    Ok(json!({"proposal_id": id, "project_id": project, "state": "dismissed"}))
+                }
+                Some("recorded") => {
+                    tx.execute(
+                        "UPDATE orc_messages SET state = 'dismissed'
+                         WHERE message_id = ?1 AND project_id = ?2 AND kind = 'start.proposal' AND state = 'recorded'",
+                        [id, project],
+                    )?;
+                    record_message(
+                        tx,
+                        &OrcMessage {
+                            channel: "chat",
+                            direction: "outbound",
+                            project_id: project,
+                            kind: "start.dismissed",
+                            body: json!({"text": START_DISMISSED, "proposal_id": id}),
+                            correlation_id: None,
+                            causation_id: Some(id),
+                        },
+                        &now,
+                    )?;
+                    ev(
+                        "ORC.START.DISMISSED",
+                        json!({"projectId": project, "proposalId": id}),
+                    )
+                    .tag("projectId", project)
+                    .emit(tx)?;
+                    Ok(json!({"proposal_id": id, "project_id": project, "state": "dismissed"}))
+                }
+                Some("approving") => Err(WorkflowError::conflict(
+                    "This start proposal is already being approved.",
+                )),
+                Some(other) => Err(WorkflowError::conflict(format!(
+                    "This start proposal is no longer waiting (state: {other})."
+                ))),
+            }
+        })
     }
 
     /// `orc.start_proposal {project_id, proposal_id}`: the full start proposal (folder path,
@@ -2634,6 +2712,13 @@ impl Workflows {
         let hint = (t.speaker == "User")
             .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
             .flatten();
+        let work_request = matches!(
+            hint,
+            Some(
+                intent::FlowHint::Selected(intent::Intent::ProposeWork)
+                    | intent::FlowHint::Suggested(intent::Intent::ProposeWork)
+            )
+        );
         let cloud_enabled = t.allow_cloud
             && self
                 .cloud
@@ -2879,7 +2964,7 @@ impl Workflows {
             req.prompt
                 .push_str("Use the tool results above. Give a final answer when done.\n");
         };
-        let not_started = NotStarted::of(&tool_results, &reply_text);
+        let not_started = NotStarted::of(&tool_results, work_request, &reply_text);
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
@@ -3124,57 +3209,73 @@ const STARTS_WORK: &[&str] = &[
     "thread_send",
 ];
 
-/// A reply that says work is starting or will start, though no work started.
-static PROMISES_START: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)\b(?:i['’]ll|i will|i['’]m going to|i am going to|let me)\s+(?:now\s+)?(?:start|begin|kick off|launch)\s+(?:it\b|the\b|this\b|that\b|work\b|a run\b|right away|now\b|on it\b)|\b(?:i['’]m|i am)\s+(?:now\s+)?(?:starting|kicking off|launching)\s+(?:it\b|the\b|this\b|that\b|work\b|a run\b)|\btell you (?:once|when|as soon as) (?:the )?work (?:has )?(?:actually )?start",
-    )
-    .expect("valid pattern")
-});
+/// What the Orchestrator reads when the person turned down a start proposal.
+const START_DISMISSED: &str = "The person dismissed the start proposal: that work will not start from it. Do not send the same start again unless the person asks for it.";
 
 /// A turn that meant to start work and ended with none started and none waiting for the
 /// person: Tamma says so instead of leaving a promise behind.
+///
+/// "Meant to start work" is read from the turn's structure, never from the reply's wording
+/// (which can be in any language): the turn sent a start that did not run, or Jev read the
+/// person's message as a request for work and the turn sent none. A reply that asks the
+/// person something waits on their answer, so it is never flagged.
 #[derive(Debug, PartialEq, Eq)]
 struct NotStarted {
-    /// `refused`: every start the turn tried was refused. `not_called`: the reply says work
-    /// starts, but no start was tried.
+    /// `refused`: the last start the turn sent was refused for what it asked (`refusal` names
+    /// the closed `ORC.START.*` code). `failed`: it failed for another reason. `denied`: it
+    /// was not allowed to run in that turn (a run that must ask the person first, the reply's
+    /// action limit, or a setting). `not_called`: the person asked for work, and no start
+    /// was sent.
     code: &'static str,
-    /// The last refused start's closed code (`ORC.START.*`), or its status.
+    /// The refused start's closed code (`ORC.START.*`); only with `refused`.
     refusal: Option<String>,
 }
 
 impl NotStarted {
-    fn of(tool_results: &[Value], reply: &str) -> Option<Self> {
+    /// `work_request`: Jev read the person's message as a request for work.
+    fn of(tool_results: &[Value], work_request: bool, reply: &str) -> Option<Self> {
         let began = tool_results.iter().any(|r| {
             let tool = r["tool"].as_str().unwrap_or_default();
             (r["status"] == "completed" && STARTS_WORK.contains(&tool))
                 || (r["status"] == "approval_required" && tool == "workflow.start")
         });
-        if began {
+        // The Latin and the Arabic question mark: the reply asks the person something.
+        if began || reply.contains(['?', '\u{061F}']) {
             return None;
         }
-        if let Some(last) = tool_results
+        let Some(last) = tool_results
             .iter()
             .rev()
             .find(|r| r["tool"] == "workflow.start")
-        {
-            let refusal = last["code"].as_str().or_else(|| last["status"].as_str());
-            return Some(Self {
-                code: "refused",
-                refusal: refusal.map(str::to_owned),
+        else {
+            return work_request.then_some(Self {
+                code: "not_called",
+                refusal: None,
             });
-        }
-        PROMISES_START.is_match(reply).then_some(Self {
-            code: "not_called",
-            refusal: None,
+        };
+        Some(match (last["status"].as_str(), last["code"].as_str()) {
+            (Some("denied"), _) => Self {
+                code: "denied",
+                refusal: None,
+            },
+            (_, Some(code)) if code.starts_with("ORC.START.") => Self {
+                code: "refused",
+                refusal: Some(code.to_owned()),
+            },
+            _ => Self {
+                code: "failed",
+                refusal: None,
+            },
         })
     }
 
     /// What the Orchestrator reads next turn.
     fn note(&self) -> &'static str {
         match self.code {
-            "refused" => "No work started in that reply: the start was refused, and nothing waits for the person's approval. Fix what the refusal names and start again, or tell the person plainly why the work cannot start.",
-            _ => "No work started in that reply, though it said the work would start: no start was sent, and nothing waits for the person's approval. Start it, or tell the person plainly why it cannot start.",
+            "refused" => "No work started in that reply: the start was refused for what it asked, and nothing waits for the person's approval. Fix what the refusal names and start again, or tell the person plainly why the work cannot start.",
+            "failed" => "No work started in that reply: the start failed, and nothing waits for the person's approval. Tell the person plainly that the work did not start and why. Start again only once what failed is fixed.",
+            "denied" => "No work started in that reply: the start was not allowed to run (its result says why), and nothing waits for the person's approval. Do not send it again on your own; tell the person plainly that the work did not start and why, and let them decide.",
+            _ => "No work started in that reply, though the person asked for work: no start was sent, and nothing waits for the person's approval. Start it with workflow.start, or tell the person plainly why it cannot start.",
         }
     }
 
@@ -3432,5 +3533,110 @@ mod resume_tool_tests {
             "{description}"
         );
         assert!(!description.contains("task_id"), "{description}");
+    }
+}
+
+#[cfg(test)]
+mod not_started_tests {
+    use super::*;
+
+    fn start(status: &str, code: Option<&str>) -> Value {
+        let mut r = json!({"tool": "workflow.start", "status": status});
+        if let Some(code) = code {
+            r["code"] = json!(code);
+        }
+        r
+    }
+
+    fn code(results: &[Value], work_request: bool, reply: &str) -> Option<&'static str> {
+        NotStarted::of(results, work_request, reply).map(|n| n.code)
+    }
+
+    #[test]
+    fn a_start_that_did_not_run_names_why() {
+        let refused = NotStarted::of(
+            &[start("failed", Some("ORC.START.BAD_ARGUMENTS"))],
+            false,
+            "Done.",
+        );
+        assert_eq!(
+            refused,
+            Some(NotStarted {
+                code: "refused",
+                refusal: Some("ORC.START.BAD_ARGUMENTS".into())
+            })
+        );
+        assert_eq!(
+            code(&[start("failed", None)], false, "Done."),
+            Some("failed")
+        );
+        // A failure's code from elsewhere is not a refusal of what the start asked.
+        assert_eq!(
+            code(
+                &[start("failed", Some("WORKFLOW.STATE.TERMINAL"))],
+                false,
+                "Done."
+            ),
+            Some("failed")
+        );
+        assert_eq!(
+            code(&[start("denied", None)], false, "Done."),
+            Some("denied")
+        );
+        // The last start the turn sent decides.
+        assert_eq!(
+            code(
+                &[
+                    start("denied", None),
+                    start("failed", Some("ORC.START.NO_FOLDER"))
+                ],
+                false,
+                "Done."
+            ),
+            Some("refused")
+        );
+    }
+
+    #[test]
+    fn work_that_began_or_waits_is_never_flagged() {
+        for began in [
+            start("completed", None),
+            start("approval_required", None),
+            json!({"tool": "thread_launch", "status": "completed"}),
+        ] {
+            assert_eq!(code(&[start("failed", None), began], true, "Done."), None);
+        }
+    }
+
+    #[test]
+    fn the_person_asking_for_work_and_no_start_sent_is_flagged() {
+        assert_eq!(
+            code(&[], true, "Got it, working on it."),
+            Some("not_called")
+        );
+        assert_eq!(
+            code(&[], true, "حسنًا، سأبدأ العمل الآن."),
+            Some("not_called")
+        );
+        // Without Jev's reading, the wording alone never flags a reply, in any language.
+        assert_eq!(code(&[], false, "I'll start the work now."), None);
+        assert_eq!(code(&[], false, "سأبدأ العمل الآن."), None);
+        // A lookup is not a start.
+        let lookup = json!({"tool": "workflow.list", "status": "completed"});
+        assert_eq!(
+            code(&[lookup], true, "Here is the list."),
+            Some("not_called")
+        );
+    }
+
+    #[test]
+    fn a_reply_that_asks_the_person_waits_on_their_answer() {
+        for reply in [
+            "Which room? I'll start the work as soon as you answer.",
+            "أي غرفة؟ سأبدأ العمل حين تجيب.",
+        ] {
+            assert_eq!(code(&[], true, reply), None, "{reply}");
+            assert_eq!(code(&[start("failed", None)], true, reply), None, "{reply}");
+        }
     }
 }

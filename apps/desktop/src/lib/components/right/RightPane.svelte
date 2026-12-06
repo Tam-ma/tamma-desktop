@@ -11,7 +11,7 @@
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
-  import OrcRow from "../canvas/OrcRow.svelte";
+  import StartProposalCard from "../canvas/StartProposalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -58,8 +58,8 @@
   // the thread, so the pane never says nothing is waiting while one does.
   const pendingStarts = $derived(
     Object.values(daemon.state.threads)
-      .flatMap((thread) => thread.filter((item) => item.kind === "activity" && Boolean(item.proposalId)))
-      .sort((a, b) => Number(b.kind === "activity" && b.projectId === daemon.state.activeProjectId) - Number(a.kind === "activity" && a.projectId === daemon.state.activeProjectId)),
+      .flatMap((thread) => thread.flatMap((item) => (item.kind === "activity" && item.proposalId ? [{ item, proposalId: item.proposalId }] : [])))
+      .sort((a, b) => Number(b.item.projectId === daemon.state.activeProjectId) - Number(a.item.projectId === daemon.state.activeProjectId)),
   );
   const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length + pendingStarts.length);
   // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
@@ -255,8 +255,8 @@
       <div class="flex flex-col gap-3">
         {#if pendingStarts.length}
           <section class="flex flex-col gap-2" aria-label={i18n.t("right.startsHeading")} data-testid="right-pane-starts">
-            {#each pendingStarts as item (item.id)}
-              <OrcRow {item} />
+            {#each pendingStarts as start (start.item.projectId + "/" + start.proposalId)}
+              <StartProposalCard item={start.item} proposalId={start.proposalId} />
             {/each}
           </section>
         {/if}

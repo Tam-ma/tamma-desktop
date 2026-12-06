@@ -282,6 +282,14 @@ fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -
         .find(|e| e["workflow_id"] == id.as_str())
         .unwrap();
     assert_eq!(last["failed_checks"], json!(failed));
+    // A not-done run says what started it: the person's request (`input.original_request`).
+    assert_eq!(last["origin"], "orchestrator", "{last}");
+    // Every run here is a person's request, so every completion check says so too.
+    let checked = h.events_of("WORKFLOW.COMPLETION.CHECKED");
+    assert!(!checked.is_empty());
+    for c in &checked {
+        assert_eq!(c["origin"], "orchestrator", "{c}");
+    }
     assert!(
         !h.event_types()
             .iter()

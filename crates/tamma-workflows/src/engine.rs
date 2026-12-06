@@ -1639,26 +1639,25 @@ pub(crate) fn sync_coding_sub_thread(
 /// It lets a reader tell the person's own work from what Tamma runs by itself:
 ///
 /// - `schedule`: a schedule fired it (the weekly repository check too).
+/// - `orchestrator`: Tamma started it for the person's request in chat, or from a start
+///   proposal the person approved. This wins over `input.trigger`, which a model can write.
 /// - `project_added` / `project_opened`: Tamma's repository check when a project was added
 ///   or opened.
 /// - `agent`: an agent's commit or push.
-/// - `orchestrator`: Tamma started it for the person's request in chat, or from a start
-///   proposal the person approved.
-/// - `direct`: any other caller started it directly (the desktop, the CLI, another run).
+/// - `direct`: any other caller started it directly (the desktop, the CLI, another run, a
+///   standalone Tamma AI run).
 pub fn run_origin(wf: &WorkflowRow) -> &'static str {
     if wf.occurrence_id.is_some() {
         return "schedule";
     }
-    match wf.params["input"]["trigger"].as_str() {
-        Some("project-added") => return "project_added",
-        Some("project-opened") => return "project_opened",
-        Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => return "agent",
-        _ => {}
-    }
     if crate::orc::orc_run(wf) {
-        "orchestrator"
-    } else {
-        "direct"
+        return "orchestrator";
+    }
+    match wf.params["input"]["trigger"].as_str() {
+        Some("project-added") => "project_added",
+        Some("project-opened") => "project_opened",
+        Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
+        _ => "direct",
     }
 }
 
@@ -5629,6 +5628,7 @@ impl Workflows {
             review_author_models: Vec::new(),
             user_reviews: self.user_reviews(wf)?,
             workflow_id: wf.workflow_id.clone(),
+            origin: run_origin(wf),
             issue_id: wf.issue_id.clone(),
             project_id: wf.project_id.clone(),
             repo_id: wf.params["repo_id"].as_str().map(str::to_owned),
@@ -8504,6 +8504,17 @@ mod tests {
             ),
             (json!({"input": {"trigger": "agent-commit"}}), None, "agent"),
             (json!({"input": {"trigger": "agent-push"}}), None, "agent"),
+            // A trigger the model wrote never relabels the Orchestrator's run.
+            (
+                json!({"input": {"trigger": "agent-commit"}, "started_by": "orc:proj:orc-1"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"trigger": "project-added", "original_request": "Build it"}}),
+                None,
+                "orchestrator",
+            ),
             (
                 json!({"input": {"trigger": "chat-request"}, "started_by": "orc:proj:orc-1"}),
                 None,

@@ -4,15 +4,17 @@
  * 2026-12-06T03:11): every start proposal sat above Tamma's next long reply as a muted line,
  * the Decisions pane said "No decision is waiting.", and nothing ever started.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { StoredEvent } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState, type Effect } from "../../stores/reducer";
+import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { itemAwaitsPerson, orderForPerson } from "../../workflows/completion";
+import OrcRow from "../canvas/OrcRow.svelte";
 import RightPane from "../right/RightPane.svelte";
 
 const ORC = "orc-01a24957-55c2-7371-9d9d-973a79392b48";
@@ -55,6 +57,33 @@ function benchmark(): StoredEvent[] {
   ];
 }
 
+/** The daemon's answer for a start proposal in `projectId`. */
+const proposalRead = (proposalId: string, projectId = "default", state = "recorded") => ({
+  proposal_id: proposalId, project_id: projectId, state,
+  flow_kind: "adl.issue-to-pr", flow_title: "Fix and merge",
+  test_command: ["npm", "run", "test"], lint_command: ["npm", "run", "lint"],
+});
+
+type Op = { op: string; project_id?: string; proposal_id?: string };
+/** Answers daemon calls by op; `orc_start_proposal` reads `states` (recorded unless set). */
+function daemonAnswers(states: Record<string, string>, other: Record<string, (op: Op) => unknown> = {}) {
+  vi.spyOn(daemon, "refreshDecisions").mockResolvedValue([]);
+  vi.spyOn(daemon, "refreshTasks").mockResolvedValue([]);
+  vi.spyOn(rolesPrompt, "ensure").mockResolvedValue(true);
+  return vi.spyOn(daemon, "call").mockImplementation(async (raw) => {
+    const op = raw as Op;
+    if (op.op === "orc_start_proposal") return proposalRead(op.proposal_id!, op.project_id, states[op.proposal_id!] ?? "recorded");
+    const answer = other[op.op];
+    if (!answer) throw new Error(`unexpected ${op.op}`);
+    return answer(op);
+  });
+}
+
+/** The newest start as the thread shows it. */
+function lastStartRow() {
+  return daemon.state.threads["default"]!.find((i) => i.kind === "activity" && i.id === LAST_PROPOSAL)!;
+}
+
 function reset(): void {
   seq = 0;
   daemon.stop();
@@ -62,6 +91,7 @@ function reset(): void {
   daemon.approvals = [];
   daemon.connection.phase = "connected";
   ui.setRightTab("lawh");
+  i18n.setExperimental([]);
   i18n.setLocale("en");
 }
 
@@ -98,29 +128,113 @@ describe("a start waiting on the person", () => {
   it("is listed under Decisions instead of 'No decision is waiting.'", async () => {
     applyStoredEvents(daemon.state, benchmark(), false, []);
     daemon.state.activeProjectId = "default";
-    vi.spyOn(daemon, "refreshDecisions").mockResolvedValue([]);
-    vi.spyOn(daemon, "refreshTasks").mockResolvedValue([]);
-    vi.spyOn(daemon, "call").mockResolvedValue({
-      proposal_id: LAST_PROPOSAL, project_id: "default", state: "recorded",
-      flow_kind: "adl.issue-to-pr", flow_title: "Fix and merge",
-      test_command: ["npm", "run", "test"], lint_command: ["npm", "run", "lint"],
-    });
+    daemonAnswers({});
     render(RightPane);
     expect(screen.queryByText("No decision is waiting.")).toBeNull();
-    expect(screen.getByTestId("right-pane-starts")).toBeInTheDocument();
+    const pane = screen.getByTestId("right-pane-starts");
     expect(screen.getByTestId("right-tab-lawh-count")).toHaveTextContent("1");
-    expect(screen.getByTestId("orc-start-proposal")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByTestId("orc-row-action")).toBeEnabled());
-    expect(screen.getByTestId("orc-row-action")).toHaveTextContent("Approve and start");
+    // The pane's own card, not a thread row with the thread's column padding.
+    expect(pane.querySelector(".thread-col")).toBeNull();
+    await waitFor(() => expect(within(pane).getByTestId("orc-row-action")).toBeEnabled());
+    expect(within(pane).getByTestId("orc-row-action")).toHaveTextContent("Approve and start");
+    expect(within(pane).getByTestId("orc-start-dismiss")).toBeEnabled();
   });
 
-  it("stops waiting once approved", () => {
+  it("stops waiting everywhere once approved in one place", async () => {
+    applyStoredEvents(daemon.state, benchmark(), false, []);
+    daemon.state.activeProjectId = "default";
+    const call = daemonAnswers({}, { orc_approve_start: () => ({ workflow_id: "wf-1" }) });
+    render(RightPane);
+    render(OrcRow, { item: lastStartRow() });
+    await waitFor(() => expect(screen.getAllByTestId("orc-row-action").every((b) => !b.hasAttribute("disabled"))).toBe(true));
+    expect(screen.getAllByTestId("orc-start-proposal")).toHaveLength(2);
+    await fireEvent.click(within(screen.getByTestId("right-pane-starts")).getByTestId("orc-row-action"));
+    expect(call).toHaveBeenCalledWith({ op: "orc_approve_start", project_id: "default", proposal_id: LAST_PROPOSAL });
+    // The thread's card follows at once: no second approval, no stale "being approved".
+    await waitFor(() => expect(screen.getAllByTestId("orc-row-action").every((b) => b.hasAttribute("disabled"))).toBe(true));
+    expect(screen.queryByTestId("orc-start-action-error")).toBeNull();
+    // The run started: the start leaves the pane, and nothing waits.
+    applyStoredEvents(daemon.state, [
+      ev("ORC.TOOL.COMPLETED", { projectId: "default", tool: "workflow.start", proposalId: LAST_PROPOSAL, workflowId: "wf-1" }, "2026-12-06T03:22:00Z"),
+    ], false, []);
+    await waitFor(() => expect(screen.queryByTestId("right-pane-starts")).toBeNull());
+    expect(screen.getByText("No decision is waiting.")).toBeInTheDocument();
+    expect(orderForPerson(daemon.state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
+  });
+
+  it("keeps waiting, and says so, when the start fails after Approve", async () => {
+    applyStoredEvents(daemon.state, benchmark(), false, []);
+    daemon.state.activeProjectId = "default";
+    daemonAnswers({}, {
+      orc_approve_start: () => { throw new Error("daemon unavailable"); },
+    });
+    render(RightPane);
+    render(OrcRow, { item: lastStartRow() });
+    const pane = screen.getByTestId("right-pane-starts");
+    await waitFor(() => expect(within(pane).getByTestId("orc-row-action")).toBeEnabled());
+    await fireEvent.click(within(pane).getByTestId("orc-row-action"));
+    // Both places show why, and both can approve again.
+    await waitFor(() => expect(screen.getAllByTestId("orc-start-action-error")).toHaveLength(2));
+    expect(screen.getAllByTestId("orc-start-action-error")[0]).toHaveTextContent("The work did not start. Try again.");
+    await waitFor(() => expect(screen.getAllByTestId("orc-row-action").every((b) => !b.hasAttribute("disabled"))).toBe(true));
+    expect(screen.getByTestId("right-tab-lawh-count")).toHaveTextContent("1");
+  });
+
+  it("can be dismissed, and then no longer waits", async () => {
+    applyStoredEvents(daemon.state, benchmark(), false, []);
+    daemon.state.activeProjectId = "default";
+    const call = daemonAnswers({}, { orc_dismiss_start: () => ({ state: "dismissed" }) });
+    render(RightPane);
+    const pane = screen.getByTestId("right-pane-starts");
+    await waitFor(() => expect(within(pane).getByTestId("orc-start-dismiss")).toBeEnabled());
+    await fireEvent.click(within(pane).getByTestId("orc-start-dismiss"));
+    expect(call).toHaveBeenCalledWith({ op: "orc_dismiss_start", project_id: "default", proposal_id: LAST_PROPOSAL });
+    applyStoredEvents(daemon.state, [
+      ev("ORC.START.DISMISSED", { projectId: "default", proposalId: LAST_PROPOSAL }, "2026-12-06T03:22:00Z"),
+    ], false, []);
+    await waitFor(() => expect(screen.queryByTestId("right-pane-starts")).toBeNull());
+    expect(screen.queryByTestId("right-tab-lawh-count")?.textContent ?? "").not.toContain("1");
+    expect(lastStartRow()).toMatchObject({ proposalId: null, label: "Dismissed. This work will not start." });
+    expect(orderForPerson(daemon.state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
+  });
+
+  it("lists the open project's start first", async () => {
+    applyStoredEvents(daemon.state, [
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "other", proposalId: "p-other", tool: "workflow.start", flowKind: "adl.issue-to-pr" }, "2026-12-06T03:20:00Z"),
+      ...benchmark(),
+    ], false, []);
+    daemon.state.activeProjectId = "default";
+    daemonAnswers({});
+    render(RightPane);
+    expect(screen.getByTestId("right-tab-lawh-count")).toHaveTextContent("2");
+    const order = () =>
+      within(screen.getByTestId("right-pane-starts")).getAllByTestId("orc-start-proposal").map((c) => c.dataset["projectId"]);
+    expect(order()).toEqual(["default", "other"]);
+    // Each card reads its own project's proposal.
+    await waitFor(() => expect(vi.mocked(daemon.call)).toHaveBeenCalledWith({ op: "orc_start_proposal", project_id: "other", proposal_id: "p-other" }));
+    expect(vi.mocked(daemon.call)).toHaveBeenCalledWith({ op: "orc_start_proposal", project_id: "default", proposal_id: LAST_PROPOSAL });
+    // Switching projects puts the open one first.
+    daemon.state.activeProjectId = "other";
+    await waitFor(() => expect(order()).toEqual(["other", "default"]));
+  });
+
+  it("is replaced when a start runs without a card", () => {
     const state = initialDaemonState();
     applyStoredEvents(state, [
       ...benchmark(),
-      ev("ORC.TOOL.COMPLETED", { projectId: "default", tool: "workflow.start", proposalId: LAST_PROPOSAL, workflowId: "wf-1" }, "2026-12-06T03:22:00Z"),
+      ev("ORC.TOOL.COMPLETED", { orcId: ORC, projectId: "default", tool: "workflow.start", workflowId: "wf-2" }, "2026-12-06T03:22:00Z"),
     ], false, []);
-    expect(orderForPerson(state.threads["default"]!, []).filter(itemAwaitsPerson)).toEqual([]);
+    const thread = state.threads["default"]!;
+    expect(thread.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ proposalId: null, label: "Superseded by a newer proposal" });
+    expect(orderForPerson(thread, []).filter(itemAwaitsPerson)).toEqual([]);
+  });
+
+  it("reads its labels in Arabic too", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const state = initialDaemonState();
+    applyStoredEvents(state, benchmark(), false, []);
+    expect(state.threads["default"]!.find((i) => i.id === LAST_PROPOSAL)).toMatchObject({ label: "جاهز للبدء" });
   });
 });
 
@@ -140,10 +254,18 @@ describe("a turn that meant to start work and started none", () => {
     });
   });
 
-  it("says a promised start was never sent", () => {
+  it("says a start that failed changed nothing", () => {
+    expect(notStarted("failed")).toMatchObject({ details: [expect.stringContaining("the start failed")] });
+  });
+
+  it("says a start that was not allowed changed nothing", () => {
+    expect(notStarted("denied")).toMatchObject({ details: [expect.stringContaining("not allowed to run")] });
+  });
+
+  it("says a request for work got no start", () => {
     expect(notStarted("not_called")).toMatchObject({
       label: "The work has not started",
-      details: [expect.stringContaining("it never sent the start")],
+      details: [expect.stringContaining("Tamma never sent the start")],
     });
   });
 
