@@ -189,13 +189,14 @@ describe("a tool Tamma can't find", () => {
       installed: false,
       auth_state: "unknown",
       auth_detail: "The desktop app is installed, but not its command-line tool `agy`.",
+      // An older service still sends the folders it looked in: they are not kept for display.
       searched: ["D:\\Profiles\\dev\\AppData\\Local\\agy\\bin"],
       app_installed: true,
       checked_at_ms: 1,
     });
     expect(det?.appInstalled).toBe(true);
     expect(det?.otherAppCopy).toBe(false);
-    expect(det?.searched).toEqual(["D:\\Profiles\\dev\\AppData\\Local\\agy\\bin"]);
+    expect(det && "searched" in det).toBe(false);
     const summary = getProviderSummary({ enabled: true, driver: "antigravity" }, det!);
     expect(summary.headline).toContain("agy");
     expect(summary.headline).not.toContain("PATH");

@@ -197,7 +197,6 @@ describe("non-provider missing-tool install surfaces", () => {
           loggedIn: false,
           login: null,
           host: "github.com",
-          searched: ["/usr/bin", "/opt/homebrew/bin"],
         } as never;
       }
       if (cmd === "connector_connect_gh_cli") {
@@ -218,7 +217,9 @@ describe("non-provider missing-tool install surfaces", () => {
 
     const box = await screen.findByTestId("gh-cli-not-found");
     expect(box).toHaveTextContent("GitHub CLI (gh) wasn't found on this computer.");
-    expect(box).toHaveTextContent("/opt/homebrew/bin");
+    // Where Tamma looked is in the log, never on screen.
+    expect(box).not.toHaveTextContent("/usr/bin");
+    expect(box).not.toHaveTextContent("Tamma looked in");
     expect(box).toHaveTextContent("brew install gh");
     expect(openedUrls).toEqual([]);
     expect(ghConnectCalls).toBe(0);
@@ -229,10 +230,10 @@ describe("non-provider missing-tool install surfaces", () => {
 
   it("shows install docs for missing git, node, npm, and gh in Settings SystemToolsPanel without auto-running", async () => {
     const missing: SystemToolDetection[] = [
-      { id: "git", binaryName: "git", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
-      { id: "node", binaryName: "node", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
-      { id: "npm", binaryName: "npm", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
-      { id: "gh", binaryName: "gh", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
+      { id: "git", binaryName: "git", installed: false, checkedAtMs: 1 },
+      { id: "node", binaryName: "node", installed: false, checkedAtMs: 1 },
+      { id: "npm", binaryName: "npm", installed: false, checkedAtMs: 1 },
+      { id: "gh", binaryName: "gh", installed: false, checkedAtMs: 1 },
     ];
     vi.spyOn(daemon, "request").mockImplementation(async (cmd, args) => {
       if (cmd === "open_external") {
@@ -277,8 +278,8 @@ describe("non-provider missing-tool install surfaces", () => {
       }
       if (cmd === "detect_system_tools") {
         return [
-          { id: "node", binaryName: "node", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
-          { id: "npm", binaryName: "npm", installed: false, searched: ["/usr/bin"], checkedAtMs: 1 },
+          { id: "node", binaryName: "node", installed: false, checkedAtMs: 1 },
+          { id: "npm", binaryName: "npm", installed: false, checkedAtMs: 1 },
         ] as never;
       }
       if (cmd === "daemon_call") {
@@ -302,7 +303,6 @@ describe("non-provider missing-tool install surfaces", () => {
             version: null,
             auth_state: "unknown",
             auth_detail: "Not found",
-            searched: ["/usr/bin"],
             checked_at_ms: 1,
           } as never;
         }
