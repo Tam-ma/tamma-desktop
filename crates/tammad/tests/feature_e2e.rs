@@ -587,23 +587,20 @@ async fn a_cloud_playbook_without_a_planning_step_is_not_held_for_a_missing_plan
     };
     let receipts = mock.receipts();
     daemon.shutdown().await;
-    // The fake provider gives no completion reply, so the run may end held on the ask; it is
-    // never held on its tasks.
-    common::assert_ended(&run);
-    assert!(
-        !run["escalation"]["failed_checks"]
+    // No plan is on record, so the completion check judges the ask alone, and the run
+    // completes: it is held neither on its tasks nor on the ask.
+    assert_eq!(run["status"], "completed", "{run} {receipts:?}");
+    let check = |id: &str| {
+        run["completion_check"]["checks"]
             .as_array()
-            .is_some_and(|f| f.iter().any(|c| c == "tasks")),
-        "{run} {receipts:?}"
-    );
-    let tasks = run["completion_check"]["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "tasks")
-        .cloned()
-        .unwrap_or_default();
-    assert_eq!(tasks["ok"], true, "{tasks}");
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(check("tasks")["ok"], true, "{run}");
+    assert_eq!(check("ask_completed")["ok"], true, "{run}");
     assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
     assert!(run["outputs"].get("cloud_plan_expected").is_none(), "{run}");
     assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER);
@@ -690,6 +687,102 @@ async fn a_cloud_plan_that_could_not_be_saved_fails_the_planning_step() {
     // The server hears only the protocol's own reason; the cause stays in this computer's log.
     assert_eq!(plan["notes"], "step.failed", "{plan}");
     assert_ne!(run["status"], "completed", "{run}");
+    assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+}
+
+/// A planning step this computer could not record fails before its turn: no plan is asked
+/// for, the run never reaches its completion check believing it has no planning step, and
+/// nothing lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planning_step_that_could_not_be_recorded_fails_before_its_turn() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "UNRECORDED-PLANNER-MARKER";
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let repo = project(
+        &home,
+        &[
+            ("change.txt", "before"),
+            ("verify.js", "console.log('ok');"),
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    cfg.workflows.faults.arm("cloud_plan.expect", 1000);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER,"tasks":["First"]}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+            "wait":false, "base_ref":"main", "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    // Until the run stops running or a step has failed; the daemon stops before any assert.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let run = loop {
+        let run = status(&mut c, workflow).await;
+        let failed = mock.receipts().iter().any(|r| r["status"] == "failed");
+        if run["status"] != "running" || failed || Instant::now() > deadline {
+            break run;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let receipts = mock.receipts();
+    daemon.shutdown().await;
+    let failed: Vec<_> = receipts
+        .iter()
+        .filter(|r| r["status"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{receipts:?} {run}");
+    // The server hears only the protocol's own reason; the cause stays in this computer's log.
+    assert_eq!(failed[0]["notes"], "step.failed", "{receipts:?}");
+    // The planning step failed before its turn: the provider was never asked for a plan.
+    let calls = fake_provider::calls(home.dir.path());
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c["prompt"].as_str().unwrap_or_default().contains("## plan")),
+        "{calls:?}"
+    );
+    assert!(failed[0].get("documents").is_none(), "{receipts:?}");
+    assert_ne!(run["status"], "completed", "{run}");
+    assert!(run["outputs"].get("cloud_plan_expected").is_none(), "{run}");
     assert!(run["outputs"].get("cloud_plan").is_none(), "{run}");
     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
 }
