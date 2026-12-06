@@ -34,27 +34,14 @@ pub const ROLE_TOOL: &str = "design_generate";
 
 /// The most page text one tool answer carries. The whole page is always in the saved file.
 pub const MAX_INLINE_HTML: usize = 96 * 1024;
-/// How much of a held create's prompt its card shows (bytes, cut at a character).
-const MAX_CARD_PROMPT: usize = 300;
-
-/// What a held create's card shows: every argument Allow would send, as sent, except that a
-/// long prompt is cut (and `prompt_cut` says so). Image links, the model and reference ids are
-/// shown whole, because Juice acts on them.
-fn card_view(args: &Value) -> Value {
-    let mut out = Map::new();
-    for (key, value) in args.as_object().into_iter().flatten() {
-        match (key.as_str(), value) {
-            ("prompt", Value::String(prompt)) => {
-                let shown = bounded(prompt, MAX_CARD_PROMPT);
-                out.insert("prompt".into(), json!(shown));
-                out.insert("prompt_cut".into(), json!(shown.len() < prompt.len()));
-            }
-            _ => {
-                out.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    Value::Object(out)
+/// What a held create's card shows: every argument Allow would send, whole and as sent (the
+/// person approves all of it, so nothing is cut), plus `count`, the designs it makes, even when
+/// the designer left it to Juice's default of one.
+fn card_view(args: &Value, designs: u64) -> Value {
+    // `plan` always gives an object.
+    let mut out = args.clone();
+    out["count"] = json!(designs);
+    out
 }
 const MAX_PROMPT_CHARS: usize = 32_000;
 const MAX_IMAGES: usize = 4;
@@ -532,8 +519,8 @@ impl Workflows {
         } else {
             self.govern_tool_call(caller, tool, &request, dial)?
         };
-        let base = match governed {
-            Governed::Proceed(base) => base,
+        let (base, decision_id) = match governed {
+            Governed::Proceed { base, decision_id } => (base, decision_id),
             Governed::Stop(held) => {
                 // The budget was asked only for an ask; a refusal never reaches it.
                 let Some((v, decision_id, message)) = verdict
@@ -558,7 +545,7 @@ impl Workflows {
                     card["decision_id"] = json!(decision_id);
                     // Everything Allow would send, in a field of its own: the designer wrote it,
                     // so it never goes into Tamma's question, and the card shows it apart.
-                    card["create"] = card_view(&juice_args);
+                    card["create"] = card_view(&juice_args, designs);
                     crate::service::lock(&self.design_stops).insert(
                         workflow_id.to_owned(),
                         DesignStop {
@@ -594,7 +581,7 @@ impl Workflows {
                         project_id: &project_id,
                         args: &juice_args,
                         before,
-                        decision_id: base["decision_id"].as_str().unwrap_or_default(),
+                        decision_id: &decision_id,
                         answered_by: if approved_by_budget {
                             "budget"
                         } else {

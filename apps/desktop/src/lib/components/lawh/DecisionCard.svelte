@@ -426,11 +426,15 @@
       <!-- What Allow sends, in the designer's words, apart from Tamma's question. -->
       <figure class="mt-2" data-testid="decision-design-prompt">
         <figcaption class="text-muted">{i18n.t("designBudget.card.prompt")}</figcaption>
-        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto">{create.prompt}{#if create.cut}<span data-testid="decision-design-prompt-cut">… {i18n.t("designBudget.card.promptCut")}</span>{/if}</blockquote>
+        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto" data-testid="decision-design-prompt-text">{create.prompt}</blockquote>
+        <p class="mt-1 text-muted" data-testid="decision-design-count">{i18n.t("designBudget.card.count", { count: create.count })}</p>
         {#if create.images.length}
           <p class="mt-1 text-muted">{i18n.t("designBudget.card.images")}</p>
           <ul class="ps-4 list-disc text-muted" data-testid="decision-design-images">
-            {#each create.images as link (link)}<li class="break-all" dir="ltr">{link}</li>{/each}
+            <!-- By position: Allow sends a repeated link as given, so it is listed each time. -->
+            {#each create.images as link, i (i)}
+              <li class="break-all" dir="ltr">{link}</li>
+            {/each}
           </ul>
         {/if}
         {#if create.model}<p class="mt-1 text-muted" data-testid="decision-design-model">{i18n.t("designBudget.card.model", { model: create.model })}</p>{/if}

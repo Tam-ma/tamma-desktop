@@ -29,7 +29,7 @@ export interface EscalationContext {
   designAllow?: boolean;
   /**
    * Everything Allow would send for that design, as the designer wrote it (shown apart, never
-   * as Tamma's words): the prompt (cut when long), image links, model and reference ids.
+   * as Tamma's words): the whole prompt, how many designs, image links, model and reference ids.
    */
   designCreate?: DesignCreate | null;
 }
@@ -47,7 +47,7 @@ function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | 
 
 export interface DesignCreate {
   prompt: string;
-  cut: boolean;
+  count: number;
   images: string[];
   model: string | null;
   referenceIds: string[];
@@ -57,9 +57,12 @@ const strings = (value: unknown): string[] => arr(value).flatMap((v) => (typeof 
 
 function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | null {
   const create = obj(obj(evidence["designBudget"])["create"]);
-  const prompt = text(create["prompt"]);
-  return prompt
-    ? { prompt, cut: create["prompt_cut"] === true, images: strings(create["images"]), model: text(create["model"]), referenceIds: strings(create["reference_ids"]) }
+  // The prompt exactly as Allow sends it: never trimmed or cut.
+  const prompt = typeof create["prompt"] === "string" && create["prompt"].trim() ? create["prompt"] : null;
+  // tammad always names how many designs the create makes.
+  const count = create["count"];
+  return prompt && typeof count === "number"
+    ? { prompt, count, images: strings(create["images"]), model: text(create["model"]), referenceIds: strings(create["reference_ids"]) }
     : null;
 }
 

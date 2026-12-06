@@ -1881,7 +1881,7 @@ export const en = {
   "designBudget.card.link": "Open the Juice budget",
   "designBudget.card.allow": "Allow this design",
   "designBudget.card.prompt": "What the designer asked Juice for, in its own words:",
-  "designBudget.card.promptCut": "(shortened)",
+  "designBudget.card.count": "Designs: {count}",
   "designBudget.card.images": "Image links Juice will open:",
   "designBudget.card.model": "Model: {model}",
   "designBudget.card.references": "Builds on earlier designs: {ids}",

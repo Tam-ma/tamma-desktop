@@ -176,8 +176,7 @@ pub(crate) fn sent_and_unclear(error: JuiceError) -> JuiceError {
         | JuiceFailure::PromptRefused
         | JuiceFailure::AccessDisabled
         | JuiceFailure::TooManyJobs
-        | JuiceFailure::InvalidRequest
-        | JuiceFailure::OutcomeUnknown => error,
+        | JuiceFailure::InvalidRequest => error,
         _ => JuiceError::new(JuiceFailure::OutcomeUnknown),
     }
 }

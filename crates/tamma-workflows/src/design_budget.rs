@@ -205,35 +205,26 @@ impl Budget {
     }
 }
 
-fn to_u64(v: i64) -> u64 {
-    u64::try_from(v).unwrap_or(0)
-}
-
-fn to_i64(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
-}
-
 pub(crate) fn load(conn: &Connection, project_id: &str, period: &str) -> Result<Budget> {
-    let row: Option<(i64, String)> = conn
+    // Amounts are stored as non-negative integers and read as `u64`: a negative one is an error,
+    // never a silent zero.
+    let row: Option<(u64, String)> = conn
         .query_row(
             "SELECT limit_micros, set_by FROM design_budgets WHERE project_id = ?1",
             [project_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (used, designs): (i64, i64) = conn.query_row(
+    let (used, designs): (u64, u64) = conn.query_row(
         "SELECT COALESCE(SUM(usd_micros), 0), COALESCE(SUM(designs), 0) FROM design_spend
          WHERE project_id = ?1 AND period = ?2",
         params![project_id, period],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(Budget {
-        limit: row.map(|(micros, set_by)| Limit {
-            micros: to_u64(micros),
-            set_by,
-        }),
-        used: to_u64(used),
-        designs: to_u64(designs),
+        limit: row.map(|(micros, set_by)| Limit { micros, set_by }),
+        used,
+        designs,
         period: period.to_owned(),
     })
 }
@@ -244,10 +235,9 @@ pub(crate) fn price(conn: &Connection) -> Result<Option<u64>> {
         .query_row(
             "SELECT per_design_micros FROM design_price WHERE id = 1",
             [],
-            |r| r.get::<_, i64>(0),
+            |r| r.get::<_, u64>(0),
         )
-        .optional()?
-        .map(to_u64))
+        .optional()?)
 }
 
 fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Result<()> {
@@ -259,7 +249,7 @@ fn learn_price(conn: &Connection, micros: u64, source: &str, now: &str) -> Resul
     conn.execute(
         "INSERT INTO design_price (id, per_design_micros, source, at) VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET per_design_micros = ?1, source = ?2, at = ?3",
-        params![to_i64(micros), source, now],
+        params![micros, source, now],
     )?;
     Ok(())
 }
@@ -528,8 +518,8 @@ impl Workflows {
                     crate::service::new_id(),
                     spend.project_id,
                     period,
-                    to_i64(spend.designs),
-                    to_i64(usd_spent),
+                    spend.designs,
+                    usd_spent,
                     source.as_str(),
                     spend.answered_by,
                     spend.decision_id,
@@ -608,7 +598,7 @@ impl Workflows {
                 tx.execute(
                     "INSERT INTO design_budgets (project_id, limit_micros, set_by, set_at) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(project_id) DO UPDATE SET limit_micros = ?2, set_by = ?3, set_at = ?4",
-                    params![project_id, to_i64(limit), principal, now],
+                    params![project_id, limit, principal, now],
                 )?;
             }
             ev(

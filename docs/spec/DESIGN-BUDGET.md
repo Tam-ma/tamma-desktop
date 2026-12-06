@@ -44,11 +44,12 @@ The person's guide is [docs/user-guide/juice-connector.md](../user-guide/juice-c
   or `unpriced`), the held create (its exact arguments) is kept in `design_held` and
   the step stops and asks. The escalation task's `subject.evidence` carries `question` and
   `designBudget` (the tool answer's `budget`, plus `decision_id`: the ask that held this
-  create, and `create`: every argument Allow would send, as sent — `prompt` (its first 300
-  bytes, with `prompt_cut`), `count`, `images` (links Juice opens), `model` and
-  `reference_ids`). The question names how many designs but never quotes the designer's words:
-  Desktop shows `create` in a block of its own, labelled as the designer's, with each image
-  link, the model and the reference ids in full. The options are `accept`
+  create, and `create`: every argument Allow would send, whole and as sent — `prompt` (all of
+  it: the person approves all of it), `count` (always present, 1 when the designer left it
+  out), `images` (links Juice opens), `model` and `reference_ids`). The question names how
+  many designs but never quotes the designer's words: Desktop shows `create` in a block of its
+  own, labelled as the designer's, with the whole prompt, the number of designs, each image
+  link, the model and the reference ids. The options are `accept`
   ("Allow this design"), `request_revision` ("Reply in your own words") and `reject`. Desktop
   shows a line and a link to Settings → Agents → Juice budget when `designBudget.settings` is
   `agents/design-budget` and the state is `none` or `used_up`; the link opens the budget of the
@@ -158,8 +159,8 @@ Juice may have charged for a create.
 
 - `crates/tamma-workflows/tests/design_budget.rs`: each rule above, spend sources, the price
   learned from a 402, the records, the period boundary, the design step's card evidence (no
-  budget, used up, room left), Allow running exactly the held create once, Allow running nothing
-  for a create the card did not name, a $0 price never learned, the $10,000 limit, and a reply
+  budget, used up, room left), the whole prompt and the count on the card, Allow running exactly the held create once, Allow running nothing
+  for a create the card did not name, a $0 price never learned, a negative stored amount refused, the $10,000 limit, and a reply
   running nothing.
 - `crates/tamma-workflows/tests/design_budget_review.rs`: two creates at once cannot both fit
   in the last of a budget (the lock), a create whose reply was an unreadable page counts as

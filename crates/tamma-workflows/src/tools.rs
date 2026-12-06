@@ -212,7 +212,11 @@ pub fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
 /// How the governance gate answered a tool call.
 #[derive(Debug)]
 pub(crate) enum Governed {
-    Proceed(Value),
+    /// The call may run: the answer's fixed fields, and the id of the decision that let it.
+    Proceed {
+        base: Value,
+        decision_id: String,
+    },
     Stop(Value),
 }
 
@@ -1249,7 +1253,7 @@ impl Workflows {
             }
         }
         let base = match self.govern_tool_call(caller, tool, &req, dial)? {
-            Governed::Proceed(base) => base,
+            Governed::Proceed { base, .. } => base,
             Governed::Stop(answer) => return Ok(answer),
         };
         let with = |mut v: Value, extra: Value| {
@@ -1360,7 +1364,10 @@ impl Workflows {
                     "message": format!("{} needs your OK at the current automation level.", tool.step),
                 }),
             ))),
-            _ => Ok(Governed::Proceed(base)),
+            _ => Ok(Governed::Proceed {
+                base,
+                decision_id: decision.audit_id,
+            }),
         }
     }
 

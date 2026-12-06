@@ -1882,7 +1882,7 @@ export const ar: Record<MessageKey, string> = {
   "designBudget.card.link": "فتح ميزانية Juice",
   "designBudget.card.allow": "السماح بهذا التصميم",
   "designBudget.card.prompt": "ما طلبه المصمم من Juice، بكلماته هو:",
-  "designBudget.card.promptCut": "(مختصر)",
+  "designBudget.card.count": "عدد التصاميم: {count}",
   "designBudget.card.images": "روابط الصور التي سيفتحها Juice:",
   "designBudget.card.model": "النموذج: {model}",
   "designBudget.card.references": "يبني على تصاميم سابقة: {ids}",
