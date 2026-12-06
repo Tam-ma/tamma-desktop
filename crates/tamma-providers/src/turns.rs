@@ -541,6 +541,8 @@ struct LiveTurn {
     notify: Mutex<Option<TurnNotifier>>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// The provider CLI the hub found for the turn's dispatch ([`crate::driver::CliSlot`]).
+    cli: crate::driver::CliSlot,
     store: EventSink,
     approvals_listener: ApprovalsListenerSlot,
     /// The registry's per-run local test server answers.
@@ -1371,6 +1373,30 @@ pub fn replay_turns(
     turns: usize,
     drive: impl Fn(usize, &dyn Fn(TurnEvent)),
 ) -> Vec<ProviderEvent> {
+    replay_turns_on(None, cwd, cut_off, turns, drive)
+}
+
+/// Like [`replay_turn`], with `cli` recorded as the turn's CLI as the hub records it before
+/// the driver starts.
+pub fn replay_turn_on_cli(
+    cli: crate::detect::TurnCli,
+    drive: impl FnOnce(&dyn Fn(TurnEvent)),
+) -> Vec<ProviderEvent> {
+    let drive = std::cell::Cell::new(Some(drive));
+    replay_turns_on(Some(cli), None, false, 1, |_, emit| {
+        if let Some(d) = drive.take() {
+            d(emit);
+        }
+    })
+}
+
+fn replay_turns_on(
+    cli: Option<crate::detect::TurnCli>,
+    cwd: Option<std::path::PathBuf>,
+    cut_off: bool,
+    turns: usize,
+    drive: impl Fn(usize, &dyn Fn(TurnEvent)),
+) -> Vec<ProviderEvent> {
     let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
     let sink = stored.clone();
     let registry = ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
@@ -1398,6 +1424,9 @@ pub fn replay_turns(
         let Ok((turn, exec)) = registered else {
             break;
         };
+        if let Some(cli) = &cli {
+            exec.record_cli(cli.clone());
+        }
         drive(index, &|event| exec.sink.on_event(event));
         if cut_off {
             turn.control.cancel();
@@ -1933,6 +1962,7 @@ impl ActiveTurnRegistry {
         let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
         let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
+        let cli_slot = crate::driver::CliSlot::default();
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
@@ -1975,6 +2005,7 @@ impl ActiveTurnRegistry {
             changed: Condvar::new(),
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
+            cli: cli_slot.clone(),
             store: self.store.clone(),
             approvals_listener: self.approvals_listener.clone(),
             local_servers: self.local_servers.clone(),
@@ -1991,6 +2022,7 @@ impl ActiveTurnRegistry {
             .with_sandbox_controller(sandbox)
             .with_agent_anchor(agent_anchor)
             .with_xdg_config_home_slot(xdg_slot)
+            .with_cli_slot(cli_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {
