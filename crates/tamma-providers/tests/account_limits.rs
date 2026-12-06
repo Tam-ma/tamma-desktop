@@ -636,27 +636,42 @@ fn wait_for_catalog(rig: &Rig, id: &str) {
 }
 
 /// The log lines written while `f` runs on this thread.
+///
+/// One process-wide subscriber writes every line into the emitting thread's capture buffer,
+/// if that thread has one. A scoped subscriber (`with_default`) is not enough here: while it
+/// is the only one registered, `tracing` works out a log line's interest from whichever
+/// thread reaches that line first. A parallel test reaching it first, with no subscriber of
+/// its own, marks the line "never", and it is then skipped on this thread too.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buffer {
+    thread_local! {
+        static CAPTURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+    /// Appends to this thread's capture buffer, if it has one.
+    struct ThreadBuffer;
+    impl std::io::Write for ThreadBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            CAPTURE.with_borrow_mut(|capture| {
+                if let Some(buffer) = capture {
+                    buffer.extend_from_slice(bytes);
+                }
+            });
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(|| ThreadBuffer)
+            .init();
+    });
+    CAPTURE.set(Some(Vec::new()));
+    let out = f();
+    let text = String::from_utf8(CAPTURE.take().unwrap()).unwrap();
     (out, text)
 }
 
