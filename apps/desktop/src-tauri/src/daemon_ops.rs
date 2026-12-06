@@ -994,6 +994,10 @@ pub enum DaemonOp {
         /// A clarity check's answers (`[{questionId, answer}]`), only with `accept`.
         #[serde(default)]
         answers: Option<Vec<ClarificationAnswer>>,
+        /// The test command card: the lint command confirmed with the test command, only
+        /// with `accept` or `request_revision`.
+        #[serde(default)]
+        lint_command: Option<String>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -3343,6 +3347,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             wait,
             choice,
             answers,
+            lint_command,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -3419,6 +3424,17 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     }));
                 }
                 m.insert("answers".into(), json!(out));
+            }
+            if let Some(lint) = lint_command {
+                if !["accept", "request_revision"].contains(&resp) || lint.chars().count() > 4000 {
+                    return Err(bad(
+                        "lint_command must be at most 4000 characters, only with accept or request_revision",
+                    ));
+                }
+                m.insert(
+                    "lint_command".into(),
+                    json!(text("lint_command", lint, MAX_BODY)?),
+                );
             }
             "task.respond"
         }
@@ -4234,7 +4250,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 12] = [
+const SURFACED_CODE_FAMILIES: [&str; 13] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4248,6 +4264,9 @@ const SURFACED_CODE_FAMILIES: [&str; 12] = [
     "DEVICE.",
     "REMOTE.",
     "SAQR.",
+    // The test command card's refusals (a lint command that isn't one), shown in the UI's
+    // language.
+    "TEST_COMMAND.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -6039,6 +6058,38 @@ mod tests {
         )
         .unwrap();
         assert!(plan(&req).is_err());
+    }
+
+    #[test]
+    fn a_refused_lint_command_keeps_its_code_for_the_card() {
+        let refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32600,
+            message: "The lint command isn't a command Tamma can run.".into(),
+            data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
+        });
+        assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
+    }
+
+    #[test]
+    fn task_respond_carries_a_lint_command_only_with_a_confirm_or_an_edit() {
+        for response in ["accept", "request_revision"] {
+            let (m, p) = plan(
+                &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                           "response": response, "feedback": "npm run test", "lint_command": "npm run lint"}))
+                .unwrap(),
+            )
+            .expect("a lint command with a confirm or an edit is valid");
+            assert_eq!(m, "task.respond");
+            assert_eq!(p["lint_command"], "npm run lint");
+        }
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject",
+                   "lint_command": "npm run lint"}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept",
+                   "feedback": "npm test", "lint_command": "x".repeat(4001)}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
     }
 
     #[test]
