@@ -391,13 +391,13 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     for cmd in [&cmd21_tmp, &cmd21_tmpdir, &cmd21_literal] {
         assert!(!allows(&unsandboxed, cmd), "{cmd}");
     }
-    // Inside it the check's redirect into the run's temp folder, then a read of it, runs. `/tmp`
-    // is the run's own only when the private `/tmp` is mounted.
-    assert!(!allows(&sandboxed_no_mount, &cmd21_tmp));
-    assert!(allows(&sandboxed_no_mount, &cmd21_tmpdir));
-    assert!(allows(&sandboxed_no_mount, &cmd21_literal));
-    for cmd in [&cmd21_tmp, &cmd21_tmpdir, &cmd21_literal] {
-        assert!(allows(&sandboxed_mounted, cmd), "{cmd}");
+    // Inside it the check's redirect into the run's own scratch folder (`$TMPDIR`, or its literal
+    // path), then a read of it, runs. The shared `/tmp` never counts for that rule, even where the
+    // private `/tmp` is mounted (supervisor's ruling on PR #579), so that line still asks.
+    for sandboxed in [&sandboxed_no_mount, &sandboxed_mounted] {
+        assert!(!allows(sandboxed, &cmd21_tmp));
+        assert!(allows(sandboxed, &cmd21_tmpdir));
+        assert!(allows(sandboxed, &cmd21_literal));
     }
 
     // Separate test redirect without trailing file-opening read:

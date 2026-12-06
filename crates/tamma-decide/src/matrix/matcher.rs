@@ -7846,6 +7846,11 @@ fn redirects_write_only_in_run(
     resolver: &dyn LevelResolver,
 ) -> bool {
     let parsed = parse_segment_redirects(seg_clean);
+    // Scratch here is only the private folder Tamma made for this run (the sandbox's `$TMPDIR`):
+    // read as if no private `/tmp` were mounted, so every spelling of the shared `/tmp` stays
+    // outside the run, as `/var/tmp` and the person's own temp folder already do.
+    let mut own_scratch_only = ctx.clone();
+    own_scratch_only.private_tmp_mounted = false;
     parsed
         .input_targets
         .iter()
@@ -7855,7 +7860,7 @@ fn redirects_write_only_in_run(
             .iter()
             .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
             .all(|t| {
-                let c = classify_edit(matrix, ctx, t, resolver);
+                let c = classify_edit(matrix, &own_scratch_only, t, resolver);
                 c.action_id == "fs.write" && c.scope == ActionScope::Run && !c.elevated
             })
 }

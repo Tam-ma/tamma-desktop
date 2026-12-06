@@ -203,6 +203,40 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
     }
 }
 
+/// "Scratch" in the sandboxed check-redirect rule is only the private folder Tamma made for
+/// this run (the sandbox's `$TMPDIR`). The shared temp folders (`/tmp`, `/var/tmp`, the
+/// person's own `TMPDIR`), another run's scratch folder, and a `TMPDIR` the command sets itself
+/// never count, so the read after the check still asks. Supervisor's ruling on PR #579.
+#[test]
+fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
+    let f = Fixture::new();
+    let other = f.state_root.join("worktrees/scratch/wt-2");
+    std::fs::create_dir_all(&other).unwrap();
+    let other = other.display();
+    let shared = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let shared = shared.display();
+    for mounted in [false, true] {
+        let ctx = f.ctx(true, mounted);
+        for cmd in [
+            "npm test > /tmp/test.log 2>&1; grep ok /tmp/test.log".to_owned(),
+            "npm test > /var/tmp/test.log 2>&1; grep ok /var/tmp/test.log".to_owned(),
+            format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'"),
+            format!("npm test > '{other}/test.log' 2>&1; grep ok '{other}/test.log'"),
+            format!("npm test > {other}/../wt-1/../wt-2/t.log 2>&1; grep ok {other}/t.log"),
+            "TMPDIR=/tmp npm test > \"$TMPDIR/out\" 2>&1; grep ok \"$TMPDIR/out\"".to_owned(),
+            "export TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "TMPDIR=/tmp; npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "env TMPDIR=/tmp sh -c 'npm test > \"$TMPDIR/x\" 2>&1'; grep ok /tmp/x".to_owned(),
+            "env TMPDIR=/tmp npm test > \"$TMPDIR/x\" 2>&1; grep ok \"$TMPDIR/x\"".to_owned(),
+            "T=/tmp; npm test > \"$T/x\" 2>&1; grep ok \"$T/x\"".to_owned(),
+            "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
+        ] {
+            let (id, level) = classify_bash(&ctx, &cmd);
+            assert!(level >= 85, "mounted={mounted} `{cmd}`: got {id} ({level})");
+        }
+    }
+}
+
 /// The `<script>` entry the floor adds: (reason, raised_by).
 fn script_floor(ctx: &MatchContext, command: &str) -> Option<(String, Option<String>)> {
     let cls = classify_call_with_map(

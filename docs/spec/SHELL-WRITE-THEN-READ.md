@@ -36,9 +36,16 @@ When all of these hold, the confirmed check also does not count as a change:
 - The part is the confirmed check (`test.run`, the project's test or lint command).
 - It does not run what the line just wrote. A check after a write in the run counts as running
   code (above).
-- Every output redirect of that part writes inside the run: the run folder or its scratch folder
-  (`$TMPDIR`, or `/tmp` when the private `/tmp`, a mount of the scratch folder, is there).
-  `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine.
+- Every output redirect of that part writes inside the run: the run folder, or the private
+  scratch folder Tamma made for this run (the sandbox's `$TMPDIR`, or its literal path).
+  `/dev/null`, `/dev/stdout` and `/dev/stderr` are fine. Scratch never means:
+  - a shared temp folder (`/tmp`, `/var/tmp`, the person's own `TMPDIR`), even where the
+    sandbox mounts the scratch folder on `/tmp`;
+  - another run's scratch folder;
+  - a `TMPDIR` the command sets itself (`TMPDIR=/tmp npm test > "$TMPDIR/x"`,
+    `export TMPDIR=…`, `env TMPDIR=…`).
+
+  Including scratch is the supervisor's ruling, with this condition.
 - Every input redirect is `/dev/null` or `/dev/stdin`.
 - The sandbox is verified for this command (`sandbox_verified`):
   - the turn's policy passed its check (`verify_turn`);
@@ -76,7 +83,8 @@ The OS denies every read, and the script's own read of a file in the run succeed
 
 **Still floored with the sandbox on:**
 - other code before the read (`node scripts/x.mjs > "$TMPDIR/x"; grep … "$TMPDIR/x"`);
-- the check writing outside the run (`npm test > /tmp/x` without the private `/tmp`);
+- the check writing outside the run, or to the shared `/tmp` even when the private `/tmp` is
+  mounted (`npm test > /tmp/x`);
 - the check after a write in the run (`sed -i …; npm test > "$TMPDIR/x"; grep …`): it runs what
   was just written;
 - a part with a file redirect of its own, after code ran.
