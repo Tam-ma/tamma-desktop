@@ -71,11 +71,18 @@ jobs:
           $prefix = Join-Path $env:APPDATA 'npm'
           & (Join-Path $node 'npm.cmd') install --global --prefix "$prefix" $env:CLI_PACKAGE
           "PARITY_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
-      - name: Show where the installer put it
+      - name: Show where the installer put it, and run it once
         shell: pwsh
+        env:
+          PROGRAM: ${{ matrix.install == 'npm' && matrix.driver || matrix.install }}
         run: |
           Get-ChildItem $env:PARITY_INSTALL_DIR | Select-Object Name, Length
           "User PATH: " + [Environment]::GetEnvironmentVariable('Path', 'User')
+          # A freshly downloaded program's first start waits for the antivirus scan, longer
+          # than a version check allows; a person has run it once by the time Tamma looks.
+          $exe = Get-ChildItem $env:PARITY_INSTALL_DIR -Filter "$env:PROGRAM.*" |
+            Where-Object Extension -in '.exe', '.cmd' | Select-Object -First 1
+          & $exe.FullName --version
       - name: Find it, read its version and list its models
         env:
           PARITY_DRIVER: ${{ matrix.driver }}
