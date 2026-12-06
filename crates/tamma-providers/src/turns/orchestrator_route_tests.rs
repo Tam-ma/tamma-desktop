@@ -501,16 +501,25 @@ fn an_ask_carrying_its_own_reason_code_is_routed_by_it() {
     );
 }
 
-/// An always-ask action goes to the person. A provider's ask-the-person tool (Claude's
-/// AskUserQuestion, `agent.ask.person`, 101) is one: the Orchestrator passes it on.
+/// The agent's question to the person (Claude's AskUserQuestion, `agent.ask.person`, 101) is
+/// unclear to the rules, not always-ask: the Orchestrator's model is to judge it (follow-up),
+/// and the person answers it until then (tabby 104, its card shortened: 330 of 1805 bytes
+/// shown).
 #[test]
-fn an_always_ask_action_and_the_ask_the_person_tool_go_to_the_person() {
+fn the_agents_question_to_the_person_is_unclear_and_goes_to_the_person() {
     let run = Run::new();
     let (turn, exec) = run.step("wf-always", "verify", false);
     let req = ApprovalRequest {
         request_id: "ask-person".into(),
         tool_name: "AskUserQuestion".into(),
-        input: json!({"questions": [{"question": "Which header rule?", "options": []}]}),
+        input: json!({"questions": [{
+            "header": "Rate",
+            "multiSelect": false,
+            "options": [{
+                "description": "\"1.085\" means 1 EUR = 1.085 USD, so dollars = amount × rate. This is how bank receipts usually show it.",
+                "label": "Dollars per 1 unit (Recommended)"
+            }]
+        }]}),
         tool_use_id: None,
         suggestions: None,
         tool_set: Some(crate::tool_actions::ToolSet::Claude),
@@ -519,6 +528,28 @@ fn an_always_ask_action_and_the_ask_the_person_tool_go_to_the_person() {
     assert!(carded(&turn, "ask-person"));
     let a = run.audits().pop().unwrap();
     assert_eq!(a["actionId"], "agent.ask.person", "{a}");
+    assert_eq!(a["level"], 101, "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+}
+
+/// An always-ask action goes to the person.
+#[test]
+fn an_always_ask_action_goes_to_the_person() {
+    let run = Run::new();
+    let (turn, exec) = run.step("wf-always", "verify", false);
+    let req = ApprovalRequest {
+        request_id: "plan-exit".into(),
+        tool_name: "ExitPlanMode".into(),
+        input: json!({"plan": "do it"}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    };
+    exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+    assert!(carded(&turn, "plan-exit"));
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["level"], 101, "{a}");
     assert_eq!(a["routing"]["to"], "person", "{a}");
     assert_eq!(a["routing"]["rule"], "always_ask", "{a}");
 }

@@ -155,7 +155,8 @@ fn a_policy_escalation_never_calls_the_judge() {
     let (judge, _release) = FakeJudge::held(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
-        // Always-human (101): the ask-the-person tool.
+        // The agent's question to the person (101): unclear to the rules, yet the person
+        // answers it, never the model, and it has no routing kind.
         (
             ApprovalRequest {
                 request_id: "ask-person".into(),
@@ -165,7 +166,7 @@ fn a_policy_escalation_never_calls_the_judge() {
                 suggestions: None,
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             },
-            "always_ask",
+            "unclear",
         ),
         // Turning the sandbox off, on a command that is otherwise unclear.
         (

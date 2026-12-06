@@ -16,12 +16,17 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 
 | order | rule (`routing.rule`) | when | who answers |
 |---|---|---|---|
+| 0 | `unclear` | the agent asks the person a question (`agent.ask.person`: AskUserQuestion), whatever its level | the person, with no judge (no `routing.kind`) |
 | 1 | `unclear` | the guard is `unknown_action` (a tool the harness does not have); or a shell command the engine could not take apart or reduce (`actionId: "unknown"` as seq 902 was, or `shell.opaque`: `eval`, `xargs`, `sh` of a file the line wrote, `bash -c "$X"`; level 101) and every part it did read is within the dial; or `action_missing` (a program the command map does not know) and every other shell part is within the dial | the Orchestrator's model maps it, the engine decides, else the person |
 | 2 | `always_ask` | a known action at level 101, or the guard is `always_human`, or `action_missing` beside a part above the dial | the person |
 | 3 | `unclear` | above the dial with the guard `exceeds_dial`, and only parts the rules could not read reach that level: a file the line writes and then reads or runs (`raised_by: write_then_read`), or a structural disqualifier (`reason: map.structural_disqualifier`, such as `cat $(ls src)`, placed at `fs.read.outside`) | the Orchestrator's model maps it, the engine decides, else the person |
 | 4 | `above_dial` | any other ask above the dial | the person |
 | 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
 | 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, a revision or folder the run does not own): policy and scope guards | the person |
+
+Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for
+the person, but it is not a risk the rules can weigh, so it is unclear rather than always-ask. The
+judge maps actions, and a question names none, so the person answers it.
 
 Rule 5 answers by rule. The Orchestrator:
 
@@ -265,5 +270,5 @@ read-only steps (verify, self-review) no longer reach the person at all.
 
 These asks still reach the person without passing through `route`: a provider's own ask-the-person
 tool as a question (`AskUserQuestion`, Codex `requestUserInput`; the approval part is routed as
-`always_ask`), agent help requests, thread and delegation questions, and the requirements, dev-run
+`unclear`, rule 0), agent help requests, thread and delegation questions, and the requirements, dev-run
 and brain respond paths. They are follow-ups.

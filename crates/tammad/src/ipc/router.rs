@@ -158,9 +158,11 @@ impl ServerState {
         shutdown: CancellationToken,
         hello_timeout: Duration,
     ) -> Self {
-        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
-            super::provider_event_sink(store.clone()),
-        ));
+        let turns = Arc::new(
+            tamma_providers::turns::ActiveTurnRegistry::recording_after_answers(
+                super::provider_event_sink(store.clone()),
+            ),
+        );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // The environment access floor reads the person's labels from this root.
         tamma_decide::env_floor::set_state_root(state_root.path());

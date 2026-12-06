@@ -20,6 +20,9 @@
 //!   101), an always-ask rule, or a part whose own action is above the dial.
 //!   [`crate::orchestrator_judge`] runs the judge.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
+//! - The agent's question to the person (`agent.ask.person`: Claude's AskUserQuestion) is not
+//!   a risk the rules can weigh; it goes to the person as unclear ([`RouteRule::Unclear`]), with
+//!   no judge, though its level is 101 (tabby 104).
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - Any other guard below the dial (a changed project check, a policy that names the person,
 //!   a revision or folder the run does not own) is a policy or scope guard: the person
@@ -75,6 +78,9 @@ impl<'a> Ask<'a> {
     }
 }
 
+/// The agent asking the person a question ([`route`] calls it unclear).
+pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
+
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 /// Pure and synchronous: a clear ask is decided here, with no model call.
 pub fn route(ask: &Ask<'_>) -> Routing {
@@ -86,12 +92,17 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         answer,
         asked_by: ask.asked_by.clone(),
         judge: None,
-        kind: match rule {
-            RouteRule::AlwaysAsk => Some(RouteKind::AlwaysAsk),
-            RouteRule::Unclear => Some(RouteKind::Unclear),
+        // Unclear is the kind the judge maps; the agent's question to the person is not one.
+        kind: match (rule, to) {
+            (RouteRule::AlwaysAsk, _) => Some(RouteKind::AlwaysAsk),
+            (RouteRule::Unclear, RouteTo::Judge) => Some(RouteKind::Unclear),
             _ => None,
         },
     };
+    // The agent's question to the person: the person answers it, and the model is not asked.
+    if ask.rules.action_id == ASK_PERSON_ACTION {
+        return routing(RouteTo::Person, RouteRule::Unclear, None);
+    }
     // A tool the harness does not have, a command the engine could not take apart, or a
     // program the command map does not know, whose other parts are all within the dial: the
     // rules cannot read it either way.
