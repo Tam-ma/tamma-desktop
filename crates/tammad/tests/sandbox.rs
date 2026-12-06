@@ -804,7 +804,9 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
     .unwrap();
     let (policy, read_only) = sb.build_policy(&f.run, &f.scratch).unwrap();
     let receipt = sb.verify_turn(&policy).unwrap();
-    let guard = sb.prepare_launcher(&policy, &read_only, None, false).unwrap();
+    let guard = sb
+        .prepare_launcher(&policy, &read_only, None, false)
+        .unwrap();
 
     let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
     let _active = ctl.activate(
@@ -1149,7 +1151,9 @@ fn background_descendant_outliving_leader_is_killed_on_teardown() {
     })
     .unwrap();
     let (policy, read_only) = sb.build_policy(&f.run, &f.scratch).unwrap();
-    let guard = sb.prepare_launcher(&policy, &read_only, None, false).unwrap();
+    let guard = sb
+        .prepare_launcher(&policy, &read_only, None, false)
+        .unwrap();
 
     // First verify that a normal command with NO background descendants removes its PGID record
     // cleanly on exit (i.e. `ps` does not count itself as a lingering descendant).
@@ -1238,7 +1242,9 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
     // 1. Replacing the marker with a fresh empty 0600 file latches failed via (dev, ino).
     {
         let receipt = sb.verify_turn(&policy).unwrap();
-        let guard = sb.prepare_launcher(&policy, &read_only, None, false).unwrap();
+        let guard = sb
+            .prepare_launcher(&policy, &read_only, None, false)
+            .unwrap();
         let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let _active = ctl.activate(
             receipt,
@@ -1267,7 +1273,9 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
     // 2. Replacing the marker with a FIFO latches failed immediately without blocking.
     {
         let receipt = sb.verify_turn(&policy).unwrap();
-        let guard = sb.prepare_launcher(&policy, &read_only, None, false).unwrap();
+        let guard = sb
+            .prepare_launcher(&policy, &read_only, None, false)
+            .unwrap();
         let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let _active = ctl.activate(
             receipt,
@@ -1305,7 +1313,9 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
     //    to kill & reap the confined child, fail closed, and keep `ctl.is_verified()` false.
     {
         let receipt = sb.verify_turn(&policy).unwrap();
-        let guard = sb.prepare_launcher(&policy, &read_only, None, false).unwrap();
+        let guard = sb
+            .prepare_launcher(&policy, &read_only, None, false)
+            .unwrap();
         let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
         let _active = ctl.activate(
             receipt,

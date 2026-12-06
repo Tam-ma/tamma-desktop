@@ -37,7 +37,7 @@ fn finished_tool_updates_publish_structured_content_or_the_raw_fallback_once() {
         }
         let events = sink.events();
         assert!(
-            matches!(&events[..],[TurnEvent::ToolCallStarted{call_id,..},TurnEvent::ToolCallCompleted{call_id:finished,output,is_error}] if call_id=="tool-1" && finished==call_id && output==expected && *is_error==(status=="failed")),
+            matches!(&events[..],[TurnEvent::ToolCallStarted{call_id,..},TurnEvent::ToolCallCompleted{call_id:finished,output,is_error,..}] if call_id=="tool-1" && finished==call_id && output==expected && *is_error==(status=="failed")),
             "{events:?}"
         );
     }

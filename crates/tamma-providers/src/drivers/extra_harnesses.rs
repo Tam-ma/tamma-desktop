@@ -432,6 +432,7 @@ impl OpenCodeCodec {
                 call_id: id.clone(),
                 name: s_at(part, "/tool").unwrap_or_default().into(),
                 input: state.get("input").cloned().unwrap_or(Value::Null),
+                tool_set: Some(crate::tool_actions::ToolSet::OpenCode),
             }));
         }
         let status = s_at(state, "/status").unwrap_or_default();
@@ -446,6 +447,7 @@ impl OpenCodeCodec {
                 call_id: id,
                 output: tool_output(output),
                 is_error,
+                exit_code: None,
             }));
         }
     }
@@ -738,6 +740,7 @@ impl Codec for PiCodec {
                         call_id: id,
                         name: s_at(&v, "/toolName").unwrap_or("tool").into(),
                         input: v.get("args").cloned().unwrap_or(Value::Null),
+                        tool_set: Some(crate::tool_actions::ToolSet::Pi),
                     }));
                 }
             }
@@ -745,6 +748,7 @@ impl Codec for PiCodec {
                 call_id: s_at(&v, "/toolCallId").unwrap_or_default().into(),
                 output: tool_output(v.pointer("/result/content").or_else(|| v.get("result"))),
                 is_error: v.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                exit_code: None,
             })),
             "extension_ui_request" => {
                 let id = s_at(&v, "/id").unwrap_or_default().to_owned();
@@ -892,6 +896,10 @@ impl Codec for CursorCodec {
                         call_id: id.clone(),
                         name,
                         input: inner.get("args").cloned().unwrap_or(Value::Null),
+                        // Cursor and Gemini run headless and never ask Tamma, so no tool set
+                        // maps their names (`tool_actions`): their calls are read as the
+                        // gate's own shapes, or as an unknown tool.
+                        tool_set: None,
                     }));
                 }
                 if s_at(&v, "/subtype") == Some("completed") {
@@ -905,6 +913,7 @@ impl Codec for CursorCodec {
                         call_id: id,
                         output: tool_output(payload),
                         is_error,
+                        exit_code: None,
                     }));
                 }
             }
@@ -978,6 +987,8 @@ impl Codec for GeminiCodec {
                 call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                 name: s_at(&v, "/tool_name").unwrap_or("tool").into(),
                 input: v.get("parameters").cloned().unwrap_or(Value::Null),
+                // No tool set, as for Cursor above.
+                tool_set: None,
             })),
             "tool_result" => {
                 let is_error = s_at(&v, "/status") == Some("error");
@@ -990,6 +1001,7 @@ impl Codec for GeminiCodec {
                     call_id: s_at(&v, "/tool_id").unwrap_or_default().into(),
                     output: tool_output(payload),
                     is_error,
+                    exit_code: None,
                 }));
             }
             "error" => {
@@ -1618,7 +1630,11 @@ impl ProviderDriver for ExtraHarnessDriver {
                     "no models configured",
                 )),
                 Some(ids) => Ok(ids),
-                None => Err(ProviderError::unsupported("unrecognized Pi model list")),
+                // Pi has a list; this answer is not one Tamma can read.
+                None => Err(ProviderError::new(
+                    ErrorKind::Unknown,
+                    "Pi answered with a model list Tamma can't read",
+                )),
             };
         }
         Ok(result

@@ -203,11 +203,13 @@ fn stream_json_streams_deltas_tools_rate_limits_and_usage() {
         call_id: "t1".into(),
         name: "Bash".into(),
         input: json!({"command": "ls"}),
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
     }));
     assert!(events.contains(&TurnEvent::ToolCallCompleted {
         call_id: "t1".into(),
         output: "ok".into(),
         is_error: false,
+        exit_code: None,
     }));
     assert!(events.iter().any(|e| matches!(e,
         TurnEvent::RateLimitObserved { window_id: Some(w), resets_at_ms: Some(ms), .. }
