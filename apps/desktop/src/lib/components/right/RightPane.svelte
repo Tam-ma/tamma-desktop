@@ -56,11 +56,15 @@
   const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length);
   // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
   // it to the cards in view), so bring the card into view each time a decision is asked for.
-  const decisionCards: Record<string, HTMLElement | null> = {};
+  // The refs are reactive so a request made before its card renders scrolls once it appears.
+  const decisionCards = $state<Record<string, HTMLElement | null>>({});
+  let revealed = "";
   $effect(() => {
-    void ui.focusDecisionRequest;
-    const id = ui.focusDecision;
-    if (id) decisionCards[id]?.scrollIntoView({ block: "nearest" });
+    const request = `${ui.focusDecisionRequest}:${ui.focusDecision}`;
+    const card = ui.focusDecision ? decisionCards[ui.focusDecision] : null;
+    if (!card || request === revealed) return;
+    revealed = request;
+    card.scrollIntoView({ block: "nearest" });
   });
 
   // -- Browser (persisted URL + device across sessions) -----------------------

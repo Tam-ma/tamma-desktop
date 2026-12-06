@@ -1359,6 +1359,7 @@ export const en = {
   "dock.status.error": "Needs attention",
   "dock.status.done": "Done",
   "dock.error.fallback": "This step needs attention",
+  "dock.outputGone": "This agent's output is no longer available. Tamma keeps it only for recent turns, and not after Tamma restarts.",
 
   "message.status.queued": "Queued",
   "message.status.delivered": "Delivered right away",
