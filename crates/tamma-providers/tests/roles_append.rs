@@ -495,3 +495,126 @@ fn a_roles_save_records_its_offers_in_the_same_save_as_its_rankings() {
         );
     }
 }
+
+/// Opens a hub with `claude-1` ranked in every role and `claude-2` / `claude-3` signed in
+/// but never offered (they were signed out when Roles was saved). The Roles page checks
+/// `claude-1` first (it is ranked), then `claude-2`, then `claude-3`.
+fn two_unoffered_accounts(dir: &std::path::Path) -> (Arc<ProviderHub>, Arc<ScriptedFactory>) {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let factory = ScriptedFactory::new();
+    let (hub, _events) = open_with(dir, factory.clone());
+    for id in ["claude-1", "claude-2", "claude-3"] {
+        add(&factory, &hub, id, "claude", &["opus"]);
+    }
+    for id in ["claude-2", "claude-3"] {
+        factory
+            .account(id)
+            .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+    }
+    let _ = hub.roles(spec(json!({})));
+    save_all(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        &[],
+    );
+    for id in ["claude-2", "claude-3"] {
+        factory
+            .account(id)
+            .set_auth(AuthStatus::new(AuthState::Authenticated, "signed in"));
+    }
+    (hub, factory)
+}
+
+/// Runs `race` while the Roles page's check of `claude-3` is out: after its check of
+/// `claude-2` found it signed in, before anything is offered. Returns the view it reads.
+fn roles_racing(
+    hub: &Arc<ProviderHub>,
+    factory: &ScriptedFactory,
+    race: impl FnOnce() + Send + 'static,
+) -> Value {
+    let raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran = raced.clone();
+    factory.account("claude-3").during_next_auth_check(move || {
+        race();
+        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let view = hub.roles(spec(json!({})));
+    assert!(raced.load(std::sync::atomic::Ordering::SeqCst), "raced");
+    view
+}
+
+/// The Roles page checks sign-ins without the hub lock. An account found signed in that signs
+/// out before the page's offer is written (another check saw it) is not offered on the stale
+/// check: it is appended once it signs in again.
+#[test]
+fn an_account_that_signs_out_while_the_roles_page_checks_is_offered_when_it_signs_in_again() {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = two_unoffered_accounts(dir.path());
+    let (racer, scripted) = (hub.clone(), factory.clone());
+    let view = roles_racing(&hub, &factory, move || {
+        scripted
+            .account("claude-2")
+            .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+        racer.setup_check("claude-2").unwrap();
+    });
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [pair("claude-1", "opus"), pair("claude-3", "opus")],
+            "{role}: claude-2 signed out before the offer: {view}"
+        );
+    }
+
+    factory
+        .account("claude-2")
+        .set_auth(AuthStatus::new(AuthState::Authenticated, "signed in"));
+    let view = hub.roles(spec(json!({})));
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [
+                pair("claude-1", "opus"),
+                pair("claude-3", "opus"),
+                pair("claude-2", "opus")
+            ],
+            "{role}: {view}"
+        );
+    }
+}
+
+/// An account found signed in that is disabled before the Roles page's offer is written is
+/// not offered: it is appended once it is enabled again.
+#[test]
+fn an_account_disabled_while_the_roles_page_checks_is_offered_when_enabled_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, factory) = two_unoffered_accounts(dir.path());
+    let racer = hub.clone();
+    let view = roles_racing(&hub, &factory, move || {
+        racer
+            .update(spec(json!({"instance_id": "claude-2", "enabled": false})))
+            .unwrap();
+    });
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [pair("claude-1", "opus"), pair("claude-3", "opus")],
+            "{role}: claude-2 was disabled before the offer: {view}"
+        );
+    }
+
+    hub.update(spec(json!({"instance_id": "claude-2", "enabled": true})))
+        .unwrap();
+    let view = hub.roles(spec(json!({})));
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [
+                pair("claude-1", "opus"),
+                pair("claude-3", "opus"),
+                pair("claude-2", "opus")
+            ],
+            "{role}: {view}"
+        );
+    }
+}
