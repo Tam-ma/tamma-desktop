@@ -10836,33 +10836,8 @@ fn is_sensitive_file_path(path: &Path) -> bool {
             return true;
         }
     }
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if comps.is_empty() {
-        return false;
-    }
-    for (idx, comp) in comps.iter().enumerate() {
-        let next = comps.get(idx + 1).map(String::as_str);
-        match comp.as_str() {
-            ".ssh" | ".aws" | ".gnupg" | ".password-store" | ".azure" => return true,
-            ".docker" if next.is_some_and(|n| n == "config.json" || n == "*") => return true,
-            ".kube" if next.is_some_and(|n| n == "config" || n == "*") => return true,
-            ".config" if next == Some("gcloud") => return true,
-            ".config"
-                if next == Some("gh")
-                    && comps.get(idx + 2).map(String::as_str) == Some("hosts.yml") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    // The folder rules are the shared list's, so a folder cannot be secret here only.
+    tamma_sensitive_paths::in_a_secret_folder(path)
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -19119,6 +19094,39 @@ mod tests {
         let big = script(super::MAX_BASH_SCRIPT_BYTES);
         assert!(big.len() > super::MAX_BASH_SCRIPT_BYTES);
         assert_eq!(super::shell_flat_text(&big), None);
+    }
+
+    /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
+    /// and the entry with a literal `*` (a glob an approval sees) for its file, is as secret to
+    /// the matcher as it is to `is_secret_path`.
+    #[test]
+    fn the_matcher_agrees_with_the_shared_folder_file_list() {
+        let mut wrong = Vec::new();
+        for entry in tamma_sensitive_paths::SECRET_DIR_FILES {
+            let (last, folders) = entry.split_last().expect("an entry");
+            let mut paths = vec![entry.join("/").replace('*', "x")];
+            if *last != "*" {
+                paths.push(format!("{}/*", folders.join("/")));
+            }
+            for p in paths {
+                let shared = tamma_sensitive_paths::is_secret_path(std::path::Path::new(&p));
+                let matcher = super::is_sensitive_file_path(std::path::Path::new(&p));
+                if shared != matcher {
+                    wrong.push(format!("{p}: shared={shared} matcher={matcher}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The matcher's path rule holds no string of its own: its folder rules are the shared
+    /// list's, so a folder rule cannot be added here only.
+    #[test]
+    fn the_matchers_path_rule_holds_no_literal() {
+        let src = include_str!("matcher.rs");
+        let start = src.find("\nfn is_sensitive_file_path(").expect("the rule") + 1;
+        let end = start + src[start..].find("\n}\n").expect("its end");
+        assert!(!src[start..end].contains('"'), "{}", &src[start..end]);
     }
 
     use super::*;

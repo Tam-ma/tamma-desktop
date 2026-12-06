@@ -962,9 +962,12 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     // A secret folder and anything in it (`\.ssh\b`), or a dot-folder and a file the shared
     // lists hold secret only in it, or a glob that can name them, matched as Windows matches
     // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`, `\.config\gh\*`. Any part may
-    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`); a
+    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`). A
     // dot-part with nothing after it is judged below, since after a regex part it is an
-    // escaped extension (`\w+\.pem`).
+    // escaped extension (`\w+\.pem`), and so is a file name after a later dot-part: only the
+    // folder rules apply from the second part on (`\bcert\.prod\.pem` is a regex). Each tail
+    // is read only as far as the longest rule, so a long run of dot-parts is judged in linear
+    // time.
     let parts: Vec<&str> = rest
         .split(['\\', '/'])
         .map(|part| part.trim_end_matches(['.', ' ']))
@@ -979,10 +982,15 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
         };
         tail.len() >= 2
             && tail[0].starts_with('.')
-            && (tamma_sensitive_paths::is_secret_path(std::path::Path::new(&tail.join("/")))
+            && (tamma_sensitive_paths::SECRET_DIRS
+                .iter()
+                .any(|dir| tail[0].eq_ignore_ascii_case(dir))
                 || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names))
     };
-    if (0..parts.len()).any(|i| in_a_dot_folder(&parts[i..])) {
+    // A dot-led pattern is judged whole as a path too, file names included (`\.test\.key`).
+    let dot_led_secret = first.starts_with('.')
+        && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&parts.join("/")));
+    if dot_led_secret || (0..parts.len()).any(|i| in_a_dot_folder(&parts[i..])) {
         return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();

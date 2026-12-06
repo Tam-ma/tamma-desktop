@@ -1882,6 +1882,11 @@ fn a_dot_folders_secret_file_after_an_escape_like_first_part_asks() {
             r"\d\.c*\gcloud\x",
             // After a first part that reads as a regex too, as `\w+\.config\gcloud\x` does.
             r"\w+\.c*\gcloud\x",
+            // A secret folder then anything, in any case, after a regex part.
+            r"\w+\.ssh\b",
+            r"\w+\.SSH.\x",
+            // A dot-led pattern is a path whole: a secret file in a dot-folder.
+            r"\.cache\id_rsa",
             // The same after plain roots, which already ask.
             r"\Users\.kube\config",
             r"\bin\.kube\config",
@@ -1974,5 +1979,48 @@ fn a_regex_like_glob_after_an_escape_like_first_part_runs() {
         ],
         true,
     );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A run of dot-parts is judged in time linear in its length: the folder rules read only the
+/// first parts of each tail, never the whole pattern again at every dot-part.
+#[test]
+fn a_long_run_of_dot_parts_is_judged_quickly() {
+    let query = format!(r"\d{}", r"\.a".repeat(20_000));
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(names_a_place(&query));
+    });
+    let place = finished
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect(r"`\d` and 20,000 `\.a` parts (60 KB) took over 20 s to judge");
+    assert!(!place);
+}
+
+/// After a regex part, a dot-part then a bare secret suffix is a regex's dotted name
+/// (`cert.prod.pem`), as `\bcert\.pem` and `\w+\.pem` are: the suffix is no file in a folder.
+#[test]
+fn a_bare_suffix_after_a_dot_part_after_a_regex_part_runs() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\bcert\.prod\.pem",
+            r"\bself\.config\.key",
+            r"\bdata\.v2\.keystore",
+            r"\w+\.prod\.key",
+        ],
+        true,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The folder rules open at a dot-part: a wildcard part after a regex part is no dot-folder
+/// (`*` skips dot-names in a shell glob), and a secret folder with nothing after it is the
+/// regex's escaped dot (`\w+\.ssh`).
+#[test]
+fn a_folder_rule_opens_only_at_a_dot_part_with_a_part_after_it() {
+    let run = Run::new();
+    let wrong = disagreements(&run, &[r"\w+\*\config", r"\w+\.ssh"], true);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

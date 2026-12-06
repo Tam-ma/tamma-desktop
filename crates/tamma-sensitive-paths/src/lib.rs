@@ -485,6 +485,13 @@ fn is_sensitive_file_path(path: &Path) -> bool {
             return true;
         }
     }
+    in_a_secret_folder(path)
+}
+
+/// Whether a path lies in a secret folder ([`SECRET_DIRS`]) or names a folder's secret file
+/// ([`SECRET_DIR_FILES`]), matched without regard to ASCII case. The folder rules live here
+/// only: the approval matcher calls this too.
+pub fn in_a_secret_folder(path: &Path) -> bool {
     let comps: Vec<String> = path
         .components()
         .filter_map(|c| match c {
@@ -531,13 +538,39 @@ fn every_secret_dir_file_is_a_secret_path() {
 #[test]
 fn the_folder_rules_name_no_folder() {
     let src = include_str!("lib.rs");
-    for name in ["fn is_sensitive_file_path", "fn opens_with_dir_file"] {
+    for name in [
+        "fn is_sensitive_file_path",
+        "fn in_a_secret_folder",
+        "fn opens_with_dir_file",
+    ] {
         let start = src.find(name).expect(name);
         let body = &src[start..start + src[start..].find("\n}\n").expect("end")];
         assert!(
             !body.contains("\"."),
             "{name} names a folder: use the shared lists"
         );
+    }
+}
+
+/// The only string a folder
+/// rule may hold is the literal `*`, so a rule cannot hide in the matcher (`comp == "foo"`).
+#[cfg(test)]
+#[test]
+fn the_folder_rules_hold_no_literal_but_a_star() {
+    let src = include_str!("lib.rs");
+    for name in [
+        "fn is_sensitive_file_path",
+        "fn in_a_secret_folder",
+        "fn opens_with_dir_file",
+    ] {
+        let start = src.find(name).expect(name);
+        let body = &src[start..start + src[start..].find("\n}\n").expect("end")];
+        for literal in body.split('"').skip(1).step_by(2) {
+            assert_eq!(
+                literal, "*",
+                "{name} names `{literal}`: use the shared lists"
+            );
+        }
     }
 }
 
