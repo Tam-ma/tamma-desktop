@@ -12,8 +12,14 @@
   A request to run a command without the sandbox (`shell.run.unsandboxed`) is its own
   action: its own heading, what turning the sandbox off would allow, that Tamma keeps its
   sandbox on, and a button that says so. It offers nothing to remember.
+
+  Deny stays one click; "Deny with a reason…" opens a field whose text goes to the agent with
+  the denial, up to DENY_REASON_MAX_BYTES (what the daemon accepts and the agent receives in
+  full). A command box that overflows its height cap becomes a named, focusable region (so the
+  keyboard can scroll it) and "Show every line" lifts the cap.
 -->
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     EDIT_PREVIEW_MAX_LINES,
     buildEditApprovalPreview,
@@ -26,6 +32,13 @@
   import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
   import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
+
+  /**
+   * UTF-8 bytes of a deny reason: the daemon refuses more, and the agent receives exactly this
+   * much (`tamma_providers::turns::DENY_REASON_MAX_BYTES`). An Arabic letter takes two.
+   */
+  const DENY_REASON_MAX_BYTES = 2_000;
+  const utf8 = new TextEncoder();
 
   let {
     approval,
@@ -50,6 +63,14 @@
   let collapsed = $state(false);
   let showFullDiff = $state(false);
   let copied = $state(false);
+  let denyingWithReason = $state(false);
+  let denyReason = $state("");
+  let showAllLines = $state(false);
+  let commandBox = $state<HTMLPreElement | null>(null);
+  /** The capped command box hides part of the command, measured from the rendered box. */
+  let clipped = $state(false);
+  let reasonOpener = $state<HTMLButtonElement | null>(null);
+  let reasonField = $state<HTMLTextAreaElement | null>(null);
 
   const fullText = $derived(approval.detail || approval.summary);
   const editPreview = $derived(
@@ -64,6 +85,36 @@
     showFullDiff || !isTruncatedDiff ? diffRows : diffRows.slice(0, EDIT_PREVIEW_MAX_LINES),
   );
   const isLong = $derived(!editPreview && (fullText.length > 100 || fullText.includes("\n")));
+  /** The box scrolls, so it needs a name and a tab stop for the keyboard to scroll it. */
+  const scrolls = $derived(clipped && !showAllLines);
+  const reasonText = $derived(denyReason.trim());
+  const reasonRoom = $derived(DENY_REASON_MAX_BYTES - utf8.encode(reasonText).length);
+
+  $effect(() => {
+    const box = commandBox;
+    if (!box || showAllLines) return;
+    void fullText;
+    const measure = () => {
+      clipped = box.scrollHeight > box.clientHeight;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    return () => observer.disconnect();
+  });
+
+  async function openReason(): Promise<void> {
+    denyingWithReason = true;
+    await tick();
+    reasonField?.focus();
+  }
+
+  async function closeReason(): Promise<void> {
+    denyingWithReason = false;
+    denyReason = "";
+    await tick();
+    reasonOpener?.focus();
+  }
 
   async function copyCommand(): Promise<void> {
     if (!fullText || !navigator.clipboard?.writeText) return;
@@ -78,12 +129,18 @@
     }
   }
 
-  async function respond(decision: ApprovalDecisionWire): Promise<void> {
+  async function respond(decision: ApprovalDecisionWire, reason?: string): Promise<void> {
     sending = decision;
     error = null;
     try {
       await daemon.request("daemon_call", {
-        op: { op: "provider_approval_respond", turn_id: approval.turnId, request_id: approval.requestId, decision },
+        op: {
+          op: "provider_approval_respond",
+          turn_id: approval.turnId,
+          request_id: approval.requestId,
+          decision,
+          ...(reason ? { reason } : {}),
+        },
       });
       onResolved?.(decision);
     } catch {
@@ -196,7 +253,20 @@
     {#if collapsed}
       <p class="mt-1.5 truncate font-mono text-muted" title={approval.summary} data-testid="approval-summary">{approval.summary}</p>
     {:else}
-      <pre class="mt-1.5 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-detail">{fullText}</pre>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre
+        bind:this={commandBox}
+        class="mt-1.5 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        style:max-height={showAllLines ? null : "12rem"}
+        role={scrolls ? "region" : undefined}
+        aria-label={scrolls ? i18n.t("approval.commandLabel") : undefined}
+        tabindex={scrolls ? 0 : undefined}
+        data-testid="approval-detail">{fullText}</pre>
+      {#if clipped}
+        <button type="button" class="mt-1 text-2xs font-medium text-accent hover:underline" onclick={() => (showAllLines = !showAllLines)} data-testid="approval-all-lines">
+          {showAllLines ? i18n.t("approval.showFewerLines") : i18n.t("approval.showAllLines")}
+        </button>
+      {/if}
     {/if}
   {/if}
   {#if sandboxOff}
@@ -245,11 +315,42 @@
       {/each}
     {/if}
     <button data-testid="approval-deny" type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
-      {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}
+      {sending === "deny" && !denyingWithReason ? i18n.t("approval.sending") : i18n.t("approval.deny")}
     </button>
+    {#if !denyingWithReason}
+      <button bind:this={reasonOpener} data-testid="approval-deny-reason-open" type="button" class="btn btn-sm btn-ghost" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void openReason()}>
+        {i18n.t("approval.denyWithReason")}
+      </button>
+    {/if}
     <span class="ml-auto text-2xs text-faint" data-testid="approval-expiry">
       {remaining === null ? i18n.t("approval.failClosed") : i18n.t("approval.expires", { time: formatCountdown(remaining) })}
     </span>
   </div>
+  {#if denyingWithReason}
+    <form
+      class="mt-2 flex flex-col gap-1.5"
+      data-testid="approval-deny-reason"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void respond("deny", reasonText);
+      }}
+    >
+      <label class="flex flex-col gap-1 text-muted">
+        <span>{i18n.t("approval.denyReasonLabel")}</span>
+        <textarea bind:this={reasonField} class="min-h-14 rounded-md border border-line bg-bg px-2.5 py-1.5 text-xs text-fg focus:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" aria-describedby="{headingId}-room" aria-invalid={reasonRoom < 0} bind:value={denyReason} data-testid="approval-deny-reason-text"></textarea>
+      </label>
+      <p id="{headingId}-room" class="text-2xs {reasonRoom < 0 ? 'text-danger' : 'text-faint'}" data-testid="approval-deny-reason-room">
+        {reasonRoom < 0 ? i18n.t("approval.denyReasonTooLong", { over: -reasonRoom }) : i18n.t("approval.denyReasonRoom", { left: reasonRoom })}
+      </p>
+      <div class="flex items-center gap-2">
+        <button type="submit" class="btn btn-sm" disabled={sending !== null || !reasonText || reasonRoom < 0 || (remaining !== null && remaining <= 0)} data-testid="approval-deny-send">
+          {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.denySend")}
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost" disabled={sending !== null} onclick={() => void closeReason()} data-testid="approval-deny-reason-cancel">
+          {i18n.t("approval.denyReasonCancel")}
+        </button>
+      </div>
+    </form>
+  {/if}
   {#if error}<p class="mt-1 text-danger" role="alert">{error}</p>{/if}
 </div>
