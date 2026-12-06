@@ -10,7 +10,8 @@
 //!   or update them, replace rows, or copy them; and no production file may make the schema
 //!   writable.
 //! - **What the database refuses.** At run time, updates and deletes of both tables fail, and the
-//!   four triggers exist after every migration has run.
+//!   six triggers (no update, no delete, no replacing insert, on each table) exist after every
+//!   migration has run.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -27,6 +28,7 @@ const MAY_NAME_THE_EVENT_TABLES: &[&str] = &[
     "crates/tamma-store/src/migrations.rs",
     "crates/tamma-store/src/migrations/0001_dcb_events.sql",
     "crates/tamma-store/src/migrations/0002_projections.sql",
+    "crates/tamma-store/src/migrations/0005_dcb_events_no_replace.sql",
     "crates/tamma-store/src/query.rs",
     "crates/tamma-store/src/store.rs",
 ];
@@ -257,7 +259,7 @@ fn the_database_refuses_to_change_or_remove_an_event() {
 }
 
 #[test]
-fn after_every_migration_the_four_immutability_triggers_exist() {
+fn after_every_migration_the_six_immutability_triggers_exist() {
     let fx = common::Fixture::new();
     let store = fx.open();
     store.shutdown();
@@ -275,6 +277,8 @@ fn after_every_migration_the_four_immutability_triggers_exist() {
         ("dcb_event_tags_immutable_update", "dcb_event_tags"),
         ("dcb_events_immutable_delete", "dcb_events"),
         ("dcb_events_immutable_update", "dcb_events"),
+        ("dcb_event_tags_no_replace", "dcb_event_tags"),
+        ("dcb_events_no_replace", "dcb_events"),
     ] {
         assert!(
             triggers.contains(&(name.to_owned(), table.to_owned())),
@@ -284,5 +288,5 @@ fn after_every_migration_the_four_immutability_triggers_exist() {
     let migrations: i64 = conn
         .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert!(migrations >= 4, "every migration ran ({migrations})");
+    assert!(migrations >= 5, "every migration ran ({migrations})");
 }
