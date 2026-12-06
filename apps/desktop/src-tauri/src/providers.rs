@@ -432,6 +432,26 @@ fn read_stream(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Str
     })
 }
 
+/// `program --version`, run again once with the daemon's longer limit when it timed out on
+/// the program's first start (the antivirus scan of a fresh download), as the daemon's check
+/// does ([`tamma_core::first_start`]).
+fn run_version_probe(
+    program: &Path,
+    env: &[(String, String)],
+    first: Duration,
+) -> std::io::Result<Captured> {
+    let out = run_probe(program, &["--version"], env, first)?;
+    if !out.timed_out || !tamma_core::first_start::retry_slow_start(program) {
+        return Ok(out);
+    }
+    run_probe(
+        program,
+        &["--version"],
+        env,
+        tamma_core::first_start::FIRST_START_TIMEOUT,
+    )
+}
+
 fn run_probe(
     program: &Path,
     args: &[&str],
@@ -700,43 +720,42 @@ pub fn detect_driver_in_env(
     };
 
     let path_str = resolved_path.to_string_lossy().into_owned();
-    let (version, version_err) =
-        match run_probe(&resolved_path, &["--version"], env, VERSION_TIMEOUT) {
-            Ok(out) => {
-                let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
-                let err = if out.timed_out {
-                    Some("Version check timed out.".to_owned())
-                } else if !out.success {
-                    Some(format!("`--version` exited with {:?}.", out.code))
-                } else {
-                    None
-                };
-                (v, err)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let auth_detail = format!(
-                    "`{binary_name}` was found but could not be started: it is no longer there."
-                );
-                return ProviderDetection {
-                    driver: driver.to_owned(),
-                    binary_name,
-                    binary_path: None,
-                    installed: false,
-                    version: None,
-                    auth_state: AuthState::Unknown,
-                    auth_method: None,
-                    auth_email: None,
-                    auth_detail,
-                    login_command,
-                    searched: Vec::new(),
-                    checked_at_ms,
-                };
-            }
-            Err(e) => (
-                None,
-                Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
-            ),
-        };
+    let (version, version_err) = match run_version_probe(&resolved_path, env, VERSION_TIMEOUT) {
+        Ok(out) => {
+            let v = parse_cli_version(&out.stdout, &out.stderr, out.success);
+            let err = if out.timed_out {
+                Some("Version check timed out.".to_owned())
+            } else if !out.success {
+                Some(format!("`--version` exited with {:?}.", out.code))
+            } else {
+                None
+            };
+            (v, err)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let auth_detail = format!(
+                "`{binary_name}` was found but could not be started: it is no longer there."
+            );
+            return ProviderDetection {
+                driver: driver.to_owned(),
+                binary_name,
+                binary_path: None,
+                installed: false,
+                version: None,
+                auth_state: AuthState::Unknown,
+                auth_method: None,
+                auth_email: None,
+                auth_detail,
+                login_command,
+                searched: Vec::new(),
+                checked_at_ms,
+            };
+        }
+        Err(e) => (
+            None,
+            Some(format!("Could not run `{binary_name}`: {}.", e.kind())),
+        ),
+    };
 
     let (auth_state, auth_method, auth_email, auth_detail) = if let Some(err) = version_err {
         (AuthState::Unknown, None, None, err)
