@@ -925,24 +925,39 @@ mod tests {
             ),
             (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_MISSING"),
             (DocumentTypeKey::Plan, "PLAN.UNKNOWN_CRITERION"),
-            (DocumentTypeKey::Review, "summary.text → summary"),
-            (
-                DocumentTypeKey::Review,
-                "filesReviewed and issuesBySeverity are dropped wherever they are",
-            ),
-            (
-                DocumentTypeKey::Review,
-                "\"12\" → {\"start\": 12, \"end\": 12}",
-            ),
             (DocumentTypeKey::Review, "REVIEW.BLOCKING_ISSUE_APPROVED"),
-            (
-                DocumentTypeKey::Review,
-                "decision APPROVE or approve → verdict approve",
-            ),
             (DocumentTypeKey::Review, "`summary` is one string"),
         ] {
             assert!(prompt_contract(k).contains(rule), "{k}: {rule}");
         }
+        // The diff review's first drafts used its guidance's shape: its prompt maps it.
+        let review = diff_review_prompt();
+        for rule in [
+            "summary.text → summary",
+            "filesReviewed and issuesBySeverity are dropped wherever they are",
+            "\"12\" → {\"start\": 12, \"end\": 12}",
+            "decision APPROVE or approve → verdict approve",
+        ] {
+            assert!(review.contains(rule), "review: {rule}");
+        }
+    }
+
+    /// The diff review's prompt as a step composes it: the pinned `code-review.md` guidance
+    /// and the review contract with the mapping that guidance needs.
+    fn diff_review_prompt() -> String {
+        let guidance = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tamma-threads/prompts/roles/senior_developer/code-review.md"),
+        )
+        .unwrap();
+        let mut request: crate::ports::AgentRequest = serde_json::from_value(serde_json::json!({
+            "op_id": "op", "workflow_id": "wf", "project_id": "p", "issue_id": "i",
+            "role": "reviewer", "action": "review-diff", "document_type": "review", "brief": "b",
+            "inputs": [], "attempt": 0, "round": 0
+        }))
+        .unwrap();
+        request.role_prompt = Some(guidance);
+        request.render_prompt()
     }
 
     /// The roombook-move diff review (Sonnet) as it replied: the `code-review.md` shape. Every
@@ -972,9 +987,9 @@ mod tests {
         ] {
             assert!(at.contains(&expected), "{expected:?} in {at:?}");
         }
-        let contract = prompt_contract(DocumentTypeKey::Review);
+        let contract = diff_review_prompt();
         for named in [
-            "`issues[].file`",
+            "in an issue its file, line, issue and fix",
             "`summary` is one string",
             "convention → style",
             "bug → correctness",
@@ -997,7 +1012,7 @@ mod tests {
         });
         let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
         assert!(!report.violations.is_empty());
-        let contract = prompt_contract(DocumentTypeKey::Review);
+        let contract = diff_review_prompt();
         for rule in [
             "category bug → correctness",
             "issue → description",
@@ -1048,6 +1063,21 @@ mod tests {
             union[0].message,
             "matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has design"
         );
+        // A form's own members with a wrong value: the repair says what is wrong in it.
+        body["screens"][0]["states"]["empty"] = serde_json::json!({"description": 5});
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        let union: Vec<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.code == "SHAPE.INVALID_UNION")
+            .map(|v| v.message.as_str())
+            .collect();
+        assert_eq!(
+            union,
+            ["matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has the members of {\"description\"}, but description is wrong (expected string)"],
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1062,7 +1092,7 @@ mod tests {
         let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
         assert!(codes.contains(&"SHAPE.UNRECOGNIZED_KEYS"), "{codes:?}");
         assert!(codes.contains(&"SHAPE.INVALID_TYPE"), "{codes:?}");
-        let contract = prompt_contract(DocumentTypeKey::Review);
+        let contract = diff_review_prompt();
         for named in [
             "filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top)",
             "APPROVE or approve → verdict approve",

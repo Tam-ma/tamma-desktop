@@ -559,6 +559,9 @@ fn guidance_mapping(kind: Kind, stage: &str) -> String {
         (Kind::Coding, coding::RED) => m.push_str(
             "Write the tests the guidance describes (`testCases`, `testCode`) into the project's test files, not into this object.\n",
         ),
+        (Kind::Debug, debug::VERIFY) => m.push_str(
+            "Where the guidance describes its review verdict reply (one `issues` entry per criterion, `file` the criterion id, `severity` met, unmet or untested, `issue` the evidence, `summary.decision` and `summary.text`), write that judgement in `document` instead: one line per criterion id with its result (met, unmet or untested) and its evidence, then any criterion you think is missing. Its decision has no member here: `repro_passed` and `matches_root_cause` say whether the fix holds.\n",
+        ),
         (Kind::Debug, debug::GATHER) => m.push_str(
             "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
         ),

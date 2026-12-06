@@ -441,18 +441,51 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
             }
         }
         Shape::Union(options) => {
-            let any = options.iter().any(|o| {
-                let mut scratch = Vec::new();
-                check(o, Some(value), ptr, &mut scratch);
-                scratch.is_empty()
-            });
-            if !any {
+            let tried: Vec<(&Shape, Vec<Violation>)> = options
+                .iter()
+                .map(|o| {
+                    let mut scratch = Vec::new();
+                    check(o, Some(value), ptr, &mut scratch);
+                    (o, scratch)
+                })
+                .collect();
+            if !tried.iter().any(|(_, scratch)| scratch.is_empty()) {
                 let forms: Vec<String> = options.iter().map(form).collect();
+                let here = at();
                 let got = match value {
                     Value::Object(m) if m.is_empty() => "it has no members".to_owned(),
                     Value::Object(m) => {
                         let keys: Vec<&str> = m.keys().map(String::as_str).collect();
-                        format!("it has {}", keys.join(", "))
+                        // An object with exactly one form's members fails inside that form:
+                        // say what is wrong there, not only which forms exist.
+                        let inside = tried.iter().find_map(|(o, scratch)| match o {
+                            Shape::Obj(fields)
+                                if fields.iter().all(|f| !f.required || m.contains_key(f.name))
+                                    && m.keys()
+                                        .all(|k| fields.iter().any(|f| f.name == k.as_str())) =>
+                            {
+                                let wrong: Vec<String> = scratch
+                                    .iter()
+                                    .map(|v| {
+                                        let member =
+                                            v.pointer.strip_prefix(&here).unwrap_or(&v.pointer);
+                                        format!(
+                                            "{} is wrong ({})",
+                                            member.trim_start_matches('/'),
+                                            v.message
+                                        )
+                                    })
+                                    .collect();
+                                Some((form(o), wrong.join("; ")))
+                            }
+                            _ => None,
+                        });
+                        match inside {
+                            Some((shape, wrong)) => {
+                                format!("it has the members of {shape}, but {wrong}")
+                            }
+                            None => format!("it has {}", keys.join(", ")),
+                        }
                     }
                     Value::Array(_) => "it is an array".to_owned(),
                     Value::String(_) => "it is a string".to_owned(),

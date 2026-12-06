@@ -536,6 +536,27 @@ fn discover_project_evidence(root: &Path) -> Vec<EvidenceFile> {
     evidence
 }
 
+/// The files git tracks under `root`, relative to it with `/` separators; empty when `root` is
+/// not in a repository or git is not available.
+fn tracked_files(root: &Path) -> BTreeSet<String> {
+    let Ok(git) = tamma_git::Git::system() else {
+        return BTreeSet::new();
+    };
+    git.cmd(root)
+        .args(["ls-files", "-z"])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| {
+            o.stdout
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 type TokenMap = BTreeMap<String, BTreeSet<String>>;
 
 fn css_tokens(files: &[EvidenceFile]) -> TokenMap {
@@ -942,10 +963,14 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
     };
     // A selector/property token is a rule of the project's own stylesheets: one the reply did
     // not cite grounds it too (v0.1.46 tabby-currency: `input, select padding` was sent back).
+    // Only a file git tracks is the project's own: build output, caches and vendored
+    // packages (`out/`, `.venv/`, `bower_components/`, …) are not, wherever they sit.
     let project_markup = if plain_tokens {
+        let tracked = tracked_files(&root);
         CitedMarkup::from_files(
             available
                 .iter()
+                .filter(|file| tracked.contains(&file.relative))
                 .map(|file| (file.relative.as_str(), file.content.as_str())),
         )
     } else {
@@ -1851,6 +1876,14 @@ mod vanilla_markup_tests {
 
     const STYLES: &str = "/* layout */\nbody { background: #f7f7f2; color: #222; }\n.card { padding: 16px; border-radius: 8px; }\n#rows, .rows > li { list-style: none; }\n.rows .del:hover { color: #b00020; }\n@media (max-width: 600px) { .split-details { display: block; } }\n@keyframes fade { from { opacity: 0; } to { opacity: 1; } }\n";
 
+    /// The files [`vanilla`] writes.
+    const VANILLA_FILES: &[&str] = &[
+        "public/index.html",
+        "public/styles.css",
+        "public/app.js",
+        "package.json",
+    ];
+
     fn vanilla() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("public")).unwrap();
@@ -1867,6 +1900,27 @@ mod vanilla_markup_tests {
         .unwrap();
         std::fs::write(root.path().join("package.json"), "{}").unwrap();
         root
+    }
+
+    /// Makes `root` a repository that tracks `paths`.
+    fn track(root: &Path, paths: &[&str]) {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(paths);
+        git(&add);
     }
 
     fn retry_brief() -> Value {
@@ -2061,6 +2115,7 @@ mod vanilla_markup_tests {
 
         // The same pair from a project stylesheet that is not cited is grounded too, and its
         // value is still checked.
+        track(root.path(), VANILLA_FILES);
         body["designSystem"]["sourceFiles"] = json!(["public/index.html"]);
         body["designSystem"]["components"] = json!(["card"]);
         body["screens"] = json!([]);
@@ -2075,6 +2130,48 @@ mod vanilla_markup_tests {
 
     /// v0.1.46 tabby-currency: `input, select padding` = `.45rem` was sent back as not
     /// grounded, though the template's stylesheet has `input, select { … padding: .45rem; … }`.
+    /// A stylesheet in build output, a cache or a vendored package is not the project's own:
+    /// only a file git tracks grounds a token the reply does not cite.
+    #[test]
+    fn a_stylesheet_git_does_not_track_grounds_no_token() {
+        let mut body = retry_brief();
+        body["designSystem"]["tokens"] = json!([{"name": ".ghost color", "value": "#123456"}]);
+        for dir in [
+            "out",
+            "_site",
+            ".output/public",
+            ".cache",
+            "storybook-static",
+            "bower_components/x",
+            ".venv/lib",
+            ".turbo",
+            "public/.vite",
+        ] {
+            let root = vanilla();
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(
+                root.path().join(dir).join("ghost.css"),
+                ".ghost { color: #123456; }\n",
+            )
+            .unwrap();
+            track(root.path(), VANILLA_FILES);
+            assert_eq!(
+                codes(root.path(), &body),
+                vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()],
+                "{dir}"
+            );
+        }
+        // The same rule in a stylesheet git tracks grounds it.
+        let root = vanilla();
+        std::fs::write(
+            root.path().join("public/ghost.css"),
+            ".ghost { color: #123456; }\n",
+        )
+        .unwrap();
+        track(root.path(), &["public/ghost.css"]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+    }
+
     /// Grouped selectors, descendants, `>` and `:hover` ground like any other selector.
     #[test]
     fn grouped_and_combined_selectors_ground_tokens() {
@@ -2105,8 +2202,15 @@ mod vanilla_markup_tests {
             body["designSystem"]["tokens"] = json!([{"name": name, "value": value}]);
             assert_eq!(codes(root.path(), &body), Vec::<String>::new(), "{name}");
         }
-        // A project stylesheet the reply does not cite grounds the pair too.
+        // A project stylesheet the reply does not cite grounds the pair too, once git tracks it.
         body["designSystem"]["sourceFiles"] = json!(["public/index.html"]);
+        body["designSystem"]["tokens"] =
+            json!([{"name": "input, select padding", "value": ".45rem"}]);
+        assert_eq!(
+            codes(root.path(), &body),
+            vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]
+        );
+        track(root.path(), VANILLA_FILES);
         body["designSystem"]["tokens"] =
             json!([{"name": "input, select padding", "value": ".45rem"}]);
         assert_eq!(codes(root.path(), &body), Vec::<String>::new());

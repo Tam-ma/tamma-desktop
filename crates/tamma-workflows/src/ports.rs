@@ -251,7 +251,7 @@ fn guidance_mapping(key: DocumentTypeKey, guidance: &str) -> Option<&'static str
     let (names, mapping): (&[&str], &str) = match key {
         K::Review => (
             &["summary.text", "filesReviewed", "issuesBySeverity"],
-            "The guidance above names members of a reply shape of its own; map them onto this body: `summary.text` → `summary`, a string; a decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; `filesReviewed` and `issuesBySeverity` are not given, as this body has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; an issue's text → description and its fix → proposedAction; its file → location {\"kind\": \"file\", \"ref\": file}, and its line becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location. When you find nothing, issues is [] and summary says what you checked.\n",
+            "The guidance above names members of a reply shape of its own (`summary.text`, `filesReviewed`, `issuesBySeverity`, and in an issue its file, line, issue and fix); map them member by member onto this body: summary.text → summary, a string; summary.decision APPROVE or approve → verdict approve, and REQUEST_CHANGES or request_changes → request_changes; filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top), as this body has no counts; number the issues R1, R2, … as id; severity critical → blocking, major → major, minor → minor, style → nit; category bug → correctness, security → security, performance → performance, convention → style, test-coverage → test; issue → description; fix → proposedAction; file → location {\"kind\": \"file\", \"ref\": file}; line is a string (\"12\") and becomes numbers in location.lines: \"12\" → {\"start\": 12, \"end\": 12}, \"12-15\" → {\"start\": 12, \"end\": 15}; an issue with no file has no location. When you find nothing, issues is [] and summary says what you checked.\n",
         ),
         K::Plan => (
             &["`kind`", "`testing`"],
@@ -2329,7 +2329,7 @@ mod tests {
     /// repair keeps what passed.
     #[test]
     fn a_review_step_reads_the_contract_shape_last() {
-        let role_prompt = "Reply with one JSON object of this shape:\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}";
+        let role_prompt = "Review the change as the senior reviewer.\n\nReply with one JSON object of this shape:\n```json\n{\"issues\": [{\"file\": \"path\", \"line\": \"12\", \"severity\": \"critical|major|minor|style\", \"category\": \"bug|security|performance|convention|test-coverage\", \"issue\": \"what\", \"fix\": \"how\"}], \"summary\": {\"decision\": \"APPROVE|REQUEST_CHANGES\", \"text\": \"…\"}}\n```\nWhen you find nothing, return `\"issues\": []` and say in `summary.text` what you checked.";
         let mut request = AgentRequest {
             stage_id: None,
             approval_policy: Default::default(),
@@ -2362,7 +2362,12 @@ mod tests {
             env_facts: None,
         };
         let prompt = request.render_prompt();
-        let role_at = prompt.find("\"issue\": \"what\"").unwrap();
+        // The guidance comes first, without its example, and keeps the rule after it.
+        assert!(!prompt.contains("\"issue\": \"what\""), "{prompt}");
+        let role_at = prompt
+            .find("Review the change as the senior reviewer.")
+            .unwrap();
+        assert!(prompt.contains("When you find nothing, return `\"issues\": []`"));
         let contract_at = prompt.find("Produce a `review`").unwrap();
         let reminder_at = prompt.rfind("## Reply shape").unwrap();
         assert!(
@@ -2373,8 +2378,10 @@ mod tests {
         let shape = prompt[reminder_at..].lines().nth(2).unwrap();
         let example: Value = serde_json::from_str(shape).unwrap();
         assert_eq!(&example, examples::prompt_example(DocumentTypeKey::Review));
-        // Nothing after it names a reply shape when there is no repair.
+        // Nothing after it names a reply shape when there is no repair; the mapping of the
+        // guidance's members follows it.
         assert!(!prompt[reminder_at..].contains("\"fix\""), "{prompt}");
+        assert!(prompt[reminder_at..].contains("summary.text → summary, a string"));
 
         // A repair keeps the shape reminder, then the violations last, and keeps what passed.
         request.violations = vec![Violation::new(

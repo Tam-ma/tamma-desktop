@@ -106,46 +106,41 @@ pub(crate) fn guidance(prompt: &str) -> String {
     without_reply_examples(prompt)
 }
 
-/// A role prompt without the reply shapes it was written for. A reply block is a JSON object or
-/// array that starts a line, fenced (``` or ~~~, any info string or none) or not; serde finds
-/// where it ends, and a closing fence right after it goes with it, so an unclosed fence takes
-/// nothing else. The sentence that introduces a block (the end of the line just before it, when
-/// that line ends in `:`) goes too. Everything else stays, the field rules after a block
-/// included: Desktop's contracts say how those map onto the reply they ask for. Desktop's steps
-/// reply in their contract's shape; v0.1.46 tabby-currency's diff review copied the example in
+/// The line that opens a reply example in the pinned prompt store, exactly.
+const REPLY_FENCE: &str = "```json";
+/// The line that closes it.
+const CLOSING_FENCE: &str = "```";
+
+/// A role prompt without the reply shape it was written for. Every pinned cell Desktop
+/// composes holds at most one reply example, a ```` ```json ```` block closed by ```` ``` ````,
+/// opened by one introducing sentence ending in `:` on the line above it (supervisor ruling;
+/// the test `every_composed_cell_has_one_exact_reply_block_or_none` fails the build on any other
+/// form). Exactly those two go: the block and that sentence. Every other sentence stays, the
+/// field rules after the block included; Desktop's contracts state the shape and say how those
+/// rules map onto it. v0.1.46 tabby-currency's diff review copied the example in
 /// `senior_developer/code-review.md` (`file`/`line`/`issue`/`fix`) and was sent back 8 times.
 /// The prompt files stay as pinned from the SaaS prompt store.
 fn without_reply_examples(prompt: &str) -> String {
-    let lines = lines_with_offsets(prompt);
+    let lines: Vec<&str> = prompt.lines().collect();
     let mut out: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].1;
-        let fenced = is_fence(line);
-        let mut next = if fenced { i + 1 } else { i };
-        let mut blocks = 0;
-        // A fence may hold more than one value; each one goes.
-        while let Some(end) = json_block_end(prompt, &lines, next) {
-            blocks += 1;
-            next = end + 1;
-            if !fenced {
-                break;
-            }
-            while next < lines.len() && lines[next].1.trim().is_empty() {
-                next += 1;
-            }
-        }
-        if blocks == 0 {
-            out.push(line);
+        let close = (lines[i].trim() == REPLY_FENCE)
+            .then(|| {
+                lines[i + 1..]
+                    .iter()
+                    .position(|l| l.trim() == CLOSING_FENCE)
+            })
+            .flatten();
+        let Some(close) = close else {
+            out.push(lines[i]);
             i += 1;
             continue;
-        }
-        if fenced && next < lines.len() && is_fence_close(lines[next].1) {
-            next += 1;
-        }
+        };
         if let Some(intro) = out.pop() {
             let text = intro.trim_end();
             if text.ends_with(':') {
+                // The introducing sentence is the last one on its line.
                 let kept = text.rfind(". ").map_or("", |cut| &text[..=cut]);
                 if !kept.trim().is_empty() {
                     out.push(kept);
@@ -154,7 +149,7 @@ fn without_reply_examples(prompt: &str) -> String {
                 out.push(intro);
             }
         }
-        i = next;
+        i += close + 2;
     }
     let mut text = String::new();
     let mut blank = false;
@@ -167,49 +162,6 @@ fn without_reply_examples(prompt: &str) -> String {
         blank = is_blank;
     }
     text.trim().to_owned()
-}
-
-/// Each line of `text` with the byte offset it starts at (line ends removed).
-fn lines_with_offsets(text: &str) -> Vec<(usize, &str)> {
-    let mut at = 0;
-    text.split_inclusive('\n')
-        .map(|raw| {
-            let start = at;
-            at += raw.len();
-            (start, raw.trim_end_matches(['\n', '\r']))
-        })
-        .collect()
-}
-
-/// A line that opens or closes a fenced block.
-fn is_fence(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("```") || t.starts_with("~~~")
-}
-
-/// A line that only closes a fenced block.
-fn is_fence_close(line: &str) -> bool {
-    let t = line.trim();
-    t.len() >= 3 && (t.bytes().all(|b| b == b'`') || t.bytes().all(|b| b == b'~'))
-}
-
-/// The index of the last line of the JSON object or array starting line `from`, when one does
-/// and nothing but whitespace follows it on that line.
-fn json_block_end(text: &str, lines: &[(usize, &str)], from: usize) -> Option<usize> {
-    let &(start, line) = lines.get(from)?;
-    if !line.trim_start().starts_with(['{', '[']) {
-        return None;
-    }
-    let rest = &text[start..];
-    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
-    values.next()?.ok()?;
-    let end = start + values.byte_offset();
-    let last = lines.partition_point(|&(at, _)| at < end) - 1;
-    let (at, line) = lines[last];
-    line[(end - at).min(line.len())..]
-        .trim()
-        .is_empty()
-        .then_some(last)
 }
 
 #[cfg(test)]
@@ -236,6 +188,58 @@ mod tests {
         composed.split("## Tamma step contract").next().unwrap()
     }
 
+    /// The first line of `text` that starts a JSON object or array running to the end of a
+    /// line (an unfenced reply example).
+    fn unfenced_json_line(text: &str) -> Option<&str> {
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            if !line.trim_start().starts_with(['{', '[']) {
+                continue;
+            }
+            let mut values =
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+            if !matches!(values.next(), Some(Ok(_))) {
+                continue;
+            }
+            let end = start + values.byte_offset();
+            let rest = text[end..].split('\n').next().unwrap_or("");
+            if rest.trim().is_empty() {
+                return Some(line.trim_end());
+            }
+        }
+        None
+    }
+
+    /// Why a pinned cell's reply example is not the one form the strip removes: at most one
+    /// block, opened by exactly ```` ```json ````, closed by exactly ```` ``` ````, holding JSON,
+    /// with no fence of any other kind and no unfenced JSON line.
+    fn reply_block_problem(source: &str) -> Option<String> {
+        let fences: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("```") || l.starts_with("~~~"))
+            .collect();
+        match fences.as_slice() {
+            [] => {}
+            [REPLY_FENCE, CLOSING_FENCE] => {
+                let open = source.find("```json\n").map(|at| at + "```json\n".len())?;
+                let body = &source[open..open + source[open..].find("\n```").unwrap_or(0)];
+                if serde_json::from_str::<serde_json::Value>(body).is_err() {
+                    return Some("the reply block is not JSON".into());
+                }
+            }
+            other => {
+                return Some(format!(
+                    "fences {other:?}; only one ```json … ``` block is stripped"
+                ))
+            }
+        }
+        let outside = without_reply_examples(source);
+        unfenced_json_line(&outside).map(|l| format!("unfenced JSON: {l}"))
+    }
+
     /// The first reply shape left in the guidance a composed prompt places before its
     /// contract: a fence, a reply member, or a line that starts a JSON object or array.
     fn reply_shape_left(composed: &str) -> Option<String> {
@@ -249,10 +253,7 @@ mod tests {
         if let Some(m) = decision.find(guidance) {
             return Some(m.as_str().into());
         }
-        let lines = lines_with_offsets(guidance);
-        (0..lines.len())
-            .find(|&i| json_block_end(guidance, &lines, i).is_some())
-            .map(|i| lines[i].1.to_owned())
+        unfenced_json_line(guidance).map(str::to_owned)
     }
 
     fn document_step(key: DocumentTypeKey, role_prompt: Option<&str>) -> String {
@@ -456,12 +457,35 @@ mod tests {
         assert!(checked >= 25, "{checked}");
     }
 
-    /// The reply block in `senior_developer/code-review.md`, however it is fenced, is stripped
-    /// with its introducing sentence, and the guidance around it stays.
+    /// Every pinned cell Desktop composes holds one reply block in the exact form the strip
+    /// removes, or none. A re-pin that brings any other form fails here, naming the file.
     #[test]
-    fn every_way_of_writing_a_reply_block_is_stripped() {
+    fn every_composed_cell_has_one_exact_reply_block_or_none() {
+        let cells: std::collections::BTreeSet<String> = composed_cells()
+            .into_iter()
+            .map(|(cell, _, _)| cell)
+            .collect();
+        let mut with_block = 0;
+        for cell in &cells {
+            let (role, action) = cell.split_once('/').unwrap();
+            let source = pinned(role, action);
+            with_block += usize::from(source.contains(REPLY_FENCE));
+            assert_eq!(
+                reply_block_problem(&source),
+                None,
+                "prompts/roles/{cell}.md"
+            );
+        }
+        assert!(with_block >= 17, "{with_block}");
+    }
+
+    /// Any other form of reply block fails the check: the strip leaves it alone rather than
+    /// guess, and the build stops on it.
+    #[test]
+    fn a_reply_block_in_any_other_form_fails_the_check() {
         let text = pinned("senior_developer", "code-review");
-        let open = text.find("```json").unwrap();
+        assert_eq!(reply_block_problem(&text), None);
+        let open = text.find("```json\n").unwrap();
         let close = open + text[open..].find("\n```\n").unwrap();
         let body = &text[open + "```json\n".len()..=close];
         let with = |opening: &str, closing: &str| {
@@ -484,18 +508,36 @@ mod tests {
             ("long", with("````json", "````\n")),
             ("unfenced", with("", "")),
             ("unclosed", with("```json", "")),
+            ("two", format!("{text}\nOr:\n```json\n{{}}\n```\n")),
+            (
+                "not JSON",
+                text.replacen("\"issues\": [", "\"issues\": [,", 1),
+            ),
+            ("yaml", format!("{text}\n```yaml\ndecision: APPROVE\n```\n")),
         ];
         for (name, prompt) in variants {
-            let composed = compose(Some(&prompt), "CONTRACT".into());
-            assert_eq!(reply_shape_left(&composed), None, "{name}: {composed}");
-            for kept in [
-                "Decision: `REQUEST_CHANGES`",
-                "When you find nothing, return `\"issues\": []`",
-                "[conventions]",
-            ] {
-                assert!(composed.contains(kept), "{name}: {kept}");
-            }
-            assert!(!composed.contains("Reply with one JSON object"), "{name}");
+            assert!(reply_block_problem(&prompt).is_some(), "{name}");
+        }
+        // A form the strip does not remove also fails the composed check.
+        let composed = compose(Some(&with("```JSON", "```\n")), "CONTRACT".into());
+        assert!(reply_shape_left(&composed).is_some());
+    }
+
+    /// The exact form goes with its introducing sentence and nothing else.
+    #[test]
+    fn the_strip_removes_the_block_and_its_introducing_sentence_only() {
+        let composed = compose(
+            Some(&pinned("senior_developer", "code-review")),
+            "CONTRACT".into(),
+        );
+        assert_eq!(reply_shape_left(&composed), None);
+        assert!(!composed.contains("Reply with one JSON object"));
+        for kept in [
+            "Decision: `REQUEST_CHANGES`",
+            "When you find nothing, return `\"issues\": []`",
+            "[conventions]",
+        ] {
+            assert!(composed.contains(kept), "{kept}");
         }
         // A sentence before the introducing one, on the same line, is kept.
         let inline = "Write the test and run it. Also write `.tamma/report.json` as JSON:\n```json\n{\"reproduced\": true}\n```\n`reproduced` is a boolean.\n\nIf there is no defect, write no test.";
@@ -506,25 +548,7 @@ mod tests {
         // Template placeholders and tags are not JSON and stay.
         let tags = "The story:\n{{story}}\n[subject]\n[ ] a box";
         assert_eq!(without_reply_examples(tags), tags);
-    }
-
-    /// A reply block the strip cannot read as JSON is left in place, and the check fails on
-    /// it, so a pinned prompt with such a block cannot pass the build unnoticed.
-    #[test]
-    fn a_reply_block_the_strip_does_not_recognise_fails_the_check() {
-        let text = pinned("senior_developer", "code-review");
-        for broken in [
-            // A trailing comma is not JSON.
-            text.replacen("\"issues\": [", "\"issues\": [,", 1),
-            // Nor is a comment.
-            text.replacen("```json\n{", "```json\n// the shape\n{", 1),
-            // Nor YAML.
-            format!("{text}\n```yaml\ndecision: APPROVE\n```\n"),
-        ] {
-            assert_ne!(broken, text);
-            let composed = compose(Some(&broken), "CONTRACT".into());
-            assert!(reply_shape_left(&composed).is_some(), "{composed}");
-        }
+        assert_eq!(unfenced_json_line(tags), None);
     }
 
     /// The criteria writer is told every member its parser reads, the given-when-then members
@@ -535,7 +559,13 @@ mod tests {
             policy::WRITE,
             &pinned("product_owner", "define-acceptance-criteria"),
         );
+        let contract = p
+            .split("## Tamma step contract")
+            .skip(1)
+            .collect::<String>();
         for key in [
+            "\"issueId\"",
+            "\"criteria\"",
             "\"statement\"",
             "\"given\"",
             "\"when\"",
@@ -543,8 +573,12 @@ mod tests {
             "\"form\"",
             "\"verifiable\"",
             "\"id\"",
+            "\"summary\"",
+            "\"outOfScope\"",
+            "\"assumptions\"",
+            "\"openPoints\"",
         ] {
-            assert!(p.contains(key), "{key}");
+            assert!(contract.contains(key), "{key}");
         }
     }
 
@@ -621,7 +655,7 @@ mod tests {
         assert!(guidance_part(&review).contains("When you find nothing, return `\"issues\": []` and say in `summary.text` what you checked."));
         assert!(review
             .contains("When you find nothing, issues is [] and summary says what you checked."));
-        assert!(review.contains("`summary.text` → `summary`"));
+        assert!(review.contains("summary.text → summary, a string"));
         // The mapping is the guidance's: a review without that guidance is not given it.
         assert!(!document_step(DocumentTypeKey::Review, None).contains("map them onto this body"));
         for (kind, stage, role, action, rule) in [
@@ -695,6 +729,87 @@ mod tests {
         assert!(guidance_part(&gather)
             .contains("`telemetry` is `available`, `missing` or `unredacted`."));
         assert!(gather.contains("this object's `evidence` is only \"enough\" or \"thin\""));
+    }
+
+    /// verify-acceptance's bullets describe a review verdict reply ("which replace any generic
+    /// review example"); the debug verify contract says where each lands.
+    #[test]
+    fn the_acceptance_verdict_lands_in_the_verify_contract() {
+        let p = devrun_step(
+            Kind::Debug,
+            debug::VERIFY,
+            &pinned("tester", "verify-acceptance"),
+        );
+        assert!(guidance_part(&p).contains("- `severity` is `met`, `unmet` or `untested`;"));
+        let contract = p.split("## Tamma step contract").nth(1).unwrap();
+        assert!(contract.contains("one line per criterion id with its result (met, unmet or untested) and its evidence"), "{contract}");
+        assert!(contract.contains("\"matches_root_cause\""));
+    }
+
+    /// The assessor's composed prompt carries the full shape its parser reads.
+    #[test]
+    fn the_assessor_is_told_the_whole_shape() {
+        let p = requirements_step(policy::ASSESS, &pinned("product_owner", "score-ambiguity"));
+        let contract = p
+            .split("## Tamma step contract")
+            .skip(1)
+            .collect::<String>();
+        for key in [
+            "\"score\"",
+            "\"confidence\"",
+            "\"rationale\"",
+            "\"ambiguities\"",
+            "\"type\"",
+            "\"description\"",
+            "\"severity\"",
+            "\"recommendation\"",
+            "\"escalate\"",
+            "\"causeUnknown\"",
+        ] {
+            assert!(contract.contains(key), "{key}");
+        }
+    }
+
+    /// The question step's composed prompt carries the full shape its parser reads.
+    #[test]
+    fn the_question_step_is_told_the_whole_shape() {
+        let p = requirements_step(
+            policy::ASK,
+            &pinned("product_owner", "clarify-requirements"),
+        );
+        let contract = p
+            .split("## Tamma step contract")
+            .skip(1)
+            .collect::<String>();
+        for key in [
+            "\"phase\": \"questions\"",
+            "\"questions\"",
+            "\"text\"",
+            "\"options\"",
+        ] {
+            assert!(contract.contains(key), "{key}");
+        }
+    }
+
+    /// The answers step's composed prompt carries the full shape its parser reads.
+    #[test]
+    fn the_answers_step_is_told_the_whole_shape() {
+        let p = requirements_step(
+            policy::INCORPORATE,
+            &pinned("product_owner", "incorporate-answers"),
+        );
+        let contract = p
+            .split("## Tamma step contract")
+            .skip(1)
+            .collect::<String>();
+        for key in [
+            "\"phase\": \"resolution\"",
+            "\"clarifiedRequirement\"",
+            "\"remainingAmbiguities\"",
+            "\"resolved\"",
+        ] {
+            assert!(contract.contains(key), "{key}");
+        }
     }
 
     /// Every acceptance criterion carries `"verifiable": true`: the guidance's rule stays and
