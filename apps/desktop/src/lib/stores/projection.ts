@@ -41,6 +41,7 @@ import {
   type TaskPriority,
   type TaskStatus,
   type UsageMeter,
+  type RunOrigin,
   type WorkflowRunState,
   type WorkflowRunStatus,
 } from "../ipc/types";
@@ -102,6 +103,7 @@ export const PROJECTED_TYPES = [
   "ORC.PEER.TIMED_OUT",
   "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
+  "ORC.WORK.NOT_STARTED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
   "SUBTHREAD.SPAWN.RECORDED",
@@ -199,6 +201,12 @@ export function seqGreater(a: string, b: string): boolean {
 const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }>([
   ["ORC.START.BAD_ARGUMENTS", { label: "chat.startRefused.label", detail: "chat.startRefused.detail" }],
   ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
+]);
+
+/** Why a turn that meant to start work ended with none started and none waiting on you. */
+const NOT_STARTED_DETAILS = new Map<string, MessageKey>([
+  ["refused", "chat.notStarted.refused"],
+  ["not_called", "chat.notStarted.notCalled"],
 ]);
 
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -642,6 +650,13 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   }
 }
 
+const RUN_ORIGINS: readonly RunOrigin[] = ["schedule", "project_added", "project_opened", "agent", "orchestrator", "direct"];
+
+/** A run event's `origin`, when it is one Tamma sends. */
+function runOrigin(v: unknown): RunOrigin | undefined {
+  return RUN_ORIGINS.find((o) => o === v);
+}
+
 function ensureWorkflowRun(
   state: DaemonState,
   ev: StoredEvent,
@@ -664,11 +679,13 @@ function ensureWorkflowRun(
     p["source"] === "tamma_ai" || definitionId?.startsWith("tamma-ai.") || existing?.source === "tamma_ai"
       ? "tamma_ai"
       : "local";
+  const origin = runOrigin(p["origin"]) ?? existing?.origin;
   if (existing) {
     existing.updatedAt = at(ev);
     existing.definitionId = definitionId;
     existing.issueId = str(p, "issue_id") ?? existing.issueId;
     existing.source = source;
+    if (origin) existing.origin = origin;
     return existing;
   }
   const created: WorkflowRunState = {
@@ -677,6 +694,7 @@ function ensureWorkflowRun(
     definitionId,
     issueId: str(p, "issue_id"),
     source,
+    ...(origin ? { origin } : {}),
     status: fallbackStatus,
     currentStageId: null,
     stages: {},
@@ -1122,6 +1140,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       pushThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
+      });
+      // A start waiting on you is a decision: the Decisions pane lists it too.
+      if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
+      return;
+    }
+    case "ORC.WORK.NOT_STARTED": {
+      // Tamma meant to start work, and nothing started or waits on you: say so plainly.
+      const projectId = str(p, "projectId");
+      if (!projectId) return;
+      const detail = NOT_STARTED_DETAILS.get(String(p["code"]));
+      pushThread(state, projectId, {
+        kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t("chat.notStarted.label"), projectId,
+        proposalId: null, details: detail ? [i18n.t(detail)] : [], runId: null,
       });
       return;
     }

@@ -1513,6 +1513,7 @@ pub(crate) fn hold(
         json!({
             "workflow_id": wf.workflow_id,
             "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
             "status": "escalated",
             "verdict": check["verdict"],
             "failed_checks": failed,

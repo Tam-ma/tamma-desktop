@@ -284,6 +284,19 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         "local:test",
     )
     .unwrap();
+    // A reply that promises a start and sends none.
+    h.chat.push(ChatReply {
+        model: None,
+        text: "I'll start the work now.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: None,
+        output_tokens: 3,
+    });
+    wf.orc_chat(
+        json!({"text": "build it", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
     wf.orc_steer_mirror(json!({"sub_thread_id": "st-1", "project_id": "proj", "text": "go"}))
         .unwrap();
 
@@ -656,6 +669,8 @@ fn every_emitted_event_appends_to_a_real_store() {
     assert!(m["projectId"].is_string() && m["text"].is_string() && m["author"] == "orc");
     let m = first("ORC.MESSAGE.SUBMITTED");
     assert_eq!(m["author"], "user");
+    let n = first("ORC.WORK.NOT_STARTED");
+    assert!(n["projectId"] == "proj" && n["messageId"].is_string() && n["code"] == "not_called");
     let st = first("SUBTHREAD.STEER.SUBMITTED");
     assert!(
         st["subThreadId"].is_string()

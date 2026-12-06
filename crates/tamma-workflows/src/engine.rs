@@ -1625,6 +1625,33 @@ pub(crate) fn sync_coding_sub_thread(
     )
 }
 
+/// What started a run, as the closed code every `WORKFLOW.*` run event carries in `origin`.
+/// It lets a reader tell the person's own work from what Tamma runs by itself:
+///
+/// - `schedule`: a schedule fired it (the weekly repository check too).
+/// - `project_added` / `project_opened`: Tamma's repository check when a project was added
+///   or opened.
+/// - `agent`: an agent's commit or push.
+/// - `orchestrator`: Tamma started it for the person's request in chat, or from a start
+///   proposal the person approved.
+/// - `direct`: any other caller started it directly (the desktop, the CLI, another run).
+pub fn run_origin(wf: &WorkflowRow) -> &'static str {
+    if wf.occurrence_id.is_some() {
+        return "schedule";
+    }
+    match wf.params["input"]["trigger"].as_str() {
+        Some("project-added") => return "project_added",
+        Some("project-opened") => return "project_opened",
+        Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => return "agent",
+        _ => {}
+    }
+    if crate::orc::orc_run(wf) {
+        "orchestrator"
+    } else {
+        "direct"
+    }
+}
+
 fn wf_event(
     conn: &Connection,
     ty: &'static str,
@@ -1639,6 +1666,7 @@ fn wf_event(
         "issue_id": wf.issue_id,
         "project_id": wf.project_id,
         "generation": wf.generation,
+        "origin": run_origin(wf),
     });
     if let (Some(o), Value::Object(e)) = (payload.as_object_mut(), extra) {
         o.extend(e);
@@ -8283,6 +8311,72 @@ mod settle_declarations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_origin_names_what_started_the_run() {
+        let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.triage".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: Map::new(),
+            escalation: None,
+            occurrence_id: occurrence.map(str::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cases = [
+            (
+                json!({"input": {"trigger": "project-added"}}),
+                Some("occ-1"),
+                "schedule",
+            ),
+            (
+                json!({"input": {"trigger": "project-added"}}),
+                None,
+                "project_added",
+            ),
+            (
+                json!({"input": {"trigger": "project-opened"}}),
+                None,
+                "project_opened",
+            ),
+            (json!({"input": {"trigger": "agent-commit"}}), None, "agent"),
+            (json!({"input": {"trigger": "agent-push"}}), None, "agent"),
+            (
+                json!({"input": {"trigger": "chat-request"}, "started_by": "orc:proj:orc-1"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"original_request": "Build it"}, "started_by": "local:test"}),
+                None,
+                "orchestrator",
+            ),
+            (
+                json!({"input": {"trigger": "chat-request"}, "started_by": "local:test"}),
+                None,
+                "direct",
+            ),
+            (json!({"started_by": "desktop"}), None, "direct"),
+        ];
+        for (params, occurrence, want) in cases {
+            assert_eq!(
+                run_origin(&row(params.clone(), occurrence)),
+                want,
+                "{params}"
+            );
+        }
+    }
 
     #[test]
     fn coding_revision_fallback_keeps_completion_repair_review_identity() {

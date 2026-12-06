@@ -544,6 +544,7 @@ export const ar: Record<MessageKey, string> = {
   "reading.emptyCta": "عرض كل القرارات",
   "reading.archived": "عرض المؤرشفة ({count})",
 
+  "right.startsHeading": "عمل ينتظر البدء",
   "right.lawhEmpty": "لا يوجد قرار بالانتظار.",
   "right.browserUnavailable": "معاينة المتصفح غير متاحة.",
 
@@ -904,6 +905,9 @@ export const ar: Record<MessageKey, string> = {
   "chat.tool.failed": "{step} · لم ينجح",
   "chat.startRefused.label": "لم يبدأ العمل",
   "chat.startRefused.detail": "تضمّن طلب Tamma لبدء العمل وسائط لا يمكنه استخدامها، فلم يتغيّر شيء. أُبلغ Tamma بما يجب إصلاحه، ويمكنه إرسال طلب مصحَّح لتراجعه.",
+  "chat.notStarted.label": "لم يبدأ العمل",
+  "chat.notStarted.refused": "حاول Tamma بدء العمل، لكن طلب البدء رُفض. لم يتغيّر شيء، ولا شيء ينتظر موافقتك. أُبلغ Tamma بالسبب.",
+  "chat.notStarted.notCalled": "قال Tamma إن العمل سيبدأ، لكنه لم يرسل طلب البدء. لم يتغيّر شيء، ولا شيء ينتظر موافقتك. أُبلغ Tamma بذلك.",
   "chat.startNoFolder.label": "اختر مجلد المشروع لبدء هذا العمل",
   "chat.startNoFolder.detail": "يعمل هذا العمل في مجلد المشروع، ولم يُختر مجلد بعد. أضف المجلد، ثم اطلب مرة أخرى.",
   "chat.noProvider": "حُفظت رسالتك. سجّل الدخول إلى مزوّد ذكاء اصطناعي في الإعدادات ← المزوّدون للحصول على رد.",

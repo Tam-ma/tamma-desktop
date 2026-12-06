@@ -137,7 +137,8 @@
 {:else if item.kind === "completion"}
   <div class="thread-col py-1.5"><RunCompletionCard completion={item} /></div>
 {:else if item.kind === "activity"}
-  <div class="thread-col py-1 text-xs text-muted">
+  <!-- A start waiting on you is a card, not a passing note. -->
+  <div class="thread-col py-1 text-xs {item.proposalId ? 'my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-fg' : 'text-muted'}" data-testid={item.proposalId ? "orc-start-proposal" : undefined}>
     {item.label}
     {#if shownDetails.length}<p class="whitespace-pre-wrap" data-testid="orc-proposal-details">{shownDetails.join("\n")}</p>{/if}
     {#if item.proposalId && proposalStatus === "loading"}<p class="text-2xs text-faint" data-testid="orc-proposal-loading">Loading proposal details…</p>{/if}

@@ -499,6 +499,7 @@ export const en = {
   "reading.emptyCta": "Show all decisions",
   "reading.archived": "Show archived ({count})",
 
+  "right.startsHeading": "Work waiting to start",
   "right.lawhEmpty": "No decision is waiting.",
   "right.browserUnavailable": "Browser preview is unavailable.",
 
@@ -859,6 +860,9 @@ export const en = {
   "chat.tool.failed": "{step} · didn't work",
   "chat.startRefused.label": "The work did not start",
   "chat.startRefused.detail": "Tamma's start request had arguments it cannot use, so nothing has changed. Tamma was told what to fix and can send a corrected request for you to review.",
+  "chat.notStarted.label": "The work has not started",
+  "chat.notStarted.refused": "Tamma tried to start it, and the start was refused. Nothing changed and nothing waits for your approval. Tamma was told why.",
+  "chat.notStarted.notCalled": "Tamma said the work would start, but it never sent the start. Nothing changed and nothing waits for your approval. Tamma was told.",
   "chat.startNoFolder.label": "Choose a project folder to start this work",
   "chat.startNoFolder.detail": "This work runs in the project's folder, and none is chosen yet. Add the folder, then ask again.",
   "chat.noProvider": "Your message was saved. Sign in to a coding tool in Settings → Providers, then try again.",

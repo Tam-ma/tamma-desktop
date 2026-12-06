@@ -11,6 +11,7 @@
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
+  import OrcRow from "../canvas/OrcRow.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -53,7 +54,14 @@
       .slice()
       .sort((a, b) => Number(b.projectId === daemon.state.activeProjectId) - Number(a.projectId === daemon.state.activeProjectId)),
   );
-  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length);
+  // Starts waiting for "Approve and start" (the active project's first): the same card as in
+  // the thread, so the pane never says nothing is waiting while one does.
+  const pendingStarts = $derived(
+    Object.values(daemon.state.threads)
+      .flatMap((thread) => thread.filter((item) => item.kind === "activity" && Boolean(item.proposalId)))
+      .sort((a, b) => Number(b.kind === "activity" && b.projectId === daemon.state.activeProjectId) - Number(a.kind === "activity" && a.projectId === daemon.state.activeProjectId)),
+  );
+  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length + pendingStarts.length);
   // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
   // it to the cards in view), so bring the card into view each time a decision is asked for.
   // The refs are reactive so a request made before its card renders scrolls once it appears.
@@ -245,6 +253,13 @@
     <!-- Lawh ---------------------------------------------------------------->
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
+        {#if pendingStarts.length}
+          <section class="flex flex-col gap-2" aria-label={i18n.t("right.startsHeading")} data-testid="right-pane-starts">
+            {#each pendingStarts as item (item.id)}
+              <OrcRow {item} />
+            {/each}
+          </section>
+        {/if}
         {#if projectApprovals.length}
           <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="right-pane-approvals">
             {#each projectApprovals as approval (approval.turnId + "/" + approval.requestId)}
@@ -274,7 +289,7 @@
           {#each projectDecisions as d (d.id)}
             <div bind:this={decisionCards[d.id]}><DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} /></div>
           {/each}
-        {:else if !projectApprovals.length}
+        {:else if !projectApprovals.length && !pendingStarts.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}

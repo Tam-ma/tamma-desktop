@@ -136,7 +136,7 @@ pub(crate) fn ensure_orc(conn: &Connection, project_id: &str, now: &str) -> Resu
 
 /// A run the Orchestrator is responsible for: one it started, or one started from its
 /// proposal.
-fn orc_run(wf: &crate::engine::WorkflowRow) -> bool {
+pub(crate) fn orc_run(wf: &crate::engine::WorkflowRow) -> bool {
     wf.params["started_by"]
         .as_str()
         .is_some_and(|by| parse_principal(by).is_some())
@@ -1773,7 +1773,7 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control"})
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control","next":START_AWAITS_PERSON})
                             }
                             Err(e) => Err(e),
                         }
@@ -2654,6 +2654,7 @@ impl Workflows {
             req.prompt
                 .push_str("Use the tool results above. Give a final answer when done.\n");
         };
+        let not_started = NotStarted::of(&tool_results, &reply_text);
         let now = self.now();
         self.tx(|tx| {
             tx.execute(
@@ -2680,6 +2681,9 @@ impl Workflows {
             } else {
                 new_id()
             };
+            if let Some(missed) = &not_started {
+                missed.record(tx, &project, &orc_id, &message_id, command_id, &now)?;
+            }
             let row = orc_row(tx, &project)?;
             let response = json!({
                 "message_id": message_id,
@@ -2880,6 +2884,116 @@ fn strip_chat_proposals(reply: &mut Value) {
         if let Some(obj) = result.as_object_mut() {
             obj.remove("proposal");
         }
+    }
+}
+
+/// What the Orchestrator reads with a start that waits on the person.
+const START_AWAITS_PERSON: &str = "Nothing has started yet. The work starts only when the person presses Approve and start on the card at the end of the chat, which is also listed under Decisions. A reply in chat cannot approve it. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
+
+/// The tools whose success means work began (here or in another project).
+const STARTS_WORK: &[&str] = &[
+    "workflow.start",
+    "workflow.resume",
+    "schedule.run_now",
+    "thread_launch",
+    "thread_send",
+];
+
+/// A reply that says work is starting or will start, though no work started.
+static PROMISES_START: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:i['’]ll|i will|i['’]m going to|i am going to|let me)\s+(?:now\s+)?(?:start|begin|kick off|launch)\s+(?:it\b|the\b|this\b|that\b|work\b|a run\b|right away|now\b|on it\b)|\b(?:i['’]m|i am)\s+(?:now\s+)?(?:starting|kicking off|launching)\s+(?:it\b|the\b|this\b|that\b|work\b|a run\b)|\btell you (?:once|when|as soon as) (?:the )?work (?:has )?(?:actually )?start",
+    )
+    .expect("valid pattern")
+});
+
+/// A turn that meant to start work and ended with none started and none waiting for the
+/// person: Tamma says so instead of leaving a promise behind.
+#[derive(Debug, PartialEq, Eq)]
+struct NotStarted {
+    /// `refused`: every start the turn tried was refused. `not_called`: the reply says work
+    /// starts, but no start was tried.
+    code: &'static str,
+    /// The last refused start's closed code (`ORC.START.*`), or its status.
+    refusal: Option<String>,
+}
+
+impl NotStarted {
+    fn of(tool_results: &[Value], reply: &str) -> Option<Self> {
+        let began = tool_results.iter().any(|r| {
+            let tool = r["tool"].as_str().unwrap_or_default();
+            (r["status"] == "completed" && STARTS_WORK.contains(&tool))
+                || (r["status"] == "approval_required" && tool == "workflow.start")
+        });
+        if began {
+            return None;
+        }
+        if let Some(last) = tool_results
+            .iter()
+            .rev()
+            .find(|r| r["tool"] == "workflow.start")
+        {
+            let refusal = last["code"].as_str().or_else(|| last["status"].as_str());
+            return Some(Self {
+                code: "refused",
+                refusal: refusal.map(str::to_owned),
+            });
+        }
+        PROMISES_START.is_match(reply).then_some(Self {
+            code: "not_called",
+            refusal: None,
+        })
+    }
+
+    /// What the Orchestrator reads next turn.
+    fn note(&self) -> &'static str {
+        match self.code {
+            "refused" => "No work started in that reply: the start was refused, and nothing waits for the person's approval. Fix what the refusal names and start again, or tell the person plainly why the work cannot start.",
+            _ => "No work started in that reply, though it said the work would start: no start was sent, and nothing waits for the person's approval. Start it, or tell the person plainly why it cannot start.",
+        }
+    }
+
+    /// Records the note for the Orchestrator and the event the person sees, unless a start
+    /// proposal (from this turn or an earlier one) already waits on the person's card.
+    fn record(
+        &self,
+        tx: &Connection,
+        project: &str,
+        orc_id: &str,
+        message_id: &str,
+        command_id: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        let waiting: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orc_messages
+             WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded')",
+            [project],
+            |r| r.get(0),
+        )?;
+        if waiting {
+            return Ok(());
+        }
+        record_message(
+            tx,
+            &OrcMessage {
+                channel: "chat",
+                direction: "outbound",
+                project_id: project,
+                kind: "start.missed",
+                body: json!({"text": self.note(), "code": self.code}),
+                correlation_id: command_id,
+                causation_id: Some(message_id),
+            },
+            now,
+        )?;
+        let mut payload = json!({"orcId": orc_id, "projectId": project, "messageId": message_id, "code": self.code});
+        if let Some(refusal) = &self.refusal {
+            payload["refusal"] = json!(refusal);
+        }
+        ev("ORC.WORK.NOT_STARTED", payload)
+            .tag("projectId", project)
+            .tag("orcId", orc_id)
+            .emit(tx)
     }
 }
 
