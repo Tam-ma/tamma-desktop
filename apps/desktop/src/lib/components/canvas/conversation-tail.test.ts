@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, expect, it, vi } from "vitest";
-import type { MessageItem, RunCompletionItem } from "../../ipc/types";
+import type { MessageItem, RunCompletionItem, StoredEvent } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
 import OrcThread from "./OrcThread.svelte";
 
@@ -96,22 +97,53 @@ it("brings a failed workflow's card into view as the newest row, even after the 
   expect(screen.getByTestId("run-completion-card")).toHaveClass("border-warn/40");
 });
 
-it("brings the card into view again when the same workflow fails again", async () => {
+let storedSeq = 0;
+function project(type: string, payload: Record<string, unknown>) {
+  const seq = String(++storedSeq);
+  const event: StoredEvent = { type, seq, payload, tags: [], event_id: "stored-" + seq, schema_version: 1,
+    correlation_id: "c", recorded_at: new Date(Date.UTC(2026, 11, 6, 0, 0, storedSeq)).toISOString() };
+  applyStoredEvents(daemon.state, [event], false, []);
+}
+
+async function scrolledUpAtTop(threadTail: RunCompletionItem[]) {
   vi.useFakeTimers();
   mockLayout();
   Object.assign(daemon.state, initialDaemonState());
   daemon.state.activeProjectId = "p";
-  daemon.state.threads["p"] = [...Array.from({ length: 80 }, (_, i) => message(i)), failedRun(80)];
+  daemon.state.threads["p"] = [...Array.from({ length: 80 }, (_, i) => message(i)), ...threadTail];
   render(OrcThread);
   const log = screen.getByTestId("orc-stream");
   await settleScroll(log);
   expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
-
   log.scrollTop = 0;
   await fireEvent.scroll(log);
-  // The projection replaces the card in place: same id, a later check.
-  daemon.state.threads["p"][80] = failedRun(90);
+  return log;
+}
+
+it("brings the card into view again when the same workflow fails again", async () => {
+  const log = await scrolledUpAtTop([failedRun(80)]);
+  project("WORKFLOW.RUN.RESUMED", { workflow_id: "wf", project_id: "p" });
+  project("ORC.MESSAGE.APPENDED", { author: "orc", projectId: "p", text: "It is running again." });
+  await settleScroll(log);
+  expect(log.scrollTop).toBe(0);
+
+  // The projection moves the later check of the same run to the end of the thread.
+  project("WORKFLOW.COMPLETION.CHECKED", { workflow_id: "wf", project_id: "p", verdict: "not_finished",
+    asked_items: [], checks: [{ id: "end_state", ok: false, reason: "Failed again." }],
+    next_step: { label: "Continue", action: "continue" } });
   await settleScroll(log);
 
+  expect(daemon.state.threads["p"]!.at(-1)).toMatchObject({ id: "completion-wf" });
   expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
+});
+
+it("does not scroll when the later of two waiting cards stops waiting", async () => {
+  const other = { ...failedRun(79), id: "completion-other", workflowId: "other" };
+  const log = await scrolledUpAtTop([other, failedRun(80)]);
+  project("WORKFLOW.RUN.STARTED", { workflow_id: "wf", project_id: "p" });
+  await settleScroll(log);
+
+  const rows = daemon.state.threads["p"]!;
+  expect(rows.find((row) => row.id === "completion-wf")).toMatchObject({ closed: true });
+  expect(log.scrollTop).toBe(0);
 });

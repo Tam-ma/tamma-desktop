@@ -844,12 +844,18 @@ export function ensureProject(state: DaemonState, id: string, name?: string | nu
   return p;
 }
 
-/** The run works again, so its last completion card stops waiting on the person. */
-function markCompletionResumed(state: DaemonState, projectId: string, workflowId: string): void {
+/**
+ * The run moved on (it resumed, started again or ended), so its last completion card stops
+ * waiting on the person. The card may be filed under another project than the run's, and a
+ * snapshot keeps the record and the thread row as separate copies: close both.
+ */
+function markCompletionClosed(state: DaemonState, workflowId: string): void {
   const record = state.completions[workflowId];
-  if (record) record.resumed = true;
-  const row = state.threads[projectId]?.find((item) => item.id === `completion-${workflowId}`);
-  if (row?.kind === "completion") row.resumed = true;
+  if (record) record.closed = true;
+  for (const thread of Object.values(state.threads)) {
+    const row = thread.find((item) => item.id === `completion-${workflowId}`);
+    if (row?.kind === "completion") row.closed = true;
+  }
 }
 
 export function pushThread(state: DaemonState, projectId: string, item: OrcItem): void {
@@ -1815,6 +1821,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
+      markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
       syncProjectWorkflowStatus(state, run.projectId);
@@ -1872,7 +1879,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
       run.status = "running";
-      markCompletionResumed(state, run.projectId, run.workflowId);
+      markCompletionClosed(state, run.workflowId);
       delete run.failure;
       delete run.reason;
       delete run.waitingForLimits;
@@ -2011,6 +2018,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, targetStatus);
       if (!run) return;
       run.status = targetStatus;
+      markCompletionClosed(state, run.workflowId);
       run.currentStageId = null;
       clearCodingRun(run);
       const reason = str(p, "reason");

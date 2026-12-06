@@ -4,7 +4,7 @@
  */
 import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
-import type { CompletionNextStep, OrcItem, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type { CompletionNextStep, OrcItem, ReadyToMerge, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -19,9 +19,24 @@ export function isCompletionAllDone(completion: RunCompletionItem | null | undef
   return true;
 }
 
-/** True while a run's last check left it unfinished with a step the person has to take. */
+/** The branch to merge when the work is finished and waits on its `tamma/` branch. */
+export function completionReadyToMerge(completion: RunCompletionItem): ReadyToMerge | null {
+  if (isCompletionAllDone(completion) || completion.verdict !== "ready_to_merge") return null;
+  return completion.readyToMerge ?? null;
+}
+
+/**
+ * True while a run's last check left it unfinished with a step the person has to take, and the
+ * run has not moved on since. Work that is ready to merge is finished, so its card stays where
+ * it arrived and keeps its merge step.
+ */
 export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
-  return !completion.resumed && completion.nextStep !== null && !isCompletionAllDone(completion);
+  return (
+    !completion.closed &&
+    completion.nextStep !== null &&
+    !isCompletionAllDone(completion) &&
+    completionReadyToMerge(completion) === null
+  );
 }
 
 /**

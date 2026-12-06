@@ -22,6 +22,7 @@
   import { ui } from "../../stores/ui.svelte";
   import {
     completionAwaitsPerson,
+    completionReadyToMerge,
     isCompletionAllDone,
     localizedNextStepLabel,
     notFinishedReason,
@@ -42,12 +43,11 @@
   } = $props();
 
   const allDone = $derived(isCompletionAllDone(completion));
-  const ready = $derived(
-    !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
-  );
+  const ready = $derived(completionReadyToMerge(completion));
   const reason = $derived(notFinishedReason(completion));
-  // An unfinished run that waits on the person carries the warning border, like other notices.
-  const awaitsPerson = $derived(!ready && completionAwaitsPerson(completion));
+  // A run that waits on the person carries the warning border, like other notices, and its step.
+  // Once the run moved on, the step is gone; merge work keeps its "Check again".
+  const awaitsPerson = $derived(completionAwaitsPerson(completion));
   const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
@@ -169,7 +169,7 @@
 
       <RunCostLine runId={completion.workflowId} />
 
-      {#if !allDone && completion.nextStep}
+      {#if completion.nextStep && (ready || awaitsPerson)}
         <div class="mt-1 flex flex-wrap items-center gap-2">
           <button
             type="button"

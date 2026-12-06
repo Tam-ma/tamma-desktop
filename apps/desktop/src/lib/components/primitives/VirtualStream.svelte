@@ -27,8 +27,8 @@
     onScrolled?: () => void;
     /** Incrementing key to re-pin scroll to the bottom (e.g. re-selecting a project). */
     resetScrollKey?: number;
-    /** Changes when a new last row needs the person: follow the tail again so it is in view. */
-    revealKey?: string | null;
+    /** Time of the newest row that needs the person: when it grows, follow the tail again so that row is in view. */
+    revealAt?: number;
   }
 
   let {
@@ -44,7 +44,7 @@
     scrollToId = null,
     onScrolled = undefined,
     resetScrollKey = undefined,
-    revealKey = null,
+    revealAt = -Infinity,
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
@@ -280,12 +280,12 @@
     });
   });
 
-  let lastRevealKey: string | null = untrack(() => revealKey);
+  let revealedAt = untrack(() => revealAt);
   $effect(() => {
-    const key = revealKey;
-    if (key === lastRevealKey) return;
-    lastRevealKey = key;
-    if (key !== null) untrack(jumpToLatest);
+    const at = revealAt;
+    if (at <= revealedAt) return;
+    revealedAt = at;
+    untrack(jumpToLatest);
   });
 
   const virtualRows = $derived($virtualizer.getVirtualItems());

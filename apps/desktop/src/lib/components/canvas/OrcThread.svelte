@@ -17,10 +17,13 @@
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
   const items = $derived(orderForPerson(daemon.activeThread, streamItems));
-  // A card that waits on the person ends the thread; each new one scrolls back to it.
-  const waiting = $derived(items.at(-1));
-  const revealKey = $derived(
-    waiting?.kind === "completion" && completionAwaitsPerson(waiting) ? `${waiting.id}:${waiting.at}` : null,
+  // Cards that wait on the person end the thread. The newest one's time: a card arriving or
+  // checked again raises it and scrolls back to the tail; a card that stops waiting never does.
+  const revealAt = $derived(
+    items.reduce(
+      (newest, item) => (item.kind === "completion" && completionAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
+      -Infinity,
+    ),
   );
   const gathering = $derived(requirements.inProject(projectId));
   const hunting = $derived(devruns.inProject(projectId));
@@ -77,7 +80,7 @@
         estimateSize={52}
         bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
-        {revealKey}
+        {revealAt}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
       >
