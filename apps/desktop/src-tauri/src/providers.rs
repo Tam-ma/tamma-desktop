@@ -870,7 +870,7 @@ pub fn detect_driver_in_env(
         &outcome,
         version_out
             .as_ref()
-            .is_ok_and(|o| o.success && !o.timed_out),
+            .is_ok_and(|o| o.success),
     );
     let (version, version_err) = match version_out {
         Ok(out) => {
