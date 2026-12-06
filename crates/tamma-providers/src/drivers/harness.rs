@@ -177,6 +177,23 @@ pub(crate) fn run_bounded(
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
+    // "Rate limit reached for …" (OpenAI, also inside stderr lines, a 429 or a JSON body) is a
+    // rate limit, not a plan limit, unless the text also names a plan limit.
+    let rate_limit_for = t.contains("rate limit reached for")
+        && ![
+            "usage limit",
+            "daily limit",
+            "weekly limit",
+            "monthly",
+            "session limit",
+            "hour limit",
+            "credit",
+            "quota",
+            "out of usage",
+            "out of extra usage",
+        ]
+        .iter()
+        .any(|plan| t.contains(plan));
     // Context overflow first: "You've hit your context limit" is not a plan limit.
     let kind = if t.contains("prompt is too long")
         || t.contains("context length")
@@ -186,10 +203,11 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
+    } else if rate_limit_for {
+        ErrorKind::RateLimited
     } else if t.contains("usage limit")
-        // "Rate limit reached for …" (OpenAI) is a rate limit, not a plan limit; any other
-        // "… limit reached" is used up, even when it mentions a rate limit.
-        || (t.contains("limit reached") && !t.trim_start().starts_with("rate limit reached for"))
+        // Any other "… limit reached" is used up, even when it mentions a rate limit.
+        || t.contains("limit reached")
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
         || t.contains("out of extra usage")
@@ -815,13 +833,24 @@ mod tests {
             classify_text("You've hit your rate limit").kind,
             ErrorKind::RateLimited
         );
-        // OpenAI's wording: a rate limit, so the account is not marked out of usage.
-        assert_eq!(
-            classify_text("Rate limit reached for gpt-x in organization org-1 on tokens per min")
-                .kind,
-            ErrorKind::RateLimited
-        );
+        // OpenAI's wording: a rate limit, so the account is not marked out of usage, wherever
+        // it sits in the text (Codex passes stderr lines through).
+        for rate_limited in [
+            "Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "ERROR: Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "2026-12-06T05:00:00Z ERROR codex_core: Rate limit reached for gpt-x on requests per min",
+            "429 Rate limit reached for gpt-x in organization org-1",
+            r#"{"error":{"message":"Rate limit reached for gpt-x in organization org-1 on tokens per min","type":"tokens","code":"rate_limit_exceeded"}}"#,
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
         for used_up in [
+            "Rate limit reached for gpt-x: weekly limit reached",
+            "ERROR: Rate limit reached for org-1: monthly credit limit reached",
             "5-hour limit reached ∙ resets 3pm",
             "Daily limit reached. Rate limit resets at midnight",
             "Weekly limit reached (rate limit)",

@@ -531,6 +531,40 @@ fn a_prompt_too_big_for_every_window_says_so_with_its_own_reason() {
     assert_eq!(rig.turns_on("codex"), 0);
 }
 
+/// Without the caller's estimate, the hub estimates the prompt from its characters: CJK text
+/// counts a token a character, never a quarter of its bytes, so a long Chinese prompt is
+/// not sent to a model whose window it overflows.
+#[test]
+fn a_cjk_prompt_is_estimated_by_its_characters() {
+    let rig = Rig::new();
+    rig.add("codex", "codex", &["gpt-6.2-sol"]);
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "codex", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "codex", "model": ""},
+        ]}]})))
+        .unwrap();
+    // 15,000 characters: 45,000 bytes, so a byte count over four would say 11,250 tokens.
+    let input = "汉".repeat(15_000);
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-cjk", "role": "implementer", "task": "work", "input": input,
+        })))
+        .unwrap();
+    assert_eq!(r["suspension"]["reason"], "context_too_small", "{r}");
+    let words = r["error"]["message"].as_str().unwrap();
+    assert!(
+        words.starts_with("The prompt needs about 17048 tokens"),
+        "{words}"
+    );
+    assert_eq!(rig.turns_on("codex"), 0);
+}
+
 /// Where a ranking's work last ran is set by turns only: an idle route switched back to a
 /// recovered account (no turn ran there) does not change which account a later fallback
 /// record says the work left.

@@ -316,6 +316,16 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "<think></think>",
         "<think> \n </think>\n```\n```",
         "```json\n{\"result\": \"  \"}\n```",
+        "{\"content\":[{\"type\":\"text\",\"text\":\"\"}]}",
+        // A fenced block of only whitespace: the fences are all it says.
+        "```\n   \n```",
+        "~~~\n~~~",
+        "~~~python\n~~~",
+        "<THINK></THINK>",
+        "<thinking>\n</thinking>",
+        "<Thinking> </Thinking><think></think>",
+        "\u{200E}\u{00AD}\u{180E}",
+        "{\"result\":{\"text\":\" \"}}",
     ] {
         assert!(contentless(empty), "{empty:?} has nothing to read");
     }
@@ -330,6 +340,18 @@ fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
         "<think></think>Done.",
         "<think>unclosed",
         "\u{200B}ok",
+        // A structured answer of "none" is read by the caller (a panel member's review).
+        "{\"verdict\":null,\"findings\":[]}",
+        "{\"verdict\":null}",
+        "{\"findings\":[]}",
+        // A `type` field alone is something to read; only a text part's tag is not.
+        "{\"type\":\"bug\"}",
+        // A fence with code on the same line is content.
+        "```ls -la```",
+        "```json {\"a\":1}```",
+        "~~~ls~~~",
+        "<think> </think>Done.",
+        "<thinking>why</thinking>",
     ] {
         assert!(!contentless(real), "{real:?} has something to read");
     }

@@ -1044,24 +1044,23 @@ fn the_first_quota_error_marks_the_account_out_even_on_an_uncertain_turn() {
     assert_eq!(rig.turns("a"), 1, "the used-up account got no second turn");
 }
 
-/// A turn that ran tools and then said nothing fails too, and says so: its work may be in the
-/// files, so it is not called an empty reply, and it is never replayed elsewhere.
+/// A reply that is only a tool call never fails: a turn that ran tools and then said nothing,
+/// or one whose model spent output tokens on a reply with no text (its tool calls), completes
+/// on the account it ran on.
 #[test]
-fn a_turn_that_ran_tools_and_said_nothing_fails_saying_so() {
-    let rig = Rig::new();
-    rig.factory.account("a").next_turn(
-        serde_json::from_value(json!({
-            "output": "", "tool_activity": true,
-            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
-        }))
-        .unwrap(),
-    );
-    let r = rig.agent_turn("wf-tools-only");
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(
-        r["error"]["message"], "the agent ran tools but said nothing",
-        "{r}"
-    );
-    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
-    assert_eq!(rig.turns("b"), 0);
+fn a_reply_that_is_only_a_tool_call_completes() {
+    for (i, (tool_activity, output_tokens)) in [(true, 0), (false, 37)].into_iter().enumerate() {
+        let rig = Rig::new();
+        rig.factory.account("a").next_turn(
+            serde_json::from_value(json!({
+                "output": "", "tool_activity": tool_activity,
+                "usage": {"input_tokens": 120, "output_tokens": output_tokens, "reasoning_tokens": 0}
+            }))
+            .unwrap(),
+        );
+        let r = rig.agent_turn(&format!("wf-tools-only-{i}"));
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+        assert_eq!(rig.turns("b"), 0);
+    }
 }

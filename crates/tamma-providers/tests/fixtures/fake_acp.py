@@ -28,12 +28,6 @@ for line in sys.stdin:
         with open("reply.txt", "w", encoding="utf-8") as reply:
             reply.write(message["params"]["prompt"][0]["text"])
         Path("account-folder.txt").write_text(os.environ["KIMI_CODE_HOME"], encoding="utf-8")
-        # A real agent says what it did; a silent one is an empty reply, a failed turn.
-        update = {"sessionId": message["params"]["sessionId"], "update": {
-            "sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": "Wrote reply.txt."}}}
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": update}),
-              flush=True)
         result = {"stopReason": "end_turn"}
     else:
         continue

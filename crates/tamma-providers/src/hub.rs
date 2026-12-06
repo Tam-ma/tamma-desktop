@@ -1595,46 +1595,99 @@ fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// A reply with no content, as an out-of-quota agent may return in place of an error: once
-/// zero-width characters, code-fence lines and empty `<think>` blocks are taken out, nothing
-/// but whitespace, or a JSON value whose strings are all empty (`{}`, `[]`, `null`, `[""]`,
-/// `{"text":""}`, `[{"type":"text","text":""}]`).
+/// invisible characters (zero-width, direction marks, soft hyphens), bare code-fence lines
+/// (a fence marker with at most a language tag) and empty `<think>`/`<thinking>` blocks are
+/// taken out, nothing but whitespace, or a JSON value with nothing to read ([`blank`]). A
+/// fenced block holding only whitespace is empty too: the fences are all it says.
 fn contentless(output: &str) -> bool {
     let mut text: String = output
         .chars()
         .filter(|c| {
             !matches!(
                 c,
-                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+                '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{200E}'
+                    | '\u{2060}'
+                    | '\u{FEFF}'
+                    | '\u{00AD}'
+                    | '\u{180E}'
             )
         })
         .collect();
-    while let Some(start) = text.find("<think>") {
-        let Some(len) = text[start..].find("</think>") else {
-            break;
-        };
-        if !text[start + "<think>".len()..start + len].trim().is_empty() {
-            break;
-        }
-        text.replace_range(start..start + len + "</think>".len(), "");
+    while let Some(range) = empty_think_block(&text) {
+        text.replace_range(range, "");
     }
     let text: String = text
         .lines()
-        .filter(|l| !l.trim_start().starts_with("```"))
+        .filter(|l| !bare_fence(l))
         .collect::<Vec<_>>()
         .join("\n");
     let text = text.trim();
     text.is_empty() || serde_json::from_str::<Value>(text).is_ok_and(|v| blank(&v))
 }
 
-/// A JSON value with nothing to read: null, or strings that are all blank, in any nesting. A
-/// content part's `type` tag (`{"type": "text", "text": ""}`) is not something to read.
+/// The byte range of the first `<think>…</think>` or `<thinking>…</thinking>` block (any
+/// case) when it holds only whitespace.
+fn empty_think_block(text: &str) -> Option<std::ops::Range<usize>> {
+    // ASCII lowercasing keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    ["think", "thinking"].iter().find_map(|tag| {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let mut from = 0;
+        while let Some(start) = lower[from..].find(&open).map(|i| i + from) {
+            let inner = start + open.len();
+            let end = lower[inner..].find(&close)? + inner;
+            if lower[inner..end].trim().is_empty() {
+                return Some(start..end + close.len());
+            }
+            from = inner;
+        }
+        None
+    })
+}
+
+/// A line that is only a code-fence marker (three or more backticks or tildes) with at most a
+/// language tag: "```", "```rust", "~~~". A fence with code on the same line is content.
+fn bare_fence(line: &str) -> bool {
+    let l = line.trim();
+    let Some(mark) = l.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let tag = l.trim_start_matches(mark);
+    l.len() - tag.len() >= 3
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | '#'))
+}
+
+/// A JSON value with nothing to read: null, a blank string, or a list of such, in any
+/// nesting. An object has nothing to read only when it is `{}` or a text holder whose text is
+/// blank (`{"text": ""}`, `{"result": ""}`, `[{"type": "text", "text": ""}]`): a field set to
+/// `null` or `[]` is a structured answer of "none" (a review's `{"verdict": null, "findings":
+/// []}`), and any other field (`{"type": "bug"}`) says something, so the caller reads it.
 fn blank(v: &Value) -> bool {
     match v {
         Value::Null => true,
         Value::String(t) => t.trim().is_empty(),
         Value::Array(a) => a.iter().all(blank),
-        Value::Object(m) => m.iter().all(|(k, v)| k == "type" || blank(v)),
+        Value::Object(m) => {
+            let part = m.contains_key("text") || m.contains_key("content");
+            m.iter()
+                .all(|(k, v)| (part && k == "type") || blank_field(v))
+        }
         Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// An object's field with nothing to read: a blank string, or a non-empty list or an object
+/// of nothing to read. `null` and `[]` are an answer of "none".
+fn blank_field(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => !a.is_empty() && a.iter().all(blank),
+        Value::Null => false,
+        other => blank(other),
     }
 }
 
@@ -7548,18 +7601,17 @@ impl ProviderHub {
             // A reply with nothing in it is a failed turn, never a finished one: the step must
             // not advance on it. It fails over when the turn provably did no work; otherwise it
             // stops (the work may have changed files) and the caller asks.
-            let empty_reply = matches!(&result, Ok(outcome) if contentless(&outcome.output));
-            let empty_no_work = empty_reply && safe_to_replay && !tool_activity;
+            // A reply that is only a tool call never fails: the turn ran tools, or the model
+            // spent output tokens on a reply with no text (its tool calls), so its work is in
+            // the files or the calls.
+            let empty_reply = !tool_activity
+                && matches!(&result, Ok(outcome) if contentless(&outcome.output)
+                    && !(outcome.output.trim().is_empty() && outcome.usage.output_tokens > 0));
+            let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
-                // A turn that ran tools and then said nothing is told apart from one that did
-                // nothing: its work may be in the files.
                 let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
-                    if tool_activity {
-                        "the agent ran tools but said nothing"
-                    } else {
-                        "provider completed with an empty reply"
-                    },
+                    "provider completed with an empty reply",
                 );
                 err.outcome_uncertain = !empty_no_work;
                 Err(err)
