@@ -153,6 +153,7 @@ export const PROJECTED_TYPES = [
   "DEVRUN.RUN.HALTED",
   "DEVRUN.RUN.CANCELLED",
   "DEVRUN.RUN.STALLED",
+  "DEVRUN.RUN.RETRIED",
   "DEVRUN.HANDOFF.STARTED",
   "WORKFLOW.RUN.STARTED",
   "WORKFLOW.RUN.WAITING",
@@ -591,7 +592,7 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
       }
       break;
     default:
-      // Started, stepped or answered: working on its own again.
+      // Started, stepped, answered or run again by the person: working on its own again.
       run.codingWait = current;
       delete run.codingAsks;
       delete run.codingStalled;
@@ -1144,6 +1145,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "DEVRUN.RUN.HALTED":
     case "DEVRUN.RUN.CANCELLED":
     case "DEVRUN.RUN.STALLED":
+    case "DEVRUN.RUN.RETRIED":
     case "DEVRUN.HANDOFF.STARTED": {
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");

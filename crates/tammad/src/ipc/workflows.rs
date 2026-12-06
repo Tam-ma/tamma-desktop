@@ -129,6 +129,7 @@ pub(super) fn call(
         "devruns.resume" => wf.devruns_resume(raw),
         "devruns.respond" => wf.devruns_respond(raw, principal),
         "devruns.cancel" => wf.devruns_cancel(raw, principal),
+        "devruns.retry" => wf.devruns_retry(raw, principal),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),

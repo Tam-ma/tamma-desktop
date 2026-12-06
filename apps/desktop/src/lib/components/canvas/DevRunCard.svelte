@@ -33,6 +33,9 @@
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);
+  /** The last turn's outcome is unknown and it may have changed the workspace: Tamma holds the
+   * step until the person has checked the workspace and runs it again. It never retries alone. */
+  const held = $derived(active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED");
   let section = $state<HTMLElement | null>(null);
 
   let answers = $state<Record<string, string>>({});
@@ -53,6 +56,15 @@
     return () => clearTimeout(t);
   });
   const locked = $derived(sending !== null);
+
+  async function runAgain(): Promise<void> {
+    sending = "retry";
+    try {
+      await devruns.retry(run.runId);
+    } finally {
+      sending = null;
+    }
+  }
 
   // A new wait (or another run) starts with empty answers.
   let lastWait = "";
@@ -161,7 +173,13 @@
       <button type="button" class="btn btn-sm" aria-label={i18n.t("devruns.dismissLabel", { name })} onclick={() => devruns.dismiss(run.runId)} data-testid="devrun-dismiss">{i18n.t("devruns.dismiss")}</button>
     {/if}
   </div>
-  {#if run.lastError && active}
+  {#if held}
+    <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="group" aria-labelledby="{uid}-held" data-testid="devrun-held">
+      <p id="{uid}-held" class="font-medium">{i18n.t("devruns.held.title")}</p>
+      <p class="mt-1 text-muted">{i18n.t("devruns.held.body")}</p>
+      <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
+    </div>
+  {:else if run.lastError && active}
     <p class="mt-1 text-2xs text-faint" data-testid="devrun-retrying">{i18n.t("devruns.status.error", { message: run.lastError })}</p>
   {/if}
 

@@ -1273,6 +1273,12 @@ pub enum DaemonOp {
     DevrunsCancel {
         run_id: String,
     },
+    /// Runs a held step again once the person has checked the workspace.
+    DevrunsRetry {
+        run_id: String,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -4071,6 +4077,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "devruns.cancel"
         }
+        DaemonOp::DevrunsRetry { run_id, command_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.retry"
+        }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
         DaemonOp::RemoteStatus {} => "remote.status",
@@ -4668,6 +4679,10 @@ mod tests {
             (
                 json!({"op":"devruns_cancel","run_id":"dbg-1"}),
                 "devruns.cancel",
+            ),
+            (
+                json!({"op":"devruns_retry","run_id":"dbg-1","command_id":"c1"}),
+                "devruns.retry",
             ),
             (
                 json!({"op":"governance_environments_list"}),

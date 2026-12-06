@@ -16,7 +16,7 @@ use super::accounts::{Account, Sel};
 use super::{parse, Commit, Connectors, Mutation};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
-use crate::ids::validate_remote_id;
+use crate::ids::{validate_remote_id, LINEAR_GRAPHQL_URL};
 use crate::linear as model;
 use crate::publish::{body_digest, marker_field, render, render_typed, Source};
 
@@ -418,7 +418,7 @@ impl Connectors {
         let account = self.resolve(&p.sel, "publication")?;
         account.require_writable("documents")?;
         let source = self.publication_source(&p)?;
-        let url = Self::linear_url_of(&account)?;
+        let url = LINEAR_GRAPHQL_URL.to_owned();
         let acct = account.account_id.clone();
         let project = p.linear_project_id.clone();
         let mut publication = self.read(|c| find_publication(c, &acct, &project, &source.key))?;
@@ -504,13 +504,6 @@ impl Connectors {
                 p.confirmed,
             ),
         }
-    }
-
-    fn linear_url_of(account: &Account) -> Result<String> {
-        account
-            .kind
-            .graphql_url(&account.host)
-            .ok_or_else(|| ConnectorError::internal("account has no GraphQL endpoint"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -671,6 +664,7 @@ impl Connectors {
             account,
             url,
             p,
+            remote_id,
             (title, revision, rendered, op_id),
             raw_params,
             command_id,
@@ -678,7 +672,7 @@ impl Connectors {
         )
     }
 
-    /// Writes a rendered body over the remote document and records the new baseline.
+    /// Writes a rendered body over the remote document `remote_id` and records the new baseline.
     #[allow(clippy::too_many_arguments)]
     fn push_update(
         &self,
@@ -686,15 +680,12 @@ impl Connectors {
         account: &Account,
         url: &str,
         p: Publication,
+        remote_id: String,
         (title, revision, rendered, op_id): (String, String, String, String),
         raw_params: &Value,
         command_id: Option<String>,
         confirmed: bool,
     ) -> Result<Value> {
-        let remote_id = p
-            .remote_document_id
-            .clone()
-            .ok_or_else(|| ConnectorError::internal("publication has no remote document"))?;
         self.mutate(
             Mutation {
                 scope: "tracker.linear.doc.publish",
@@ -759,7 +750,7 @@ impl Connectors {
             sel.account_id = Some(rec.account_id.clone());
         }
         let account = self.resolve(&sel, "publication")?;
-        let url = Self::linear_url_of(&account)?;
+        let url = LINEAR_GRAPHQL_URL.to_owned();
         let Some(resolution) = p.resolution else {
             // Detection pass: retain any unobserved remote edit as a proposal.
             let mut detected = None;
@@ -871,6 +862,7 @@ impl Connectors {
                     &account,
                     &url,
                     base,
+                    rid,
                     payload,
                     &raw_params,
                     p.command_id.clone(),
