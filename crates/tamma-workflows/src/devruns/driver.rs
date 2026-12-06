@@ -1556,23 +1556,13 @@ impl Workflows {
             .last_test_output
             .clone()
             .filter(|t| reads_checks && !t.trim().is_empty());
+        let reads_lint = stages::reads_lint(kind, &stage);
         let lint_output = facts
             .last_lint_output
             .clone()
-            .filter(|t| reads_checks && !t.trim().is_empty());
-        if reads_checks
-            && (facts
-                .last_test_output
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-                || facts
-                    .last_lint_output
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty()))
-        {
-            available.insert(InputKind::Checks);
-        }
+            .filter(|t| reads_checks && reads_lint && !t.trim().is_empty());
         if test_output.is_some() || lint_output.is_some() {
+            available.insert(InputKind::Checks);
             set.add(
                 InputKind::Checks,
                 &format!("checks-{}-{}", row.run_id, row.step_seq),
@@ -2124,6 +2114,9 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        // This verify's lint run replaces the last one, including when it
+                        // cannot start: an earlier verify's output never stands in for it.
+                        facts.last_lint_output = None;
                         let lint_run = self.run_tests(work, root, facts.lint_command.as_ref())?;
                         facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
                         if !facts.lint_ran.unwrap_or(false) {
