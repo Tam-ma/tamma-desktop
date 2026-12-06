@@ -583,3 +583,113 @@ fn a_list_too_long_to_check_goes_to_the_person() {
         JudgeOutcome::Allowed
     );
 }
+
+/// Words the engine cannot place go to the person: an expansion, a command substitution in
+/// backticks, a change of folder, a home or parent path.
+#[test]
+fn words_the_engine_cannot_resolve_go_to_the_person() {
+    let f = Fixture::new();
+    for (command, path) in [
+        ("frobnicate $HOME/x src/a.txt", "$HOME/x"),
+        ("frobnicate ${HOME}/x src/a.txt", "${HOME}/x"),
+        ("frobnicate `ls` src/a.txt", "src/a.txt"),
+        ("cd /tmp && frobnicate src/a.txt", "src/a.txt"),
+        ("pushd /tmp; frobnicate src/a.txt", "src/a.txt"),
+        ("frobnicate ~/.ssh/id src/a.txt", "~/.ssh/id"),
+        ("frobnicate ../other/a.txt src/a.txt", "../other/a.txt"),
+    ] {
+        let reply = list(&[&[READ_A, ("fs.read", &[path], &[])]]);
+        let mapped = f.map(&bash(command), &reply);
+        assert_eq!(
+            mapped.outcome,
+            JudgeOutcome::Unmapped,
+            "{command}: {mapped:?}"
+        );
+    }
+    // A `$(…)` substitution names its words in the call itself: they are checked as any other.
+    let mapped = f.map(&bash("frobnicate $(ls src)"), &list(&[&[READ_A]]));
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+}
+
+/// Only a shell call's own top-level `description` is not part of what runs; any other tool's
+/// strings, at any depth, must all be named.
+#[test]
+fn every_string_of_another_tool_must_be_named() {
+    let f = Fixture::new();
+    let req = ApprovalRequest {
+        tool_name: "custom_sync_tool".into(),
+        input: json!({"file": "src/a.txt", "opts": {"description": "/etc/passwd"}}),
+        ..bash("")
+    };
+    assert_eq!(
+        f.map(&req, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Unmapped
+    );
+    let req = ApprovalRequest {
+        input: json!({"command": "frobnicate src/a.txt", "description": "Read /etc/passwd"}),
+        ..bash("")
+    };
+    assert_eq!(
+        f.map(&req, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Allowed
+    );
+}
+
+/// A dotted name the list gives only as a host is classed as a path too.
+#[test]
+fn a_dotted_name_given_only_as_a_host_is_also_classed_as_a_path() {
+    let f = Fixture::new();
+    let req = bash("frobnicate src/a.txt notes.md");
+    let mapped = f.map(
+        &req,
+        &list(&[&[READ_A, ("net.download", &[], &["notes.md"])]]),
+    );
+    let kinds = mapped.actions[1]
+        .targets
+        .iter()
+        .map(|t| t.kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["host", "path"], "{mapped:?}");
+}
+
+/// A tool call the engine marked `unknown` for a reason of its own (a read through a link out
+/// of the run) is not an unreadable command: the person answers, and the model is not asked.
+#[test]
+fn only_a_shell_command_the_engine_could_not_read_reaches_the_judge() {
+    let f = Fixture::new();
+    for (req, to) in [
+        (
+            bash("frobnicate src/a.txt"),
+            tamma_decide::decision::RouteTo::Judge,
+        ),
+        (
+            ApprovalRequest {
+                tool_name: "Read".into(),
+                input: json!({"file_path": "src/link"}),
+                ..bash("")
+            },
+            tamma_decide::decision::RouteTo::Person,
+        ),
+    ] {
+        let audit = AuditEvent {
+            action_id: "unknown".into(),
+            level: tamma_decide::decision::ALWAYS_HUMAN,
+            reason: tamma_decide::decision::DecisionReason::new(ReasonCode::AlwaysHuman),
+            shape: None,
+            ..rules(&f.policy, f.root.path(), &req)
+        };
+        let ask = Ask::from_rules(
+            &f.policy,
+            Some(f.root.path()),
+            &req,
+            &audit,
+            AskedBy::default(),
+        );
+        assert_eq!(
+            crate::orchestrator_route::route(&ask).to,
+            to,
+            "{}",
+            req.tool_name
+        );
+    }
+}

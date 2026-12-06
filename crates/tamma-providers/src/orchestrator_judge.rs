@@ -302,22 +302,29 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                 .to_ascii_lowercase()
         })
         .collect::<BTreeSet<_>>();
-    if let Some(left_out) = targets_in(&ask.req.input).into_iter().find(|t| match t {
+    let named_in_call = targets_in(&ask.req.input, crate::orchestrator_route::is_shell(ask.req));
+    // A dotted name the list gives only as a host is classed as a path too.
+    let host_only = named_in_call
+        .iter()
+        .filter_map(|t| match t {
+            Target::Either(s) if !paths.contains(trim_slash(s)) => Some(s.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if let Some(left_out) = named_in_call.iter().find(|t| match t {
         Target::Path(p) => !paths.contains(trim_slash(p)),
         Target::Host(h) => !hosts.contains(h),
         Target::Either(s) => {
             !paths.contains(trim_slash(s)) && !hosts.contains(&s.to_ascii_lowercase())
         }
+        Target::Unresolvable => true,
     }) {
-        let kind = if matches!(left_out, Target::Host(_)) {
-            "a host"
-        } else {
-            "a path"
+        let why = match left_out {
+            Target::Unresolvable => "the call has a word the engine cannot place",
+            Target::Host(_) => "the list leaves out a host the call names",
+            Target::Path(_) | Target::Either(_) => "the list leaves out a path the call names",
         };
-        return Mapped::new(
-            JudgeOutcome::Unmapped,
-            format!("the list leaves out {kind} the call names"),
-        );
+        return Mapped::new(JudgeOutcome::Unmapped, why);
     }
     let matrix = shipped_matrix();
     let dial = ask.rules.dial;
@@ -348,6 +355,16 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
                     return Mapped::new(JudgeOutcome::Unmapped, "a host the engine cannot read");
                 };
                 targets.push(classify_target(ask, "host", &call));
+                let name = host
+                    .trim()
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if host_only.contains(&name) {
+                    let read = synthetic("Read", serde_json::json!({"file_path": name}));
+                    targets.push(classify_target(ask, "path", &read));
+                }
             }
             actions.push(JudgedAction {
                 part: u16::try_from(p.part).unwrap_or(u16::MAX),
@@ -408,6 +425,9 @@ enum Target {
     Host(String),
     /// A dotted name (`notes.md`, `example.com`): a path or a host.
     Either(String),
+    /// A word the engine cannot place: an expansion (`$HOME`, `${X}`), a backtick
+    /// substitution, or a change of folder (`cd`) that moves every relative path after it.
+    Unresolvable,
 }
 
 /// `p` without trailing slashes, unless it is the root.
@@ -420,20 +440,35 @@ fn trim_slash(p: &str) -> &str {
     }
 }
 
-/// Every path and host the tool input names: each word of each string in it but a
-/// `description`, split at shell punctuation and quotes.
-fn targets_in(input: &serde_json::Value) -> Vec<Target> {
-    fn walk(v: &serde_json::Value, key: Option<&str>, out: &mut Vec<Target>) {
+/// Every path and host the tool input names: each word of each string in it, split at shell
+/// punctuation and quotes. A shell call's own top-level `description` is not part of what runs;
+/// any other string, at any depth, is.
+fn targets_in(input: &serde_json::Value, shell: bool) -> Vec<Target> {
+    fn walk(v: &serde_json::Value, skip_description: bool, out: &mut Vec<Target>) {
         match v {
-            serde_json::Value::String(s) if key != Some("description") => words(s, out),
-            serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, key, out)),
-            serde_json::Value::Object(map) => map.iter().for_each(|(k, x)| walk(x, Some(k), out)),
+            serde_json::Value::String(s) => words(s, out),
+            serde_json::Value::Array(items) => items.iter().for_each(|x| walk(x, false, out)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .filter(|(k, _)| !(skip_description && k.as_str() == "description"))
+                .for_each(|(_, x)| walk(x, false, out)),
             _ => {}
         }
     }
     fn words(s: &str, out: &mut Vec<Target>) {
+        // `$(…)` names its words in the call itself; any other `$` and a backtick do not.
+        let expands = s.contains('`')
+            || s.char_indices()
+                .any(|(i, c)| c == '$' && !s[i + 1..].starts_with('('));
+        if expands {
+            out.push(Target::Unresolvable);
+        }
         let split = |c: char| c.is_whitespace() || ";|&<>()'\"`$=,{}[]".contains(c);
         for w in s.split(split).filter(|w| !w.is_empty()) {
+            if matches!(w, "cd" | "pushd" | "popd") {
+                out.push(Target::Unresolvable);
+                continue;
+            }
             if let Some((_, rest)) = w.split_once("://") {
                 let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
                 let host = authority.rsplit('@').next().unwrap_or("");
@@ -454,7 +489,7 @@ fn targets_in(input: &serde_json::Value) -> Vec<Target> {
         }
     }
     let mut out = Vec::new();
-    walk(input, None, &mut out);
+    walk(input, shell, &mut out);
     out
 }
 
@@ -463,8 +498,11 @@ fn targets_in(input: &serde_json::Value) -> Vec<Target> {
 /// handed (empty, too long, or with control or direction characters).
 fn path_call(verbs: &[ActionVerb], path: &str) -> Option<ApprovalRequest> {
     let path = path.trim();
+    // A home path (`~`) or a parent step (`..`) the engine would not place as written.
+    let unplaced = path.starts_with('~') || path.split('/').any(|c| c == "..");
     if path.is_empty()
         || path.len() > 4096
+        || unplaced
         || tamma_core::redact::strip_control_and_bidi(path) != path
     {
         return None;

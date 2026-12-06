@@ -9,7 +9,7 @@
 //! - **Unclear** asks go to the Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]):
 //!   the rules escalated them only because they could not read the act, not by policy.
 //!   That is a tool the harness does not have, a program the command map does not know, a
-//!   command the engine could not take apart at all (`unknown`, level 101), or a level above
+//!   shell command the engine could not take apart at all (`unknown`, level 101), or a level above
 //!   the dial that comes only from parts the rules could not read (a file written then read or
 //!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
 //!   the rules place at `fs.read.outside`). The model names the actions the call performs; the
@@ -90,7 +90,7 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     // program the command map does not know, whose other parts are all within the dial: the
     // rules cannot read it either way.
     if guard == ReasonCode::UnknownAction
-        || (ask.rules.action_id == UNKNOWN && read_parts_within_dial(ask))
+        || (ask.rules.action_id == UNKNOWN && is_shell(ask.req) && read_parts_within_dial(ask))
         || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
         return routing(RouteTo::Judge, RouteRule::Unclear, None);
@@ -132,6 +132,18 @@ const UNKNOWN: &str = "unknown";
 /// the engine could not take apart.
 pub(crate) fn unread(part: &PartDecision) -> bool {
     unproven(part) || part.reason == ACTION_MISSING || part.action_id == UNKNOWN
+}
+
+/// Whether `req` is a shell command, whatever the driver calls its tool. Only a shell command
+/// the engine could not take apart is unclear; another tool it marks `unknown` (a read through
+/// a link out of the run) is one of its own refusals to vouch, and the person answers.
+pub(crate) fn is_shell(req: &ApprovalRequest) -> bool {
+    match crate::tool_actions::resolve(req) {
+        crate::tool_actions::ToolAction::Request(r) => {
+            matches!(r.tool_name.as_str(), "Bash" | "shell")
+        }
+        crate::tool_actions::ToolAction::Own(_) => false,
+    }
 }
 
 /// Whether every part the rules did read is at or below the dial.
