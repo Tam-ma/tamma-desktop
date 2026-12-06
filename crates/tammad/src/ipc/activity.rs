@@ -68,6 +68,8 @@ const ACTIVITY_TYPES: &[&str] = &[
     "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.DENIED",
     "ORC.TOOL.FAILED",
+    "ORC.WORK.NOT_STARTED",
+    "ORC.START.DISMISSED",
     "APPROVAL.REQUEST.CREATED",
     "APPROVAL.REQUEST.PENDING",
     "APPROVAL.RESPOND.COMPLETED",
@@ -1426,6 +1428,31 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             "Tamma could not complete an action",
             None,
         ),
+        // Tamma meant to start work, and none started or waits on the person.
+        "ORC.WORK.NOT_STARTED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Error,
+            "The work has not started",
+            match string(p, &["code"]) {
+                Some("refused") => Some("The start was refused for what it asked".to_owned()),
+                Some("failed") => Some("The start failed".to_owned()),
+                Some("denied") => Some("The start was not allowed to run".to_owned()),
+                Some("not_called") => Some("No start was sent".to_owned()),
+                _ => None,
+            },
+        ),
+        "ORC.START.DISMISSED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Decision,
+            "You dismissed work waiting to start",
+            None,
+        ),
         "APPROVAL.RESPOND.COMPLETED"
         | "TASK.GATE.RESOLVED"
         | "THREAD.APPROVAL.RESOLVED"
@@ -2749,6 +2776,34 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_did_not_happen_says_why_in_plain_words() {
+        let mut context = ProjectionContext::default();
+        let detail = |context: &mut ProjectionContext, code: Value| {
+            let event = case(
+                "ORC.WORK.NOT_STARTED",
+                json!({"messageId": "m1", "code": code}),
+            );
+            let item = project_event(context, &event).unwrap();
+            assert_eq!(item.title, "The work has not started");
+            item.detail
+        };
+        for (code, said) in [
+            ("refused", "The start was refused for what it asked"),
+            ("failed", "The start failed"),
+            ("denied", "The start was not allowed to run"),
+            ("not_called", "No start was sent"),
+        ] {
+            assert_eq!(
+                detail(&mut context, json!(code)).as_deref(),
+                Some(said),
+                "{code}"
+            );
+        }
+        // A code from a newer daemon keeps only the plain title.
+        assert_eq!(detail(&mut context, json!("later_code")), None);
+    }
+
+    #[test]
     fn built_in_tool_calls_show_who_called_them_once() {
         let mut context = ProjectionContext::default();
         let call = |caller: &str, tool: &str| {
@@ -2941,6 +2996,11 @@ mod tests {
             case("ORC.TOOL.APPROVAL_REQUIRED", json!({})),
             case("ORC.TOOL.DENIED", json!({})),
             case("ORC.TOOL.FAILED", json!({})),
+            case(
+                "ORC.WORK.NOT_STARTED",
+                json!({"orcId": "orc-1", "messageId": "m1", "code": "denied"}),
+            ),
+            case("ORC.START.DISMISSED", json!({"proposalId": "p1"})),
             case("APPROVAL.REQUEST.CREATED", json!({})),
             case("APPROVAL.REQUEST.PENDING", json!({})),
             case(
