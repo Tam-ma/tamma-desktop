@@ -5522,6 +5522,7 @@ fn classify_bash(
             .unwrap_or_else(|| "rule".to_owned());
         let raised_by = match whole.command_shape.as_ref().map(|s| s.rejection_reason) {
             Some(MapRejectionReason::S1WriteThenRead) => Some("write_then_read".to_owned()),
+            Some(MapRejectionReason::S1SandboxUnverified) => Some("no_sandbox".to_owned()),
             _ => raised_by(&whole),
         };
         parts.push(PartDecision {
@@ -7254,6 +7255,13 @@ fn classify_bash_depth(
     // An earlier part wrote in the run folder: the confirmed test command after it runs what
     // was just written, so it counts as running code too.
     let mut prior_wrote_in_run = false;
+    // An earlier part was the confirmed check with its redirects in the run: a change only
+    // because the sandbox is not verified (docs/spec/SHELL-WRITE-THEN-READ.md). The floor it
+    // causes says so (`s1_sandbox_unverified`). The first floored part names the reason (a later
+    // floor at the same level never replaces it), and any change before the check that floors
+    // floors the check itself, so when this flag is set at the first floor the check was the only
+    // such change.
+    let mut prior_unverified_check = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7395,7 +7403,11 @@ fn classify_bash_depth(
                     "",
                     false,
                     false,
-                    MapRejectionReason::S1WriteThenRead,
+                    if prior_unverified_check {
+                        MapRejectionReason::S1SandboxUnverified
+                    } else {
+                        MapRejectionReason::S1WriteThenRead
+                    },
                     &fb.action_id,
                     fb.level,
                 ));
@@ -7410,6 +7422,8 @@ fn classify_bash_depth(
         // S1 relaxation: a state change that is only a write or delete inside the run's own
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
+        // What `seg_in_run_only` would be with the sandbox verified.
+        let mut seg_in_run_only_if_sandboxed = !map.is_empty();
         let mut seg_runs_code = false;
         let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
@@ -7434,12 +7448,15 @@ fn classify_bash_depth(
                     .as_deref()
                     .is_some_and(runs_git_hooks)
                     && git_hooks_present(&current_ctx);
-            seg_in_run_only &= seg_cls.scope == ActionScope::Run
-                && !seg_cls.elevated
-                && (S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str())
-                    || current_ctx.sandbox_verified
-                        && seg_cls.action_id == "test.run"
-                        && redirects_write_only_in_run(matrix, &current_ctx, seg_clean, resolver));
+            let in_run = seg_cls.scope == ActionScope::Run && !seg_cls.elevated;
+            let in_run_action = S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            let check_in_run = SANDBOX_CONFINES_CHECK_READS
+                && in_run
+                && seg_cls.action_id == "test.run"
+                && redirects_write_only_in_run(matrix, &current_ctx, seg_clean, resolver);
+            seg_in_run_only &=
+                (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
+            seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
             // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
             // is never exempt from S1, because an earlier segment may have staged a symlink at
             // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
@@ -7473,7 +7490,13 @@ fn classify_bash_depth(
             {
                 prior_wrote_in_run = true;
             }
-            SegmentStateRole::Mutates => prior_mutated_general = true,
+            SegmentStateRole::Mutates => {
+                prior_mutated_general = true;
+                // Not when the check runs what the line just wrote: that floors in the sandbox too.
+                prior_unverified_check |= seg_in_run_only_if_sandboxed
+                    && !seg_runs_code
+                    && !segment_relocates_files(matrix, seg_clean);
+            }
         }
 
         // Track side effects across compound segments:
@@ -7636,6 +7659,13 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 /// Each one only writes or deletes files there. Running code is not one of them: a script can
 /// make a link out of the folder that a later `cat` follows.
 const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
+
+/// Where the verified sandbox is proven to keep a script the check runs from reading outside the
+/// run, even through a link it places there (`tamma-sandbox` tests
+/// `a_script_written_into_the_run_reads_nothing_outside_even_through_links`, on macOS and Linux):
+/// only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the floor
+/// stays, verified or not.
+const SANDBOX_CONFINES_CHECK_READS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.

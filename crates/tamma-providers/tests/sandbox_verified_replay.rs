@@ -457,10 +457,15 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
 /// Self-contained replay of the `tabby-currency` benchmark command shapes: verifies that
 /// `sandbox_verified: true` eliminates every spurious `shell_reach` `fs.read.outside` (101)
 /// floor override while keeping `sandbox_verified: false` behavior 100% unchanged and preserving
-/// the matcher-level guards (read-only turns, `/tmp` outside writes, opaque loops). S1 still
-/// floors a read after other code ran, or after the check ran what the line just wrote; with the
-/// sandbox verified, the confirmed check redirecting only inside the run does not floor the read
-/// after it (`docs/spec/SHELL-WRITE-THEN-READ.md`).
+/// the matcher-level guards (read-only turns, `/tmp` outside writes, opaque loops, S1).
+///
+/// S1 (write-then-read) is relaxed in exactly one case, none of which appears below: with the
+/// sandbox verified on macOS or Linux, the confirmed check (`test.run`) whose redirects all write
+/// inside the run or its scratch folder, and run nothing the line just wrote, does not floor the
+/// read after it (`docs/spec/SHELL-WRITE-THEN-READ.md`; tested in `run_private_temp`). Every S1
+/// row here is outside that case and still asks: inline code before a read (`python3 -`,
+/// `node -e`), and the check writing to `/tmp` without the private `/tmp`. These rows are as they
+/// were before the relaxation.
 #[test]
 fn tabby_currency_benchmark_shapes_replay() {
     let f = SandboxFixture::new("tabby-shapes");

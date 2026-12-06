@@ -185,7 +185,12 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
         ),
     ] {
         let (id, level) = classify_bash(&ctx, &cmd);
-        assert!(level <= 75, "sandboxed `{cmd}`: got {id} ({level})");
+        // Only where the sandbox is proven to confine the check's reads (macOS, Linux).
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(level <= 75, "sandboxed `{cmd}`: got {id} ({level})");
+        } else {
+            assert_eq!((id.as_str(), level), ("shell.run", 85), "sandboxed `{cmd}`");
+        }
     }
     for cmd in [
         // Code the person did not confirm as the check still floors the read after it.
@@ -195,6 +200,63 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
     ] {
         let (id, level) = classify_bash(&ctx, cmd);
         assert!(level >= 85, "sandboxed `{cmd}`: got {id} ({level})");
+    }
+}
+
+/// The `<script>` entry the floor adds: (reason, raised_by).
+fn script_floor(ctx: &MatchContext, command: &str) -> Option<(String, Option<String>)> {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    assert!(
+        cls.level >= 85,
+        "`{command}`: {} ({})",
+        cls.action_id,
+        cls.level
+    );
+    cls.part_decisions
+        .into_iter()
+        .find(|p| p.command == "<script>")
+        .map(|p| (p.reason, p.raised_by))
+}
+
+/// Without a verified sandbox the check's redirect floors the read after it, and the audit says
+/// why: `s1_sandbox_unverified`, raised by `no_sandbox`, only when that is the sole reason. When
+/// anything else changed or ran before the read, the floor never carries that reason.
+#[test]
+fn an_unverified_sandbox_floors_the_check_redirect_and_says_so() {
+    let f = Fixture::new();
+    let ctx = f.ctx(false, false);
+    let line = "npm test > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"";
+    assert_eq!(
+        script_floor(&ctx, line),
+        Some((
+            "map.s1_sandbox_unverified".to_owned(),
+            Some("no_sandbox".to_owned())
+        ))
+    );
+    for cmd in [
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"",
+        "sed -i s/a/b/ index.js; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+        "ln -s /etc/hosts \"$TMPDIR/l\"; npm test > \"$TMPDIR/test.log\" 2>&1; cat \"$TMPDIR/l\"",
+        // A move or a link in the run, which floors on its own, before the check.
+        "mv index.js main.js; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+        "ln -s index.js \"$TMPDIR/l\"; npm test > \"$TMPDIR/test.log\" 2>&1; grep ok \"$TMPDIR/test.log\"",
+    ] {
+        let floor = script_floor(&ctx, cmd);
+        assert!(
+            floor
+                .as_ref()
+                .is_none_or(|(reason, _)| reason != "map.s1_sandbox_unverified"),
+            "{cmd}: {floor:?}"
+        );
     }
 }
 

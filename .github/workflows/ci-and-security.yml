@@ -294,6 +294,8 @@ jobs:
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
+      # The sandboxed check-redirect relaxation of S1 is off here: the floor stays.
+      - run: cargo test --locked -p tamma-decide --test run_private_temp a_sandboxed_check_redirect_then_read_stays_in_the_run
 
   daemon-windows:
     name: Daemon & Core (Windows)

@@ -439,6 +439,10 @@ pub enum MapRejectionReason {
     GuardSteppedAside,
     WhenFactFailed,
     S1WriteThenRead,
+    /// The write-then-read floor stands only because the sandbox is not verified: every earlier
+    /// change was the confirmed check with its redirects in the run, which inside the verified
+    /// sandbox would not floor (docs/spec/SHELL-WRITE-THEN-READ.md).
+    S1SandboxUnverified,
     StructuralDisqualifier,
     Raised,
 }
@@ -462,6 +466,7 @@ impl MapRejectionReason {
             Self::GuardSteppedAside => "guard_stepped_aside",
             Self::WhenFactFailed => "when_fact_failed",
             Self::S1WriteThenRead => "s1_write_then_read",
+            Self::S1SandboxUnverified => "s1_sandbox_unverified",
             Self::StructuralDisqualifier => "structural_disqualifier",
             Self::Raised => "raised",
         }

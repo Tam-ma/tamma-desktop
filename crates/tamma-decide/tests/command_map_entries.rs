@@ -611,6 +611,7 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
         R::GuardSteppedAside,
         R::WhenFactFailed,
         R::S1WriteThenRead,
+        R::S1SandboxUnverified,
         R::StructuralDisqualifier,
         R::Raised,
     ];
@@ -632,6 +633,7 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
             | R::GuardSteppedAside
             | R::WhenFactFailed
             | R::S1WriteThenRead
+            | R::S1SandboxUnverified
             | R::StructuralDisqualifier
             | R::Raised => {}
         }
