@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 360 | 354 |
+| fs_write | 363 | 357 |
 | network | 101 | 101 |
 | durable_state | 576 | 215 |
-| **all** | **1040** | **670** |
+| **all** | **1043** | **673** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -361,6 +361,7 @@ acts **Tamma itself** performs outside a turn.
 | `daemon_op_cases.rs` | `run_beside_sidecar`: 2 fs_write; `run_in_fixture`: 2 fs_write | none |
 | `ipc.rs` | `set_close_behavior`: 2 fs_write | none |
 | `project_create.rs` | `remove`: 1 fs_write; `reserve`: 3 fs_write; `save_root`: 3 fs_write | none |
+| `providers.rs` | `append_log_line`: 3 fs_write | none |
 | `single_instance.rs` | `connect`: 2 network; `drop`: 1 fs_write; `serve`: 1 network; `try_own`: 4 fs_write, 2 network | none |
 | `taskbar_identity.rs` | `refresh_icons`: 2 fs_write | none |
 

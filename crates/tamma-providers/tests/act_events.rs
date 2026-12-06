@@ -196,6 +196,14 @@ fn an_agent_turn_records_its_edits_reads_commits_and_branch_switch() {
     assert_eq!(ends.len(), 6);
     for (s, e) in starts.iter().zip(&ends) {
         assert_eq!(s["toolCallId"], e["toolCallId"], "start and end pair up");
+        // Timing ids: both carry the workflow and turn; the start names the stage and step.
+        assert_eq!(s["turnId"], e["turnId"]);
+        assert_eq!(s["workflowId"], e["workflowId"]);
+        assert_eq!(
+            (&s["stageId"], &s["phase"]),
+            (&json!("implement"), &json!("implement"))
+        );
+        assert!(e.get("stageId").is_none() && e.get("phase").is_none());
         assert_eq!(e["status"], "ok");
         assert_eq!(e["outputBytes"], SECRET_OUTPUT.len());
         assert_eq!(e["decision"], "auto", "no one was asked: {e}");

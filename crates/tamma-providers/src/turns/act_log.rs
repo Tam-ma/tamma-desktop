@@ -542,6 +542,13 @@ impl LiveTurn {
         let tool_name = act::name_of(name);
         let mut body = act_of(name, input, self.cwd.as_deref());
         body.insert("toolName".into(), json!(tool_name));
+        // The stage and step the call ran in, when the turn has them (a workflow's turn), for
+        // timing: ids only. COMPLETED pairs with this event on `turnId` and `toolCallId`.
+        for (key, id) in [("stageId", &self.stage_id), ("phase", &self.phase)] {
+            if let Some(id) = id.as_deref().and_then(act::name_of) {
+                body.insert(key.into(), json!(id));
+            }
+        }
         body.insert("inputBytes".into(), json!(bytes_of(input)));
         let gate = self.lock().act.gates.get(call_id).cloned();
         let (decision, by) = match &gate {

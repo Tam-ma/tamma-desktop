@@ -211,6 +211,30 @@
     {
       "count": 1,
       "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::rename(path, path.with_extension(\"jsonl.1\"));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/providers.rs",
+      "function": "append_log_line",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "apps/desktop/src-tauri/src/single_instance.rs",
       "function": "connect",
       "kind": "network",

@@ -32,9 +32,6 @@ pub struct GhCliStatus {
     pub logged_in: bool,
     pub login: Option<String>,
     pub host: String,
-    /// Where `gh` was looked for, when it wasn't found.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub searched: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -236,16 +233,11 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -
 
 fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
     let Some(gh_bin) = resolve_gh_binary_in_env(env, cfg!(windows)) else {
-        let searched = providers::search_dirs(env, cfg!(windows))
-            .into_iter()
-            .map(|d| d.display().to_string())
-            .collect();
         return GhCliStatus {
             available: false,
             logged_in: false,
             login: None,
             host: host.to_owned(),
-            searched,
         };
     };
     let mut cmd = build_gh_command(&gh_bin, &["auth", "status", "--hostname", host], env);
@@ -260,7 +252,6 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
                 logged_in: out.status.success() && parsed_logged_in,
                 login: if out.status.success() { login } else { None },
                 host: host.to_owned(),
-                searched: Vec::new(),
             }
         }
         Err(_) => GhCliStatus {
@@ -268,7 +259,6 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
             logged_in: false,
             login: None,
             host: host.to_owned(),
-            searched: Vec::new(),
         },
     }
 }

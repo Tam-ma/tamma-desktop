@@ -92,7 +92,7 @@ as `Edit`.
 |---|---|
 | `workflowId` | The run. |
 | `turnId` | The live turn. |
-| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by it, and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
+| `toolCallId` | The harness's tool call id. `STARTED` and `COMPLETED` pair up by `turnId` and `toolCallId` (a harness's ids are unique only within its session), and repo-derived events name the call they followed. `null` for turn-level facts and for what the turn's end read. |
 | `dropped` | Only when the write-time check removed something: the names of the fields it removed. |
 
 These three ids are in every payload (`REQUIRED_FIELDS`), and the contract test checks them per
@@ -129,8 +129,11 @@ The agent's `role`, when the turn has one, is on `ACT.SESSION.STARTED` only.
 One pair per tool call.
 
 `STARTED` carries `toolName`: the harness's tool name when it is an identifier, else `null` (ACP
-harnesses name a call by a free-text title, which is content). It also carries `inputBytes` and
-the act. Fields are read only from the input fields named here, never from the whole input:
+harnesses name a call by a free-text title, which is content). In a workflow's turn it also names
+where the call ran, for timing: `stageId` (the stage, `TurnSpec::stage_id`, bound by the owning
+runtime) and `phase` (the step within it, `TurnSpec::phase`), each only when the turn has one and
+it is an identifier. `COMPLETED` repeats neither: it pairs with `STARTED` on `turnId` and
+`toolCallId`, and both carry `workflowId`. It also carries `inputBytes` and the act. Fields are read only from the input fields named here, never from the whole input:
 
 | `kind` | fields |
 |---|---|
@@ -152,11 +155,13 @@ could be a secret or content. It reads the whole input as a shell would: quotes 
 a `#` comment runs to the end of its line, and a newline is a `;`.
 
 **Shown:**
-- each program, when its name is plain (letters, digits, `-_./@:+~^`);
+- each program, when its name is plain (letters, digits, `-_./+~^`; a word with `@` or `:` is a
+  login, a URL or a drive, never a program);
 - operators (`|`, `&&`, `;`) and redirections, with a redirect's file;
 - option names (`--force`, `-u`, `--title`). A cluster of short options is shown whole only
   when every letter is a known flag of that program (`ls -la`, `rm -rf`); otherwise only its
-  first letter (`-p<arg>`). A count given as an option (`head -20`) is shown whole;
+  first letter (`-p<arg>`). A count given as an option (`head -20`, at most 4 digits) is shown
+  whole;
 - an environment variable's name, and the name in an argument such as `make NAME=value`;
 - URLs as their scheme and host (and port); the path is `<arg>`, since a path can be a secret
   (a webhook's, a signed link's). Never credentials, query or fragment. (A web fetch tool call
@@ -174,8 +179,9 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
   | `python`, `node`, `bash`, … | the script's path |
 
   An argument after an option that may have taken it as its value is not shown. A login is
-  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`) and another user's
-  home (`~name/…` is `<arg>`).
+  hidden (`<arg>@host`), as is an scp-style path (`<arg>@github.com:<arg>`, `host:<arg>`) and
+  another user's home (`~name/…` is `<arg>`). A word with more than one `@`, or with a `:` before its
+  `@` (`user:password@host`, or a path holding `@`), is `<arg>`.
 - the program a prefix runs (`sudo`, `env`, `timeout`, `xargs`, `nice`, `time`, …), read by
   the same rules, with a prefix option's plain value (`sudo -u root`, `timeout 30`).
 
@@ -185,8 +191,13 @@ a `#` comment runs to the end of its line, and a newline is a `;`.
 and the words of a command another program runs (`docker exec`, `find -exec`,
 `cargo run --`, `npx`). A shell's `-c` script, `python -c`, `env -S` and
 `git rebase --exec` are content: only that a script ran is kept. A word that expands a command
-or a parameter (`$(…)`, backticks, `<(…)`, `${…}`) is one word and never shown; one whose end
-can't be told without running a shell (quotes inside `$(…)`) runs to the end of the line. A
+or a parameter (`$(…)`, backticks, `<(…)`, `${…}`) is one word and never shown. Where it ends is
+read only through plain content (letters, digits, blanks, `-_./=:,+@%^~*!?[]` and its own
+brackets, as in `$((1 + 2))`); anything else inside it (a quote, an escape, another expansion,
+a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letters) may hold a
+close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
+is exactly its delimiter (after leading tabs, for `<<-`). So do ANSI-C quoting holding a backslash (`$'it\'s'`) and a
+heredoc whose delimiter holds one (`<<\EOF`, `<<'E\OF'`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
