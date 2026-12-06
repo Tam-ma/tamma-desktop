@@ -301,16 +301,20 @@ jobs:
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p tamma-core -p tammad --all-targets -- -D warnings
+      - run: cargo clippy --locked -p tamma-core -p tammad -p tamma-context --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
+      # Store B on Windows: its lock, rename over an existing file, the no-op folder sync, the
+      # reparse-point open flag and the profile-ACL test; and B beside A in the daemon.
+      - run: cargo test --locked -p tamma-context
+      - run: cargo test --locked -p tammad --test context_store
       # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
       # ACP model lists: the Kimi Code replays and session catalogs, and the reason an account
