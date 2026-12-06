@@ -517,6 +517,8 @@ export interface LawhDecision {
   myVote: string | null;
   /** Set once the decision is locked; final. */
   lockedOption: string | null;
+  /** What the person wrote with their answer (a reply, feedback or reason), once decided. */
+  answerNote?: string | null;
   /** Signed Lawh content URL (opaque-origin sandbox frame); absent until published. */
   contentUrl?: string | null;
   /** Agreeing deciders required before the decision can lock (multi-decider). */
