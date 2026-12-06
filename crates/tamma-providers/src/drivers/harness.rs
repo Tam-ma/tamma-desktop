@@ -202,17 +202,19 @@ pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
     let add_credits = ADD_CREDITS.get_or_init(|| {
         regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
     });
+    // A window is a count of requests, tokens or calls per minute or second ("60 requests/min",
+    // "20 API calls / minute"), in text that says it is a limit (a rate, a limit, exceeded, a
+    // quota, throttled). A speed ("16.2 tokens per second"), "one value per sec" and a path
+    // (`/opt/min/`) are none.
     let per_window = PER_WINDOW.get_or_init(|| {
-        regex::Regex::new(r"\bper (?:minute|min|second|sec)\b|(?:^|[\s\d])/ ?min(?:ute)?\b")
-            .expect("valid pattern")
+        regex::Regex::new(
+            r"\b(?:requests|tokens|calls)\s*(?:per (?:minute|min|second|sec)\b|/ ?min(?:ute)?\b)",
+        )
+        .expect("valid pattern")
     });
-    // A per-window phrase counts only in text about a rate or a limit (a word: "rate",
-    // "limit", "requests", "tokens", "quota", "throttled"): "3 values per sec: unexpected
-    // token" is prose. A `/ min` needs a space, a digit or the start before its slash, so
-    // `/opt/min/` is a path.
     let rate_text = RATE_TEXT
         .get_or_init(|| {
-            regex::Regex::new(r"\b(?:rate|limits?|requests|tokens|quotas?|throttl\w*)\b")
+            regex::Regex::new(r"\b(?:rate|limit\w*|exceeded|quotas?|throttl\w*)\b")
                 .expect("valid pattern")
         })
         .is_match(t);
@@ -273,13 +275,15 @@ pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
     ),
     ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
     ("Max concurrent requests limit reached", ErrorKind::RateLimited),
-    // A per-window phrase in text about a rate or a limit, each such word on its own.
-    ("Quota exceeded: 60 calls / min", ErrorKind::RateLimited),
-    ("Request rate above 5 per second", ErrorKind::RateLimited),
-    ("Exceeded the limit of 5 calls per second", ErrorKind::RateLimited),
-    ("Exceeded 60 requests / min", ErrorKind::RateLimited),
+    // Requests, tokens or calls per minute or second, in text that says it is a limit: each
+    // count word and each limit word on its own.
+    ("Quota: 60 calls / min", ErrorKind::RateLimited),
+    ("Request rate above 5 calls per second", ErrorKind::RateLimited),
+    ("Limited to 5 calls per second", ErrorKind::RateLimited),
+    ("Exceeded 60 requests per second", ErrorKind::RateLimited),
+    ("Exceeded 10 requests per sec", ErrorKind::RateLimited),
     ("Exceeded 40000 tokens per min", ErrorKind::RateLimited),
-    ("Throttled: 100 calls per minute exceeded", ErrorKind::RateLimited),
+    ("Throttled at 100 calls per minute", ErrorKind::RateLimited),
     ("Quota exceeded: 10 requests per second", ErrorKind::RateLimited),
     (
         "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
@@ -1806,6 +1810,51 @@ mod r11_findings {
         ] {
             let k = classify_text(t).kind;
             if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod r14_findings {
+    use super::*;
+
+    // r14: the r13 gate is a keyword (`tokens`, `requests`, `limit`, `rate`) anywhere in the
+    // text, which is as common in prose as in limit messages. A throughput line (llama.cpp's
+    // timings, printed on a local model's stderr) says "tokens per second" and is no limit.
+    #[test]
+    fn r14_a_tokens_per_second_speed_line_is_not_a_rate_limit() {
+        let mut bad = Vec::new();
+        for t in [
+            "llama_print_timings: eval time = 1234 ms / 20 tokens (61.7 ms per token, 16.2 tokens per second)",
+            "error: model server crashed after generating 12 tokens per second",
+            "error: invalid limit: expected one value per sec",
+        ] {
+            let k = classify_text(t).kind;
+            if matches!(k, ErrorKind::QuotaExhausted | ErrorKind::RateLimited) {
+                bad.push(format!("{t}: {k:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    // r14: `(?:^|[\s\d])/ ?min` rejects a letter before the slash, so the two commonest ways to
+    // write a rate, `requests/min` and `tokens/min`, no longer count as a window, and a limit
+    // message with no other limit word (Cohere's trial-key text: "limited to 20 API calls /
+    // minute"; "Limit: 60 requests/min exceeded") falls through to Unknown. Before r13's
+    // second commit they were RateLimited.
+    #[test]
+    fn r14_requests_slash_min_is_still_a_per_minute_window() {
+        let mut bad = Vec::new();
+        for t in [
+            "Limit: 60 requests/min exceeded",
+            "Exceeded 40000 tokens/min",
+            "You are using a Trial key, which is limited to 20 API calls / minute.",
+        ] {
+            let k = classify_text(t).kind;
+            if !matches!(k, ErrorKind::RateLimited) {
                 bad.push(format!("{t}: {k:?}"));
             }
         }

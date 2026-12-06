@@ -1967,6 +1967,26 @@ fn exclusion_label(e: &Exclusion) -> String {
     }
 }
 
+/// Whether the engine waits on this candidate to come back: it ran out or tripped, and
+/// nothing but its limits keeps it out (the accounts a suspension lists in `waiting_on`).
+fn waits_on_reset(d: &CandidateDecision) -> bool {
+    let limited = d.exclusions.iter().any(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. } | Exclusion::CircuitOpen { .. }
+        )
+    });
+    let only_limits = d.exclusions.iter().all(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. }
+                | Exclusion::CircuitOpen { .. }
+                | Exclusion::OverThreshold { .. }
+        )
+    });
+    limited && only_limits
+}
+
 fn suspension(
     reason: &str,
     chain_id: &str,
@@ -1989,14 +2009,10 @@ fn suspension(
             })
         })
         .collect();
-    // An account that ran out is waited on even with no reset time known (the engine checks
-    // it again and resumes), so the prompt is not too big for every model. (A tripped circuit
-    // always has its end time, so `next` already covers it.)
-    let waited_on = decisions.iter().any(|d| {
-        d.exclusions
-            .iter()
-            .any(|x| matches!(x, Exclusion::QuotaExhausted { .. }))
-    });
+    // An account kept out only by its limits is waited on even with no reset time known (the
+    // engine checks it again and resumes), so the prompt is not too big for every model. One
+    // that is also too small, or denied the role, is no wait.
+    let waited_on = decisions.iter().any(waits_on_reset);
     let reason = if reason == "all_candidates_unavailable"
         && next.is_none()
         && !waited_on
@@ -2079,21 +2095,7 @@ fn suspension(
         "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
     ) {
         for d in decisions {
-            let limited = d.exclusions.iter().any(|x| {
-                matches!(
-                    x,
-                    Exclusion::QuotaExhausted { .. } | Exclusion::CircuitOpen { .. }
-                )
-            });
-            let only_limits = d.exclusions.iter().all(|x| {
-                matches!(
-                    x,
-                    Exclusion::QuotaExhausted { .. }
-                        | Exclusion::CircuitOpen { .. }
-                        | Exclusion::OverThreshold { .. }
-                )
-            });
-            if limited && only_limits && !waiting_on.contains(&d.instance_id) {
+            if waits_on_reset(d) && !waiting_on.contains(&d.instance_id) {
                 waiting_on.push(d.instance_id.clone());
             }
         }
@@ -11205,3 +11207,103 @@ mod own_sign_in_tests {
 
 #[cfg(test)]
 mod routing_view_tests;
+
+#[cfg(test)]
+mod r14_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn out_no_reset() -> Exclusion {
+        Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms: None,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // r14: `waited_on` is "any candidate has a QuotaExhausted exclusion", but the engine only
+    // waits on an account whose exclusions are ALL limits (`waiting_on`). A candidate that is
+    // out of quota AND too small for the prompt is never waited on, and waiting would not
+    // make it fit. With every other candidate too small too, nothing is waited on and the
+    // suspension is `all_candidates_unavailable` with an empty `waiting_on`: it never
+    // resumes, and it says "redeem a credit" about a prompt no model can hold.
+    #[test]
+    fn r14_out_of_quota_and_too_small_is_still_context_too_small() {
+        let decisions = vec![
+            decision(0, vec![out_no_reset(), small()], None),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}: the step waits on nobody and is not called too small",
+            s.reason,
+            s.waiting_on
+        );
+    }
+
+    // r14: the same, with a candidate that is out of quota and also denied the role.
+    #[test]
+    fn r14_out_of_quota_and_role_denied_is_not_a_wait() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![out_no_reset(), Exclusion::RoleDenied { role: "dev".into() }],
+                None,
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}",
+            s.reason,
+            s.waiting_on
+        );
+    }
+
+    // r14: the author's claim, in one ranking: out of quota with no reset (fits), too small,
+    // and a tripped circuit. A circuit's end time makes `next` Some, so the reason stays
+    // all_candidates_unavailable and both limited accounts are waited on.
+    #[test]
+    fn r14_quota_too_small_and_circuit_open_in_one_ranking() {
+        let decisions = vec![
+            decision(0, vec![out_no_reset()], None),
+            decision(1, vec![small()], None),
+            decision(
+                2,
+                vec![Exclusion::CircuitOpen { until_ms: 5_000 }],
+                Some(5_000),
+            ),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(
+            s.waiting_on,
+            vec!["acct-0".to_string(), "acct-2".to_string()]
+        );
+        assert_eq!(s.next_eligible_at_ms, Some(5_000));
+    }
+}

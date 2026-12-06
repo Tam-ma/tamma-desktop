@@ -684,3 +684,41 @@ fn r13_an_estimate_at_u64_max_does_not_overflow_the_context_check() {
     assert_eq!(r["suspension"]["reason"], "context_too_small", "{r}");
     assert_eq!(rig.turns_on("codex"), 0);
 }
+
+/// r14: an account that is out of quota AND whose window is too small for the prompt is no wait:
+/// the prompt does not fit it when it comes back. With the other account too small too, the
+/// step must say `context_too_small` (the person shortens the prompt), not hang as
+/// `all_candidates_unavailable` waiting on nobody.
+#[test]
+fn r14_out_of_quota_and_too_small_on_the_same_account_is_context_too_small() {
+    use tamma_providers::driver::{ErrorKind, ProviderError};
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+        ]}]})))
+        .unwrap();
+    // The first account runs out (no reset time known); a small prompt moves on to the second.
+    rig.factory
+        .account("claude")
+        .fail_next_turn(ProviderError::new(
+            ErrorKind::QuotaExhausted,
+            "You've hit your usage limit.",
+        ));
+    let first = sized(&rig, "wf-r14-a", 1_000, None);
+    assert_eq!(first["status"], "completed", "{first}");
+    // Both windows are now smaller than the next prompt.
+    for id in ["claude", "claude-hamza"] {
+        rig.hub
+            .update(spec(json!({"instance_id": id, "context_tokens": 16_000})))
+            .unwrap();
+    }
+    let r = sized(&rig, "wf-r14-b", 50_000, None);
+    assert_eq!(r["status"], "suspended", "{r}");
+    let waiting = r["suspension"]["waiting_on"].as_array().map_or(0, Vec::len);
+    assert!(
+        r["suspension"]["reason"] == "context_too_small" || waiting > 0,
+        "waits on nobody and is not called too small: {r}"
+    );
+}
