@@ -563,9 +563,9 @@ fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                     out.targets.push(Target::Path(long[i..].to_owned()));
                 }
             } else if let Some(flag) = w.strip_prefix('-') {
-                out.targets.extend(short_flag(flag));
+                short_flag(flag, &mut out.targets);
             } else {
-                out.targets.extend(place(w));
+                place(w, &mut out.targets);
             }
         }
     }
@@ -650,57 +650,60 @@ fn changes_folder(w: &str) -> bool {
             .is_some_and(|dir| dir.starts_with(['/', '.', '~']))
 }
 
-/// What a word that is not a flag names.
-fn place(w: &str) -> Option<Target> {
+/// What a word that is not a flag names, pushed onto `out`.
+fn place(w: &str, out: &mut Vec<Target>) {
     if w.is_empty() {
-        None
-    } else if let Some((_, rest)) = w.split_once("://") {
+        return;
+    }
+    if let Some((_, rest)) = w.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or("");
-        Some(Target::Host(host_name(host)))
-    } else if let Some((left, _)) = w.split_once(':') {
-        // `host:port` or `[user@]host:path` (a host alias needs no dot). Any other word with a
-        // colon (an IPv6 address, `a/b:c`) the engine cannot place.
+        out.push(Target::Host(host_name(host)));
+    } else if let Some((left, rest)) = w.split_once(':') {
+        // `host:port` or `[user@]host:path` (a host alias needs no dot): the host, and the
+        // path after the colon. Any other word with a colon (an IPv6 address, `a/b:c`) the
+        // engine cannot place.
         let host = left.rsplit('@').next().unwrap_or(left);
-        Some(if host_like(host) {
-            Target::Host(host.to_ascii_lowercase())
+        if host_like(host) {
+            out.push(Target::Host(host.to_ascii_lowercase()));
+            // A port is a bare number, which names no project file.
+            place(rest, out);
         } else {
-            Target::Unresolvable
-        })
+            out.push(Target::Unresolvable);
+        }
     } else if let Some((_, host)) = w.rsplit_once('@').filter(|(_, h)| host_like(h)) {
         // `user@host`.
-        Some(Target::Host(host.to_ascii_lowercase()))
+        out.push(Target::Host(host.to_ascii_lowercase()));
     } else if w.eq_ignore_ascii_case("localhost") || numeric_address(w) {
-        Some(Target::Host(w.to_ascii_lowercase()))
+        out.push(Target::Host(w.to_ascii_lowercase()));
     } else if w.contains('/') || w.starts_with('~') || w.starts_with('.') {
-        Some(Target::Path(w.to_owned()))
+        out.push(Target::Path(w.to_owned()));
     } else if w
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext.starts_with(|c: char| c.is_ascii_alphabetic()))
     {
-        Some(Target::Either(w.to_owned()))
+        out.push(Target::Either(w.to_owned()));
     } else {
-        Some(Target::Bare(w.to_owned()))
+        out.push(Target::Bare(w.to_owned()));
     }
 }
 
-/// What a short flag (`flag` without its `-`) names. A path glued to one flag letter
-/// (`-o/etc/x`, `-I./inc`) is that path. A cluster with a path later in it (`-xo/etc/x`: is it
-/// `o/etc/x`, or `/etc/x` for `-o`?) the engine cannot place, nor a flag that does not start
-/// with a letter yet names a path.
-fn short_flag(flag: &str) -> Option<Target> {
+/// What a short flag (`flag` without its `-`) names, pushed onto `out`. A path glued to one
+/// flag letter (`-o/etc/x`, `-I./inc`) is that path, and a word glued to it (`-obuild`) is
+/// placed as any word. A cluster with a path or file name later in it (`-xo/etc/x`,
+/// `-xonotes.md`: is it `onotes.md`, or `notes.md` for `-o`?) the engine cannot place, nor a
+/// flag that does not start with a letter yet names one.
+fn short_flag(flag: &str, out: &mut Vec<Target>) {
+    let pathy = |c: char| matches!(c, '/' | '~' | '.');
     let mut chars = flag.chars();
     let letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
     let rest = chars.as_str();
-    let names_path = flag.contains(['/', '~']);
-    if letter && rest.starts_with(['/', '~', '.']) {
-        place(rest)
-    } else if names_path {
-        Some(Target::Unresolvable)
+    if letter && rest.starts_with(pathy) {
+        place(rest, out);
+    } else if flag.contains(pathy) {
+        out.push(Target::Unresolvable);
     } else if letter {
-        place(rest)
-    } else {
-        None
+        place(rest, out);
     }
 }
 
@@ -711,18 +714,23 @@ fn host_like(h: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
-/// Whether `w` is a numeric address: dotted digits (`127.0.0.1`, `127.1`), a hex address
-/// (`0x7f000001`), or a long decimal one (`2130706433`).
+/// Whether `w` is a numeric address as `inet_aton` reads one: one to four dot-separated
+/// numbers, each decimal, octal (`0177`) or hex (`0x7f`): `127.0.0.1`, `127.1`, `0x7f.0.0.1`,
+/// `0177.0x1`, `0x7f000001`. A lone decimal counts from eight digits (`2130706433`); a shorter
+/// one only reaches `0.0.0.0/8`, and is left to the bare-word check, so a count or a line
+/// number need not be named as a host.
 fn numeric_address(w: &str) -> bool {
-    let dotted = w.contains('.')
-        && w.contains(|c: char| c.is_ascii_digit())
-        && w.chars().all(|c| c.is_ascii_digit() || c == '.');
-    let hex = w
-        .strip_prefix("0x")
-        .or_else(|| w.strip_prefix("0X"))
-        .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
-    let decimal = w.len() >= 8 && w.chars().all(|c| c.is_ascii_digit());
-    dotted || hex || decimal
+    let number = |n: &str| {
+        if let Some(hex) = n.strip_prefix("0x").or_else(|| n.strip_prefix("0X")) {
+            !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+        } else {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+        }
+    };
+    let parts = w.split('.').collect::<Vec<_>>();
+    let well_formed = parts.len() <= 4 && parts.iter().all(|p| number(p));
+    let lone_decimal = parts.len() == 1 && !w.starts_with("0x") && !w.starts_with("0X");
+    well_formed && (!lone_decimal || w.len() >= 8)
 }
 
 /// `host` without its port, lowercased.
@@ -754,8 +762,14 @@ fn loads_code(s: &str) -> bool {
         .map(|w| w.trim_matches(['\'', '"']))
         .filter_map(|w| w.split_once('=').map(|(name, _)| name))
         .any(|name| {
-            let assigns = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            // `NAME=`, `NAME+=` (appends) and `NAME[i]=` (an array element) all assign.
+            let base = name.strip_suffix('+').unwrap_or(name);
+            let base = match base.split_once('[') {
+                Some((b, index)) if index.ends_with(']') => b,
+                _ => base,
+            };
+            let assigns = base.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             assigns && !INERT_VARS.contains(&name)
         })
 }

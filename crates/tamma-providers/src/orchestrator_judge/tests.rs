@@ -1255,6 +1255,12 @@ fn a_bare_word_naming_a_project_file_must_be_named() {
     );
     let both = list(&[&[READ_A, ("fs.read", &["build"], &[])]]);
     assert_eq!(f.map(&req, &both).outcome, JudgeOutcome::Allowed);
+    // A word glued to a flag letter names a project file too.
+    let glued = bash("frobnicate -obuild src/a.txt");
+    assert_eq!(
+        f.map(&glued, &list(&[&[READ_A]])).outcome,
+        JudgeOutcome::Unmapped
+    );
 }
 
 /// A program the rules always ask about, anywhere in a command they could not read, is a known
@@ -1311,6 +1317,13 @@ fn words_a_shell_reads_differently_are_not_cleared() {
         ("frobnicate localhost", "src/a.txt"),
         ("frobnicate -onotes.md src/a.txt", "src/a.txt"),
         ("frobnicate src/a.txt:3", "src/a.txt:3"),
+        // Second security review: an appended or indexed assignment, a path after a cluster's
+        // later letter, and mixed numeric address forms.
+        ("PATH+=lib frobnicate src/a.txt", "src/a.txt"),
+        ("arr[0]=lib frobnicate src/a.txt", "src/a.txt"),
+        ("frobnicate -xonotes.md", "onotes.md"),
+        ("frobnicate 0x7f.0.0.1", "src/a.txt"),
+        ("frobnicate 0177.0x1", "src/a.txt"),
     ] {
         let mapped = f.map(&bash(command), &list(&[&[("fs.write", &[named], &[])]]));
         if mapped.outcome == JudgeOutcome::Allowed {
@@ -1318,6 +1331,12 @@ fn words_a_shell_reads_differently_are_not_cleared() {
         }
     }
     assert!(bad.is_empty(), "allowed: {bad:?}");
+    // The path after a host's colon must be named too: `localhost` alone does not cover it.
+    let mapped = f.map(
+        &bash("frobnicate localhost:/tmp/x"),
+        &list(&[&[("fs.read", &[], &["localhost"])]]),
+    );
+    assert_ne!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     // An inert variable, or a long flag's value, is not a value the model needs to see.
     for command in [
         "NODE_ENV=test frobnicate src/a.txt",
