@@ -639,21 +639,30 @@ pub fn named_in(name: &str, declared: &BTreeSet<String>) -> bool {
         .any(|d| fits_template(d, leaf))
 }
 
+/// Fixed text a template title needs (letters and digits) before it can stand for tests: less
+/// would let a title like `` `${a}_${b}` `` claim an old test red broke as one of its own.
+const MIN_TEMPLATE_FIXED: usize = 8;
+
 /// Whether `name` is what template title `template` gives for some values: its fixed text, in
-/// order, from start to end, with at least one character for each `${…}`. A title with no
-/// fixed text names no test.
+/// order, from start to end, with at least one character for each `${…}`. A title with too
+/// little fixed text, or an unclosed `${`, names no test.
 fn fits_template(template: &str, name: &str) -> bool {
     let mut fixed: Vec<&str> = Vec::new();
     let mut rest = template;
     while let Some(open) = rest.find("${") {
         let Some(close) = rest[open..].find('}') else {
-            break;
+            return false;
         };
         fixed.push(&rest[..open]);
         rest = &rest[open + close + 1..];
     }
     fixed.push(rest);
-    if fixed.iter().all(|f| f.trim().is_empty()) {
+    let letters = fixed
+        .iter()
+        .flat_map(|f| f.chars())
+        .filter(|c| c.is_alphanumeric())
+        .count();
+    if letters < MIN_TEMPLATE_FIXED {
         return false;
     }
     let (first, last) = (fixed[0], fixed[fixed.len() - 1]);
@@ -1680,19 +1689,26 @@ mod tests {
     #[test]
     fn a_template_title_matches_only_the_names_its_fixed_text_allows() {
         let declared = declared_tests(
-            "  test(`ac20 (${shape} file)`, async () => {\n  it(`${a} + ${b} = sum`, () => {});\n  test(`${name}`, () => {});\n",
+            "  test(`ac20 (${shape} file)`, async () => {\n  it(`${a} plus ${b} makes a sum`, () => {});\n  test(`${name}`, () => {});\n",
         );
         assert!(named_in("ac20 (array file)", &declared));
         assert!(named_in("ac20 ({bookings} file)", &declared));
         assert!(named_in("suite > ac20 (array file)", &declared));
-        assert!(named_in("1 + 2 = sum", &declared));
+        assert!(named_in("1 plus 2 makes a sum", &declared));
         // Each placeholder stands for some text, and the fixed text must all be there.
         assert!(!named_in("ac20 ( file)", &declared));
         assert!(!named_in("ac21 (array file)", &declared));
         assert!(!named_in("ac20 (array file) again", &declared));
-        assert!(!named_in("1 +  = sum", &declared));
+        assert!(!named_in("1 plus  makes a sum", &declared));
         // A title that is only a placeholder names no test.
         assert!(!named_in("an existing test", &declared));
+        // Nor does one whose fixed text is too little to tell it from an old test red broke.
+        let loose = declared_tests("test(`${a}_${b}`, () => {});\ntest(`case ${n}`, () => {});\n");
+        assert!(!named_in("existing_total", &loose));
+        assert!(!named_in("case 1", &loose));
+        // An unclosed placeholder is no template (and never panics).
+        let unclosed = declared_tests("test(`ac20 (${shape file`, () => {});\n");
+        assert!(!named_in("ac20 (array file", &unclosed));
     }
 
     /// A refusal tells the next attempt which failing tests it read as old ones, and the person
