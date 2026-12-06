@@ -271,7 +271,9 @@ Call sites never record by hand; the shared helpers do:
   since it never returns). Production code has no other way to start a program: clippy's
   `disallowed-types` (`clippy.toml`) refuses `std::process::Command` everywhere but
   `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
-  import is caught too. `open::that` and `open::with` are refused the same way, and the site lint
+  import is caught too. `open::that`, `open::with`, `open::that_detached` and `open::with_detached`
+  are refused the same way (clippy's `disallowed-methods`; the Desktop app opens links through
+  `external::open_recorded`, which records the act and then calls `open::that_detached`), and the site lint
   (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
   `tokio::process::Command`'s included.
 - The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.
@@ -282,11 +284,10 @@ plumbing id), `decision: "auto"`, `decidedBy: "tamma"` and `actor: "tamma"`. The
 any run, so `workflowId`, `turnId` and `toolCallId` are `null`, and they have no tag.
 
 **Stored small.** The stored payload leaves out what a reader can restore
-(`act_events::slim`): every `null` field, `threadId` when its tag carries the same value,
-`decision: "auto"`, and on Tamma's own types `decidedBy` and `actor: "tamma"`. A reader takes
-`act_events::full(type, payload, tags)`, which fills them back (`threadId` from its tag, each of
-`REQUIRED_FIELDS` as `null`). An event stored before slimming, with every field written out,
-reads back as it was; an optional field left out reads as the same `null`. A stored
+(`act_events::slim`): every `null` field, `decision: "auto"`, and on Tamma's own types
+`decidedBy` and `actor: "tamma"`. A reader takes an absent field as that default (`null`,
+`"auto"`, `"tamma"`); the tests read events through `act_events::full`, which fills them back.
+An event stored before slimming, with every field written out, reads the same. A stored
 `git status` is `{"actionId":"git.read","level":1,"program":"git","subcommand":"status","argc":2,"cwd":"~/p"}`.
 The helpers live in `tamma-core`, so every act family can store the same envelope shape.
 
@@ -302,30 +303,38 @@ The helpers live in `tamma-core`, so every act family can store the same envelop
 The action id: a git run's own (`status`/`diff`/`log`/… → `git.read`, `commit` →
 `git.commit`, `worktree add` → `worktree.create`, `push` → `git.push`, `fetch` → `git.fetch`, …;
 the map is `git_action` in `crates/tamma-core/src/process.rs`). Flags match by prefix, by git's
-own abbreviations (`--del` is `--delete`; an abbreviation git would find ambiguous takes the
-riskier reading) and in clusters: every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
+own abbreviations, down to one letter (`--del` is `--delete`, `--m` is `--mirror`, `--h` is
+`--hard`; an abbreviation git would find ambiguous takes the riskier reading), and in clusters.
+An option that would lower the id (`rm --cached`, `branch --list`, `config --get`) counts only
+written in full. every force-push form (`--force-with-lease=…`, `-fu`, `+ref`) is `git.push.force.own`,
 and every push that can delete a remote ref (`:ref`, `-d`, `--mirror`, `--prune`) is
 `git.branch.delete.remote`. `config --unset` and the other config writes are config writes;
 `checkout .`, `checkout -f` and `switch --discard-changes` are `git.restore.file`;
 `reflog expire`, `gc --prune` and history rewrites are `fs.delete.repo_data`; `rm` is
 `fs.delete`; `branch -df` and `symbolic-ref -d` are `git.branch.delete.local.unmerged`;
-`checkout <commit> <path>` is `git.restore.file`. A form the map doesn't know is
+`checkout <commit> <path>`, a one-word `checkout <word>` (a path as well as a branch) and
+`checkout -f -b` are `git.restore.file`; `switch -C`/`--force-create` is `git.reset.hard`;
+`update-ref` on anything but Tamma's own refs (`refs/tamma/…`) is `git.reset.hard`, or
+`git.branch.delete.local.unmerged` with `-d`; a forced `fetch` (`--force`, or a `+src:dst`
+refspec into anything but `refs/remotes/`) is `git.reset.hard`. A form the map doesn't know is
 `shell.run.local` or higher, never a lower-risk id: an unknown subcommand maps to it, and an
 option outside the known list (display and selection options, and the ones the map reads) lifts
 any id below 40 to it. So does anything that can make git run a program: a global option before
 the subcommand other than a folder (`-C`, `--git-dir`, `--work-tree`) or no pager, a `-c`
-setting that names a program (only settings that turn something off, a fixed list that never
-names one, and the runner's `core.pager=cat` are known), `-u`, `-c` and `--template=<folder>`
+setting that isn't known (a fixed list of keys, each with the values it may take: an "off"
+value counts only for the key it turns off, so `core.fsmonitor=false` is known and
+`core.pager=false` is not; filter drivers turned off; the runner's `core.pager=cat`; and
+`core.hooksPath` only at the null device or Tamma's own empty `.no-hooks` folder), `-u`, `-c` and `--template=<folder>`
 on `clone`, `fetch`, `pull`, `ls-remote`, `init`, `submodule` and `lfs`, and
 `submodule foreach`. Every argument is read, past a `--` too: a `--` may be an option's value
 (`commit -m -- --amend`), so the riskier reading wins.
-A test reads every id from the source and checks it against the matrix, and the site lint checks
+A test reads every id from the source and checks it against the matrix, another that every id
+below level 40 is in the list the floor lifts (`LOW_GIT_IDS`), and the site lint checks
 every `act_as` id. Otherwise the id is the one the call site names (`model.turn` for an agent
 CLI, `test.run` for a project check, `preview.run`, `deps.install`, `human.channel` for a
 terminal the person opens, `shell.run.elevated` for the CLI install's administrator prompt,
-`shell.run.sandboxed` for a sandboxed run); `sudo`, `su`, `doas`, `pkexec`, `runas` (any
-case) and an AppleScript run "with
-administrator privileges" are `shell.run.elevated`; else `shell.run.local`.
+`shell.run.sandboxed` for a sandboxed run); `sudo`, `su`, `doas`, `pkexec`, `runas`, `gsudo` (in any
+case, `Sudo.Exe` included) and an AppleScript run "with administrator privileges" are `shell.run.elevated`; else `shell.run.local`.
 
 The act is recorded before the program runs, so a program that hangs or is killed is still
 recorded; its exit is an outcome, not an act, and stays with the caller's own events.

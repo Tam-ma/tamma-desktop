@@ -688,7 +688,9 @@ fn parent_death_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::Ow
 /// caller closes `read` once the child is spawned and keeps `write`. `None` (the service then
 /// watches the app's pid only) if no pipe can be made.
 #[cfg(unix)]
-fn pass_parent_pipe(cmd: &mut tamma_core::process::Cmd) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+fn pass_parent_pipe(
+    cmd: &mut tamma_core::process::Cmd,
+) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::AsRawFd as _;
     let (read, write) = match parent_death_pipe() {
         Ok(ends) => ends,

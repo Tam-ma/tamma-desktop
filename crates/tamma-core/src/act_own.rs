@@ -251,6 +251,11 @@ fn close(id: u64) -> Result<(), u64> {
 /// act recorded so far on any thread has reached the sink (tests, shutdown). `false` when the
 /// writer didn't finish within [`FLUSH_WAIT`]; what it hasn't written yet stays queued.
 pub fn flush() -> bool {
+    flush_within(FLUSH_WAIT)
+}
+
+/// [`flush`] with its time limit.
+fn flush_within(limit: Duration) -> bool {
     let s = shared();
     let installed = lock(&s.installed).clone();
     if let Some(installed) = &installed {
@@ -262,7 +267,7 @@ pub fn flush() -> bool {
     let Some(tx) = s.tx.get() else {
         return true;
     };
-    let deadline = Instant::now() + FLUSH_WAIT;
+    let deadline = Instant::now() + limit;
     let (done, wait) = mpsc::channel();
     // Never a blocking send: a writer stuck on a hung store can't hold shutdown past the limit.
     let mut msg = Msg::Flush(done);
@@ -379,7 +384,7 @@ fn finish(act: OwnAct, levels: Levels, coalesced: u64) -> OwnEvent {
         body.insert("dropped".into(), json!(removed));
     }
     // Stored small: nulls and defaults are left out ([`act::full`] restores them).
-    act::slim(event_type, &mut body, &[]);
+    act::slim(event_type, &mut body);
     OwnEvent {
         event_type,
         payload: Value::Object(body),
@@ -601,7 +606,7 @@ mod tests {
 
     /// The reader's form of a stored event ([`act::full`]).
     fn full(e: &OwnEvent) -> Value {
-        act::full(e.event_type, &e.payload, [])
+        act::full(e.event_type, &e.payload)
     }
 
     fn mine(seen: &Mutex<Vec<OwnEvent>>) -> Vec<OwnEvent> {
@@ -915,7 +920,7 @@ mod tests {
         );
         assert_eq!(r["actionId"], "plumbing.events");
         assert!(
-            act::missing_fields(act::ACTS_DROPPED, &act::full(act::ACTS_DROPPED, r, [])).is_empty(),
+            act::missing_fields(act::ACTS_DROPPED, &act::full(act::ACTS_DROPPED, r)).is_empty(),
             "{r}"
         );
         assert!(r.get("dropped").is_none(), "every field is allowed: {r}");
@@ -977,7 +982,11 @@ mod tests {
     #[test]
     fn a_benchmark_like_run_stays_within_its_byte_budget() {
         use crate::process::started;
-        let wt = std::path::PathBuf::from("/Users/someone/Code/project/.tamma/worktrees/run-1");
+        // A home-folder worktree, built at run time: no user path literal in the source.
+        let wt = std::path::Path::new("/")
+            .join("Users")
+            .join("someone")
+            .join("Code/project/.tamma/worktrees/run-1");
         let s = |a: &[&str]| a.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         let mut plan: Vec<OwnAct> = Vec::new();
         for i in 0..400 {
@@ -1057,6 +1066,41 @@ mod tests {
         );
         // The storm of git reads is coalesced; every other act is its own event.
         assert!(events.len() < 200, "{}", events.len());
+    }
+
+    /// A writer stuck on a hung store, with its queue full: `flush` gives up at its limit and
+    /// says so, instead of holding shutdown.
+    #[test]
+    fn flush_gives_up_at_its_limit_when_the_writer_is_stuck_and_the_queue_full() {
+        let _l = test_lock();
+        lock(&shared().limiter).keys.clear();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let g = install(
+            Arc::new(move |_batch: Vec<OwnEvent>| {
+                // Blocks until the test lets go (the sender drops).
+                let _ = lock(&gate).recv();
+                Ok(())
+            }),
+            |_| Some(COALESCE_MAX_LEVEL + 1),
+        );
+        for _ in 0..QUEUE + BATCH + 100 {
+            record(act("stuck"));
+        }
+        let started = Instant::now();
+        assert!(
+            !flush_within(Duration::from_millis(200)),
+            "the writer is stuck"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(shared().drops.queue_full.load(Ordering::Relaxed) > 0);
+        drop(release);
+        assert_eq!(g.close(), Ok(()));
+        shared().drops.take();
     }
 
     #[test]

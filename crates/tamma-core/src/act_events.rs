@@ -1148,9 +1148,6 @@ fn longest_string(v: &Value) -> usize {
     }
 }
 
-/// Fields an act event leaves out of its stored payload because its tag carries the same value.
-const TAGGED_FIELDS: &[(&str, &str)] = &[("threadId", TAG_THREAD)];
-
 /// Defaults an act event leaves out: the value a reader restores when the field is absent.
 /// `decidedBy` and `actor` default to `"tamma"` only on Tamma's own act types.
 const DEFAULT_DECISION: &str = "auto";
@@ -1160,22 +1157,12 @@ fn own_type(event_type: &str) -> bool {
     matches!(event_type, PROCESS_STARTED | ACTS_DROPPED)
 }
 
-/// The stored form of an act event's payload, small: drops every `null` field, `threadId` when
-/// its tag carries the same value, `decision: "auto"`, and on Tamma's
-/// own types `decidedBy`/`actor: "tamma"`. [`full`] gives the reader's form back. Shared by every
-/// act family, so all of them store one envelope shape.
-pub fn slim(
-    event_type: &str,
-    payload: &mut serde_json::Map<String, Value>,
-    tags: &[(String, String)],
-) {
+/// The stored form of an act event's payload, small: drops every `null` field,
+/// `decision: "auto"`, and on Tamma's own types `decidedBy`/`actor: "tamma"`. A reader takes an
+/// absent field as that default (`null`, `"auto"`, `"tamma"`). Shared by every act family, so
+/// all of them can store one envelope shape.
+pub fn slim(event_type: &str, payload: &mut serde_json::Map<String, Value>) {
     payload.retain(|_, v| !v.is_null());
-    for (field, tag) in TAGGED_FIELDS {
-        let tagged = tags.iter().find(|(k, _)| k == tag).map(|(_, v)| v.as_str());
-        if tagged.is_some() && payload.get(*field).and_then(Value::as_str) == tagged {
-            payload.remove(*field);
-        }
-    }
     if payload.get("decision").and_then(Value::as_str) == Some(DEFAULT_DECISION) {
         payload.remove("decision");
     }
@@ -1188,25 +1175,13 @@ pub fn slim(
     }
 }
 
-/// The reader's form of a stored act event: [`slim`] undone. Fills `threadId` from its tag,
-/// `decision` with its default, each absent one of [`REQUIRED_FIELDS`] with `null`, and on
-/// Tamma's own types `decidedBy` and `actor`. An event stored before slimming, with every field written out, comes back as it is.
-pub fn full<'a>(
-    event_type: &str,
-    payload: &Value,
-    tags: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Value {
+/// The reader's form of a stored act event, for tests: [`slim`] undone. Fills `decision` with
+/// its default, each absent one of [`REQUIRED_FIELDS`] with `null`, and on Tamma's own types
+/// `decidedBy` and `actor`. An event stored before slimming, with every field written out,
+/// comes back as it is.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn full(event_type: &str, payload: &Value) -> Value {
     let mut out = payload.as_object().cloned().unwrap_or_default();
-    let tags: Vec<(&str, &str)> = tags.into_iter().collect();
-    for (field, tag) in TAGGED_FIELDS {
-        if !out.contains_key(*field) {
-            let value = tags.iter().find(|(k, _)| k == tag).map(|(_, v)| *v);
-            out.insert(
-                (*field).into(),
-                value.map_or(Value::Null, |v| Value::String(v.into())),
-            );
-        }
-    }
     out.entry("decision")
         .or_insert_with(|| Value::String(DEFAULT_DECISION.into()));
     if own_type(event_type) {
@@ -1664,49 +1639,44 @@ mod tests {
 
     #[test]
     fn a_slim_event_reads_back_whole_and_an_old_one_reads_as_it_was() {
-        let tags = vec![(TAG_THREAD.to_owned(), "th-1".to_owned())];
-        let pairs = || tags.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        // An own act as it was stored before slimming: every field written out, the thread in
-        // both the payload and the tag.
+        // An own act as it was stored before slimming: every field written out, the thread
+        // repeated in the payload as well as its tag.
         let old = json!({
             "actionId": "git.read", "level": 1, "decision": "auto", "decidedBy": "tamma",
             "actor": "tamma", "workflowId": "wf-1", "threadId": "th-1", "turnId": null,
             "toolCallId": null, "program": "git", "subcommand": null, "argc": 1, "cwd": "~/p",
         });
-        assert_eq!(full(PROCESS_STARTED, &old, pairs()), old);
+        assert_eq!(full(PROCESS_STARTED, &old), old);
+        assert!(missing_fields(PROCESS_STARTED, &full(PROCESS_STARTED, &old)).is_empty());
         let mut slimmed = old.as_object().unwrap().clone();
-        slim(PROCESS_STARTED, &mut slimmed, &tags);
+        slim(PROCESS_STARTED, &mut slimmed);
         assert_eq!(
             Value::Object(slimmed.clone()),
-            json!({"actionId": "git.read", "level": 1, "workflowId": "wf-1", "program": "git",
-                "argc": 1, "cwd": "~/p"})
+            json!({"actionId": "git.read", "level": 1, "workflowId": "wf-1", "threadId": "th-1",
+                "program": "git", "argc": 1, "cwd": "~/p"})
         );
         // Read back whole: every field as it was, and an optional `null` one (`subcommand`)
         // absent, which a reader sees as the same `null`.
-        let back = full(PROCESS_STARTED, &Value::Object(slimmed), pairs());
+        let back = full(PROCESS_STARTED, &Value::Object(slimmed));
         let mut expected = old.clone();
         expected.as_object_mut().unwrap().remove("subcommand");
         assert_eq!(back, expected);
         assert_eq!(back["subcommand"], Value::Null);
-        // A value that differs from its tag, or a non-default decision, stays.
+        // A non-default decision stays.
         let mut kept = old.as_object().unwrap().clone();
-        kept.insert("threadId".into(), json!("th-2"));
         kept.insert("decision".into(), json!("asked"));
-        slim(PROCESS_STARTED, &mut kept, &tags);
-        assert_eq!(kept["threadId"], "th-2");
+        slim(PROCESS_STARTED, &mut kept);
         assert_eq!(kept["decision"], "asked");
-        // A tool call's start as a turn writes it: no `actor` or `decidedBy` it never had, its
-        // ids kept, and the thread read from its tag.
+        // A tool call's start as a turn writes it: no `actor` or `decidedBy` it never had.
         let tool = json!({"actionId": "fs.read", "level": 1, "decidedBy": "harness",
             "decision": "pending", "workflowId": "wf-1", "turnId": "t", "toolCallId": "c",
             "toolName": "Read"});
-        let back = full(TOOL_STARTED, &tool, pairs());
+        let back = full(TOOL_STARTED, &tool);
         assert!(back.get("actor").is_none(), "{back}");
         assert_eq!(back["decidedBy"], "harness");
-        assert_eq!(back["threadId"], "th-1");
         assert!(missing_fields(TOOL_STARTED, &back).is_empty(), "{back}");
         // An own act with no workflow reads back with `null` ids, which is valid.
-        let bare = full(PROCESS_STARTED, &json!({"program": "git", "argc": 1}), []);
+        let bare = full(PROCESS_STARTED, &json!({"program": "git", "argc": 1}));
         assert_eq!(bare["workflowId"], Value::Null);
         assert!(missing_fields(PROCESS_STARTED, &bare).is_empty(), "{bare}");
     }

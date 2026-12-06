@@ -288,10 +288,13 @@ fn elevated(name: &str, args: &[String]) -> bool {
 /// it looks like a credential, and with any network host shown as `[HOST]`.
 fn program_name(program: &str) -> String {
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let base = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
+    // `.exe` in any case (`git.exe`, `SUDO.EXE`, `Sudo.Exe`); the suffix is ASCII, so the cut
+    // falls on a character boundary.
+    let base = if base.len() > 4 && base.to_ascii_lowercase().ends_with(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
     if looks_secret(base) {
         return crate::redact::REDACTED.to_owned();
     }
@@ -650,39 +653,58 @@ fn known_globals(globals: &[String]) -> bool {
     true
 }
 
-/// A `-c key=value` setting that can't make git run a program it wouldn't run anyway: one that
-/// turns something off (an empty value, `false`, `never`, `0`, or the null device), one of
-/// [`KNOWN_CONFIG`] set to anything, or the pager Tamma's runner pins (`core.pager=cat`). Keys
+/// A `-c key=value` setting that can't make git run a program it wouldn't run anyway: one of
+/// [`KNOWN_CONFIG`] with a value it allows (an "off" value counts only for the key it turns off:
+/// `core.fsmonitor=false` is known, `core.pager=false` is not), a filter driver turned off, or
+/// `core.hooksPath` at the null device or at Tamma's own empty hooks folder (`.no-hooks`). Keys
 /// are matched without case, as git does.
 fn known_config(setting: &str) -> bool {
     let (key, value) = setting.split_once('=').unwrap_or((setting, "true"));
     let key = key.to_ascii_lowercase();
-    matches!(value, "" | "false" | "never" | "0" | "/dev/null" | "NUL")
-        || KNOWN_CONFIG.contains(&key.as_str())
-        || (key == "core.pager" && value == "cat")
+    if key == "core.hookspath" {
+        let folder = value.trim_end_matches(['/', '\\']);
+        return matches!(value, "/dev/null" | "NUL")
+            || folder.rsplit(['/', '\\']).next() == Some(".no-hooks");
+    }
+    if let Some(driver) = key.strip_prefix("filter.") {
+        return match driver.rsplit_once('.') {
+            Some((_, "clean" | "smudge" | "process")) => value.is_empty(),
+            Some((_, "required")) => true,
+            _ => false,
+        };
+    }
+    KNOWN_CONFIG
+        .iter()
+        .find(|(k, _)| *k == key)
+        .is_some_and(|(_, values)| values.is_empty() || values.contains(&value))
 }
 
-/// Settings that never name a program, whatever their value. `core.hooksPath` names a folder of
-/// hooks, which git runs from `.git/hooks` anyway when it isn't set (Tamma points it at an
-/// empty folder).
-const KNOWN_CONFIG: &[&str] = &[
-    "advice.detachedhead",
-    "color.ui",
-    "core.excludesfile",
-    "core.hookspath",
-    "core.quotepath",
-    "core.usereplacerefs",
-    "gc.auto",
-    "init.defaultbranch",
-    "log.showsignature",
-    "maintenance.auto",
-    "protocol.file.allow",
-    "protocol.git.allow",
-    "protocol.http.allow",
-    "protocol.https.allow",
-    "protocol.ssh.allow",
-    "user.email",
-    "user.name",
+/// Settings that can't name a program, with the values each may take (empty: any value).
+/// A program setting is known only turned off.
+const KNOWN_CONFIG: &[(&str, &[&str])] = &[
+    ("advice.detachedhead", &[]),
+    ("color.ui", &[]),
+    ("core.alternaterefscommand", &[""]),
+    ("core.excludesfile", &[]),
+    ("core.fsmonitor", &["false"]),
+    ("core.pager", &["cat"]),
+    ("core.quotepath", &[]),
+    ("core.usereplacerefs", &[]),
+    ("diff.external", &[""]),
+    ("gc.auto", &[]),
+    ("init.defaultbranch", &[]),
+    ("init.templatedir", &[""]),
+    ("log.showsignature", &[]),
+    ("maintenance.auto", &[]),
+    ("protocol.allow", &["never"]),
+    ("protocol.ext.allow", &["never"]),
+    ("protocol.file.allow", &[]),
+    ("protocol.git.allow", &[]),
+    ("protocol.http.allow", &[]),
+    ("protocol.https.allow", &[]),
+    ("protocol.ssh.allow", &[]),
+    ("user.email", &[]),
+    ("user.name", &[]),
 ];
 
 /// The subcommands where `-u`, `-c` and `--template` name a program, a setting or hooks to copy
@@ -879,6 +901,20 @@ fn classify_git(args: &[String]) -> &'static str {
         | "check-ref-format" | "cherry" | "range-diff" | "help" | "fsck" => "git.read",
         "hash-object" if opts.short('w') => "fs.write",
         "hash-object" => "git.read",
+        // A forced update can move a local ref anywhere: `--force`, or a `+src:dst` refspec
+        // whose destination isn't a remote-tracking ref.
+        "fetch"
+            if opts.long("--force")
+                || opts.short('f')
+                || rest.iter().any(|r| {
+                    r.strip_prefix('+').is_some_and(|spec| {
+                        spec.split_once(':')
+                            .is_some_and(|(_, dst)| !dst.starts_with("refs/remotes/"))
+                    })
+                }) =>
+        {
+            "git.reset.hard"
+        }
         "fetch" | "ls-remote" | "clone" => "git.fetch",
         "push"
             if opts.long("--delete")
@@ -904,7 +940,13 @@ fn classify_git(args: &[String]) -> &'static str {
         "rebase" => "git.rebase",
         "cherry-pick" => "git.cherry_pick",
         "checkout" if opts.short('B') => "git.reset.hard",
-        "checkout" if opts.short('b') || opts.long("--orphan") => "git.branch.create",
+        // `-b` with `-f` also discards local changes, so it falls through to the arm below.
+        "checkout"
+            if (opts.short('b') || opts.exact("--orphan"))
+                && !(opts.long("--force") || opts.short('f')) =>
+        {
+            "git.branch.create"
+        }
         "checkout"
             if opts.has("--")
                 || opts.long("--force")
@@ -918,13 +960,25 @@ fn classify_git(args: &[String]) -> &'static str {
         {
             "git.restore.file"
         }
-        // `checkout <tree-ish> <path>…` overwrites files from another commit.
-        "checkout" if rest.len() >= 2 => "git.restore.file",
+        // `checkout <tree-ish> <path>…` overwrites files from another commit, and one word may
+        // be a path as well as a branch: the riskier reading wins.
+        "checkout" if !rest.is_empty() => "git.restore.file",
         "checkout" => "git.branch.create",
+        // `-C`/`--force-create`, before `--force`. An exact `--force` is git's own option (an
+        // exact name wins over an abbreviation); `--force-…` is only `--force-create`, and a
+        // shorter prefix (`--f` … `--forc`) is ambiguous, so the riskier reading.
+        "switch"
+            if opts.short('C')
+                || after.iter().any(|a| {
+                    a.starts_with("--force-")
+                        || (a.len() > 2 && a.len() < 7 && "--force".starts_with(a.as_str()))
+                }) =>
+        {
+            "git.reset.hard"
+        }
         "switch" if opts.long("--discard-changes") || opts.long("--force") || opts.short('f') => {
             "git.restore.file"
         }
-        "switch" if opts.short('C') || opts.long("--force-create") => "git.reset.hard",
         "switch" => "git.branch.create",
         "restore" | "checkout-index" => "git.restore.file",
         "reset" if opts.long("--hard") || opts.long("--merge") || opts.long("--keep") => {
@@ -946,25 +1000,32 @@ fn classify_git(args: &[String]) -> &'static str {
         }
         "branch"
             if rest.is_empty()
-                || opts.long("--list")
-                || opts.long("--show-current")
-                || opts.long("--contains") =>
+                || opts.exact("--list")
+                || opts.exact("--show-current")
+                || opts.exact("--contains") =>
         {
             "git.read"
         }
         "branch" => "git.branch.create",
-        "update-ref" if opts.short('d') => "git.branch.delete.local",
-        // Moving a branch Tamma's own refs don't use: may move an existing one.
-        "update-ref" if first.is_some_and(|r| r.starts_with("refs/heads/")) => "git.reset.hard",
+        // Only Tamma's own refs (`refs/tamma/…`) are created or deleted at a low level: any
+        // other ref may be an existing branch or `HEAD`, which this moves anywhere or deletes
+        // with no merge check. `--stdin` and other forms can move or delete any ref.
+        "update-ref" => {
+            let own = update_ref_target(after).is_some_and(|r| r.starts_with("refs/tamma/"));
+            match (opts.short('d'), own) {
+                (true, true) => "git.branch.delete.local",
+                (true, false) => "git.branch.delete.local.unmerged",
+                (false, true) if rest.len() >= 2 => "git.branch.create",
+                _ => "git.reset.hard",
+            }
+        }
         // Deleting a symbolic ref (`HEAD`) can lose where work was.
         "symbolic-ref" if opts.short('d') || opts.long("--delete") => {
             "git.branch.delete.local.unmerged"
         }
-        "update-ref" | "symbolic-ref" if rest.len() >= 2 => "git.branch.create",
-        // `--stdin` and other forms can move or delete any ref.
-        "update-ref" => "git.reset.hard",
+        "symbolic-ref" if rest.len() >= 2 => "git.branch.create",
         "symbolic-ref" => "git.read",
-        "tag" if rest.is_empty() || opts.short('l') || opts.long("--list") => "git.read",
+        "tag" if rest.is_empty() || opts.short('l') || opts.exact("--list") => "git.read",
         "tag" => "git.tag.local",
         "stash" if matches!(first, Some("list" | "show")) => "git.read",
         "stash" => "git.stash",
@@ -981,7 +1042,7 @@ fn classify_git(args: &[String]) -> &'static str {
         "remote" if matches!(first, Some("update" | "prune")) => "git.fetch",
         "remote" => "git.config.local",
         "clean" => "fs.delete.untracked",
-        "rm" if opts.long("--cached") => "fs.write",
+        "rm" if opts.exact("--cached") => "fs.write",
         "rm" => "fs.delete",
         "submodule" if matches!(first, Some("update" | "sync" | "add")) => "git.fetch",
         "submodule" if matches!(first, Some("status" | "summary") | None) => "git.read",
@@ -996,6 +1057,19 @@ fn classify_git(args: &[String]) -> &'static str {
         | "notes" | "sparse-checkout" | "gc" | "repack" | "pack-refs" | "maintenance" => "fs.write",
         _ => "shell.run.local",
     }
+}
+
+/// The ref `git update-ref` names: its first word, skipping the `-m <reason>` value.
+fn update_ref_target(after: &[String]) -> Option<&str> {
+    let mut words = after.iter().map(String::as_str);
+    while let Some(w) = words.next() {
+        if w == "-m" {
+            words.next();
+        } else if !w.starts_with('-') {
+            return Some(w);
+        }
+    }
+    None
 }
 
 /// `git config`: a read, or a write to the repository's or the user's config.
@@ -1022,7 +1096,7 @@ fn config_action(opts: &Opts<'_>, rest: &[&str]) -> &'static str {
     ];
     // `git config get|list|set|unset|…` (git 2.46 and later).
     let verb = rest.first().copied();
-    let reads = READS.iter().any(|r| opts.long(r))
+    let reads = READS.iter().any(|r| opts.exact(r))
         || opts.short('l')
         || matches!(verb, Some("get" | "list"));
     let writes = WRITES.iter().any(|w| opts.long(w))
@@ -1050,16 +1124,25 @@ impl Opts<'_> {
         self.0.iter().any(|a| a == arg)
     }
 
-    /// A long option, alone, with its value, in a longer form (`--force`, `--force=…`,
-    /// `--force-with-lease=main`), or abbreviated as git allows (`--del` for `--delete`). An
-    /// abbreviation git would find ambiguous counts too, and so does one past a `--` (which may
-    /// be an option's value): the risky reading wins.
+    /// A long option that raises the risk: alone, with its value, in a longer form
+    /// (`--force`, `--force=…`, `--force-with-lease=main`), or abbreviated as git allows, down
+    /// to one letter (`--m` for `--mirror`, `--h` for `--hard`). An abbreviation git would find
+    /// ambiguous counts too, and so does one past a `--` (which may be an option's value): the
+    /// risky reading wins.
     fn long(&self, name: &str) -> bool {
         self.0.iter().any(|a| {
             let given = a.split('=').next().unwrap_or(a);
             a.starts_with(name)
-                || (given.len() > 3 && given.starts_with("--") && name.starts_with(given))
+                || (given.len() > 2 && given.starts_with("--") && name.starts_with(given))
         })
+    }
+
+    /// A long option that lowers the risk, only as written in full (`--cached`, `--list=…`):
+    /// an abbreviation might be another option, so it never lowers an id.
+    fn exact(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|a| a == name || a.strip_prefix(name).is_some_and(|v| v.starts_with('=')))
     }
 
     /// A short option, alone or in a cluster (`-f`, `-fu`), past a `--` too.
@@ -1134,7 +1217,7 @@ mod tests {
         );
         assert_eq!(id(&["reset", "--hard", "HEAD"]), "git.reset.hard");
         assert_eq!(id(&["checkout", "--", "a"]), "git.restore.file");
-        assert_eq!(id(&["checkout", "main"]), "git.branch.create");
+        assert_eq!(id(&["checkout", "-b", "main"]), "git.branch.create");
         assert_eq!(id(&["stash", "list"]), "git.read");
         assert_eq!(id(&["stash", "push"]), "git.stash");
         assert_eq!(id(&["tag", "v1"]), "git.tag.local");
@@ -1327,7 +1410,9 @@ mod tests {
             id(&["checkout", "main", "--", "src/a.rs"]),
             "git.restore.file"
         );
-        assert_eq!(id(&["checkout", "main"]), "git.branch.create");
+        // One word may be a branch or a path: the riskier reading.
+        assert_eq!(id(&["checkout", "main"]), "git.restore.file");
+        assert_eq!(id(&["checkout", "-b", "x"]), "git.branch.create");
     }
 
     #[test]
@@ -1502,7 +1587,7 @@ mod tests {
             "-c",
             "core.pager=cat",
             "-c",
-            "core.hooksPath=/state/hooks-empty",
+            "core.hooksPath=/state/.no-hooks",
             "-c",
             "log.showSignature=false",
             "--git-dir=/p/.git",
@@ -1539,6 +1624,137 @@ mod tests {
         }
     }
 
+    /// Forms the round-3 review checked against real git, each at its real risk.
+    #[test]
+    fn git_forms_land_at_their_real_risk() {
+        for (form, want) in [
+            // Git takes any unique prefix, one letter included.
+            (&["push", "--m", "origin"][..], "git.branch.delete.remote"),
+            (&["reset", "--h", "HEAD~3"], "git.reset.hard"),
+            // An abbreviation never lowers an id: `--c` may not be `--cached` (and, being no
+            // option the map knows, it lifts the id to `shell.run.local`).
+            (&["rm", "--c", "a"], "shell.run.local"),
+            (&["rm", "--cached", "a"], "fs.write"),
+            (&["branch", "--l", "x"], "shell.run.local"),
+            // `-f` with `-b` discards local changes too.
+            (&["checkout", "-f", "-b", "x"], "git.restore.file"),
+            (&["checkout", "-fb", "x"], "git.restore.file"),
+            // `update-ref` moving or deleting a ref that may be an existing branch or `HEAD`.
+            (
+                &["update-ref", "-m", "r", "refs/heads/x", "HEAD~3"],
+                "git.reset.hard",
+            ),
+            (&["update-ref", "HEAD", "HEAD~3"], "git.reset.hard"),
+            (
+                &["update-ref", "-d", "refs/heads/x"],
+                "git.branch.delete.local.unmerged",
+            ),
+            // Tamma's own refs stay low.
+            (
+                &[
+                    "update-ref",
+                    "--end-of-options",
+                    "refs/tamma/cp/1/before",
+                    "abc",
+                ],
+                "git.branch.create",
+            ),
+            (
+                &["update-ref", "-m", "pin", "refs/tamma/x", "abc"],
+                "git.branch.create",
+            ),
+            (
+                &["update-ref", "-d", "refs/tamma/x"],
+                "git.branch.delete.local",
+            ),
+            // `--force-create` is `-C`, not `--force`.
+            (&["switch", "--force-create", "x"], "git.reset.hard"),
+            (&["switch", "-C", "x"], "git.reset.hard"),
+            (&["switch", "--f", "x"], "git.reset.hard"),
+            (&["switch", "--force", "x"], "git.restore.file"),
+            // A forced fetch can move a local ref anywhere.
+            (&["fetch", "origin", "+main:main"], "git.reset.hard"),
+            (
+                &["fetch", "origin", "+refs/heads/*:refs/heads/*"],
+                "git.reset.hard",
+            ),
+            (
+                &["fetch", "--force", "origin", "main:main"],
+                "git.reset.hard",
+            ),
+            (
+                &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                "git.fetch",
+            ),
+            (&["fetch", "origin", "+main"], "git.fetch"),
+        ] {
+            assert_eq!(id(form), want, "{form:?}");
+        }
+    }
+
+    /// An "off" value is known only for the key it turns off, and only Tamma's own hooks
+    /// folder keeps a low id.
+    #[test]
+    fn config_settings_are_known_per_key() {
+        for setting in [
+            "core.hooksPath=/tmp/evil",
+            "core.hooksPath=",
+            "core.pager=false",
+            "core.sshCommand=false",
+            "core.editor=0",
+            "protocol.allow=always",
+            "filter.lfs.clean=/tmp/x",
+        ] {
+            assert_eq!(
+                id(&["-c", setting, "status"]),
+                "shell.run.local",
+                "{setting}"
+            );
+        }
+        for setting in [
+            "core.hooksPath=/state/root/.no-hooks",
+            "core.hooksPath=/state/root/.no-hooks/",
+            "core.hooksPath=C:\\state\\.no-hooks",
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "filter.lfs.clean=",
+            "filter.lfs.required=false",
+            "protocol.ext.allow=never",
+        ] {
+            assert_eq!(id(&["-c", setting, "status"]), "git.read", "{setting}");
+        }
+    }
+
+    /// [`LOW_GIT_IDS`] is complete: every id `classify_git` can give whose shipped level is
+    /// below 40 is in it, so an unknown option can always lift it.
+    #[test]
+    fn every_low_git_id_is_listed() {
+        let matrix = include_str!("../../tamma-decide/src/matrix/action-matrix-v2.toml");
+        let source = include_str!("process.rs");
+        let start = source.find("fn classify_git(").unwrap();
+        let end = source
+            .find("/// The options after a git subcommand")
+            .unwrap();
+        let ids = regex::Regex::new(r#""((git|fs|shell|worktree)\.[a-z_.]+)""#).unwrap();
+        let found: std::collections::BTreeSet<&str> = ids
+            .captures_iter(&source[start..end])
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(found.len() > 20, "{found:?}");
+        for id in found {
+            let at = matrix.find(&format!("id       = \"{id}\"")).unwrap();
+            let block = &matrix[at..];
+            let block = &block[..block[1..].find("\n[[").map_or(block.len(), |e| e + 1)];
+            let line = block.lines().find(|l| l.starts_with("level")).unwrap();
+            let level: u8 = line.split('=').nth(1).unwrap().trim().parse().unwrap();
+            assert_eq!(
+                level < 40,
+                LOW_GIT_IDS.iter().any(|(low, _)| *low == id),
+                "{id} (level {level}) and LOW_GIT_IDS disagree"
+            );
+        }
+    }
+
     /// The levels [`LOW_GIT_IDS`] lists are the shipped matrix's.
     #[test]
     fn the_low_ids_levels_match_the_matrix() {
@@ -1560,6 +1776,8 @@ mod tests {
         assert_eq!(id("sudo", &["ls"]), "shell.run.elevated");
         assert_eq!(id("su", &["-c", "ls"]), "shell.run.elevated");
         assert_eq!(id("SUDO.EXE", &["ls"]), "shell.run.elevated");
+        assert_eq!(id("C:\\Tools\\Sudo.Exe", &["ls"]), "shell.run.elevated");
+        assert_eq!(id("gsudo.eXe", &["ls"]), "shell.run.elevated");
         assert_eq!(id("RunAs", &["/user:x", "cmd"]), "shell.run.elevated");
         assert_eq!(id("/usr/bin/doas", &["ls"]), "shell.run.elevated");
         assert_eq!(

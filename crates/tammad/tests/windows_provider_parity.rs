@@ -12,6 +12,7 @@
 //! proven by the Claude Code legs that install into a folder only the registry names
 //! (`windows_claude_start_menu`, #524).
 #![cfg(windows)]
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod start_menu;

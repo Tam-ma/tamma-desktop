@@ -76,6 +76,7 @@ windows-sys = { version = "0.61", features = [
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
 
 [dev-dependencies]
+tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
