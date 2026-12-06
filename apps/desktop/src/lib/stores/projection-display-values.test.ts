@@ -1,15 +1,20 @@
+import { commandText } from "../lawh/test-command";
 import { expect, it } from "vitest";
 import {
   codingStatusLines, codingWaitText, formatStartProposalDetails, limitsWaitNow, limitsWaitText,
-  parseQuotaOffer, plainDecisionTitle, runApprovalCount,
+  parseQuotaOffer, plainDecisionTitle, runApprovalCount, startProposalCommands,
 } from "./projection";
 
 it("presents the executable arguments in a start proposal without losing argument boundaries", () => {
-  expect(formatStartProposalDetails({
+  const raw = {
     flow_kind: "unknown", flow_title: "Issue to merged PR", title: "Ship",
     test_command: ["test", "two words", 7], lint_command: [null, ""],
-  })).toEqual(["Fix and merge", "Ship", 'Test: test "two words"']);
+  };
+  expect(formatStartProposalDetails(raw)).toEqual(["Fix and merge", "Ship"]);
+  expect(startProposalCommands(raw)).toEqual({ test: null, lint: null });
+  expect(startProposalCommands({ test_command: ["test", "two words"] })).toEqual({ test: "test 'two words'", lint: null });
   expect(formatStartProposalDetails(null)).toEqual([]);
+  expect(startProposalCommands(null)).toEqual({ test: null, lint: null });
 });
 
 it.each([["bugfix-fast", "Quick bug fix"], ["parallel-feature", "Parallel feature"]])("names the %s playbook in a start proposal", (kind, name) => {
@@ -52,4 +57,15 @@ it("keeps a usable account switch when the quota offer predates model selection"
   const offer = parseQuotaOffer({ workflow_id: "flow", account_id: "primary", switch_to: { instance_id: "backup", offer_id: "offer" } });
   expect(offer?.switchTo).toEqual({ instanceId: "backup", offerId: "offer", model: "" });
   expect(parseQuotaOffer([])).toBeNull();
+});
+
+// The daemon parses the typed text as POSIX shell words (`parse_command`), and its test
+// `a_start_cards_command_text_reads_back_as_its_arguments` parses this exact string back to
+// these arguments: retyping a command unchanged never changes what it runs.
+it("writes a command so the daemon reads back exactly its arguments", () => {
+  expect(commandText(["npm", "run", "test", "--", "--grep=a.b"])).toBe("npm run test -- --grep=a.b");
+  expect(commandText(["sh", "-c", "a b", "x\\y", "l1\nl2", "it's", "$HOME"])).toBe(
+    "sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'",
+  );
+  expect(startProposalCommands({ test_command: [], lint_command: ["npm", 7] })).toEqual({ test: null, lint: null });
 });
