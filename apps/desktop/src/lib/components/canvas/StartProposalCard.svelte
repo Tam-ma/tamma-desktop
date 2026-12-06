@@ -43,6 +43,8 @@
             <input {...plainText} type="text" class="field w-full font-mono text-xs" autocomplete="off" dir="ltr"
               value={testValue} oninput={(e) => (testEdit = e.currentTarget.value)} disabled={!waiting}
               data-testid="orc-start-test-input" />
+            <!-- Approving lets this command run without asking: the person sees all of it. -->
+            <span class="whitespace-pre-wrap break-all font-mono text-2xs text-fg" dir="ltr" data-testid="orc-start-test-full">{testValue}</span>
           </label>
         {/if}
         {#if view.lint}
@@ -51,6 +53,8 @@
             <input {...plainText} type="text" class="field w-full font-mono text-xs" autocomplete="off" dir="ltr"
               value={lintValue} oninput={(e) => (lintEdit = e.currentTarget.value)} disabled={!waiting}
               data-testid="orc-start-lint-input" />
+            <!-- Approving lets this command run without asking: the person sees all of it. -->
+            <span class="whitespace-pre-wrap break-all font-mono text-2xs text-fg" dir="ltr" data-testid="orc-start-lint-full">{lintValue}</span>
           </label>
         {/if}
         <p class="text-2xs text-faint">{i18n.t("chat.start.checksConfirm")}</p>

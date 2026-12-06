@@ -404,6 +404,7 @@ fn a_run_asks_once_per_project_and_goes_on_when_the_person_confirms() {
     assert!(cards(&wf).is_empty());
     let answered = h.events_of("TEST_COMMAND.CARD.ANSWERED");
     assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0]["source"], "checks_card");
     nothing_leaks(&h, &repo);
 }
 
@@ -1055,11 +1056,15 @@ fn with_nobody_to_answer_a_run_continues_without_a_card_or_unconfirmed_command()
 
 /// Tamma's chat turn proposes `workflow.start` with this `input`; the tool's result.
 fn propose(chat: &ClaimsDone, wf: &Workflows, input: Value) -> Value {
+    propose_flow(chat, wf, "adl.issue-to-pr", input)
+}
+
+fn propose_flow(chat: &ClaimsDone, wf: &Workflows, flow: &str, input: Value) -> Value {
     chat.queued.lock().unwrap().push(ChatReply {
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
-            args: json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "brief": "Fix pageCount.",
+            args: json!({"definition_id": flow, "issue_id": "ISSUE-1", "brief": "Fix pageCount.",
                 "input": input}),
         }],
         provider_instance_id: Some("tamma-chat".into()),
@@ -1292,6 +1297,13 @@ fn the_checks_card_asks_when_a_command_confirmed_at_the_start_is_gone() {
     let (wf, chat) = open_with_folder(&h, &project, &repo);
     let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
     let id = approve(&wf, &r, json!({}));
+    // Control: confirmed by the start card, nothing asks while it runs what it ran then.
+    assert_eq!(
+        wf.test_command_answer(&repo).unwrap(),
+        Some(TestCommandState::Confirmed(argv(&GRIDCALC_TEST)))
+    );
+    assert_eq!(asked(&h), 0);
+    assert!(cards(&wf).is_empty());
     project.definition_changed();
     wf.drive(&id).unwrap();
     assert_eq!(status(&wf, &id)["status"], "waiting");
@@ -1445,6 +1457,82 @@ fn a_start_card_approved_by_anyone_else_confirms_nothing() {
     assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
     wf.drive(&id).unwrap();
     assert!(waited_on_checks(&h, &id));
+}
+
+/// The commands are confirmed when the person approves, before the run starts. A start that
+/// then fails (here the folder lost its Git repository) leaves the card waiting again, and the
+/// person's answer about the commands stands: approving again starts the run, and no checks
+/// card asks.
+#[test]
+fn a_start_that_fails_after_approval_keeps_the_commands_the_person_confirmed() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    std::fs::rename(repo.join(".git"), repo.join(".git-away")).unwrap();
+    let e = approve_as(&wf, &r, json!({}), PERSON).unwrap_err();
+    assert!(e.message.contains("Git"), "{e:?}");
+    let key = json!({"project_id": "shop", "proposal_id": r["proposal_id"]});
+    assert_eq!(wf.orc_start_proposal(key).unwrap()["state"], "recorded");
+    assert_eq!(project.stored(), [Some(argv(&GRIDCALC_TEST))]);
+    assert_eq!(h.events_of("TEST_COMMAND.START.CONFIRMED").len(), 1);
+
+    std::fs::rename(repo.join(".git-away"), repo.join(".git")).unwrap();
+    let id = approve(&wf, &r, json!({}));
+    wf.drive(&id).unwrap();
+    assert!(!waited_on_checks(&h, &id));
+    assert_eq!(asked(&h), 0);
+}
+
+/// Where nothing can record the person's answer (a host without the checks card's store),
+/// approving a start card confirms nothing for the project and says nothing about it.
+#[test]
+fn without_a_card_store_a_start_card_confirms_nothing() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    let chat = Arc::<ClaimsDone>::default();
+    cfg.ports.chat = chat.clone();
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    h.seed_finished_tutorial();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let folder = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    let r = propose(&chat, &wf, json!({"test_command": GRIDCALC_TEST}));
+    assert_eq!(r["status"], "approval_required", "{r}");
+    let id = approve(&wf, &r, json!({}));
+    assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
+    assert!(!confirmed_commands(&h, &id).contains(&json!(GRIDCALC_TEST)));
+}
+
+/// A project with no folder has nowhere to record the commands (a flow other than a coding
+/// run can be proposed without one): approving its start card starts the run, confirms
+/// nothing and says nothing about it.
+#[test]
+fn a_start_card_for_a_project_without_a_folder_confirms_nothing() {
+    let (h, _repo) = Harness::new().with_git();
+    let project = Project::new();
+    let chat = Arc::new(ClaimsDone::default());
+    let wf = open_with_chat(&h, &project, chat.clone());
+    let r = propose_flow(
+        &chat,
+        &wf,
+        "adl.triage",
+        json!({"test_command": GRIDCALC_TEST}),
+    );
+    assert_eq!(r["status"], "approval_required", "{r}");
+    approve(&wf, &r, json!({}));
+    assert!(project.stored().is_empty());
+    assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
 }
 
 #[test]

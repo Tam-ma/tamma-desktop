@@ -2237,7 +2237,9 @@ impl Workflows {
             };
             Ok((args, checks, claimed))
         })?;
-        // Recorded before the start, so the run's checks stage never races it.
+        // Recorded before the start, so the run's checks stage never races it. A start that then
+        // fails leaves them confirmed: the person's answer about the commands stands, and the card
+        // waits again only for the start itself.
         let confirmed = checks.as_ref().map_or(Ok(()), |checks| {
             let repo = match args["repo_path"].as_str() {
                 Some(path) => Some(std::path::PathBuf::from(path)),

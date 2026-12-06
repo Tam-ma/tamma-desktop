@@ -1044,6 +1044,16 @@ mod tests {
         assert!(parse_command("npm 'unclosed").is_err());
     }
 
+    /// The desktop start card writes a command's arguments with `commandText` (single quotes
+    /// for anything but a plain word); this is its test's exact output, read back unchanged.
+    #[test]
+    fn a_start_cards_command_text_reads_back_as_its_arguments() {
+        assert_eq!(
+            parse_command("sh -c 'a b' 'x\\y' 'l1\nl2' 'it'\\''s' '$HOME'").unwrap(),
+            ["sh", "-c", "a b", "x\\y", "l1\nl2", "it's", "$HOME"]
+        );
+    }
+
     #[test]
     fn only_the_persons_unchanged_answer_is_confirmed() {
         let f = "a".repeat(64);
