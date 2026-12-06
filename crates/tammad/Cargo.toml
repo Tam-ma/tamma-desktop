@@ -53,6 +53,8 @@ embed-resource.workspace = true
 # The parent-death pipe Tamma Desktop passes its service (`parent_pipe`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Storage clears delete through held folder handles, never re-walking a path (`storage::walk`).
+rustix = { version = "1", features = ["fs"] }
 # This computer's host name for the secret scan's HMACs (`net_digests`).
 nix = { workspace = true, features = ["hostname"] }
 [target.'cfg(target_os = "macos")'.dependencies]
