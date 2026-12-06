@@ -5,6 +5,7 @@
   typed path. Used in the empty states and in the Add project dialog.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { onDestroy } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -297,7 +298,7 @@
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={addTyped} data-testid="add-project-path-form">
       <label class="text-xs text-muted" for="{uid}-path">{i18n.t("project.path.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off"
           placeholder={i18n.t("project.path.placeholder")}
           aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
           bind:value={path} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive} data-testid="add-project-path" />
@@ -310,7 +311,7 @@
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={create} data-testid="add-project-new-form">
       <label class="text-xs text-muted" for="{uid}-name">{i18n.t("project.new.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off"
           placeholder={i18n.t("project.new.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
           bind:value={name} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-new-name" />
@@ -335,7 +336,7 @@
     <form class="flex w-full max-w-md flex-col gap-1" onsubmit={cloneUrl} data-testid="add-project-url-form">
       <label class="text-xs text-muted" for="{uid}-url">{i18n.t("project.url.label")}</label>
       <div class="flex gap-1.5">
-        <input id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+        <input {...plainText} id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off"
           placeholder={i18n.t("project.url.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
           bind:value={url} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-url" />
@@ -370,7 +371,7 @@
         </div>
         <div class="flex flex-col gap-1">
           <label class="text-xs text-muted" for="{uid}-search">{i18n.t("project.host.search")}</label>
-          <input id="{uid}-search" class="field !h-8 text-xs" type="search" dir="ltr" autocomplete="off" spellcheck="false"
+          <input {...plainText} id="{uid}-search" class="field !h-8 text-xs" type="search" dir="ltr" autocomplete="off"
             bind:value={search} disabled={busy || repos === null} data-testid="add-project-host-search" />
         </div>
         {#if repos === null}

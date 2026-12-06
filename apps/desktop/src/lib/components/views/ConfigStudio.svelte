@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { startFailureMessage } from "../../ipc/transport";
   import {
     PRESET_IDS,
@@ -333,9 +334,8 @@
             <Icon name="code" size={14} />desktop layer · two-way synced with Simple Mode
             <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml} data-testid="config-toml-regenerate"><Icon name="refresh" size={13} />Re-generate</button>
           </div>
-          <textarea
+          <textarea {...plainText}
             class="min-h-[22rem] flex-1 resize-y bg-bg p-4 font-mono text-xs leading-relaxed outline-none"
-            spellcheck="false"
             aria-label="Config TOML"
             data-testid="config-toml"
             aria-invalid={tomlIssues.length > 0}
@@ -399,7 +399,7 @@
 
       <form class="card flex flex-col gap-2 p-4" onsubmit={(event) => { event.preventDefault(); void askTamma(); }}>
         <label class="block text-sm font-semibold" for="settings-question">{i18n.t("routing.ask")}</label>
-        <textarea id="settings-question" data-testid="config-ask-input" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
+        <textarea {...plainText} id="settings-question" data-testid="config-ask-input" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
         <button type="submit" class="btn btn-sm self-end" disabled={asking || !question.trim() || !daemon.chatProjectId} data-testid="config-ask-submit">
           {i18n.t(asking ? "routing.asking" : "routing.ask")}
         </button>

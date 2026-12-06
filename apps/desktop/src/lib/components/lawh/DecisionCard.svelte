@@ -14,6 +14,7 @@
   the pending-decision badge.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -603,7 +604,7 @@
             {#each questions as q (q.id)}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span class="text-xs text-fg">{q.text}</span>
-                <textarea
+                <textarea {...plainText}
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={i18n.t("decision.clarifyPlaceholder")}
@@ -644,10 +645,9 @@
                       ? i18n.t("decision.testCommandAsk")
                       : i18n.t("decision.testCommandNone")}
               </span>
-              <input
+              <input {...plainText}
                 type="text"
                 class="field w-full font-mono text-xs"
-                spellcheck="false"
                 autocomplete="off"
                 list="test-command-candidates-{decision.id}"
                 placeholder={i18n.t("decision.testCommandPlaceholder")}
@@ -724,7 +724,7 @@
             {#if needsFeedback}
               <label class="flex flex-col gap-1 text-2xs text-muted">
                 <span>{i18n.t(replying ? "decision.escalation.answer" : decision.notDone ? "decision.notDoneNoteLabel" : "decision.feedbackLabel")}</span>
-                <textarea
+                <textarea {...plainText}
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={replying ? undefined : i18n.t(decision.notDone ? "decision.notDoneNotePlaceholder" : "decision.feedbackPlaceholder")}
