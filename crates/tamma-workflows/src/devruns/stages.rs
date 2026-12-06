@@ -670,6 +670,11 @@ pub fn prompt(
             }
         }
     }
+    if kind == Kind::Coding {
+        if let Some(note) = measured_note(stage, f, inp.test_output.is_some()) {
+            context.push_str(&format!("\n### What Tamma measures\n{note}\n"));
+        }
+    }
     if let Some(out) = &inp.test_output {
         context.push_str(&format!(
             "\n### Tamma's own test run\n{}\n",
@@ -700,6 +705,80 @@ pub fn prompt(
         reply_contract(kind, stage)
     ));
     crate::role_prompts::compose(role_prompt, p)
+}
+
+/// What Tamma runs itself around a coding step, so the step does not run it again: the
+/// baseline before red (design), the tests and lint after verify (verify), and those results
+/// (self-review). Nothing when the project has no pinned test command. `has_test_run` says
+/// whether Tamma's latest test run is in the prompt.
+fn measured_note(stage: &str, f: &Facts, has_test_run: bool) -> Option<String> {
+    let test = shown_command(f.test_command.as_deref()?);
+    let lint = f.lint_command.as_deref().map(shown_command);
+    let below = if has_test_run {
+        " Tamma's test run after the last code change is below."
+    } else {
+        ""
+    };
+    let note = match (stage, lint) {
+        (coding::DESIGN, _) => format!(
+            "Before red, Tamma runs the test command {test} itself and records which tests pass and fail before the change. Do not run it in this step."
+        ),
+        (coding::VERIFY, Some(lint)) => format!(
+            "Right after this step, Tamma runs the test command {test} and the lint command {lint} itself and records their results as this step's tests and lint checks. Do not run either one: this replaces the step's and the role guidance's instruction to run the full suite and the linter. Run the build and the change itself.{below}"
+        ),
+        (coding::VERIFY, None) => format!(
+            "Right after this step, Tamma runs the test command {test} itself and records its result as this step's tests check. Do not run it: this replaces the step's and the role guidance's instruction to run the full suite. The project has no pinned lint command: run its linter yourself if it has one and report lint_passed.{below}"
+        ),
+        (coding::SELF_REVIEW, Some(lint)) => format!(
+            "Tamma ran the test command {test} and the lint command {lint} after verify; their output is below. Do not run them again."
+        ),
+        (coding::SELF_REVIEW, None) => format!(
+            "Tamma ran the test command {test} after verify; its output is below. Do not run it again."
+        ),
+        _ => return None,
+    };
+    Some(note)
+}
+
+/// A pinned command as one line for a prompt: credentials removed, each argument's whitespace
+/// collapsed, a long word clipped, and the whole line clipped, in backticks.
+fn shown_command(argv: &[String]) -> String {
+    const MAX_WORD: usize = 60;
+    const MAX_LINE: usize = 160;
+    static URL: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).ok()
+    });
+    let clip = |text: &str, max: usize| {
+        if text.chars().count() <= max {
+            text.to_owned()
+        } else {
+            format!("{}…", text.chars().take(max).collect::<String>())
+        }
+    };
+    let joined = argv
+        .iter()
+        .map(|arg| arg.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
+    // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
+    // Both run before clipping, since a clipped secret no longer matches.
+    let unlinked = match URL.as_ref() {
+        Some(url) => url
+            .replace_all(&joined, |m: &regex::Captures<'_>| {
+                tamma_computer_use::redact::strip_url_credentials(&m[0])
+            })
+            .into_owned(),
+        None => joined,
+    };
+    let line = tamma_core::redact::redact(&unlinked)
+        .split(' ')
+        .map(|word| clip(word, MAX_WORD))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "'");
+    format!("`{}`", clip(&line, MAX_LINE))
 }
 
 /// A reply read into what the driver records and sends.
@@ -1032,6 +1111,147 @@ pub fn set_check(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn design_verify_and_self_review_are_told_what_tamma_runs_itself() {
+        let argv = |a: &[&str]| Some(a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let mut f = Facts::default();
+        // No pinned test command: Tamma measures nothing, so no step is told it does.
+        for stage in [coding::DESIGN, coding::VERIFY, coding::SELF_REVIEW] {
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
+        }
+        f.test_command = argv(&["npm", "test"]);
+        let design = measured_note(coding::DESIGN, &f, false).unwrap();
+        assert!(
+            design.contains("`npm test`") && design.contains("Do not run it"),
+            "{design}"
+        );
+        let verify = measured_note(coding::VERIFY, &f, false).unwrap();
+        assert!(
+            verify.contains("Do not run it: this replaces the step's and the role guidance's"),
+            "{verify}"
+        );
+        assert!(verify.contains("run its linter yourself"), "{verify}");
+        // Verify is told a test run is below only when one is.
+        assert!(!verify.contains("is below"), "{verify}");
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
+        assert!(
+            verify.ends_with("Tamma's test run after the last code change is below."),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
+        assert!(
+            review.contains("Do not run it again") && !review.contains("lint"),
+            "{review}"
+        );
+        f.lint_command = argv(&["npm", "run", "lint"]);
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
+        assert!(
+            verify.contains("`npm run lint`") && verify.contains("Do not run either one"),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
+        assert!(
+            review.contains("`npm run lint`") && review.contains("Do not run them again"),
+            "{review}"
+        );
+        // The steps that write and run tests are not told to skip them.
+        for stage in [
+            coding::RED,
+            coding::GREEN,
+            coding::RED_REVIEW,
+            coding::REFACTOR,
+        ] {
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
+        }
+    }
+
+    #[test]
+    fn verify_without_a_pinned_test_command_keeps_the_goal_to_run_the_suite() {
+        let mut state = coding::State::initial(&[], 0);
+        state.stage = coding::VERIFY.into();
+        let p = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            &state.brief(),
+            &PromptInputs::default(),
+        );
+        assert!(
+            p.contains("Run the project's own build, full test suite and linter, then run the change itself"),
+            "{p}"
+        );
+        assert!(!p.contains("What Tamma measures"), "{p}");
+    }
+
+    #[test]
+    fn a_pinned_command_is_shown_on_one_line_and_clipped() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm  test\n&&\tnpm run lint"])),
+            "`sh -c npm test && npm run lint`"
+        );
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm test\n\t&& `lint`"])),
+            "`sh -c npm test && 'lint'`"
+        );
+        let long = "x".repeat(100);
+        let shown = shown_command(&argv(&["run", &long]));
+        assert_eq!(shown, format!("`run {}…`", "x".repeat(60)));
+        let many: Vec<String> = (0..40).map(|i| format!("arg{i}")).collect();
+        let shown = shown_command(&many);
+        assert_eq!(shown.chars().count(), 160 + 3, "{shown}");
+        assert!(shown.ends_with("…`"), "{shown}");
+    }
+
+    #[test]
+    fn a_pinned_command_never_shows_a_token() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Built here, never pasted: a GitHub-token-shaped value long enough to be clipped.
+        let token = format!("gh{}_{}", 'p', "a1".repeat(40));
+        let inline = format!("GH_TOKEN={token} npm test");
+        let shown = shown_command(&argv(&["sh", "-c", &inline]));
+        assert!(!shown.contains("a1a1"), "{shown}");
+        assert!(shown.contains(tamma_core::redact::REDACTED), "{shown}");
+        let shown = shown_command(&argv(&["npm", "test", "--", &token]));
+        assert_eq!(
+            shown,
+            format!("`npm test -- {}`", tamma_core::redact::REDACTED)
+        );
+        let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
+        assert!(!shown.contains("hunter2"), "{shown}");
+        // The round-2 review's inputs, each with the secret built here.
+        let secret = format!("S3cr{}tVa1ue", 'e');
+        let url = format!("https://user:{secret}@host.example/r.git");
+        let database = format!("DATABASE_URL=postgres://u:{secret}@db/x npm test");
+        let bearer = format!("Bearer {secret}");
+        for (args, kept) in [
+            (
+                vec!["git", "clone", url.as_str()],
+                "https://host.example/r.git",
+            ),
+            (
+                vec!["sh", "-c", database.as_str()],
+                "postgres://db/x npm test",
+            ),
+            (
+                vec!["npm", "test", "--", "--token", secret.as_str()],
+                "npm test -- --token",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", bearer.as_str()],
+                "curl -H Authorization:",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", "Bearer", secret.as_str()],
+                "curl -H Authorization:",
+            ),
+        ] {
+            let shown = shown_command(&argv(&args));
+            assert!(!shown.contains(&secret), "{args:?} → {shown}");
+            assert!(shown.contains(kept), "{args:?} → {shown}");
+        }
+    }
 
     #[test]
     fn the_brief_names_the_cell() {
