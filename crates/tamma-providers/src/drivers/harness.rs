@@ -172,6 +172,199 @@ pub(crate) fn run_bounded(
     })
 }
 
+/// Whether lowercase vendor text `t` reports a used-up plan or a rate limit, the one rule for
+/// text from a tool's output and from an HTTP error body ([`classify_http`]):
+///
+/// 1. A plan window or credits mean used up: a usage, daily, weekly, session or hour limit,
+///    "monthly" (as a word), a per-day window, out of usage, out of or insufficient credits, a
+///    credit balance or limit, "add N credits", `insufficient_quota`. A per-day window stays
+///    used up even with a retry in minutes; the error carries that time as its reset.
+/// 2. Otherwise a short retry time ("try again in 20s", "retry in 36.5s", "7m12s"), a
+///    per-minute or per-second window, a concurrency cap, or an exhausted resource
+///    (Gemini's per-minute `RESOURCE_EXHAUSTED`) means rate limited.
+/// 3. Otherwise "quota", "billing" or "credit" (as words) means used up.
+///
+/// A word does not count inside a path, a file name or an identifier (`/srv/billing/`,
+/// `monthly_summary.csv`, `credit_card`, `accredited`).
+/// 4. Otherwise a rate limit, or too many requests, means rate limited.
+/// 5. Otherwise any other "… limit reached" means used up.
+///
+/// [`classify_http`]: crate::drivers::http_api::classify_http
+pub(crate) fn limit_kind(t: &str) -> Option<ErrorKind> {
+    static ADD_CREDITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // A wait of an hour or more is as long as the per-day windows: used up.
+    const SHORT_WAIT_MS: f64 = 3_600_000.0;
+    let wait = crate::limits::retry_wait_ms(t);
+    let add_credits = ADD_CREDITS.get_or_init(|| {
+        regex::Regex::new(r"\badd (?:\$?\d+ |more )?credits\b").expect("valid pattern")
+    });
+    let any = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
+    if any(&[
+        "usage limit",
+        "daily limit",
+        "weekly limit",
+        "session limit",
+        "hour limit",
+        "per day",
+        "per-day",
+        "perday",
+        "out of usage",
+        "out of extra usage",
+        "out of credits",
+        "insufficient credits",
+        "credit balance",
+        "credit limit",
+        "insufficient_quota",
+    ]) || add_credits.is_match(t)
+        || names_word(t, "monthly")
+        || wait.is_some_and(|ms| ms >= SHORT_WAIT_MS)
+    {
+        Some(ErrorKind::QuotaExhausted)
+    } else if wait.is_some()
+        || any(&[
+            "per minute",
+            "per min",
+            "perminute",
+            "per second",
+            "per sec",
+            "/min",
+            "max concurrent",
+            "concurrent requests",
+            "resource has been exhausted",
+            "resource_exhausted",
+        ])
+    {
+        Some(ErrorKind::RateLimited)
+    } else if names_quota(t) || names_word(t, "billing") || names_word(t, "credit") {
+        Some(ErrorKind::QuotaExhausted)
+    } else if any(&["rate limit", "rate_limit", "too many requests"]) {
+        Some(ErrorKind::RateLimited)
+    } else if t.contains("limit reached") {
+        Some(ErrorKind::QuotaExhausted)
+    } else {
+        None
+    }
+}
+
+/// Vendor limit messages and how [`limit_kind`] reads them, shared by the text and HTTP tests.
+#[cfg(test)]
+pub(crate) const LIMIT_CASES: &[(&str, ErrorKind)] = &[
+    // A short retry time or a per-minute window: rate limited.
+    ("Rate limit reached. Please try again in 6s", ErrorKind::RateLimited),
+    ("API Error: Rate limit reached", ErrorKind::RateLimited),
+    (
+        "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region'. Please retry in 36.588s.",
+        ErrorKind::RateLimited,
+    ),
+    ("Resource has been exhausted (e.g. check quota).", ErrorKind::RateLimited),
+    ("Max concurrent requests limit reached", ErrorKind::RateLimited),
+    (
+        "Rate limit reached for default-gpt-3.5-turbo in organization org-1 on requests per min. Limit: 3 / min. Please try again in 20s. Add a payment method to your account to increase your rate limit. Visit https://platform.openai.com/account/billing to add a payment method.",
+        ErrorKind::RateLimited,
+    ),
+    // Gemini's body with only a short `retryDelay`: a rate limit.
+    (
+        r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"36s"}]}}"#,
+        ErrorKind::RateLimited,
+    ),
+    // A wait of a day, written in seconds or minutes: used up.
+    (
+        "Requests to the ChatCompletions_Create Operation under Azure OpenAI API version 2024-02-01 have exceeded token rate limit of your current OpenAI S0 pricing tier. Please retry after 86400 seconds.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached. Please try again in 4320 minutes.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // A per-day window with credits to add, credits that ran out, or a long wait: used up.
+    (
+        "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Insufficient credits. Add more using https://openrouter.ai/credits",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "You've hit your usage limit. Upgrade to Pro or try again in 2 days 4 hours.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // Gemini's free tier per minute: "exceeded your current quota" and "billing", but a
+    // per-minute quota and a retry in seconds.
+    (
+        "You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s. RESOURCE_EXHAUSTED quotaId GenerateRequestsPerMinutePerProjectPerModel-FreeTier retryDelay 36s",
+        ErrorKind::RateLimited,
+    ),
+    // OpenAI's plain-text out-of-quota message is still used up.
+    (
+        "You exceeded your current quota, please check your plan and billing details.",
+        ErrorKind::QuotaExhausted,
+    ),
+    // A per-day window stays used up, with a retry in minutes as its reset.
+    (
+        "Rate limit reached for gpt-4o-mini in organization org-1 on requests per day (RPD): Limit 10000, Used 10000. Please try again in 7m12s.",
+        ErrorKind::QuotaExhausted,
+    ),
+    (
+        "Rate limit reached for model `llama-3.3-70b` on tokens per day (TPD): Limit 100000, Used 99990. Please try again in 12m52.8s.",
+        ErrorKind::QuotaExhausted,
+    ),
+];
+
+/// Errors that only mention a limit word inside a path, a file name or an identifier: none
+/// of them is about an account's limits.
+#[cfg(test)]
+pub(crate) const NOT_LIMITS: &[&str] = &[
+    "error: failed to open /srv/billing/ledger.rs: permission denied",
+    "Error: ENOENT: no such file or directory, open 'reports/monthly_summary.csv'",
+    "error: could not parse accreditation.toml",
+    "ERROR: schema validation failed: credit_card field not allowed",
+    "Invalid schema for function 'monthly_report': additionalProperties must be false",
+    "Invalid value: 'accredited'. Supported values are: 'pending' and 'approved'.",
+    // A quote, backtick, backslash, `:` or `=` next to the word marks code, not prose.
+    "TypeError: Cannot read properties of undefined (reading 'credit')",
+    "KeyError: 'billing'",
+    "Invalid value: 'monthly'. Supported values are: 'daily' and 'weekly'.",
+    "cannot find value `credit`",
+    "`billing`",
+    "billing::Invoice",
+    "?billing=true",
+    "C:\\srv\\billing\\ledger.rs",
+    "Unknown parameter: 'billing'.",
+];
+
+/// Whether lowercase `t` holds `word` (or its plural) as a word of prose: not inside another
+/// word, a path, a file name, an identifier or code (`_`, `/`, `\\`, `-`, a quote or
+/// backtick, `:`, `=`, or `.` before more of a name).
+fn names_word(t: &str, word: &str) -> bool {
+    let name_char = |c: char| {
+        c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-' | '\'' | '"' | '`' | ':' | '=')
+    };
+    t.match_indices(word).any(|(i, _)| {
+        let before = t[..i].chars().next_back();
+        let rest = &t[i + word.len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        let mut after = rest.chars();
+        let next = after.next();
+        let dotted_name = next == Some('.') && after.next().is_some_and(char::is_alphanumeric);
+        !before.is_some_and(|c| name_char(c) || c == '.')
+            && !next.is_some_and(name_char)
+            && !dotted_name
+    })
+}
+
+/// Whether lowercase `t` names a quota as a word ("quota", "quotas", "insufficient_quota"), not
+/// inside another word ("quotation", a `quotaincrease` link).
+fn names_quota(t: &str) -> bool {
+    t.match_indices("quota").any(|(i, _)| {
+        let before = t[..i].chars().next_back();
+        let rest = &t[i + "quota".len()..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        !before.is_some_and(char::is_alphanumeric)
+            && !rest.chars().next().is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// Normalizes vendor failure text at the integration boundary. Only this function looks at
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
@@ -185,20 +378,12 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("too many tokens")
     {
         ErrorKind::ContextOverflow
-    } else if t.contains("usage limit")
-        || t.contains("limit reached")
+    } else if let Some(kind) = limit_kind(&t) {
+        kind
+    } else if t.contains("hit your") && t.contains("limit") {
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
-        || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
-        || t.contains("out of extra usage")
-        || t.contains("out of usage")
-        || t.contains("quota")
-        || t.contains("out of credits")
-        || t.contains("credit balance")
-    {
         ErrorKind::QuotaExhausted
-    } else if t.contains("rate limit")
-        || t.contains("rate_limit")
-        || t.contains("429")
+    } else if t.contains("429")
         || t.contains("529")
         || t.contains("overloaded")
         || t.contains("too many requests")
@@ -812,6 +997,109 @@ mod tests {
             classify_text("You've hit your rate limit").kind,
             ErrorKind::RateLimited
         );
+        // OpenAI's wording: a rate limit, so the account is not marked out of usage, wherever
+        // it sits in the text (Codex passes stderr lines through).
+        for rate_limited in [
+            "Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "ERROR: Rate limit reached for gpt-x in organization org-1 on tokens per min",
+            "2026-12-06T05:00:00Z ERROR codex_core: Rate limit reached for gpt-x on requests per min",
+            "429 Rate limit reached for gpt-x in organization org-1",
+            r#"{"error":{"message":"Rate limit reached for gpt-x in organization org-1 on tokens per min","type":"tokens","code":"rate_limit_exceeded"}}"#,
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
+        for (text, kind) in LIMIT_CASES {
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        for text in NOT_LIMITS {
+            let kind = classify_text(text).kind;
+            assert!(
+                !matches!(kind, ErrorKind::QuotaExhausted | ErrorKind::RateLimited),
+                "{text}: {kind:?}"
+            );
+        }
+        // A per-day window carries its retry in minutes as the reset.
+        let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+        let daily = classify_text(LIMIT_CASES[LIMIT_CASES.len() - 2].0);
+        let reset = daily.resets_at_ms.expect("a reset time") - now;
+        assert!((430_000..=434_000).contains(&reset), "{reset}");
+        // The words still count in prose.
+        for used_up in [
+            "Your monthly limit is used up.",
+            "Check your billing details.",
+            "Not enough credit, top up to continue",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
+        // Each plan term alone turns "Rate limit reached for …" into a used-up plan.
+        for term in [
+            "usage limit",
+            "daily limit",
+            "weekly limit",
+            "monthly",
+            "session limit",
+            "hour limit",
+            "credit",
+            "quota",
+            "out of usage",
+            "out of extra usage",
+        ] {
+            let text = format!("Rate limit reached for gpt-x in organization org-1: {term}");
+            assert_eq!(
+                classify_text(&text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+        }
+        // "quota" counts only as a word.
+        for rate_limited in [
+            "Rate limit reached for gpt-x; see https://platform.example/quotaincrease",
+            "Rate limit reached for gpt-x while drafting the quotation",
+        ] {
+            assert_eq!(
+                classify_text(rate_limited).kind,
+                ErrorKind::RateLimited,
+                "{rate_limited}"
+            );
+        }
+        for used_up in [
+            "You exceeded your current quota",
+            "insufficient_quota",
+            "All quotas used",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
+        assert_ne!(
+            classify_text("The quotation service failed").kind,
+            ErrorKind::QuotaExhausted
+        );
+        for used_up in [
+            "Rate limit reached for gpt-x: weekly limit reached",
+            "ERROR: Rate limit reached for org-1: monthly credit limit reached",
+            "5-hour limit reached ∙ resets 3pm",
+            "Daily limit reached. Rate limit resets at midnight",
+            "Weekly limit reached (rate limit)",
+            "Session limit reached - rate limited until 4pm",
+            "Rate limit reached: monthly credit limit reached",
+        ] {
+            assert_eq!(
+                classify_text(used_up).kind,
+                ErrorKind::QuotaExhausted,
+                "{used_up}"
+            );
+        }
     }
 
     #[test]

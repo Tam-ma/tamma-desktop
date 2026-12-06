@@ -63,6 +63,9 @@ pub struct Family {
     #[serde(default)]
     pub prefixes: Vec<String>,
     pub reason: String,
+    /// The family's context window in tokens (input and reply together).
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
 }
 
 impl Family {
@@ -286,13 +289,266 @@ pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &s
 /// lists for some kind of work: the models Tamma has looked at and suggests. An unknown model
 /// (a local model, or a default the account never names) is not. Aliases resolve through the
 /// shipped price table, as the suggestions themselves do.
+///
+/// An empty model on an account that names no default runs whatever the tool picks: it counts
+/// as listed when the account offers a listed model and no weak one ([`weak_model`]), as a
+/// Claude or Codex sign-in does, since its tool's default is then one of those.
 pub fn listed_model(account: &ProviderInstance, model: &str) -> bool {
+    let resolved = canonical(shipped_pricing(), account, model);
+    if resolved.is_empty() {
+        let offered = || account.models.iter().filter(|m| !m.trim().is_empty());
+        return offered().any(|m| table_lists(&canonical(shipped_pricing(), account, m)))
+            && !offered().any(|m| weak_model(account, m));
+    }
+    table_lists(&resolved)
+}
+
+fn shipped_pricing() -> &'static Pricing {
     static PRICING: OnceLock<Pricing> = OnceLock::new();
-    let resolved = canonical(PRICING.get_or_init(Pricing::shipped), account, model);
+    PRICING.get_or_init(Pricing::shipped)
+}
+
+fn table_lists(resolved: &str) -> bool {
     SuggestionTable::shipped()
         .families
         .iter()
-        .any(|f| f.matches(&resolved))
+        .any(|f| f.matches(resolved))
+}
+
+/// The context window, in tokens, assumed for a model whose size Tamma does not know and that
+/// may run on this computer: small, so a local model never gets a prompt it would silently cut.
+pub const UNKNOWN_CONTEXT_TOKENS: u64 = 8_192;
+
+/// Room left in a context window for the reply when a turn names no output cap.
+pub const REPLY_RESERVE_TOKENS: u64 = 2_048;
+
+/// The largest context window a person may set for an account (`config.context_tokens`);
+/// anything larger is refused, so a typo can never switch the check off.
+pub const MAX_CONTEXT_TOKENS: u64 = 10_000_000;
+
+/// The window assumed for a hosted model Tamma knows nothing more about.
+const HOSTED_CONTEXT_TOKENS: u64 = 128_000;
+
+/// The smallest context window a hosted vendor's current models have, for a model of that
+/// vendor the shipped table does not list (an older or newer Claude, a Codex model by alias,
+/// `anthropic/…` in OpenCode or OpenRouter). `None` for a model that may run locally.
+fn vendor_context_tokens(account: &ProviderInstance, model: &str) -> Option<u64> {
+    use crate::ids::DriverKind as D;
+    if local_endpoint(account) {
+        return None;
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    let by_prefix = [
+        ("anthropic/", 200_000),
+        ("google/", 1_000_000),
+        ("vertex/", 1_000_000),
+        ("moonshotai/", 131_072),
+        ("kimi/", 131_072),
+    ]
+    .iter()
+    .find(|(p, _)| lower.starts_with(p))
+    .map(|(_, w)| *w)
+    .or_else(|| {
+        HOSTED_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+            .then_some(HOSTED_CONTEXT_TOKENS)
+    });
+    match &account.driver {
+        D::ClaudeAgent | D::AnthropicApi => Some(200_000),
+        D::Codex | D::OpenAiApi => Some(128_000),
+        D::Antigravity | D::Gemini => Some(1_000_000),
+        D::AcpRegistry(_) => Some(131_072),
+        D::Cursor | D::OpenRouter => by_prefix.or(Some(HOSTED_CONTEXT_TOKENS)),
+        _ => by_prefix,
+    }
+}
+
+/// The person's own window for `model` on `account`: `config.context_tokens`, a number for
+/// every model of the account or an object of model ids to numbers.
+fn configured_context_tokens(account: &ProviderInstance, model: &str) -> Option<u64> {
+    let set = account.config.get("context_tokens")?;
+    set.as_u64()
+        .or_else(|| set.get(model.trim()).and_then(serde_json::Value::as_u64))
+        .filter(|w| (1..=MAX_CONTEXT_TOKENS).contains(w))
+}
+
+/// The context window of `account` on `model` (empty: the account's default): the person's
+/// own setting ([`configured_context_tokens`]), else the shipped table. A model the table does
+/// not list gets its hosted vendor's smallest window ([`vendor_context_tokens`]), and
+/// [`UNKNOWN_CONTEXT_TOKENS`] when it may run locally. An empty model with no default that
+/// counts as listed ([`listed_model`]) has the smallest window among the listed models the
+/// account offers.
+pub fn context_tokens(account: &ProviderInstance, model: &str) -> u64 {
+    if let Some(window) = configured_context_tokens(account, model) {
+        return window;
+    }
+    // A model on a local endpoint is small whatever it is called (`claude-opus-5-5` on
+    // Ollama is not Claude's window).
+    if local_endpoint(account) {
+        return UNKNOWN_CONTEXT_TOKENS;
+    }
+    let known = |m: &str| {
+        let resolved = canonical(shipped_pricing(), account, m);
+        SuggestionTable::shipped()
+            .families
+            .iter()
+            .find(|f| f.matches(&resolved))
+            .and_then(|f| f.context_tokens)
+    };
+    let window = if canonical(shipped_pricing(), account, model).is_empty() {
+        listed_model(account, model)
+            .then(|| account.models.iter().filter_map(|m| known(m)).min())
+            .flatten()
+    } else {
+        known(model)
+    };
+    window
+        .or_else(|| vendor_context_tokens(account, model))
+        .unwrap_or(UNKNOWN_CONTEXT_TOKENS)
+}
+
+/// The largest model, in billions of parameters, that counts as small (7B-class and its near
+/// neighbours): such a model never plans or implements unless the person ranked it by name.
+pub const SMALL_MODEL_MAX_BILLIONS: f64 = 14.0;
+
+/// Local inference runtimes, as a model id's provider prefix names them (`ollama/qwen2.5:7b`).
+const LOCAL_PREFIXES: &[&str] = &[
+    "ollama/",
+    "lmstudio/",
+    "lm-studio/",
+    "llama.cpp/",
+    "llamacpp/",
+    "local/",
+    "jan/",
+    "localai/",
+    "vllm/",
+    "mlx/",
+];
+
+/// Hosted services, as a model id's provider prefix names them in a tool that may also run
+/// local models (`anthropic/claude-…` in OpenCode).
+const HOSTED_PREFIXES: &[&str] = &[
+    "anthropic/",
+    "openai/",
+    "google/",
+    "vertex/",
+    "azure/",
+    "amazon-bedrock/",
+    "openrouter/",
+    "opencode/",
+    "github-copilot/",
+    "moonshotai/",
+    "kimi/",
+    "xai/",
+    "deepseek/",
+    "mistral/",
+    "groq/",
+    "zai/",
+];
+
+/// Whether `account` talks to a model server on this computer or its network: a local runtime,
+/// or an API account whose `config.base_url` names a local host.
+fn local_endpoint(account: &ProviderInstance) -> bool {
+    if account.driver.family() == crate::ids::DriverFamily::LocalInference {
+        return true;
+    }
+    let Some(url) = account.config.get("base_url").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local())
+}
+
+/// Whether `account` may run a model on this computer: a local endpoint, or a tool (OpenCode,
+/// Pi) that runs whatever model it is given, local ones included.
+fn runs_any_model(account: &ProviderInstance) -> bool {
+    use crate::ids::DriverKind as D;
+    local_endpoint(account) || matches!(account.driver, D::OpenCode | D::Pi | D::Unknown(_))
+}
+
+/// Whether `account` on `model` (empty: the account's default) is a weak model: one the shipped
+/// table does not list that is small by its name (at most [`SMALL_MODEL_MAX_BILLIONS`], such as
+/// `qwen2.5:7b`, `mistral7b`, `gemma3n:e4b`, `smollm2:135m`), or that may run locally with no
+/// known size. This fails closed: on a local endpoint, or in a tool that runs any model, an
+/// unlisted model counts as weak unless its provider prefix names a hosted service. An empty
+/// model with no default is weak there too, and elsewhere when the account offers a weak model
+/// its tool may pick by default.
+pub fn weak_model(account: &ProviderInstance, model: &str) -> bool {
+    let named = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    if named.trim().is_empty() {
+        return runs_any_model(account)
+            || account
+                .models
+                .iter()
+                .any(|m| !m.trim().is_empty() && weak_model(account, m));
+    }
+    if table_lists(&canonical(shipped_pricing(), account, named)) {
+        return false;
+    }
+    let lower = named.trim().to_ascii_lowercase();
+    if let Some(b) = billions_in_name(&lower) {
+        return b <= SMALL_MODEL_MAX_BILLIONS;
+    }
+    if LOCAL_PREFIXES.iter().any(|p| lower.starts_with(p)) || local_endpoint(account) {
+        return true;
+    }
+    runs_any_model(account) && !HOSTED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// The parameter count a model id states, in billions: `qwen2.5:7b` → 7, `llama-3.1-8b` → 8,
+/// `mixtral-8x7b` → 56, `phi3:3.8b-mini` → 3.8, `mistral7b` → 7, `gemma3n:e4b` → 4,
+/// `smollm2:135m` → 0.135. `None` when the name states none.
+fn billions_in_name(model: &str) -> Option<f64> {
+    let base = model.rsplit_once('/').map_or(model, |(_, tail)| tail);
+    base.split([':', '-', '_', ' '])
+        .filter_map(size_of_token)
+        .find(|b| b.is_finite() && *b > 0.0)
+}
+
+/// The size one token of a model id states: digits ending in `b` (billions) or `m` (millions),
+/// after any letters (`mistral7b`, `e4b`), or `NxMb` for a mixture.
+fn size_of_token(token: &str) -> Option<f64> {
+    let (count, scale) = if let Some(c) = token.strip_suffix('b') {
+        (c, 1.0)
+    } else {
+        (token.strip_suffix('m')?, 0.001)
+    };
+    let digits_from = count
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit() || *c == '.' || *c == 'x')
+        .last()
+        .map(|(i, _)| i)?;
+    let (letters, digits) = count.split_at(digits_from);
+    // `135m` and `e4b` state a size; `k2m` or `v3m` are a version and a letter.
+    if scale < 1.0 && !letters.is_empty() {
+        return None;
+    }
+    let value = match digits.split_once('x') {
+        Some((n, each)) => n.parse::<f64>().ok()? * each.parse::<f64>().ok()?,
+        None => digits.parse::<f64>().ok()?,
+    };
+    Some(value * scale)
 }
 
 /// Whether `account` on `model` is the developer's own account and model.
@@ -606,6 +862,196 @@ mod tests {
         // No model: the account's default decides.
         let defaulted = account("d", "claude", &[], Some("claude-sonnet-5-5"));
         assert!(listed_model(&defaulted, ""));
+    }
+
+    #[test]
+    fn an_unnamed_default_is_listed_only_on_an_account_offering_listed_and_no_weak_models() {
+        // Claude Code's default is one of its models, all of which Tamma knows or are large.
+        let claude = account("c", "claude", &["claude-opus-5-5", "haiku"], None);
+        assert!(listed_model(&claude, ""));
+        // OpenCode may default to a local 7B model it offers.
+        let opencode = account(
+            "o",
+            "opencode",
+            &["claude-opus-5-5", "ollama/qwen2.5:7b"],
+            None,
+        );
+        assert!(!listed_model(&opencode, ""));
+        // Nothing listed offered: unknown.
+        let unknown = account("u", "opencode", &["mystery-model"], None);
+        assert!(!listed_model(&unknown, ""));
+    }
+
+    #[test]
+    fn weak_models_are_small_or_local_and_never_listed() {
+        let opencode = account("o", "opencode", &[], None);
+        for model in [
+            "ollama/qwen2.5:7b",
+            "ollama/llama3.2:3b",
+            "phi3:3.8b-mini",
+            "llama-3.1-8b-instruct",
+            "lmstudio/some-local-model",
+            "lm-studio/some-local-model",
+            "local/anything",
+            "jan/anything",
+            // No size and no hosted prefix in a tool that runs any model: fails closed.
+            "llama3.2:latest",
+            "phi4-mini",
+            "mystery-model",
+            // Sizes written without a separator.
+            "mistral7b",
+            "gemma3n:e4b",
+            "smollm2:135m",
+        ] {
+            assert!(weak_model(&opencode, model), "{model}");
+        }
+        for model in [
+            "ollama/llama3.3:70b",
+            "mixtral-8x7b",
+            "ollama/kimi-k2:latest",
+            "claude-opus-5-5",
+            "openai/mystery-cloud-model",
+        ] {
+            assert!(!weak_model(&opencode, model), "{model}");
+        }
+        // A hosted tool's unlisted model is weak only when its name says it is small.
+        let codex = account("x", "codex", &[], None);
+        assert!(!weak_model(&codex, "o3-mini"));
+        assert!(weak_model(&codex, "tiny-7b"));
+        // A local runtime's model with no size in its name is weak.
+        let ollama = account("l", "ollama", &[], None);
+        assert!(weak_model(&ollama, "some-model"));
+        assert!(weak_model(&ollama, ""));
+        // An API account pointed at this computer is a local runtime.
+        let mut local_api = account("a", "openaiApi", &[], None);
+        local_api.config = serde_json::json!({"base_url": "http://127.0.0.1:1234/v1"});
+        assert!(weak_model(&local_api, "some-model"));
+        // An unnamed default: the account's default decides, else the models it offers.
+        let defaulted = account("d", "opencode", &[], Some("ollama/qwen2.5:7b"));
+        assert!(weak_model(&defaulted, ""));
+        let offers_weak = account("w", "claude", &["", "tiny-7b"], None);
+        assert!(weak_model(&offers_weak, ""));
+        // OpenCode with no models found and no default may run anything: weak.
+        assert!(weak_model(&opencode, ""));
+        let claude = account("c", "claude", &["claude-opus-5-5", "haiku"], None);
+        assert!(!weak_model(&claude, ""));
+    }
+
+    #[test]
+    fn local_endpoints_are_read_from_the_base_url() {
+        for (url, local) in [
+            ("http://localhost:11434/v1", true),
+            ("http://user@box.local/v1", true),
+            ("http://[::1]:8080", true),
+            ("http://0.0.0.0", true),
+            ("http://192.168.1.4:8080/v1", true),
+            ("https://api.openai.com/v1", false),
+            ("https://8.8.8.8/v1", false),
+        ] {
+            let mut api = account("a", "openaiApi", &[], None);
+            api.config = serde_json::json!({ "base_url": url });
+            assert_eq!(local_endpoint(&api), local, "{url}");
+        }
+        let mut odd = account("a", "openaiApi", &[], None);
+        odd.config = serde_json::json!({ "base_url": 3 });
+        assert!(!local_endpoint(&odd));
+    }
+
+    #[test]
+    fn a_models_size_is_read_from_its_name() {
+        assert_eq!(billions_in_name("ollama/qwen2.5:7b"), Some(7.0));
+        assert_eq!(billions_in_name("mixtral-8x7b"), Some(56.0));
+        assert_eq!(billions_in_name("phi3:3.8b-mini"), Some(3.8));
+        assert_eq!(billions_in_name("mistral7b"), Some(7.0));
+        assert_eq!(billions_in_name("gemma3n:e4b"), Some(4.0));
+        assert_eq!(billions_in_name("smollm2:135m"), Some(0.135));
+        assert_eq!(billions_in_name("claude-opus-5-5"), None);
+        // `0b`, an unparsable count, a word ending in `b` and a version before `m` are no size.
+        assert_eq!(billions_in_name("model-0b"), None);
+        assert_eq!(billions_in_name("model-axb"), None);
+        assert_eq!(billions_in_name("model-x7b"), None);
+        assert_eq!(billions_in_name("model-web"), None);
+        assert_eq!(billions_in_name("model-v3m"), None);
+    }
+
+    #[test]
+    fn context_windows_come_from_the_table_then_the_vendor_and_are_small_when_unknown() {
+        let claude = account("c", "claude", &["claude-opus-5-5"], None);
+        assert_eq!(context_tokens(&claude, "claude-opus-5-5"), 200_000);
+        // An unnamed default that counts as listed: the smallest listed window offered.
+        assert_eq!(context_tokens(&claude, ""), 200_000);
+        // Unlisted on a hosted vendor: that vendor's smallest current window.
+        assert_eq!(context_tokens(&claude, "claude-haiku-4-5"), 200_000);
+        let codex = account("x", "codex", &[], None);
+        assert_eq!(context_tokens(&codex, "m"), 128_000);
+        let gemini = account("g", "gemini", &[], None);
+        assert_eq!(context_tokens(&gemini, "m"), 1_000_000);
+        let kimi = account("k", "acpRegistry:kimi-code", &[], None);
+        assert_eq!(context_tokens(&kimi, "m"), 131_072);
+        // A tool that runs any model, or a local endpoint: small unless the table knows it.
+        let opencode = account("o", "opencode", &[], None);
+        assert_eq!(
+            context_tokens(&opencode, "ollama/qwen2.5:7b"),
+            UNKNOWN_CONTEXT_TOKENS
+        );
+        assert_eq!(context_tokens(&opencode, ""), UNKNOWN_CONTEXT_TOKENS);
+        let mut local_api = account("a", "anthropicApi", &[], None);
+        local_api.config = serde_json::json!({"base_url": "http://localhost:8080"});
+        assert_eq!(context_tokens(&local_api, "m"), UNKNOWN_CONTEXT_TOKENS);
+        // A local endpoint's model is small whatever its name: the table and prefixes do not
+        // apply to it.
+        let ollama = account("l", "ollama", &[], None);
+        let lmstudio = account("s", "lmstudio", &[], None);
+        for (local, model) in [
+            (&ollama, "claude-opus-5-5"),
+            (&ollama, "anthropic/claude-sonnet-4-5"),
+            (&lmstudio, "gpt-6.2-sol"),
+            (&local_api, "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                context_tokens(local, model),
+                UNKNOWN_CONTEXT_TOKENS,
+                "{model}"
+            );
+        }
+        // A hosted model in a tool that runs any model: its vendor's window.
+        assert_eq!(
+            context_tokens(&opencode, "anthropic/claude-sonnet-4-5"),
+            200_000
+        );
+        assert_eq!(context_tokens(&opencode, "google/gemini-x"), 1_000_000);
+        assert_eq!(context_tokens(&opencode, "moonshotai/kimi-x"), 131_072);
+        assert_eq!(context_tokens(&opencode, "openai/gpt-x"), 128_000);
+        // Hosted-only tools: by prefix, else a hosted default.
+        let openrouter = account("r", "openrouter", &[], None);
+        assert_eq!(context_tokens(&openrouter, "anthropic/claude-x"), 200_000);
+        assert_eq!(context_tokens(&openrouter, "mystery/x"), 128_000);
+        let cursor = account("u", "cursor", &[], None);
+        assert_eq!(context_tokens(&cursor, "m"), 128_000);
+    }
+
+    #[test]
+    fn the_persons_context_setting_wins() {
+        let mut opencode = account("o", "opencode", &[], None);
+        opencode.config = serde_json::json!({"context_tokens": 32_768});
+        assert_eq!(context_tokens(&opencode, "ollama/qwen2.5:7b"), 32_768);
+        opencode.config =
+            serde_json::json!({"context_tokens": {"ollama/qwen2.5:7b": 65_536, "other": 0}});
+        assert_eq!(context_tokens(&opencode, "ollama/qwen2.5:7b"), 65_536);
+        // Past the largest allowed window: ignored, never "no limit".
+        opencode.config = serde_json::json!({"context_tokens": u64::MAX});
+        assert_eq!(
+            context_tokens(&opencode, "ollama/qwen2.5:7b"),
+            UNKNOWN_CONTEXT_TOKENS
+        );
+        opencode.config =
+            serde_json::json!({"context_tokens": {"ollama/qwen2.5:7b": 65_536, "other": 0}});
+        // Unset for this model, or zero: the usual lookup.
+        assert_eq!(
+            context_tokens(&opencode, "ollama/llama3.2:3b"),
+            UNKNOWN_CONTEXT_TOKENS
+        );
+        assert_eq!(context_tokens(&opencode, "other"), UNKNOWN_CONTEXT_TOKENS);
     }
 
     fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {

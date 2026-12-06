@@ -421,7 +421,6 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
     static NAMED: OnceLock<Regex> = OnceLock::new();
     static NAMED_NO_YEAR: OnceLock<Regex> = OnceLock::new();
     static REL: OnceLock<Regex> = OnceLock::new();
-    static REL_PART: OnceLock<Regex> = OnceLock::new();
     static CLOCK: OnceLock<Regex> = OnceLock::new();
     static CYCLE: OnceLock<Regex> = OnceLock::new();
 
@@ -513,32 +512,14 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
             .filter(|at| *at > now_ms && *at - now_ms <= 60 * DAY_MS)
             .map(|at| hint((at, false)));
     }
-    if let Some(c) = re(
+    let rel = re(
         &REL,
-        r"(?i)\b(?:resets?|try\s+again|retry|available\s+again|wait)\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)",
-    )
-    .captures(text)
-    {
-        let mut total = 0f64;
-        for p in re(
-            &REL_PART,
-            r"(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
-        )
-        .captures_iter(&c[1])
-        {
-            let v: f64 = p[1].parse().ok()?;
-            let unit = p[2].to_ascii_lowercase();
-            let ms = match unit.as_bytes().first() {
-                Some(b'd') => 86_400_000.0,
-                Some(b'h') => 3_600_000.0,
-                Some(b'm') => 60_000.0,
-                _ => 1_000.0,
-            };
-            total += v * ms;
-        }
-        if total > 0.0 && total.is_finite() && total < 400.0 * 86_400_000.0 {
-            return Some(hint((now_ms + total as i64, true)));
-        }
+        &format!(
+            r"(?i)\b(?:resets?|try\s+again|retry|available\s+again|wait)\s+(?:in|after)\s+{DURATION}"
+        ),
+    );
+    if let Some(total) = wait_after(rel, text).filter(|ms| *ms < 400.0 * DAY_MS as f64) {
+        return Some(hint((now_ms + total as i64, true)));
     }
     let clock = format!(
         r"(?i)\b(?:resets?|try again|available again|until)\s+(?:at\s+)?(\d{{1,2}})(?::(\d{{2}}))?\s*(am|pm)?\b{ZONE}"
@@ -577,6 +558,57 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
         });
     }
     None
+}
+
+/// One or more duration parts ("2 days 3 hours", "45 seconds", "7m 12s"), captured.
+const DURATION: &str = r"((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b[\s,]*(?:and\s+)?)+)";
+
+/// The wait in milliseconds that `rel` (a pattern ending in [`DURATION`]) finds first in
+/// `text`. A compact duration ("7m12s", "12m52.8s", "1h2m3s") reads as its spaced form.
+fn wait_after(rel: &Regex, text: &str) -> Option<f64> {
+    static COMPACT: OnceLock<Regex> = OnceLock::new();
+    static PART: OnceLock<Regex> = OnceLock::new();
+    let mut spaced = std::borrow::Cow::Borrowed(text);
+    for _ in 0..2 {
+        let next = re(&COMPACT, r"(\d[dhms])(\d)").replace_all(&spaced, "$1 $2");
+        if let std::borrow::Cow::Owned(next) = next {
+            spaced = std::borrow::Cow::Owned(next);
+        }
+    }
+    let c = rel.captures(&spaced)?;
+    let part = re(
+        &PART,
+        r"(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b",
+    );
+    let mut total = 0f64;
+    for p in part.captures_iter(&c[1]) {
+        let v: f64 = p[1].parse().ok()?;
+        let unit = p[2].to_ascii_lowercase();
+        total += v * match unit.as_bytes().first() {
+            Some(b'd') => 86_400_000.0,
+            Some(b'h') => 3_600_000.0,
+            Some(b'm') => 60_000.0,
+            _ => 1_000.0,
+        };
+    }
+    (total > 0.0 && total.is_finite()).then_some(total)
+}
+
+/// How long an error asks to wait before a retry, in milliseconds: "try again in 20s",
+/// "retry after 86400 seconds", or Google's `"retryDelay": "36s"`.
+pub(crate) fn retry_wait_ms(text: &str) -> Option<f64> {
+    static RETRY: OnceLock<Regex> = OnceLock::new();
+    static DELAY: OnceLock<Regex> = OnceLock::new();
+    let retry = re(
+        &RETRY,
+        &format!(r"(?i)\b(?:try\s+again|retry)\s+(?:in|after)\s+~?{DURATION}"),
+    );
+    wait_after(retry, text).or_else(|| {
+        wait_after(
+            re(&DELAY, &format!(r#"(?i)\bretrydelay[\\":\s]*{DURATION}"#)),
+            text,
+        )
+    })
 }
 
 /// One reset header value: seconds from now, an epoch (seconds or milliseconds), a Go-style
@@ -1007,6 +1039,22 @@ mod tests {
             (
                 "rate limited: retry after 45 seconds",
                 Some(NOW + 45_000),
+                ResetSource::Exact,
+            ),
+            // Compact durations (OpenAI and Groq per-day limits).
+            (
+                "Rate limit reached for gpt-4o-mini in organization org-1 on requests per day (RPD): Limit 10000, Used 10000. Please try again in 7m12s.",
+                Some(NOW + (7 * 60 + 12) * 1_000),
+                ResetSource::Exact,
+            ),
+            (
+                "Rate limit reached for model `llama-3.3-70b` on tokens per day (TPD): Limit 100000, Used 99990. Please try again in 12m52.8s.",
+                Some(NOW + (12 * 60 + 52) * 1_000 + 800),
+                ResetSource::Exact,
+            ),
+            (
+                "Weekly limit reached, resets in 1h2m3s",
+                Some(NOW + (3600 + 2 * 60 + 3) * 1_000),
                 ResetSource::Exact,
             ),
             (

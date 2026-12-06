@@ -629,6 +629,67 @@ pub fn classify(
     class_of(account, model, &authors.known)
 }
 
+/// How a ranked entry's model stands when Tamma falls back down a ranking. Ordered best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// The person ranked this model by name, or it is one Tamma suggests
+    /// ([`crate::suggestions::listed_model`]).
+    Known,
+    /// Nobody chose it by name and Tamma does not know it: an account's unnamed default, or a
+    /// model Tamma added (a reviewer's second opinion).
+    Unknown,
+    /// Nobody chose it by name and it is a small or local model
+    /// ([`crate::suggestions::weak_model`]), or the account's unnamed default may be one. It
+    /// never runs without the person: Tamma asks first.
+    Weak,
+}
+
+/// Where `account` on `model` stands; `named` is whether the person's ranking names this
+/// model for this account. A named model keeps its place whatever it is.
+pub fn standing(account: &ProviderInstance, model: &str, named: bool) -> Standing {
+    if named || crate::suggestions::listed_model(account, model) {
+        Standing::Known
+    } else if crate::suggestions::weak_model(account, model) {
+        Standing::Weak
+    } else {
+        Standing::Unknown
+    }
+}
+
+/// Every role's fallback order: [`Standing::Known`] entries, then unknown ones, then weak ones,
+/// each group in ranking order. A ranked model the person named keeps its place; only a model
+/// nobody chose gives way, so a suggested model on another signed-in account is tried before
+/// an account's unknown default or a local model. `then` orders within a group (the reviewer
+/// rule); the sort is stable. `named` says which entries the person ranked by name.
+fn order_by_standing<K: Ord>(
+    registry: &Registry,
+    entries: &mut [ChainEntry],
+    named: impl Fn(&ChainEntry) -> bool,
+    then: impl Fn(&ChainEntry) -> K,
+) {
+    entries.sort_by_cached_key(|e| (entry_standing(registry, e, named(e)), then(e)));
+}
+
+/// Where a ranked entry stands ([`standing`]); an entry whose account is gone is unknown.
+pub fn entry_standing(registry: &Registry, entry: &ChainEntry, named: bool) -> Standing {
+    registry
+        .get(&entry.instance_id)
+        .map_or(Standing::Unknown, |account| {
+            standing(account, &entry.model, named)
+        })
+}
+
+/// The fallback order of a ranking for work other than a review: see [`order_by_standing`].
+pub fn fallback_order(
+    registry: &Registry,
+    mut entries: Vec<ChainEntry>,
+    named: impl Fn(&ChainEntry) -> bool,
+) -> Vec<ChainEntry> {
+    order_by_standing(registry, &mut entries, named, |_| ());
+    entries
+}
+
 /// Which kind of model ([`crate::model_kinds`]) a review's independence was judged on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -703,20 +764,19 @@ pub fn check_independence(
     }
 }
 
-/// The reviewer order for a ranking: a different provider first, then a different model from
-/// the same provider, then the same model in a fresh session — each in ranking order, another
-/// account before the author's own. A model Tamma does not suggest
-/// ([`crate::suggestions::listed_model`]) that nobody chose by name — an entry naming no model
-/// (an offered account's default) or one added here — goes after all the rest: being
-/// independent of the author never earns such a model the review over a known one. An entry the
-/// person ranked with a named model keeps its place whatever the model. When the ranking names
-/// no listed different model, each ranked account's first other model that the role's rules
-/// allow (`permits`) is added, a listed one before any other, so a single-provider setup still
-/// gets a second opinion. Never empty when `entries` is not.
+/// The reviewer order for a ranking: the fallback order ([`order_by_standing`]), and within each
+/// standing a different provider first, then a different model from the same provider, then
+/// the same model in a fresh session — each in ranking order, another account before the
+/// author's own. Being independent of the author never earns a model nobody chose the review
+/// over a known one. When the ranking names no listed different model, each ranked account's
+/// first other model that the role's rules allow (`permits`) is added, a listed one before any
+/// other, so a single-provider setup still gets a second opinion; an added model is never
+/// named. Never empty when `entries` is not.
 pub fn reviewer_order(
     registry: &Registry,
     entries: Vec<ChainEntry>,
     authors: &Authors<'_>,
+    named: impl Fn(&ChainEntry) -> bool,
     permits: impl Fn(&ProviderInstance, &str) -> bool,
 ) -> Vec<ChainEntry> {
     let class = |e: &ChainEntry| {
@@ -732,7 +792,6 @@ pub fn reviewer_order(
             .is_some_and(|account| crate::suggestions::listed_model(account, &e.model))
     };
     let mut out = entries;
-    let mut added: Vec<(String, String)> = Vec::new();
     if !out
         .iter()
         .any(|e| class(e) == ReviewerIndependence::CrossModel && listed(e))
@@ -768,27 +827,11 @@ pub fn reviewer_order(
                 });
             }
         }
-        added = extra
-            .iter()
-            .map(|e| (e.instance_id.clone(), e.model.clone()))
-            .collect();
         out.extend(extra);
     }
-    let unchosen_unknown = |e: &ChainEntry| {
-        !listed(e)
-            && (e.model.trim().is_empty()
-                || added
-                    .iter()
-                    .any(|(id, model)| *id == e.instance_id && *model == e.model))
-    };
-    // Stable: ranking order is kept within each group. Within a group another signed-in
-    // account goes before the author's own (its sessions and history are separate).
-    out.sort_by_key(|e| {
-        (
-            unchosen_unknown(e),
-            class(e),
-            authors.wrote_with(&e.instance_id),
-        )
+    // An added model is one the ranking does not hold, so the ranking never names it.
+    order_by_standing(registry, &mut out, named, |e| {
+        (class(e), authors.wrote_with(&e.instance_id))
     });
     out
 }
@@ -1078,6 +1121,64 @@ mod tests {
         });
     }
 
+    /// Every role falls back to a known model before an unknown default, and to that before a
+    /// weak one; a model the person named keeps its place, and an account that is gone is
+    /// unknown.
+    #[test]
+    fn the_fallback_order_puts_known_models_first_and_weak_ones_last() {
+        let mut registry = Registry::default();
+        for (id, driver) in [
+            ("claude", "claudeAgent"),
+            ("opencode", "opencode"),
+            ("kimi", "acpRegistry:kimi-code"),
+        ] {
+            registry
+                .create(
+                    crate::registry::InstanceSpec {
+                        instance_id: id.into(),
+                        driver: driver.into(),
+                        ..crate::registry::InstanceSpec::default()
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        registry.live_mut("claude").unwrap().models = vec!["claude-opus-5-5".into()];
+        registry.live_mut("opencode").unwrap().models = vec!["ollama/qwen2.5:7b".into()];
+        let entry = |id: &str, model: &str| ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec![],
+        };
+        let order = fallback_order(
+            &registry,
+            vec![
+                entry("opencode", ""),
+                entry("gone", ""),
+                entry("kimi", ""),
+                entry("opencode", "ollama/llama3.2:3b"),
+                entry("claude", ""),
+            ],
+            |e| e.model == "ollama/llama3.2:3b",
+        );
+        let ids: Vec<(&str, &str)> = order
+            .iter()
+            .map(|e| (e.instance_id.as_str(), e.model.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("opencode", "ollama/llama3.2:3b"),
+                ("claude", ""),
+                ("gone", ""),
+                ("kimi", ""),
+                ("opencode", ""),
+            ]
+        );
+    }
+
     /// The same email signed in to Claude and to Codex: the login never blocks a review by
     /// another company.
     #[test]
@@ -1107,6 +1208,7 @@ mod tests {
                 entry("codex", "codex-model"),
             ],
             &authors,
+            |e| !e.model.is_empty(),
             |_, _| true,
         );
         assert_eq!(order[0].instance_id, "codex");

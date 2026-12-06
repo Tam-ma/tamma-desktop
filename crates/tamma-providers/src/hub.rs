@@ -48,6 +48,7 @@ use crate::profiles::ProfileLayout;
 use crate::registry::{
     CredentialBinding, InstanceSpec, InstanceState, InstanceUpdateSpec, ProviderInstance, Registry,
 };
+use crate::roles::Standing;
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
@@ -161,6 +162,11 @@ pub struct WorkflowRoute {
     /// turn only: that turn keeps it, and the one after starts from the ranking again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub picked: bool,
+    /// The person accepted Tamma's offer of the current entry ([`ProviderHub::accept_switch`]):
+    /// it is their choice, so it keeps running there, even on a weak model, until routing
+    /// moves off it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
     pub workflow_id: String,
     pub request: RoutingRequest,
     pub task: String,
@@ -267,6 +273,10 @@ struct HubState {
     /// not be deleted yet; retried on start and on every account change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// By ranking (chain id): the entry its latest turn went to, so a fallback record names
+    /// the account the work left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_ran: BTreeMap<String, Selection>,
     /// The person turned the local test server (`net.listen.local`) off: the confirmed test
     /// command never gets one, and nothing asks or watches for a refused listen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -664,6 +674,24 @@ pub enum QuotaSwitch {
 
 /// The suspension reason of a chat turn whose account ran out: a switch is offered.
 pub const SWITCH_OFFERED: &str = "switch_offered";
+
+/// The suspension reason of a turn whose only runnable choice is a weak model
+/// ([`Standing::Weak`]): Tamma asks the person instead of running it. The turn's result also
+/// carries it as `error.kind`, with the explanation as `error.message`, so a workflow step
+/// stops and asks.
+pub const WEAKER_MODEL_ONLY: &str = "weaker_model_only";
+/// Suspension reason: no candidate can run, and some would but for the prompt not fitting its
+/// context window (and none waits for a reset). Shortening the prompt or ranking a
+/// larger-window model is the way on; nothing resumes it by itself.
+pub const CONTEXT_TOO_SMALL: &str = "context_too_small";
+
+/// Planning and coding: work a weak model never does unless the person ranked it by name.
+fn plans_or_codes(routing_role: Option<&str>) -> bool {
+    matches!(
+        crate::roles::work_role_id(routing_role),
+        "architect" | "developer"
+    )
+}
 
 /// `provider.routing.switch.accept` params: the account Tamma's chat offered.
 #[derive(Debug, Clone, Deserialize)]
@@ -1063,6 +1091,8 @@ struct Episode {
     chain_revision: u64,
     decisions: Vec<CandidateDecision>,
     outcome: Outcome,
+    /// The entry this ranking's previous turn went to, before this one.
+    ran_before: Option<Selection>,
 }
 
 impl Episode {
@@ -1105,7 +1135,7 @@ impl Episode {
             ),
             Outcome::Suspended { suspension, .. } => ("suspended", Value::Null, json!(suspension)),
         };
-        json!({
+        let mut view = json!({
             "workflow_id": self.workflow_id,
             "status": status,
             "selected": self.selection(),
@@ -1114,7 +1144,16 @@ impl Episode {
             "chain_id": self.chain_id,
             "chain_revision": self.chain_revision,
             "decisions": self.decisions,
-        })
+        });
+        if let Outcome::Suspended { suspension, .. } = &self.outcome {
+            if matches!(
+                suspension.reason.as_str(),
+                WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
+            ) {
+                view["error"] = json!({"kind": suspension.reason, "message": suspension.detail});
+            }
+        }
+        view
     }
 }
 
@@ -1140,6 +1179,9 @@ struct EpisodeInput<'a> {
     /// When the current account ran out, offer the next one instead of switching
     /// ([`QuotaSwitch::Offer`]).
     offer_switch: bool,
+    /// The offer the person accepted ([`ProviderHub::accept_switch`]): landing on it is their
+    /// choice, so a weak model they accepted runs.
+    accepted: Option<&'a Selection>,
     /// A strict pin ([`TurnSpec::strict_pin`] with a model): the one-entry pinned chain is
     /// authoritative; no other chain or role policy adds to it or filters it.
     strict: bool,
@@ -1154,6 +1196,9 @@ struct StateOracle<'a> {
     max_output_tokens: Option<u64>,
     excluded: &'a BTreeSet<String>,
     unenforcing: Option<&'a BTreeSet<String>>,
+    /// Entries the person chose themselves (account fold key, model; `None`: any model of the
+    /// account): never skipped for their context size.
+    chosen: Vec<(String, Option<String>)>,
 }
 
 impl Oracle for StateOracle<'_> {
@@ -1196,6 +1241,18 @@ impl Oracle for StateOracle<'_> {
     fn now_ms(&self) -> i64 {
         self.now
     }
+    fn context_needed(&self, entry: &ChainEntry) -> Option<u64> {
+        let chosen = self.chosen.iter().any(|(id, model)| {
+            entry.instance_id.eq_ignore_ascii_case(id)
+                && model.as_ref().is_none_or(|m| *m == entry.model)
+        });
+        (self.input_tokens > 0 && !chosen).then(|| {
+            self.input_tokens
+                + self
+                    .max_output_tokens
+                    .unwrap_or(crate::suggestions::REPLY_RESERVE_TOKENS)
+        })
+    }
 }
 
 fn switch_chain(state: &HubState, request: &RoutingRequest) -> Result<ProviderChain, HubError> {
@@ -1232,6 +1289,7 @@ fn switch_candidates(
             }),
             excluded: &BTreeSet::new(),
             unenforcing: None,
+            chosen: Vec::new(),
         },
         None,
     )
@@ -1425,6 +1483,23 @@ fn preview_route_switch(
     })
 }
 
+/// The `(account, model)` pairs a saved chain names (entries with a model), account ids folded.
+fn named_entries(chain: &ProviderChain) -> Vec<(String, String)> {
+    chain
+        .entries
+        .iter()
+        .filter(|e| !e.model.trim().is_empty())
+        .map(|e| (e.instance_id.to_ascii_lowercase(), e.model.clone()))
+        .collect()
+}
+
+/// Whether the saved ranking named `entry`'s exact model for its account.
+fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
+    named
+        .iter()
+        .any(|(id, model)| entry.instance_id.eq_ignore_ascii_case(id) && *model == entry.model)
+}
+
 fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     if exclusions
         .iter()
@@ -1479,6 +1554,279 @@ fn quota_exclusion(d: &CandidateDecision) -> Option<(Option<String>, Option<i64>
     })
 }
 
+/// Marks `inst` out after a quota error from it: the block every later selection sees, with
+/// the best reset time known. Recorded on the first such error, whether or not the turn may
+/// have done work, so the next turn never goes to an account that just said it is out.
+fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &ProviderError, now: i64) {
+    let u = inner.state.usage_mut(inst);
+    let trial_used = u.hard_block.is_some();
+    // An estimate read from error text never replaces a reading the provider
+    // gave exactly; with no time at all, the stored window's own reset is used.
+    use crate::limits::ResetSource;
+    // An error that names no window (Codex's "usage limit") is the window the
+    // provider's own rate-limit report shows used up.
+    let (window_id, window_kind) = match &err.window_id {
+        Some(w) => (Some(w.clone()), err.window_kind),
+        None => match u.used_up_window(now) {
+            Some((w, k)) => (Some(w), Some(k)),
+            None => (None, err.window_kind),
+        },
+    };
+    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
+    let parsed = err
+        .resets_at_ms
+        .filter(|r| *r > now)
+        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
+    // The block this error replaces may already hold the provider's exact time.
+    let held = u.hard_block.as_ref().and_then(|b| {
+        b.resets_at_ms
+            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
+            .map(|r| (r, ResetSource::Exact))
+    });
+    let stored = match (stored, held) {
+        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
+        (_, Some(h)) => Some(h),
+        (other, None) => other,
+    };
+    let (resets, source) = match (parsed, stored) {
+        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
+        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
+        (Some((r, src)), _) => (Some(r), src),
+        (None, Some((r, src))) => (Some(r), src),
+        (None, None) => (None, ResetSource::Unknown),
+    };
+    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
+    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
+    if let Some(b) = &mut u.hard_block {
+        b.recovery_trial_used = trial_used;
+        b.reset_source = Some(source);
+        b.last_trial_ms = last_trial;
+    }
+}
+
+/// About how many tokens `text` is, rounded up: four ASCII characters a token, and one token
+/// for every other character (CJK text runs near one token a character).
+fn estimate_tokens(text: &str) -> u64 {
+    let (ascii, other) = text.chars().fold((0u64, 0u64), |(a, o), c| {
+        if c.is_ascii() {
+            (a + 1, o)
+        } else {
+            (a, o + 1)
+        }
+    });
+    (ascii.div_ceil(4) + other).max(1)
+}
+
+/// A reply with no content, as an out-of-quota agent may return in place of an error: once
+/// invisible characters ([`invisible`]: controls, every format character, Hangul and Braille
+/// blanks) and ANSI escape sequences, bare code-fence lines
+/// (a fence marker with at most a language tag) and empty `<think>`/`<thinking>` blocks are
+/// taken out, nothing but whitespace, or a JSON value with nothing to read ([`blank`]). A
+/// fenced block holding only whitespace is empty too: the fences are all it says.
+fn contentless(output: &str) -> bool {
+    let mut text: String = without_ansi_escapes(output)
+        .chars()
+        .filter(|c| !invisible(*c))
+        .collect();
+    text = without_empty_think_blocks(&text);
+    let text: String = text
+        .lines()
+        .filter(|l| !bare_fence(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    text.is_empty() || serde_json::from_str::<Value>(text).is_ok_and(|v| blank(&v))
+}
+
+/// Every Unicode format character (general category Cf, Unicode 15.1), as inclusive ranges.
+pub(crate) const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Characters that draw as nothing though they are not format characters: the combining
+/// grapheme joiner, the Hangul fillers and the Braille blank.
+pub(crate) const BLANK_CHARS: &[char] = &[
+    '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{2800}',
+];
+
+/// A character a reader cannot see: a control character other than whitespace (NUL, ESC), a
+/// format character, or a blank one.
+fn invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || FORMAT_CHARS.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c))
+        || BLANK_CHARS.contains(&c)
+}
+
+/// `text` without terminal escape sequences: CSI (`ESC [`, parameter and intermediate bytes,
+/// then a final byte, as in a colour reset `\u{1b}[0m`), OSC (`ESC ]` up to BEL or `ESC \`,
+/// as in a window title) and a charset designation (`ESC (` and one ASCII byte, as in
+/// `ESC (B`). A CSI cut short ends at the first byte that cannot belong to it, so the text
+/// after it is kept; an OSC that meets another ESC or a line end before its end is left as
+/// text. A lone ESC is left for [`invisible`]. One forward pass: each OSC reads only up to
+/// where it stops.
+fn without_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c != '\u{1b}' {
+            out.push(c);
+            rest = after;
+            continue;
+        }
+        let mut next = after.chars();
+        match (next.next(), next.next()) {
+            (Some('['), _) => {
+                let body = &after[1..];
+                let params = body
+                    .find(|c: char| !('\u{20}'..='\u{3f}').contains(&c))
+                    .unwrap_or(body.len());
+                let tail = &body[params..];
+                rest = match tail.chars().next() {
+                    Some(f) if ('@'..='~').contains(&f) => &tail[1..],
+                    _ => tail,
+                };
+            }
+            (Some(']'), _) => {
+                let body = &after[1..];
+                let stop = body.find(['\u{7}', '\u{1b}', '\n']);
+                let end = stop.and_then(|i| match body.as_bytes()[i] {
+                    0x07 => Some(i + 1),
+                    0x1b if body.as_bytes().get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                });
+                if let Some(end) = end {
+                    rest = &body[end..];
+                } else {
+                    out.push(c);
+                    rest = after;
+                }
+            }
+            (Some('(' | ')' | '*' | '+'), Some('\u{20}'..='\u{7e}')) => rest = &after[2..],
+            _ => {
+                out.push(c);
+                rest = after;
+            }
+        }
+    }
+    out
+}
+
+/// `text` without `<think>…</think>` and `<thinking>…</thinking>` blocks (any case) that hold
+/// only whitespace, nested ones included, in one pass: a closing tag drops the matching open
+/// tag when only whitespace lies between them in what is kept so far.
+fn without_empty_think_blocks(text: &str) -> String {
+    const TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            for (open, close) in TAGS {
+                let closes = rest
+                    .as_bytes()
+                    .get(..close.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(close.as_bytes()));
+                if !closes {
+                    continue;
+                }
+                let kept = out.trim_end().len();
+                let opened = kept >= open.len()
+                    && out.as_bytes()[kept - open.len()..kept]
+                        .eq_ignore_ascii_case(open.as_bytes());
+                if opened {
+                    out.truncate(kept - open.len());
+                    rest = &rest[close.len()..];
+                    continue 'scan;
+                }
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// A line that is only a code-fence marker (three or more backticks or tildes) with at most a
+/// language tag: "```", "```rust", "~~~". A fence with code on the same line is content.
+fn bare_fence(line: &str) -> bool {
+    let l = line.trim();
+    let Some(mark) = l.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let tag = l.trim_start_matches(mark);
+    l.len() - tag.len() >= 3
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | '#'))
+}
+
+/// A JSON value with nothing to read: null, a blank string, or a list of such, in any
+/// nesting. A bare `null` or `[]` reply says nothing (no question was named), unlike a field
+/// set to them. An object has nothing to read only when it is `{}` or a text holder whose
+/// text is blank (`{"text": ""}`, `{"result": null}`, `{"content": []}`, `[{"type": "text",
+/// "text": ""}]`): any other field set to `null` or `[]` is a structured answer of "none" (a
+/// review's `{"verdict": null, "findings": []}`), and any other field (`{"type": "bug"}`)
+/// says something, so the caller reads it.
+fn blank(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(t) => t.trim().is_empty(),
+        Value::Array(a) => a.iter().all(blank),
+        Value::Object(m) => {
+            let part = m.contains_key("text")
+                || m.contains_key("content")
+                || m.get("type").is_some_and(|t| t == "text");
+            m.iter()
+                .all(|(k, v)| (part && k == "type") || blank_field(k, v))
+        }
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// An object's field `key` with nothing to read: a blank string, or a list or an object of
+/// nothing to read. `null`, `[]` and `{}` are an answer of "none" (`{"issues": {}}` as much as
+/// `{"issues": []}`), except in a text holder (`text`, `content`, `result`), where they are
+/// text that is not there.
+fn blank_field(key: &str, v: &Value) -> bool {
+    let holder = matches!(key, "text" | "content" | "result");
+    match v {
+        Value::Array(a) if a.is_empty() => holder,
+        Value::Object(m) if m.is_empty() => holder,
+        Value::Null => holder,
+        other => blank(other),
+    }
+}
+
+/// Whether a candidate was passed over for its limits: out of usage or nearly used up.
+fn limits_exclusion(d: &CandidateDecision) -> bool {
+    d.exclusions.iter().any(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. } | Exclusion::OverThreshold { .. }
+        )
+    })
+}
+
 /// The record of work moving off a used-up account: account ids, model, window and reset time
 /// only (never an account label or email).
 fn fell_back_event(
@@ -1487,12 +1835,19 @@ fn fell_back_event(
     to: &Selection,
     mode: &str,
 ) -> ProviderEvent {
-    let (window, resets_at) = quota_exclusion(from).unwrap_or_default();
+    let quota = quota_exclusion(from);
+    // Why the work left: the account ran out, or its usage passed the switching threshold.
+    let reason = if quota.is_some() {
+        "out_of_usage"
+    } else {
+        "nearly_used_up"
+    };
+    let (window, resets_at) = quota.unwrap_or_default();
     ProviderEvent::new(
         ev::QUOTA_FELL_BACK,
         json!({
             "workflowId": e.workflow_id, "role": e.role, "mode": mode,
-            "fromAccountId": from.instance_id, "fromModel": from.model,
+            "fromAccountId": from.instance_id, "fromModel": from.model, "fromReason": reason,
             "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
             "window": window, "resetsAt": resets_at,
             "chainId": e.chain_id, "chainRevision": e.chain_revision,
@@ -1544,6 +1899,12 @@ fn exclusion_label(e: &Exclusion) -> String {
         Exclusion::UnknownDriver => "unknown_driver".into(),
         Exclusion::ModelNotServed => "model_not_served".into(),
         Exclusion::CannotRun { .. } => "cannot_run".into(),
+        Exclusion::ContextTooSmall {
+            needed_tokens,
+            window_tokens,
+        } => format!(
+            "the prompt needs about {needed_tokens} tokens; its context holds {window_tokens}"
+        ),
     }
 }
 
@@ -1555,6 +1916,26 @@ fn suspension(
     now: i64,
 ) -> Suspension {
     let next = decisions.iter().filter_map(|d| d.next_eligible_at_ms).min();
+    // Candidates that could run but for the prompt's size: (needed, window).
+    let too_small: Vec<(u64, u64)> = decisions
+        .iter()
+        .filter(|d| !d.exclusions.is_empty())
+        .filter_map(|d| {
+            d.exclusions.iter().try_fold((0, 0), |_, x| match x {
+                Exclusion::ContextTooSmall {
+                    needed_tokens,
+                    window_tokens,
+                } => Some((*needed_tokens, *window_tokens)),
+                _ => None,
+            })
+        })
+        .collect();
+    let reason =
+        if reason == "all_candidates_unavailable" && next.is_none() && !too_small.is_empty() {
+            CONTEXT_TOO_SMALL
+        } else {
+            reason
+        };
     let parts: Vec<String> = decisions
         .iter()
         .map(|d| {
@@ -1586,17 +1967,47 @@ fn suspension(
                 .map(|p| format!("`{}`", p.instance_id))
                 .unwrap_or_else(|| "the next account".into())
         ),
+        WEAKER_MODEL_ONLY => format!(
+            "Only a much weaker model is left in chain `{chain_id}`: {}. Tamma will not use it \
+             without you. To let it do this work, rank it by name for this role in Settings → \
+             Agents → Roles; or wait for a stronger account to come back, then try again.",
+            proposed
+                .as_ref()
+                .map(|p| if p.model.is_empty() {
+                    format!("`{}` on its default model", p.instance_id)
+                } else {
+                    format!("`{}` on `{}`", p.instance_id, p.model)
+                })
+                .unwrap_or_else(|| "a weak model".into())
+        ),
+        CONTEXT_TOO_SMALL => {
+            let needed = too_small.iter().map(|t| t.0).max().unwrap_or_default();
+            let largest = too_small.iter().map(|t| t.1).max().unwrap_or_default();
+            format!(
+                "The prompt needs about {needed} tokens but the largest available model in chain \
+                 `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model \
+                 by name in Settings → Agents → Roles."
+            )
+        }
         "pinned_never_switch" => format!(
             "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
         ),
         _ => format!("All candidates in chain `{chain_id}` are unavailable."),
     };
-    let action = "Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually.";
+    let action = if reason == CONTEXT_TOO_SMALL {
+        ""
+    } else {
+        " Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually."
+    };
     let when = next
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
     let mut waiting_on: Vec<String> = Vec::new();
-    if reason != "approval_required" && reason != SWITCH_OFFERED {
+    // A question for the person never resumes on its own when an account comes back.
+    if !matches!(
+        reason,
+        "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
+    ) {
         for d in decisions {
             let limited = d.exclusions.iter().any(|x| {
                 matches!(
@@ -1619,7 +2030,7 @@ fn suspension(
     }
     Suspension {
         reason: reason.into(),
-        detail: format!("{lead} {}.{when} {action}", parts.join(" | ")),
+        detail: format!("{lead} {}.{when}{action}", parts.join(" | ")),
         next_eligible_at_ms: next,
         proposed,
         decisions: decisions.to_vec(),
@@ -2123,11 +2534,19 @@ impl HubState {
 
     /// A threshold can favor another company or a paid key. Within a company, only the
     /// first runnable subscription account participates in that comparison.
+    ///
+    /// A threshold never trades a model for a weaker one ([`Standing`], by position in
+    /// `standing`): an eligible candidate is passed over when an account that can still run,
+    /// ranked before it (or `staying`, where the turn already runs), stands higher. The turn
+    /// then stays on that account until it really runs out.
     fn preferred<'a>(
         &self,
         candidates: impl Iterator<Item = &'a CandidateDecision>,
+        standing: &[Standing],
+        staying: Option<Standing>,
     ) -> Option<&'a CandidateDecision> {
         let mut accounts = BTreeMap::new();
+        let mut floor = staying;
         for candidate in candidates.filter(|d| d.hard_eligible()) {
             let inst = self.registry.get(&candidate.instance_id)?;
             if inst.billing == Billing::Subscription {
@@ -2138,11 +2557,28 @@ impl HubState {
                     continue;
                 }
             }
-            if candidate.eligible {
+            let stands = standing[candidate.position];
+            if candidate.eligible && floor.is_none_or(|f| stands <= f) {
                 return Some(candidate);
             }
+            floor = Some(floor.map_or(stands, |f| f.min(stands)));
         }
         None
+    }
+
+    /// The chain a turn routes by, as saved (defaults not filled in, nothing reordered).
+    fn saved_turn_chain<'a>(
+        &'a self,
+        request: &RoutingRequest,
+        fallback: Option<&'a ProviderChain>,
+        strict: bool,
+    ) -> Option<&'a ProviderChain> {
+        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
+        if strict {
+            fallback
+        } else {
+            self.chains.resolve(request).or(fallback)
+        }
     }
 
     /// Resolves the effective chain and applies the reviewer-independence order identically for
@@ -2156,13 +2592,31 @@ impl HubState {
         review_author_models: &[String],
         strict: bool,
     ) -> Result<ProviderChain, HubError> {
-        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
-        let resolved = if strict {
-            fallback
-        } else {
-            self.chains.resolve(request).or(fallback)
-        };
-        let mut chain = resolved.cloned().ok_or_else(no_ready_provider)?;
+        self.resolve_turn_chain_standing(
+            request,
+            fallback,
+            review_authors,
+            review_author_models,
+            strict,
+        )
+        .map(|(chain, _)| chain)
+    }
+
+    /// [`Self::resolve_turn_chain`], with where each entry stands ([`Standing`]) by position.
+    /// An entry is named when the saved ranking names its exact model.
+    fn resolve_turn_chain_standing(
+        &self,
+        request: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        review_authors: &[String],
+        review_author_models: &[String],
+        strict: bool,
+    ) -> Result<(ProviderChain, Vec<Standing>), HubError> {
+        let mut chain = self
+            .saved_turn_chain(request, fallback, strict)
+            .cloned()
+            .ok_or_else(no_ready_provider)?;
+        let named = named_entries(&chain);
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -2174,21 +2628,31 @@ impl HubState {
                 }
             }
         }
-        if !review_authors.is_empty() {
+        let is_named = |e: &ChainEntry| names(&named, e);
+        let entries = std::mem::take(&mut chain.entries);
+        chain.entries = if review_authors.is_empty() {
+            crate::roles::fallback_order(&self.registry, entries, is_named)
+        } else {
             let authors = crate::roles::Authors::resolve(
                 &self.registry,
                 review_authors,
                 review_author_models,
             );
             let rules = chain.policy.role_models.clone();
-            chain.entries = crate::roles::reviewer_order(
+            crate::roles::reviewer_order(
                 &self.registry,
-                std::mem::take(&mut chain.entries),
+                entries,
                 &authors,
+                is_named,
                 |account, model| rules.as_ref().is_none_or(|r| r.permits(account, model)),
-            );
-        }
-        Ok(chain)
+            )
+        };
+        let standing = chain
+            .entries
+            .iter()
+            .map(|e| crate::roles::entry_standing(&self.registry, e, names(&named, e)))
+            .collect();
+        Ok((chain, standing))
     }
 
     /// How independent the reviewer on `account` is from the turn's authors, each side judged
@@ -2264,7 +2728,7 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let mut chain = self.resolve_turn_chain(
+        let (mut chain, mut standing) = self.resolve_turn_chain_standing(
             inp.request,
             inp.fallback,
             inp.review_authors,
@@ -2289,11 +2753,21 @@ impl HubState {
                             deny_roles: Vec::new(),
                         },
                     );
+                    standing.insert(0, Standing::Known);
                 }
                 Some((target, Some(model)))
             }
             None => inp.manual,
         };
+        // An entry the person picked for this turn is their choice, whatever it is.
+        if let Some((target, model)) = manual {
+            for (s, e) in standing.iter_mut().zip(&chain.entries) {
+                if e.instance_id.eq_ignore_ascii_case(target) && model.is_none_or(|m| e.model == m)
+                {
+                    *s = Standing::Known;
+                }
+            }
+        }
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let picked = prev.as_ref().is_some_and(|r| r.picked) && inp.manual.is_none();
@@ -2320,7 +2794,20 @@ impl HubState {
             current = None;
         }
         let via_failover = current.is_some() && prev.as_ref().is_some_and(|r| r.via_failover);
+        // Where the work stood before this turn: a question about a weaker model keeps it there.
+        let stood = current.clone();
 
+        // The person's own choices: models the saved ranking names, and this turn's pick or pin.
+        let mut chosen: Vec<(String, Option<String>)> = self
+            .saved_turn_chain(inp.request, inp.fallback, inp.strict)
+            .map(named_entries)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (id, Some(model)))
+            .collect();
+        if let Some((target, model)) = manual {
+            chosen.push((target.to_ascii_lowercase(), model.map(str::to_owned)));
+        }
         let oracle = StateOracle {
             st: &*self,
             now,
@@ -2330,6 +2817,7 @@ impl HubState {
             max_output_tokens: inp.max_output_tokens,
             excluded: inp.budget_excluded,
             unenforcing: inp.unenforcing,
+            chosen,
         };
         // A strict pin is not filtered by any role's policy: the pinned entry is the turn.
         let unscoped;
@@ -2434,8 +2922,9 @@ impl HubState {
             };
             decisions = sw.clone();
             if curd.hard_eligible() {
+                let here = Some(standing[cur.position]);
                 let back = (via_failover && policy.auto_return_on_recovery)
-                    .then(|| self.preferred(sw.iter().take(cur.position)))
+                    .then(|| self.preferred(sw.iter().take(cur.position), &standing, here))
                     .flatten();
                 if let Some(b) = back {
                     Outcome::Switched(SwitchInfo {
@@ -2444,7 +2933,11 @@ impl HubState {
                         reason: Some(SwitchReason::Recovered),
                     })
                 } else if !curd.eligible && auto {
-                    match self.preferred(sw.iter().filter(|d| d.position != cur.position)) {
+                    match self.preferred(
+                        sw.iter().filter(|d| d.position != cur.position),
+                        &standing,
+                        here,
+                    ) {
                         Some(t) => Outcome::Switched(SwitchInfo {
                             from: Some(cur),
                             to: Some(sel_of(t)),
@@ -2474,10 +2967,14 @@ impl HubState {
                         .iter()
                         .any(|d| d.eligible && sibling(d));
                 let candidate = self
-                    .preferred(sw.iter().filter(|d| {
-                        d.position != cur.position
-                            && !(advance && d.position < cur.position && sibling(d))
-                    }))
+                    .preferred(
+                        sw.iter().filter(|d| {
+                            d.position != cur.position
+                                && !(advance && d.position < cur.position && sibling(d))
+                        }),
+                        &standing,
+                        None,
+                    )
                     .or_else(|| {
                         sw.iter()
                             .find(|d| d.position != cur.position && d.hard_eligible())
@@ -2529,7 +3026,7 @@ impl HubState {
             }
         } else {
             match self
-                .preferred(plain.iter())
+                .preferred(plain.iter(), &standing, None)
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
                 // Tamma's chat on its first turn, with a used-up account ranked ahead: the same
@@ -2575,6 +3072,46 @@ impl HubState {
             }
         };
 
+        // Only a weak model is left (or reached by plain order): Tamma says so and asks the
+        // person instead of letting it run. Planning and coding never run on one the person
+        // did not rank by name; other work asks only when something stronger was ranked.
+        let weak = |sel: &Selection| standing[sel.position] == Standing::Weak;
+        let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
+        let same = |a: &Selection, b: &Selection| {
+            a.instance_id.eq_ignore_ascii_case(&b.instance_id) && a.model == b.model
+        };
+        let accepted_before = prev
+            .as_ref()
+            .filter(|r| r.accepted)
+            .and_then(|r| r.current.clone());
+        let accepted_by_person = |sel: &Selection| {
+            inp.accepted.is_some_and(|a| same(a, sel))
+                || accepted_before.as_ref().is_some_and(|a| same(a, sel))
+        };
+        let chosen_by_person =
+            |sel: &Selection| manual.is_some() || started_here || accepted_by_person(sel);
+        let landed = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection.clone()),
+            Outcome::Switched(s) => s.to.clone(),
+            Outcome::Suspended { .. } => None,
+        };
+        if let Some(sel) = landed.filter(|sel| {
+            weak(sel)
+                && !chosen_by_person(sel)
+                && (plans_or_codes(inp.request.role.as_deref()) || ranked_stronger)
+        }) {
+            outcome = Outcome::Suspended {
+                suspension: suspension(WEAKER_MODEL_ONLY, &chain.id, &decisions, Some(sel), now),
+                newly: !was_suspended,
+                blocked: stood.filter(|s| !weak(s)),
+            };
+        }
+        let on_accepted = match &outcome {
+            Outcome::Kept { selection, .. } => accepted_by_person(selection),
+            Outcome::Switched(s) => s.to.as_ref().is_some_and(accepted_by_person),
+            Outcome::Suspended { .. } => false,
+        };
+
         if let Outcome::Suspended {
             suspension: offer,
             blocked,
@@ -2596,6 +3133,18 @@ impl HubState {
         // A turn pinned from the message box is a one-off: it never becomes the conversation's
         // route, so the next unpinned turn re-resolves the configured order (and the pick
         // cannot leak to another sender on the same route).
+        let ran_before = self.last_ran.get(&chain.id).cloned();
+        // Only a turn (it always carries a prompt estimate) records where the work went; an
+        // idle-route sweep or an accepted switch does not.
+        if let Some(sel) = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection),
+            Outcome::Switched(s) => s.to.as_ref(),
+            Outcome::Suspended { .. } => None,
+        }
+        .filter(|_| inp.input_tokens > 0)
+        {
+            self.last_ran.insert(chain.id.clone(), sel.clone());
+        }
         if inp.pin.is_some() {
             return Ok(Episode {
                 workflow_id: inp.workflow_id.to_owned(),
@@ -2605,6 +3154,7 @@ impl HubState {
                 chain_revision: revision,
                 decisions,
                 outcome,
+                ran_before,
             });
         }
         let route = self
@@ -2615,6 +3165,7 @@ impl HubState {
                 review_author_models: Vec::new(),
                 one_turn: false,
                 picked: false,
+                accepted: false,
                 workflow_id: inp.workflow_id.to_owned(),
                 request: inp.request.clone(),
                 task: String::new(),
@@ -2638,6 +3189,7 @@ impl HubState {
         // A person's pick is never pinned: it does the next turn, then the ranking decides.
         route.one_turn = started_here || picked;
         route.picked = inp.manual.is_some();
+        route.accepted = on_accepted;
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
         route.project_id = inp.project_id.map(str::to_owned);
@@ -2679,6 +3231,7 @@ impl HubState {
             chain_revision: revision,
             decisions,
             outcome,
+            ran_before,
         })
     }
 
@@ -2762,6 +3315,34 @@ impl HubState {
 
     /// Events for an episode (`announce_recovery` turns a switch-back into the projected
     /// `PROVIDER.QUOTA.RECOVERED` with `switchedFrom`).
+    /// The account a first selection that landed on `to` moved work away from: of the
+    /// accounts ranked ahead that were passed over for their limits, the one this ranking's
+    /// previous turn went to ([`Episode::ran_before`]), else one only nearly used up (the
+    /// threshold moved the work; a used-up account was not taking it), else the first.
+    fn work_left<'e>(e: &'e Episode, to: &Selection) -> Option<&'e CandidateDecision> {
+        let passed: Vec<&CandidateDecision> = e
+            .decisions
+            .iter()
+            .filter(|d| d.position < to.position && !d.eligible && limits_exclusion(d))
+            .collect();
+        let ran_last = |d: &&CandidateDecision| {
+            e.ran_before.as_ref().is_some_and(|c| {
+                c.instance_id.eq_ignore_ascii_case(&d.instance_id) && c.model == d.model
+            })
+        };
+        passed
+            .iter()
+            .copied()
+            .find(ran_last)
+            .or_else(|| {
+                passed
+                    .iter()
+                    .copied()
+                    .find(|d| quota_exclusion(d).is_none())
+            })
+            .or(passed.first().copied())
+    }
+
     fn episode_events(&self, e: &Episode, now: i64, announce_recovery: bool) -> Vec<ProviderEvent> {
         let mut out = Vec::new();
         let wf = e.workflow_id.as_str();
@@ -2804,15 +3385,11 @@ impl HubState {
                             .tag(ev::TAG_WORKFLOW, wf)
                             .tag(ev::TAG_INSTANCE, &to.instance_id),
                         );
-                        // Routing passed over a used-up account ranked ahead: a fallback.
+                        // Routing passed over an account ranked ahead for its limits (used
+                        // up, or nearly): a fallback, from the account the work left.
                         if s.reason.is_none() {
-                            if let Some(out_of_usage) = e
-                                .decisions
-                                .iter()
-                                .filter(|d| d.position < to.position)
-                                .find(|d| quota_exclusion(d).is_some())
-                            {
-                                out.push(fell_back_event(e, out_of_usage, to, "automatic"));
+                            if let Some(passed_over) = Self::work_left(e, to) {
+                                out.push(fell_back_event(e, passed_over, to, "automatic"));
                             }
                         }
                     }
@@ -4963,6 +5540,65 @@ impl ProviderHub {
         back
     }
 
+    /// Reads, quietly, the limits of each fallback account in this turn's ranking that Tamma
+    /// has never read, before the turn can go to it: an account that is already out is then
+    /// skipped instead of tried. Only a plain account read (never one that starts the model and
+    /// may spend quota), at most once per [`crate::limits::RECHECK_MIN_GAP_MS`] per account.
+    fn read_unread_fallback_limits(
+        &self,
+        req: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        strict: bool,
+    ) {
+        let due: Vec<String> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let Ok(chain) = inner
+                .state
+                .resolve_turn_chain(req, fallback, &[], &[], strict)
+            else {
+                return;
+            };
+            let mut due: Vec<ProviderInstance> = Vec::new();
+            for entry in chain.entries.iter().skip(1) {
+                let Some(inst) = inner.state.registry.get(&entry.instance_id) else {
+                    continue;
+                };
+                let key = inst.instance_id.fold_key();
+                let unread = inner.state.usage.get(&key).is_none_or(|u| {
+                    u.last_checked_ms.is_none()
+                        && u.probe_supported != Some(false)
+                        && u.last_recheck_ms
+                            .is_none_or(|t| now - t >= crate::limits::RECHECK_MIN_GAP_MS)
+                });
+                if inst.enabled
+                    && inst.state == InstanceState::Active
+                    && unread
+                    && !inner.probing.contains(&key)
+                    && !self.factory.driver(inst).probe_runs_model()
+                    && !due.iter().any(|d| d.instance_id == inst.instance_id)
+                {
+                    due.push(inst.clone());
+                }
+            }
+            for inst in &due {
+                inner.state.usage_mut(inst).last_recheck_ms = Some(now);
+            }
+            if !due.is_empty() {
+                if let Err(e) = self.save(inner) {
+                    tracing::warn!(error = %e, "could not save limit read times");
+                }
+            }
+            due.into_iter().map(|i| i.instance_id.to_string()).collect()
+        };
+        for id in due {
+            if let Err(e) = self.probe(&id) {
+                tracing::debug!(account = %id, error = %e, "limit read before first use failed");
+            }
+        }
+    }
+
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
@@ -5143,6 +5779,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
@@ -6152,6 +6789,7 @@ impl ProviderHub {
             unenforcing: None,
             pin: None,
             offer_switch: false,
+            accepted: Some(&offered),
             strict: false,
         };
         // Dry run first: the switch happens only when routing still moves to the offered account.
@@ -6211,6 +6849,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             },
         )?;
@@ -6413,6 +7052,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                accepted: None,
                 strict: false,
             },
         )?;
@@ -6533,7 +7173,8 @@ impl ProviderHub {
             .unwrap_or_else(|| tamma_core::redact::sanitize(&spec.input, 120));
         let input_tokens = spec
             .estimated_input_tokens
-            .unwrap_or((spec.input.len() as u64 / 4).max(1));
+            .unwrap_or_else(|| estimate_tokens(&spec.input))
+            .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
         // behalf. The caller asks (Settings → Agents → Roles).
         let ranking_error = (!spec.strict_pin)
@@ -6621,6 +7262,7 @@ impl ProviderHub {
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
         let pinned = pin.clone();
+        self.read_unread_fallback_limits(&req, fallback.as_ref(), strict);
         // Counted on the chain a turn really walks (a review adds other models to it).
         let max_rounds = {
             let inner = self.lock();
@@ -6702,6 +7344,7 @@ impl ProviderHub {
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
                             offer_switch: offer,
+                            accepted: None,
                             strict,
                         }
                     };
@@ -7044,6 +7687,7 @@ impl ProviderHub {
                             review_author_models: spec.review_author_models.clone(),
                             one_turn: true,
                             picked: false,
+                            accepted: false,
                             workflow_id: spec.workflow_id.clone(),
                             request: req.clone(),
                             task: task.clone(),
@@ -7159,20 +7803,22 @@ impl ProviderHub {
             let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
                 || matches!(&result, Ok(o) if o.tool_activity);
             let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
-            let empty_no_work = safe_to_replay
-                && !tool_activity
-                && matches!(
-                    &result,
-                    Ok(outcome)
-                        if outcome.output.trim().is_empty()
-                            && outcome.usage.output_tokens == 0
-                            && outcome.usage.reasoning_tokens == 0
-                );
-            let result = if empty_no_work {
-                Err(ProviderError::new(
+            // A reply with nothing in it is a failed turn, never a finished one: the step must
+            // not advance on it. It fails over when the turn provably did no work; otherwise it
+            // stops (the work may have changed files) and the caller asks.
+            // A reply that is only a tool call never fails: the turn ran tools. Output tokens
+            // with no text and no tool call is a silent reply (the budget went to hidden
+            // reasoning, or the reply was cut off or filtered).
+            let empty_reply =
+                !tool_activity && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+            let empty_no_work = empty_reply && safe_to_replay;
+            let result = if empty_reply {
+                let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
-                    "provider completed with empty output",
-                ))
+                    "provider completed with an empty reply",
+                );
+                err.outcome_uncertain = !empty_no_work;
+                Err(err)
             } else {
                 result
             };
@@ -7830,55 +8476,16 @@ impl ProviderHub {
             .map(|c| c.policy.clone())
             .unwrap_or_default();
         let rotate = if err.outcome_uncertain {
-            // Never resubmit a possibly-applied effect elsewhere before reconciliation.
+            // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
+            // account that said it is out is still marked out.
+            if err.kind == ErrorKind::QuotaExhausted {
+                record_quota_error(inner, &inst, err, now);
+            }
             false
         } else {
             match err.kind {
                 ErrorKind::QuotaExhausted => {
-                    let u = inner.state.usage_mut(&inst);
-                    let trial_used = u.hard_block.is_some();
-                    // An estimate read from error text never replaces a reading the provider
-                    // gave exactly; with no time at all, the stored window's own reset is used.
-                    use crate::limits::ResetSource;
-                    // An error that names no window (Codex's "usage limit") is the window the
-                    // provider's own rate-limit report shows used up.
-                    let (window_id, window_kind) = match &err.window_id {
-                        Some(w) => (Some(w.clone()), err.window_kind),
-                        None => match u.used_up_window(now) {
-                            Some((w, k)) => (Some(w), Some(k)),
-                            None => (None, err.window_kind),
-                        },
-                    };
-                    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
-                    let parsed = err
-                        .resets_at_ms
-                        .filter(|r| *r > now)
-                        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
-                    // The block this error replaces may already hold the provider's exact time.
-                    let held = u.hard_block.as_ref().and_then(|b| {
-                        b.resets_at_ms
-                            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
-                            .map(|r| (r, ResetSource::Exact))
-                    });
-                    let stored = match (stored, held) {
-                        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
-                        (_, Some(h)) => Some(h),
-                        (other, None) => other,
-                    };
-                    let (resets, source) = match (parsed, stored) {
-                        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
-                        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
-                        (Some((r, src)), _) => (Some(r), src),
-                        (None, Some((r, src))) => (Some(r), src),
-                        (None, None) => (None, ResetSource::Unknown),
-                    };
-                    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
-                    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
-                    if let Some(b) = &mut u.hard_block {
-                        b.recovery_trial_used = trial_used;
-                        b.reset_source = Some(source);
-                        b.last_trial_ms = last_trial;
-                    }
+                    record_quota_error(inner, &inst, err, now);
                     true
                 }
                 ErrorKind::RateLimited | ErrorKind::Unavailable => {
