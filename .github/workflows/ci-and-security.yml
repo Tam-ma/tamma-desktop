@@ -313,6 +313,11 @@ jobs:
       - run: cargo test --locked -p tammad --lib
       # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
+      # ACP model lists: the Kimi Code replays and session catalogs, and the reason an account
+      # shows when its list is missing (never the agent's own words, in the log or the reason).
+      - run: cargo test --locked -p tamma-providers --test codex_and_acp acp_models
+      - run: cargo test --locked -p tamma-providers --lib -- model_metadata_tests probers::tests::an_acp_session
+      - run: cargo test --locked -p tamma-providers --test account_limits an_agents_error_text
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
       # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
