@@ -7885,6 +7885,9 @@ impl ProviderHub {
             if let Some(e) = exec {
                 e.reset_tool_activity();
                 e.sandbox_controller().reset_for_attempt();
+                // The CLI this attempt runs, for its session start (its version as kept: a
+                // reading runs in the background, never on the turn's path).
+                e.record_cli(Self::turn_cli(&dispatch.ctx));
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
                     match sb.build_policy(&run_root, &scratch) {
                         Ok((policy, read_only)) => match sb.verify_turn(&policy) {
@@ -9928,6 +9931,25 @@ impl ProviderHub {
         let result =
             crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
+    }
+
+    /// The provider CLI a turn on `ctx`'s account runs, found as its driver finds it: the
+    /// account's chosen absolute `binary`, else the driver's own program on its PATH, or the
+    /// Agent SDK's own CLI. Its version is the kept reading: nothing is run here.
+    fn turn_cli(ctx: &crate::driver::DriverContext) -> crate::detect::TurnCli {
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let bundled = ctx.instance.driver == crate::ids::DriverKind::ClaudeAgent
+            && matches!(
+                crate::drivers::claude::ClaudeTransport::from_config(&ctx.instance.config),
+                Ok(crate::drivers::claude::ClaudeTransport::AgentSdk)
+            );
+        crate::detect::turn_cli(
+            &ctx.instance.driver,
+            crate::drivers::codex::absolute_config_path(&ctx.instance, "binary").as_deref(),
+            bundled,
+            &env,
+            &ctx.agent_pids.for_quiet_checks(),
+        )
     }
 
     /// `provider.cli.install.plan`: the reviewed install command for `driver` on this computer,
