@@ -475,7 +475,7 @@ fn a_lint_command_is_confirmed_only_when_the_person_sends_it() {
         let wf = open(&h, &project);
         start(&wf, &repo, "ISSUE-1");
         answer(&wf, "accept", sent);
-        assert_eq!(project.stored_lint(), [stored.clone()]);
+        assert_eq!(project.stored_lint(), std::slice::from_ref(&stored));
         // Declined: the next run goes on without asking. Unanswered: it asks for lint only.
         start(&wf, &repo, "ISSUE-2");
         assert_eq!(asked(&h), if stored == Lint::Declined { 1 } else { 2 });
