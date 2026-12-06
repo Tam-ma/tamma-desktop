@@ -111,7 +111,14 @@ fn without_reply_examples(prompt: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut lines = prompt.lines();
     while let Some(line) = lines.next() {
-        if !line.trim_start().starts_with("```json") {
+        let start = line.trim_start();
+        let fenced = start.starts_with("```json");
+        // An unfenced example: one JSON object on its own line, introduced by a sentence
+        // ending in a colon.
+        let inline = start.starts_with('{')
+            && !start.starts_with("{{")
+            && out.last().is_some_and(|prev| prev.trim_end().ends_with(':'));
+        if !fenced && !inline {
             out.push(line.to_owned());
             continue;
         }
@@ -128,9 +135,11 @@ fn without_reply_examples(prompt: &str) -> String {
                 out.push(intro);
             }
         }
-        for fenced in lines.by_ref() {
-            if fenced.trim() == "```" {
-                break;
+        if fenced {
+            for inside in lines.by_ref() {
+                if inside.trim() == "```" {
+                    break;
+                }
             }
         }
         for after in lines.by_ref() {
@@ -187,32 +196,54 @@ mod tests {
             without_reply_examples(inline),
             "Write the test and run it.\n\nIf there is no defect, write no test."
         );
+        // An unfenced example on its own line goes the same way; a `{{` placeholder line stays.
+        let unfenced = "Judge the answers.\n\nReply with one JSON object of this shape:\n{\"status\":\"Correct|Partial\",\"confidence\":0.0}\n\nMeasure against the skill level.\n\nThe story:\n{{story}}";
+        assert_eq!(
+            without_reply_examples(unfenced),
+            "Judge the answers.\n\nMeasure against the skill level.\n\nThe story:\n{{story}}"
+        );
     }
 
-    /// Every pinned role prompt a Desktop step uses reaches its model with no JSON example
-    /// (`senior_developer/code-review.md` held the one the v0.1.46 diff review copied).
+    /// No role prompt reaches a step's model with a reply shape of its own: across every
+    /// pinned role prompt, the guidance placed before the contract holds no JSON example, no
+    /// JSON body line and no `APPROVE|REQUEST_CHANGES` decision (the shape the v0.1.46 diff
+    /// review copied from `senior_developer/code-review.md`, and 8 more prompts carry).
     #[test]
-    fn no_role_prompt_a_step_uses_keeps_a_json_example() {
-        let roles =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tamma-threads/prompts/roles");
-        for (role, action) in [
-            ("senior_developer", "code-review"),
-            ("developer", "self-review"),
-            ("developer", "debug"),
-            ("architect", "plan-system-design"),
-            ("tester", "write-tests"),
-            ("tester", "write-regression-test"),
-            ("product_owner", "triage-intake"),
-        ] {
-            let text = std::fs::read_to_string(roles.join(role).join(format!("{action}.md")))
-                .unwrap_or_else(|e| panic!("{role}/{action}: {e}"));
-            assert!(
-                text.contains("```json"),
-                "{role}/{action} has an example to remove"
-            );
-            let out = without_reply_examples(&text);
-            assert!(!out.contains("```json"), "{role}/{action}: {out}");
+    fn no_role_prompt_brings_a_reply_shape_into_a_step() {
+        let roles = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tamma-threads/prompts/roles");
+        let mut files = Vec::new();
+        for role in std::fs::read_dir(&roles).unwrap() {
+            let role = role.unwrap().path();
+            if role.is_dir() {
+                for action in std::fs::read_dir(&role).unwrap() {
+                    let action = action.unwrap().path();
+                    if action.extension().is_some_and(|e| e == "md") {
+                        files.push(action);
+                    }
+                }
+            }
         }
+        assert!(files.len() > 100, "{}", files.len());
+        let mut examples = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            examples += usize::from(text.contains("```json"));
+            let composed = compose(Some(&text), "CONTRACT".into());
+            let guidance = composed.split("## Tamma step contract").next().unwrap();
+            let name = file.display();
+            assert!(!guidance.contains("```json"), "{name}");
+            assert!(!guidance.contains("APPROVE|REQUEST_CHANGES"), "{name}");
+            for line in guidance.lines().map(str::trim) {
+                assert!(
+                    !((line.starts_with('{') && !line.starts_with("{{"))
+                        || line.starts_with("\"")
+                        || (line.starts_with('[') && line.ends_with(','))),
+                    "{name}: {line}"
+                );
+            }
+        }
+        assert!(examples > 90, "{examples}");
     }
 
     #[test]
