@@ -15,6 +15,7 @@ pub(crate) mod providers;
 mod remote_reads;
 pub mod router;
 pub mod rpc;
+mod run_timing;
 mod saqr;
 mod secret_hooks;
 mod storage;
