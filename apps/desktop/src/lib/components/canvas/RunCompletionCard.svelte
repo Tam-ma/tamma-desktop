@@ -13,7 +13,9 @@
     the message, the git command with a copy button, and "Check again" once
     they have merged.
   - Both: the run's tokens and API-equivalent cost (all turns, Tamma's own
-    included) with a per-role breakdown, from `provider.usage.totals`.
+    included) with a per-role breakdown, from `provider.usage.totals`, and
+    "How the time went" (`workflow.timing`): per phase and step, the waits,
+    repairs and delays, and each turn's agent, account and model.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
@@ -33,6 +35,7 @@
   import MergeCommand from "./MergeCommand.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
+  import RunTimingPanel from "./RunTimingPanel.svelte";
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
@@ -175,6 +178,7 @@
       {/if}
 
       <RunCostLine runId={completion.workflowId} />
+      <RunTimingPanel runId={completion.workflowId} />
 
       {#if completion.nextStep && (ready || awaitsPerson)}
         <div class="mt-1 flex flex-wrap items-center gap-2">
