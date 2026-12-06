@@ -1543,7 +1543,8 @@ pub(crate) fn hold(
 /// from). Events do not ([`crate::tasks`]). tammad's Saqr executor strips it from a paired
 /// computer's inbox and answer, and from the raw tool results of that computer's chat; the
 /// Orchestrator's reply text may still restate it. The question's summary names the plan tasks
-/// and requests too; only the criteria's wording is in this list alone.
+/// and requests too, and the criteria's wording is in the requirements document, which a paired
+/// computer that can read documents reads whole; run and inbox results do not carry the wording.
 fn open_work(failures: &[&Value], local: &Value) -> Value {
     let wording: BTreeMap<&str, &str> = local["criteria"]
         .as_array()

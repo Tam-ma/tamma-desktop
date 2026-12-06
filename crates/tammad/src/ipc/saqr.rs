@@ -389,10 +389,16 @@ fn without_local_task_details(reply: &mut Value) {
     }
 }
 
-/// What a paired computer's `workflow.read` of a run leaves out: the run's local evidence of done
-/// (`outputs.done_evidence`: each acceptance criterion's wording, the commands run and their
-/// output), and each completion check's `open` list (the plan tasks, requests and criteria it
-/// found open). The verdict, each check's id, result and reason remain.
+/// What a paired computer's `workflow.read` of a run leaves out: the run's local evidence of done,
+/// and each completion check's `open` list (the plan tasks, requests and criteria it found open).
+/// The evidence (each acceptance criterion's wording, the commands run and their output) is in
+/// `outputs.done_evidence`, and copied into the repair review a completion or premerge check
+/// hands back: a stage's `pending_review` and, after its fix round, `previous_review`, or
+/// `outputs.completion_remediation.repair` for a run with no Implement stage. The verdict, each
+/// check's id, result and reason, and each review's issues remain.
+///
+/// This keeps the wording out of run results only: a paired computer that can read documents
+/// (a remote chat's `document.lineage`) can read the requirements the criteria come from.
 fn without_local_run_details(status: &mut Value) {
     fn without_open(check: Option<&mut Value>) {
         let checks = check
@@ -406,23 +412,35 @@ fn without_local_run_details(status: &mut Value) {
             check.remove("open");
         }
     }
-    if let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) {
-        outputs.remove("done_evidence");
+    fn without_evidence(review: Option<&mut Value>) {
+        if let Some(review) = review.and_then(Value::as_object_mut) {
+            review.remove("evidence");
+        }
     }
     without_open(status.get_mut("completion_check"));
-    without_open(
-        status
-            .get_mut("outputs")
-            .and_then(|o| o.get_mut("completion_check")),
+    let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    outputs.remove("done_evidence");
+    without_open(outputs.get_mut("completion_check"));
+    without_evidence(
+        outputs
+            .get_mut("completion_remediation")
+            .and_then(|r| r.get_mut("repair")),
     );
+    for stage in outputs.values_mut() {
+        without_evidence(stage.get_mut("pending_review"));
+        without_evidence(stage.get_mut("previous_review"));
+    }
 }
 
 /// A paired device's chat reply never carries a start proposal's local folder path or commands
 /// (only ids and closed codes leave this computer; full proposal details are fetched locally via
 /// `orc.start_proposal`), nor what [`without_local_task_details`] and
 /// [`without_local_run_details`] leave out of an inbox or a run the Orchestrator read during the
-/// turn. This covers the raw tool results only: the Orchestrator's own reply text may restate
-/// what it read.
+/// turn. This covers the raw inbox and run results only: the Orchestrator's own reply text may
+/// restate what it read, and its `document.lineage` results carry the requirements document,
+/// criteria wording included, unchanged.
 fn without_local_proposals(reply: &mut Value) {
     for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
         let strip = match result["tool"].as_str() {
@@ -1607,9 +1625,15 @@ mod tests {
             {"tool": "workflow.status", "status": "completed", "result": {
                 "workflow_id": "wf-1",
                 "completion_check": check,
-                "outputs": {"completion_check": check, "done_evidence": {"criteria": [
-                    {"id": "AC-2", "text": "Admins receive the file by mail"},
-                ]}},
+                "outputs": {
+                    "completion_check": check,
+                    "done_evidence": {"criteria": [
+                        {"id": "AC-2", "text": "Admins receive the file by mail"},
+                    ]},
+                    "implement": {"pending_review": {"verdict": "request_changes", "evidence": {
+                        "criteria": [{"id": "AC-2", "text": "Admins receive the file by mail"}],
+                    }}},
+                },
             }},
             {"tool": "workflow.list", "status": "completed", "result": {"workflows": [{"open": "kept"}]}},
         ]});
@@ -1635,6 +1659,10 @@ mod tests {
             assert_eq!(check["checks"][0]["ok"], false);
         }
         assert!(status["outputs"].get("done_evidence").is_none(), "{status}");
+        assert_eq!(
+            status["outputs"]["implement"]["pending_review"]["verdict"],
+            "request_changes"
+        );
         // Only the tools that read open work are filtered.
         assert_eq!(results[2]["result"]["workflows"][0]["open"], "kept");
     }

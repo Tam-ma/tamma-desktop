@@ -679,6 +679,20 @@ impl Paired {
             .unwrap()
     }
 
+    /// A waiting run `workflow_id` with stages `graph` and stage outputs `outputs`.
+    fn run(&self, workflow_id: &str, graph: serde_json::Value, outputs: &serde_json::Value) {
+        self.db
+            .execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, 'adl.issue-to-pr', 1, 'issue-1', 'shop', 'corr-1', 'waiting', 0, 1,
+                    0, '{}', ?2, '{}', ?3, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+                rusqlite::params![workflow_id, graph.to_string(), outputs.to_string()],
+            )
+            .unwrap();
+    }
+
     /// A pending task of `kind` on `bookmark`, whose request is `request`.
     fn pending_task(
         &self,
@@ -803,17 +817,11 @@ async fn a_paired_computers_run_read_carries_no_local_evidence_or_open_work() {
         "manual_checks": [],
         "run_commands": [{"command": ["npm", "run", "seed-canary"], "state": "passed"}],
     });
-    paired
-        .db
-        .execute(
-            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
-                project_id, correlation_id, status, stage_index, generation, dry_run, params,
-                graph, accepted, outputs, created_at, updated_at)
-             VALUES ('wf-done', 'adl.issue-to-pr', 1, 'issue-1', 'shop', 'corr-1', 'waiting', 0, 1,
-                0, '{}', '[]', '{}', ?1, '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
-            [json!({"completion_check": check, "done_evidence": evidence}).to_string()],
-        )
-        .unwrap();
+    paired.run(
+        "wf-done",
+        json!([]),
+        &json!({"completion_check": check, "done_evidence": evidence}),
+    );
     // This computer reads all of it.
     let local = paired
         .local()
@@ -845,6 +853,99 @@ async fn a_paired_computers_run_read_carries_no_local_evidence_or_open_work() {
         !text.contains("Admins receive")
             && !text.contains("move to the new room")
             && !text.contains("canary"),
+        "{text}"
+    );
+}
+
+/// The repair review a completion check hands back, as the engine builds it from the run's
+/// local evidence (`engine.rs`, completion remediation).
+fn repair_review() -> serde_json::Value {
+    json!({
+        "verdict": "request_changes",
+        "summary": "The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
+        "issues": [{"id": "check-acceptance", "severity": "blocking", "description": "No passing test or recorded manual check for AC-2."}],
+        "evidence": {
+            "excerpts": [{"file": "test/mail.test.ts", "text": "expect(sent).toBe(true) // canary"}],
+            "criteria": [{"id": "AC-2", "text": "Admins receive the file by mail", "evidence": "none"}],
+            "run_commands": [{"command": ["npm", "run", "seed-canary"], "state": "passed"}],
+            "visual_findings": null,
+        },
+    })
+}
+
+/// While a completion repair is pending, and after its fix round, the Implement stage's review
+/// carries the criteria's wording from the local evidence. A paired computer's `workflow.read`
+/// gets each review's verdict and issues, not its evidence.
+#[tokio::test]
+async fn a_paired_computers_run_read_carries_no_evidence_in_a_pending_or_past_repair_review() {
+    let paired = paired();
+    let graph = json!([{"kind": "implement", "stage_id": "implement", "plan_stage": "plan", "test_spec_stage": "test_spec"}]);
+    let outputs = json!({
+        "implement": {
+            "review_round": 2,
+            "pending_review_id": "completion-repair-3",
+            "pending_review": repair_review(),
+            "previous_review": repair_review(),
+        },
+        "completion_remediation": {"target": "implement", "source_generation": 1},
+    });
+    paired.run("wf-repair", graph, &outputs);
+    let local = paired
+        .local()
+        .workflow_status(json!({"workflow_id": "wf-repair"}))
+        .unwrap();
+    assert_eq!(local["stages"][0]["kind"], "implement", "{local}");
+    assert_eq!(local["outputs"]["implement"], outputs["implement"]);
+
+    let read = paired.remote("workflow.read", json!({"workflow_id": "wf-repair"}));
+    let implement = &read["outputs"]["implement"];
+    for review in [&implement["pending_review"], &implement["previous_review"]] {
+        assert_eq!(review["verdict"], "request_changes", "{read}");
+        assert_eq!(review["issues"], repair_review()["issues"]);
+        assert!(review.get("evidence").is_none(), "{read}");
+    }
+    assert_eq!(implement["pending_review_id"], "completion-repair-3");
+    let text = read.to_string();
+    assert!(
+        !text.contains("Admins receive") && !text.contains("canary"),
+        "{text}"
+    );
+}
+
+/// A run with no Implement stage keeps its repair review in `completion_remediation.repair`
+/// for good; a paired computer's `workflow.read` gets it without its evidence.
+#[tokio::test]
+async fn a_paired_computers_run_read_carries_no_evidence_in_a_repair_of_a_run_without_implement() {
+    let paired = paired();
+    let graph =
+        json!([{"kind": "effect", "stage_id": "publish", "action_key": "platform-task:publish"}]);
+    let outputs = json!({
+        "completion_remediation": {
+            "target": "publish",
+            "source_generation": 1,
+            "repair": repair_review(),
+        },
+    });
+    paired.run("wf-no-implement", graph, &outputs);
+    let local = paired
+        .local()
+        .workflow_status(json!({"workflow_id": "wf-no-implement"}))
+        .unwrap();
+    assert_eq!(local["stages"][0]["kind"], "effect", "{local}");
+    assert_eq!(
+        local["outputs"]["completion_remediation"],
+        outputs["completion_remediation"]
+    );
+
+    let read = paired.remote("workflow.read", json!({"workflow_id": "wf-no-implement"}));
+    let remediation = &read["outputs"]["completion_remediation"];
+    assert_eq!(remediation["target"], "publish", "{read}");
+    assert_eq!(remediation["repair"]["verdict"], "request_changes");
+    assert_eq!(remediation["repair"]["issues"], repair_review()["issues"]);
+    assert!(remediation["repair"].get("evidence").is_none(), "{read}");
+    let text = read.to_string();
+    assert!(
+        !text.contains("Admins receive") && !text.contains("canary"),
         "{text}"
     );
 }
