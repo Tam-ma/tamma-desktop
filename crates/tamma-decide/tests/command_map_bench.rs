@@ -8,6 +8,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[path = "support/scaling.rs"]
+mod scaling;
+
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
 use tamma_decide::matrix::{check_shell_command, shipped_matrix, MatchContext};
 
@@ -105,13 +108,15 @@ fn command_map_latency_benchmark() {
     let per_miss_p99 = miss_p99 / misses.len() as u32;
 
     // 3. Worst-case stress inputs (4096-byte path, 12 KiB / 2000-component path, 256 segments, 16 KiB cmd).
+    let deep_path = |components: usize| format!("cat {}", vec!["a1234"; components].join("/"));
+    let long_echo = |bytes: usize| format!("echo {}", "x".repeat(bytes));
     let path_4k = format!(
         "cat {}",
         vec!["a1234567890123456789012345678901"; 125].join("/")
     );
-    let path_12k = format!("cat {}", vec!["a1234"; 2000].join("/"));
+    let path_12k = deep_path(2000);
     let segs_256 = vec!["ls"; 256].join(" && ");
-    let cmd_16k = format!("echo {}", "x".repeat(16 * 1024));
+    let cmd_16k = long_echo(16 * 1024);
 
     let t_4k = Instant::now();
     let r_4k = check_shell_command(matrix, &map, &ctx, &path_4k);
@@ -137,8 +142,9 @@ fn command_map_latency_benchmark() {
         "command_map_bench: hit med={per_hit_med:?} p99={per_hit_p99:?} | miss med={per_miss_med:?} p99={per_miss_p99:?} | 4k={d_4k:?} 12k={d_12k:?} 256seg={d_256:?} 16k={d_16k:?}"
     );
 
-    // Loose debug-mode ceilings that catch blowups, not noise: tests run in parallel and CI
-    // runners are shared (release is ~10-20x faster).
+    // Loose debug-mode ceilings on the median of 60 runs, which catch a blowup of the per-call
+    // cost, not noise: tests run in parallel and CI runners are shared (release is ~10-20x
+    // faster).
     assert!(
         per_hit_med < Duration::from_millis(50),
         "per-hit median too slow: {per_hit_med:?}"
@@ -147,12 +153,20 @@ fn command_map_latency_benchmark() {
         per_miss_med < Duration::from_millis(50),
         "per-miss median too slow: {per_miss_med:?}"
     );
-    assert!(
-        d_12k < Duration::from_millis(1_000),
-        "12 KiB path must fail closed fast: {d_12k:?}"
-    );
-    assert!(
-        d_16k < Duration::from_millis(1_000),
-        "16 KiB command must hit cap fast: {d_16k:?}"
+    // A single run of a stress input is at the mercy of the runner's load, so these check how
+    // the cost grows instead: 8x the input must not cost much more than 8x. Every call carries a
+    // fixed cost, so the large sizes are as large as each check allows, where a quadratic has
+    // the most room to show: a path up to the 16 KiB command cap (it fails closed past
+    // MAX_PATH_COMPONENTS), and a command from under the cap to well past it, which the
+    // normalizer still reads whole.
+    scaling::assert_no_blowup("deep path must fail closed in linear time", 340, |n| {
+        check_shell_command(matrix, &map, &ctx, &deep_path(n));
+    });
+    scaling::assert_no_blowup(
+        "long command must hit the cap in linear time",
+        12 * 1024,
+        |n| {
+            check_shell_command(matrix, &map, &ctx, &long_echo(n));
+        },
     );
 }
