@@ -1856,7 +1856,7 @@ mod tests {
             ),
             (format!("ssh {name}\u{1b}@h.example"), "ssh <arg>"),
             (format!("git push origin main\u{1b}{pw}"), "git push origin <arg>"),
-            (format!("ls src\u{1b} && ls b"), "ls <arg> && ls b"),
+            ("ls src\u{1b} && ls b".into(), "ls <arg> && ls b"),
             // A `\r\n` line end is a newline, so a continuation across one keeps the option's
             // value with its option.
             (
