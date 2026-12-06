@@ -3322,6 +3322,8 @@ fn design_and_self_review_ask_about_the_existing_paths_the_change_touches() {
     for want in [
         touched,
         "name each swallowed error on those paths",
+        // Design changes no files: the fix goes into the notes, and green makes it.
+        "put its fix in these design notes for green to make",
         "\"The project has no logger\" alone is no reason to report nothing",
     ] {
         assert!(
