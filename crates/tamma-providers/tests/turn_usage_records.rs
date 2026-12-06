@@ -534,6 +534,58 @@ fn a_turn_that_waited_for_the_person_records_how_long() {
     assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
 }
 
+/// A failed attempt that spent tokens records them, and the time it waited on a person, like
+/// a finished one: its duration includes the wait.
+#[test]
+fn a_failed_attempt_that_waited_for_the_person_records_how_long() {
+    use tamma_providers::driver::{
+        ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, PersonWaitClock,
+    };
+    use tamma_providers::drivers::InteractiveTurn;
+
+    /// Answers each tool call after a person took 30 ms.
+    struct SlowPerson(Arc<PersonWaitClock>);
+    impl ApprovalHandler for SlowPerson {
+        fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+            let wait = self.0.begin();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        }
+    }
+
+    let fx = Fixture::new();
+    fx.factory
+        .account("claude-work")
+        .next_interactive_turn(InteractiveTurn {
+            approval_tool: Some("Bash".into()),
+            usage_so_far: vec![TokenUsage {
+                input_tokens: 12,
+                output_tokens: 2,
+                ..TokenUsage::default()
+            }],
+            fail: Some(ErrorKind::Unknown),
+            ..Default::default()
+        });
+    let clock = Arc::new(PersonWaitClock::default());
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()))
+        .with_approvals(Arc::new(SlowPerson(clock.clone())))
+        .with_person_wait(clock);
+    let r = fx
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf-wait-failed", "role": "orc", "input": "go"})),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    let rec = fx.records().pop().expect("the spent tokens are recorded");
+    assert_eq!(json!(rec.tokens)["input"], 12, "{rec:?}");
+    let waited = rec.trace.person_wait_ms.expect("the wait is recorded");
+    assert!(waited >= 30, "{waited}");
+    assert!(rec.duration_ms.unwrap_or_default() >= waited, "{rec:?}");
+}
+
 fn json_source(rec: &TurnUsageRecord) -> Value {
     serde_json::to_value(rec.model_source).unwrap()
 }

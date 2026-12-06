@@ -7233,15 +7233,16 @@ impl ProviderHub {
                     "the attempt was superseded (account removed, signed out or re-fenced); its late result was discarded",
                 ));
             }
+            // The time the attempt waited on a person, for its usage record whether it finished
+            // or failed (a failed attempt's duration includes the wait too).
+            if let Some(e) = exec {
+                let waited = e
+                    .person_wait()
+                    .waited_between(Some(dispatch.started), std::time::Instant::now());
+                dispatch.person_wait_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            }
             match result {
                 Ok(outcome) => {
-                    if let Some(e) = exec {
-                        let waited = e
-                            .person_wait()
-                            .waited_between(Some(dispatch.started), std::time::Instant::now());
-                        dispatch.person_wait_ms =
-                            u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
-                    }
                     let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
                     let mut v = v;
                     if let Some(payload) = dispatch.model_explanation {

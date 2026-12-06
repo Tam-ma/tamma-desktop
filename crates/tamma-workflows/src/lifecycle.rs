@@ -3998,10 +3998,10 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn a_step_run_again_says_why() {
-        use super::{rerun_reason, Prior};
         assert_eq!(rerun_reason(Prior::New, false, 0, 0), None, "a first turn");
         assert_eq!(rerun_reason(Prior::New, false, 0, 1), Some("repair"));
         assert_eq!(
@@ -4019,7 +4019,6 @@ mod tests {
             Some("failure_retry")
         );
     }
-    use super::*;
 
     #[test]
     fn a_review_title_names_a_model_tamma_does_not_suggest() {

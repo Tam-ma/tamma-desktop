@@ -205,21 +205,10 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     clip(&without_credentials(&local), MAX_NAME_CHARS)
 }
 
-/// Whether a name holds a credential anywhere, including after a separator (`thr-<token>`,
-/// `key.<token>.pem`), where a scan for tokens that start a word would miss it. Each suffix
-/// that starts after a separator is checked whole, so a token that itself holds `-` or `.`
-/// (a Slack bot token, an Anthropic key, a JWT) still matches its pattern.
+/// Whether a name holds a credential anywhere, including after a separator or glued to the
+/// text before it (`thr-<token>`, `key.<token>.pem`), in time linear in the name.
 fn holds_credential(name: &str) -> bool {
-    std::iter::once(0)
-        .chain(
-            name.char_indices()
-                .filter(|(_, c)| matches!(c, '-' | '_' | '.' | '/' | ':' | '+'))
-                .map(|(i, c)| i + c.len_utf8()),
-        )
-        .any(|at| {
-            let rest = &name[at..];
-            crate::redact::redact_known_tokens(rest) != rest
-        })
+    crate::redact::contains_known_token(name)
 }
 
 /// A path with each part named like a credential replaced, then other secrets redacted.
@@ -1144,6 +1133,13 @@ pub const APPROVAL_REQUESTED: &str = "DECISION.APPROVAL.REQUESTED";
 const APPROVAL_FIELDS: &[&str] = &[
     "requestId",
     "timeoutMs",
+    "reasonCode",
+    "shapeKey",
+    "stageId",
+    "phase",
+    "stepId",
+    "role",
+    "workRole",
     "kind",
     "toolName",
     "server",
@@ -1164,7 +1160,7 @@ const APPROVAL_FIELDS: &[&str] = &[
 
 /// What an approval request never loses to the size cap: the ids that join it to its audit,
 /// its turn and its gate.
-const APPROVAL_KEPT: &[&str] = &["requestId", "actionId", "level", "turnId"];
+const APPROVAL_KEPT: &[&str] = &["requestId", "actionId", "level", "turnId", "reasonCode"];
 
 /// The fields [`sanitize`] never removes to fit the size cap.
 fn kept_fields(event_type: &str) -> &'static [&'static str] {
@@ -1238,20 +1234,23 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The runtime half of "act only, never content, always small": removes from an act event's
-/// payload every field its type doesn't allow, every field holding a content key at any depth, a
-/// string longer than [`MAX_COMMAND_CHARS`] or a list longer than [`MAX_ITEMS`], and then, while
-/// the payload is larger than [`MAX_EVENT_BYTES`], its largest field that is neither required nor
-/// kept for its type (an approval request keeps its join keys). Returns the removed field
-/// names (sorted), which the caller records in `dropped` so nothing is lost silently.
+/// payload every field its type doesn't allow, every field holding a content key at any depth,
+/// a field (other than one its type keeps) holding a string longer than [`MAX_COMMAND_CHARS`] or
+/// a list longer than [`MAX_ITEMS`], and then, while the payload is larger than
+/// [`MAX_EVENT_BYTES`], its largest field that is neither required nor kept for its type (an
+/// approval request keeps its join keys and why it asked; the caller keeps those small). Returns
+/// the removed field names (sorted), which the caller records in `dropped` so nothing is lost
+/// silently.
 pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) -> Vec<String> {
     let allowed = allowed_fields(event_type).unwrap_or(&[]);
+    let kept = kept_fields(event_type);
     let mut dropped: Vec<String> = payload
         .iter()
         .filter(|(k, v)| {
             !(COMMON_FIELDS.contains(&k.as_str()) || allowed.contains(&k.as_str()))
                 || !content_keys(v).is_empty()
-                || longest_string(v) > MAX_COMMAND_CHARS
-                || longest_list(v) > MAX_ITEMS
+                || (!kept.contains(&k.as_str())
+                    && (longest_string(v) > MAX_COMMAND_CHARS || longest_list(v) > MAX_ITEMS))
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1269,10 +1268,7 @@ pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) 
     while size(payload, &dropped) > MAX_EVENT_BYTES {
         let largest = payload
             .iter()
-            .filter(|(k, _)| {
-                !(REQUIRED_FIELDS.contains(&k.as_str())
-                    || kept_fields(event_type).contains(&k.as_str()))
-            })
+            .filter(|(k, _)| !(REQUIRED_FIELDS.contains(&k.as_str()) || kept.contains(&k.as_str())))
             .max_by_key(|(_, v)| v.to_string().len())
             .map(|(k, _)| k.clone());
         let Some(k) = largest else { break };
@@ -1408,6 +1404,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_long_name_is_checked_for_credentials_in_linear_time() {
+        // A model can send a path part of any length before it is clipped. Doubling the input
+        // must not square the time: each size has its own deadline, checked as the loop goes,
+        // so a quadratic check fails here instead of hanging the turn.
+        let start = std::time::Instant::now();
+        let mut size = 16 * 1024;
+        while size <= 1024 * 1024 {
+            let name = "a-".repeat(size / 2);
+            let began = std::time::Instant::now();
+            assert!(!holds_credential(&name));
+            let _ = shown_path(&format!("/w/{name}"), Some(Path::new("/w")));
+            let took = began.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{size} bytes took {took:?}"
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            size *= 2;
+        }
+    }
+
+    #[test]
     fn a_credential_shaped_name_is_never_shown() {
         // Built at run time so no literal secret is in the source.
         let ghp = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
@@ -1415,9 +1433,9 @@ mod tests {
         let sk_ant = format!("{}-{}", ["sk", "-ant-api03"].concat(), "Qw9".repeat(30));
         let jwt = format!(
             "{}.{}.{}",
-            ["ey", "JhbGciOiJIUzI1NiJ9"].concat(),
-            ["ey", "JzdWIiOiIxMjM0NTY3ODkwIn0"].concat(),
-            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+            ["ey", "J"].concat() + &"hb9".repeat(6),
+            ["ey", "J"].concat() + &"zd4".repeat(8),
+            "Xy9_".repeat(10)
         );
         let sk_live = format!("{}{}", ["sk", "_live_"].concat(), "Rt5".repeat(8));
         let root = Path::new("/w/project");
@@ -1428,6 +1446,7 @@ mod tests {
                 format!("/w/project/src/{token}.rs"),
                 format!("/w/project/src/thr_{token}.rs"),
                 format!("/w/project/keys/thr-{token}.pem"),
+                format!("/w/project/keys/a%2F{token}"),
             ] {
                 let shown = shown_path(&path, Some(root));
                 assert!(
@@ -1448,6 +1467,9 @@ mod tests {
             "src/main.rs",
             "keys/id_ed25519.pub",
             "tests/ghp_helper.rs",
+            "tests/network_test_authenticationflow.rs",
+            "src/disk-usage-monitoring-service-config.rs",
+            "docs/100%25-coverage.md",
             "target/debug/deps/libfoo-0123456789abcdef.rlib",
         ] {
             assert_eq!(shown_path(&format!("/w/project/{rel}"), Some(root)), rel);
@@ -1460,28 +1482,52 @@ mod tests {
 
     #[test]
     fn an_approval_request_over_the_cap_loses_its_content_never_its_join_keys() {
-        let wide = "\u{1}".repeat(290);
-        let mut payload = json!({
-            "requestId": format!("r{wide}"),
-            "actionId": format!("a{wide}"),
-            "level": 101,
-            "turnId": "t-1",
-            "toolCallId": "c-1",
-            "kind": "shell",
-            "command": format!("c{wide}"),
-            "cwd": format!("d{}", "x".repeat(200)),
-        })
-        .as_object()
-        .cloned()
-        .unwrap();
-        let dropped = sanitize(APPROVAL_REQUESTED, &mut payload);
-        assert_eq!(dropped, vec!["command".to_owned()]);
-        for kept in ["requestId", "actionId", "level", "turnId", "toolCallId"] {
-            assert!(payload.contains_key(kept), "{kept}");
+        // Each kept key in turn is the largest field and longer than the per-string limit;
+        // the cap and the length filter remove the act's target instead, never the key.
+        let wide = "\u{1}".repeat(320);
+        // Listed here, not read from `APPROVAL_KEPT`, so taking a key out of it fails.
+        let kept = ["requestId", "actionId", "level", "turnId", "reasonCode"];
+        for key in kept {
+            let mut payload = json!({
+                "requestId": "r-1",
+                "actionId": "shell.run.local",
+                "level": 40,
+                "turnId": "t-1",
+                "reasonCode": "read_only_step",
+                "toolCallId": "c-1",
+                "kind": "shell",
+                "command": format!("c{}", "\u{1}".repeat(250)),
+                "cwd": format!("d{}", "\u{1}".repeat(150)),
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            payload.insert(key.to_owned(), json!(format!("k{wide}")));
+            let dropped = sanitize(APPROVAL_REQUESTED, &mut payload);
+            assert!(payload.contains_key(key), "{key}: dropped {dropped:?}");
+            assert!(
+                dropped.contains(&"command".to_owned()),
+                "{key}: {dropped:?}"
+            );
+            for k in kept.iter().chain(&["toolCallId"]) {
+                assert!(payload.contains_key(*k), "{key}: lost {k}");
+            }
+            let mut all = payload.clone();
+            all.insert("dropped".into(), json!(dropped));
+            assert!(
+                Value::Object(all).to_string().len() <= MAX_EVENT_BYTES,
+                "{key}"
+            );
         }
-        let mut all = payload.clone();
-        all.insert("dropped".into(), json!(dropped));
-        assert!(Value::Object(all).to_string().len() <= MAX_EVENT_BYTES);
+        // Another event type keeps nothing beyond the required ids.
+        let mut other = json!({"command": "x".repeat(400), "turnId": "t", "workflowId": "w", "toolCallId": "c"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            sanitize(TOOL_STARTED, &mut other),
+            vec!["command".to_owned()]
+        );
         assert_eq!(join_key("req-1"), "req-1");
         let long = "r".repeat(400);
         assert_eq!(join_key(&long), join_key(&long));
