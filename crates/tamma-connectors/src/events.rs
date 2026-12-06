@@ -63,7 +63,7 @@ pub fn store_request(
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL).expect("static STORE_PRINCIPAL is valid"),
         command_id: CommandId::from_uuid(e.key).map_err(|err| err.to_string())?,
         digest,
     });
@@ -196,6 +196,12 @@ pub fn mark_delivered(conn: &Connection, id: i64) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_static_store_principal_is_a_valid_principal_id() {
+        // `store_request` relies on this to `expect` the parse.
+        assert!(tamma_core::PrincipalId::new(STORE_PRINCIPAL).is_ok());
+    }
 
     #[test]
     fn corrupt_event_key_is_rejected_without_rewriting_the_outbox() {

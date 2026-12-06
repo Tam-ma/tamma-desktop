@@ -1527,7 +1527,8 @@ impl BrainService {
     }
 
     fn run_json(&self, r: &RunRecord) -> Value {
-        let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+        // `RunRecord` holds only scalars, so this is always an object.
+        let mut v = serde_json::to_value(r).unwrap_or_default();
         let live = self
             .active
             .lock()
